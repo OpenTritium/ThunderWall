@@ -1725,3 +1725,105 @@ fn gre_ipip_decapsulation_suppresses_l0_offload_and_drops_three_layer_tunnels() 
     assert_eq!(o_untun_after.verdict, PacketVerdict::Forward);
     assert!(o_untun_after.offload.is_none());
 }
+
+#[test]
+fn http_smuggling_signals_keepalive_req2_and_directional_endpoints() {
+    use thunderwall_common::{
+        EVASION_SIGNAL_HTTP_CL_TE_CONFLICT, EVASION_SIGNAL_HTTP_HOST_CONFLICT,
+        EVASION_SIGNAL_HTTP_INVALID_CTL, EVASION_SIGNAL_HTTP_PATH_TRAVERSAL,
+    };
+
+    let mut p = pipeline(&[spec(
+        "drop-http-smuggling",
+        80,
+        6,
+        "http.host_conflict || http.cl_te_conflict || http.invalid_ctl || http.path_traversal",
+        RuleMode::Enforce,
+    )]);
+    let mut rep = PipelineReport::default();
+
+    // 1. Benign /api/v1/../v2 passes without evasion signals.
+    let benign = b"GET /api/v1/../v2 HTTP/1.1\r\nHost: app.test\r\n\r\n";
+    let o_benign = p.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 56001, 80, 1, benign, false),
+        10,
+        &mut rep,
+    );
+    assert_eq!(o_benign.verdict, PacketVerdict::Forward);
+    assert!(o_benign.offload.is_none());
+    let d_benign = rep.decisions.last().expect("benign decision");
+    assert_eq!(d_benign.evasion_signals, 0);
+
+    // 2. HTTP/1.1 Keep-Alive Request #2 CL.TE smuggling is caught on the same TCP flow.
+    let smuggle_clte = b"POST /x HTTP/1.1\r\nHost: app.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    let o_req2 = p.inspect_frame(
+        &tcp_frame(
+            CLIENT,
+            SERVER,
+            56001,
+            80,
+            1 + benign.len() as u32,
+            smuggle_clte,
+            false,
+        ),
+        10,
+        &mut rep,
+    );
+    assert_eq!(o_req2.verdict, PacketVerdict::Drop);
+    let d_req2 = rep.decisions.last().expect("req2 decision");
+    assert_ne!(
+        d_req2.evasion_signals & EVASION_SIGNAL_HTTP_CL_TE_CONFLICT,
+        0
+    );
+
+    // 3. Host conflict, invalid CTL, and path traversal signals all drop with exact bitmasks.
+    let cases: [(&[u8], u32, u16); 3] = [
+        (
+            b"GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n",
+            EVASION_SIGNAL_HTTP_HOST_CONFLICT,
+            56002,
+        ),
+        (
+            b"GET /ok HTTP/1.1\r\nHost: a.test\r\nX-Fold: a\r\n b\r\n\r\n",
+            EVASION_SIGNAL_HTTP_INVALID_CTL,
+            56003,
+        ),
+        (
+            b"GET /api/%2e%2e/%2e%2e/etc/passwd HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            EVASION_SIGNAL_HTTP_PATH_TRAVERSAL,
+            56004,
+        ),
+    ];
+    for (req, expected_bit, sp) in cases {
+        let out = p.inspect_frame(
+            &tcp_frame(CLIENT, SERVER, sp, 80, 1, req, false),
+            10,
+            &mut rep,
+        );
+        assert_eq!(out.verdict, PacketVerdict::Drop);
+        let d = rep.decisions.last().expect("smuggle decision");
+        assert_ne!(d.evasion_signals & expected_bit, 0);
+    }
+
+    // 4. Reverse endpoint ordering (src_ip > dst_ip): directional_endpoints() preserves attacker.
+    let rev_src = [198, 51, 100, 77];
+    let rev_dst = [10, 0, 0, 5];
+    let rev_req = b"GET /../secret HTTP/1.1\r\nHost: srv.test\r\n\r\n";
+    let out_rev = p.inspect_frame(
+        &tcp_frame(rev_src, rev_dst, 49000, 80, 1, rev_req, false),
+        10,
+        &mut rep,
+    );
+    assert_eq!(out_rev.verdict, PacketVerdict::Drop);
+    let d_rev = rep.decisions.last().expect("reverse decision");
+    assert!(!d_rev.src_is_ep0);
+    let (s_ip, d_ip, s_port, d_port) = d_rev.directional_endpoints();
+    assert_eq!(&s_ip[..4], &rev_src);
+    assert_eq!(&d_ip[..4], &rev_dst);
+    assert_eq!(s_port, 49000);
+    assert_eq!(d_port, 80);
+    assert_ne!(
+        d_rev.evasion_signals & EVASION_SIGNAL_HTTP_PATH_TRAVERSAL,
+        0
+    );
+}

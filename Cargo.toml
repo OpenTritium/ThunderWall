@@ -12,7 +12,8 @@ members = [
 # thunderwall-loader depends on aya/libc and is built separately for live Linux deployments.
 # thunderwall-rpc depends on connectrpc/buffa and is built separately from the zero-dep core workspace.
 # thunderwall-wasm embeds wasmtime for optional Tier B plugins and stays outside the zero-dep core.
-exclude = ["crates/thunderwall-ebpf", "crates/thunderwall-loader", "crates/thunderwall-rpc", "crates/thunderwall-wasm"]
+# thunderwall-l2 is an optional Tier C out-of-process sidecar (auto-escalation + webhook bridge).
+exclude = ["crates/thunderwall-ebpf", "crates/thunderwall-loader", "crates/thunderwall-rpc", "crates/thunderwall-wasm", "crates/thunderwall-l2"]
 
 [workspace.package]
 version = "0.1.0"

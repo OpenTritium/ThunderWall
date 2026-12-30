@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use buffa::EnumValue;
-use thunderwall_api::{DualTelemetryRing, FlowEventKind, TokenAuthorizer};
+use thunderwall_api::{DualTelemetryRing, FlowEventKind, TelemetryFlowKey, TokenAuthorizer};
 use thunderwall_common::CanonicalFlowKey;
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
@@ -414,6 +414,24 @@ fn format_hash_label(hash: u64) -> String {
     }
 }
 
+fn convert_telemetry_key(key: Option<TelemetryFlowKey>) -> Option<FlowKey> {
+    let key = key?;
+    let (src_ip, dst_ip) = match key.ip_version {
+        4 => (key.src_ip[..4].to_vec(), key.dst_ip[..4].to_vec()),
+        6 => (key.src_ip.to_vec(), key.dst_ip.to_vec()),
+        _ => return None,
+    };
+    Some(FlowKey {
+        src_ip,
+        dst_ip,
+        src_port: u32::from(key.src_port),
+        dst_port: u32::from(key.dst_port),
+        ip_proto: u32::from(key.ip_proto),
+        vlan_id: u32::from(key.vlan_id),
+        ..FlowKey::default()
+    })
+}
+
 /// Converts a compact [`thunderwall_api::FlowEventBatch`] drained from [`DualTelemetryRing`]
 /// into the `ConnectRPC` wire [`thunderwall_rpc::FlowEventBatch`].
 ///
@@ -427,6 +445,7 @@ pub fn convert_event_batch(batch: thunderwall_api::FlowEventBatch) -> RpcFlowEve
         .map(|record| {
             let payload = match record.kind {
                 FlowEventKind::Verdict {
+                    key,
                     action,
                     rule_id,
                     app_proto_id,
@@ -441,26 +460,32 @@ pub fn convert_event_batch(batch: thunderwall_api::FlowEventBatch) -> RpcFlowEve
                     fet_yes,
                     evasion_confidence,
                     evasion_signals,
-                } => EventPayload::Verdict(Box::new(FlowVerdict {
-                    action: EnumValue::Known(convert_action(action)),
-                    rule_id,
-                    app_proto: if app_proto_id == 0 {
-                        String::new()
-                    } else {
-                        app_proto_id.to_string()
-                    },
-                    tls_sni: format_hash_label(sni_hash),
-                    tls_ja4: format_hash_label(ja4_hash),
-                    tls_has_ech,
-                    dns_valid_proto,
-                    dns_etld1: format_hash_label(etld1_hash),
-                    dns_qtype: u32::from(dns_qtype),
-                    dns_label_max_len: u32::from(dns_label_max_len),
-                    dns_rcode: u32::from(dns_rcode),
-                    fet_yes,
-                    evasion_confidence,
-                    evasion_signals,
-                    ..FlowVerdict::default()
+                } => EventPayload::Verdict(Box::new({
+                    let mut verdict = FlowVerdict {
+                        action: EnumValue::Known(convert_action(action)),
+                        rule_id,
+                        app_proto: if app_proto_id == 0 {
+                            String::new()
+                        } else {
+                            app_proto_id.to_string()
+                        },
+                        tls_sni: format_hash_label(sni_hash),
+                        tls_ja4: format_hash_label(ja4_hash),
+                        tls_has_ech,
+                        dns_valid_proto,
+                        dns_etld1: format_hash_label(etld1_hash),
+                        dns_qtype: u32::from(dns_qtype),
+                        dns_label_max_len: u32::from(dns_label_max_len),
+                        dns_rcode: u32::from(dns_rcode),
+                        fet_yes,
+                        evasion_confidence,
+                        evasion_signals,
+                        ..FlowVerdict::default()
+                    };
+                    if let Some(fk) = convert_telemetry_key(key) {
+                        *verdict.key.get_or_insert_default() = fk;
+                    }
+                    verdict
                 })),
                 FlowEventKind::InterimUpdate {
                     total_packets,

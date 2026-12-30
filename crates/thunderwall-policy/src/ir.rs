@@ -45,6 +45,10 @@ pub enum FieldId {
     HttpMethod,
     HttpHost,
     HttpUri,
+    HttpHostConflict,
+    HttpClTeConflict,
+    HttpInvalidCtl,
+    HttpPathTraversal,
     TlsSni,
     TlsEtld1,
     TlsAlpn,
@@ -122,6 +126,10 @@ impl FieldId {
             "http.method" => Some(Self::HttpMethod),
             "http.host" => Some(Self::HttpHost),
             "http.uri" => Some(Self::HttpUri),
+            "http.host_conflict" => Some(Self::HttpHostConflict),
+            "http.cl_te_conflict" => Some(Self::HttpClTeConflict),
+            "http.invalid_ctl" => Some(Self::HttpInvalidCtl),
+            "http.path_traversal" => Some(Self::HttpPathTraversal),
             "tls.sni" => Some(Self::TlsSni),
             "tls.etld1" => Some(Self::TlsEtld1),
             "tls.alpn" => Some(Self::TlsAlpn),
@@ -201,6 +209,10 @@ impl FieldId {
             Self::HttpMethod => "http.method",
             Self::HttpHost => "http.host",
             Self::HttpUri => "http.uri",
+            Self::HttpHostConflict => "http.host_conflict",
+            Self::HttpClTeConflict => "http.cl_te_conflict",
+            Self::HttpInvalidCtl => "http.invalid_ctl",
+            Self::HttpPathTraversal => "http.path_traversal",
             Self::TlsSni => "tls.sni",
             Self::TlsEtld1 => "tls.etld1",
             Self::TlsAlpn => "tls.alpn",
@@ -308,6 +320,10 @@ impl FieldId {
             | Self::DnsCd
             | Self::DnsDo
             | Self::DnsHasRrsig
+            | Self::HttpHostConflict
+            | Self::HttpClTeConflict
+            | Self::HttpInvalidCtl
+            | Self::HttpPathTraversal
             | Self::TlsHasSni
             | Self::TlsHasEch
             | Self::FetYes
@@ -357,7 +373,13 @@ impl FieldId {
             | Self::DnsRcode
             | Self::DnsLabelMaxLen
             | Self::DnsQnameLen => FACT_DNS,
-            Self::HttpMethod | Self::HttpHost | Self::HttpUri => FACT_HTTP,
+            Self::HttpMethod
+            | Self::HttpHost
+            | Self::HttpUri
+            | Self::HttpHostConflict
+            | Self::HttpClTeConflict
+            | Self::HttpInvalidCtl
+            | Self::HttpPathTraversal => FACT_HTTP,
             Self::TlsSni
             | Self::TlsEtld1
             | Self::TlsAlpn

@@ -55,6 +55,17 @@ pub const FACT_JA4T: u32 = 1 << 15;
 pub const FACT_NDP: u32 = 1 << 16;
 pub const FACT_TUNNEL: u32 = 1 << 17;
 
+/// Evasion and protocol-anomaly bitmask carried in telemetry `FlowVerdict.evasion_signals`.
+pub const EVASION_SIGNAL_TCP_OVERLAP: u32 = 1 << 0;
+pub const EVASION_SIGNAL_DPI_TRUNCATED: u32 = 1 << 1;
+pub const EVASION_SIGNAL_DNS_MISMATCH: u32 = 1 << 2;
+pub const EVASION_SIGNAL_NDP_MAC_MISMATCH: u32 = 1 << 3;
+pub const EVASION_SIGNAL_HTTP_HOST_CONFLICT: u32 = 1 << 4;
+pub const EVASION_SIGNAL_HTTP_CL_TE_CONFLICT: u32 = 1 << 5;
+pub const EVASION_SIGNAL_HTTP_INVALID_CTL: u32 = 1 << 6;
+pub const EVASION_SIGNAL_HTTP_PATH_TRAVERSAL: u32 = 1 << 7;
+pub const EVASION_SIGNAL_DNS_INVALID_PROTO: u32 = 1 << 8;
+
 /// Action verdict shared across L0/L1.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

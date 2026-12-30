@@ -4,9 +4,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use thunderwall_common::{
-    CanonicalFlowKey, FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED,
-    FACT_FET, FACT_HTTP, FACT_JA4T, FACT_L3_L4, FACT_NDP, FACT_OPENVPN, FACT_PLUGIN, FACT_QUIC,
-    FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL, FACT_WIREGUARD,
+    CanonicalFlowKey, EVASION_SIGNAL_DNS_INVALID_PROTO, EVASION_SIGNAL_DNS_MISMATCH,
+    EVASION_SIGNAL_DPI_TRUNCATED, EVASION_SIGNAL_HTTP_CL_TE_CONFLICT,
+    EVASION_SIGNAL_HTTP_HOST_CONFLICT, EVASION_SIGNAL_HTTP_INVALID_CTL,
+    EVASION_SIGNAL_HTTP_PATH_TRAVERSAL, EVASION_SIGNAL_NDP_MAC_MISMATCH,
+    EVASION_SIGNAL_TCP_OVERLAP, FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH,
+    FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP, FACT_JA4T, FACT_L3_L4, FACT_NDP, FACT_OPENVPN,
+    FACT_PLUGIN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL, FACT_WIREGUARD,
 };
 use thunderwall_dpi::flow::FlowEntry;
 use thunderwall_dpi::flow_slab::{FlowSlab, Stage2Slab};
@@ -106,6 +110,32 @@ pub struct FlowDecision {
     pub etld1_hash: u64,
     pub ja4_hash: u64,
     pub ja4t_hash: u32,
+    /// `true` when the deciding packet traveled from `flow_key.ep0` to `flow_key.ep1`.
+    pub src_is_ep0: bool,
+    /// Bitmask of `thunderwall_common::EVASION_SIGNAL_*` flags observed on this decision.
+    pub evasion_signals: u32,
+}
+
+impl FlowDecision {
+    /// Returns the deciding packet's directional endpoints `(src_ip, dst_ip, src_port, dst_port)`.
+    #[inline]
+    pub const fn directional_endpoints(&self) -> ([u8; 16], [u8; 16], u16, u16) {
+        if self.src_is_ep0 {
+            (
+                self.flow_key.ep0_ip,
+                self.flow_key.ep1_ip,
+                self.flow_key.ep0_port,
+                self.flow_key.ep1_port,
+            )
+        } else {
+            (
+                self.flow_key.ep1_ip,
+                self.flow_key.ep0_ip,
+                self.flow_key.ep1_port,
+                self.flow_key.ep0_port,
+            )
+        }
+    }
 }
 
 /// Forwarding verdict for one inspected frame on the live path.
@@ -493,6 +523,10 @@ impl FactView for LiveFactView<'_, '_> {
             FieldId::DnsCd => self.dns.is_some_and(|d| d.cd),
             FieldId::DnsDo => self.dns.is_some_and(|d| d.edns_do),
             FieldId::DnsHasRrsig => self.dns.is_some_and(|d| d.has_rrsig),
+            FieldId::HttpHostConflict => self.http.is_some_and(|h| h.host_conflict),
+            FieldId::HttpClTeConflict => self.http.is_some_and(|h| h.cl_te_conflict),
+            FieldId::HttpInvalidCtl => self.http.is_some_and(|h| h.invalid_ctl),
+            FieldId::HttpPathTraversal => self.http.is_some_and(|h| h.path_traversal),
             FieldId::TlsHasSni => self.tls_has_sni,
             FieldId::TlsHasEch => self.tls_has_ech,
             FieldId::FetYes => self.fet_yes,
@@ -2369,6 +2403,37 @@ fn evaluate_packet<'a>(
         0
     };
 
+    let mut evasion_signals = 0u32;
+    if view.tcp_overlap {
+        evasion_signals |= EVASION_SIGNAL_TCP_OVERLAP;
+    }
+    if view.dpi_truncated {
+        evasion_signals |= EVASION_SIGNAL_DPI_TRUNCATED;
+    }
+    if view.dns_mismatch {
+        evasion_signals |= EVASION_SIGNAL_DNS_MISMATCH;
+    }
+    if view.ndp.mac_mismatch {
+        evasion_signals |= EVASION_SIGNAL_NDP_MAC_MISMATCH;
+    }
+    if let Some(http) = view.http {
+        if http.host_conflict {
+            evasion_signals |= EVASION_SIGNAL_HTTP_HOST_CONFLICT;
+        }
+        if http.cl_te_conflict {
+            evasion_signals |= EVASION_SIGNAL_HTTP_CL_TE_CONFLICT;
+        }
+        if http.invalid_ctl {
+            evasion_signals |= EVASION_SIGNAL_HTTP_INVALID_CTL;
+        }
+        if http.path_traversal {
+            evasion_signals |= EVASION_SIGNAL_HTTP_PATH_TRAVERSAL;
+        }
+    }
+    if view.dns.is_some_and(|d| !d.valid_proto) {
+        evasion_signals |= EVASION_SIGNAL_DNS_INVALID_PROTO;
+    }
+
     let decision = FlowDecision {
         flow_key: pkt.flow_key,
         action: outcome.action,
@@ -2384,6 +2449,8 @@ fn evaluate_packet<'a>(
         etld1_hash,
         ja4_hash,
         ja4t_hash: pre_ja4t.map_or(0, |j| j.hash),
+        src_is_ep0: pkt.is_forward,
+        evasion_signals,
     };
     report.decisions.push(decision);
     EvalResult::Decided {
@@ -2486,6 +2553,8 @@ mod tests {
             etld1_hash: 0x22,
             ja4_hash: 0x33,
             ja4t_hash: 0x44,
+            src_is_ep0: true,
+            evasion_signals: 0,
         };
         pipeline.release_stage2_slot(s2);
         record_flow_decision(pipeline.flows.get_by_idx_mut(idx).unwrap(), &decision);

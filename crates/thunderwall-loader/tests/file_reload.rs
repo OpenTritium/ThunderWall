@@ -403,3 +403,232 @@ fn rules_file_accepts_ipip_ip6ip_gre_and_esp_protocol_names() {
     .expect("tunnel protocol names must parse");
     assert_eq!(parsed.snapshot.rule_count(), 4);
 }
+
+fn csum16(bytes: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        sum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        i += 2;
+    }
+    if i < bytes.len() {
+        sum += u32::from(bytes[i]) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn build_ipv4_l4(src: [u8; 4], dst: [u8; 4], proto: u8, l4: &mut [u8]) -> Vec<u8> {
+    let mut pseudo = Vec::with_capacity(12 + l4.len());
+    pseudo.extend_from_slice(&src);
+    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&[0, proto]);
+    pseudo.extend_from_slice(&(l4.len() as u16).to_be_bytes());
+    pseudo.extend_from_slice(l4);
+    let l4_sum = csum16(&pseudo);
+    if proto == 6 {
+        l4[16..18].copy_from_slice(&l4_sum.to_be_bytes());
+    } else if proto == 17 {
+        l4[6..8].copy_from_slice(&l4_sum.to_be_bytes());
+    }
+
+    let total_len = 20 + l4.len();
+    let mut ip = [0u8; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    ip[8] = 64;
+    ip[9] = proto;
+    ip[12..16].copy_from_slice(&src);
+    ip[16..20].copy_from_slice(&dst);
+    let ip_sum = csum16(&ip);
+    ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+
+    let mut frame = Vec::with_capacity(14 + total_len);
+    frame.extend_from_slice(&[0xaa; 6]);
+    frame.extend_from_slice(&[0xbb; 6]);
+    frame.extend_from_slice(&0x0800u16.to_be_bytes());
+    frame.extend_from_slice(&ip);
+    frame.extend_from_slice(l4);
+    frame
+}
+
+fn build_tcp_eth(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+    let mut tcp = vec![0u8; 20 + payload.len()];
+    tcp[0..2].copy_from_slice(&sp.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dp.to_be_bytes());
+    tcp[4..8].copy_from_slice(&1u32.to_be_bytes());
+    tcp[12] = 0x50;
+    tcp[13] = 0x18;
+    tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+    tcp[20..].copy_from_slice(payload);
+    build_ipv4_l4(src, dst, 6, &mut tcp)
+}
+
+fn build_udp_eth(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+    let len = (8 + payload.len()) as u16;
+    let mut udp = vec![0u8; 8 + payload.len()];
+    udp[0..2].copy_from_slice(&sp.to_be_bytes());
+    udp[2..4].copy_from_slice(&dp.to_be_bytes());
+    udp[4..6].copy_from_slice(&len.to_be_bytes());
+    udp[8..].copy_from_slice(payload);
+    build_ipv4_l4(src, dst, 17, &mut udp)
+}
+
+fn build_ipv6_ndp_eth(src_mac: [u8; 6], hop_limit: u8, icmpv6: &[u8]) -> Vec<u8> {
+    let src_ip = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let dst_ip = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let mut msg = icmpv6.to_vec();
+    let mut pseudo = Vec::with_capacity(40 + msg.len());
+    pseudo.extend_from_slice(&src_ip);
+    pseudo.extend_from_slice(&dst_ip);
+    pseudo.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, 58]);
+    pseudo.extend_from_slice(&msg);
+    let sum = csum16(&pseudo);
+    msg[2..4].copy_from_slice(&sum.to_be_bytes());
+
+    let mut frame = Vec::with_capacity(14 + 40 + msg.len());
+    frame.extend_from_slice(&[0x33, 0x33, 0, 0, 0, 1]);
+    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&0x86ddu16.to_be_bytes());
+    frame.extend_from_slice(&[0x60, 0, 0, 0]);
+    frame.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+    frame.push(58);
+    frame.push(hop_limit);
+    frame.extend_from_slice(&src_ip);
+    frame.extend_from_slice(&dst_ip);
+    frame.extend_from_slice(&msg);
+    frame
+}
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
+    use thunderwall_common::{
+        EVASION_SIGNAL_DNS_INVALID_PROTO, EVASION_SIGNAL_HTTP_CL_TE_CONFLICT,
+        EVASION_SIGNAL_HTTP_PATH_TRAVERSAL, EVASION_SIGNAL_NDP_MAC_MISMATCH,
+    };
+    use thunderwall_engine::{PacketVerdict, Phase0Pipeline, PipelineConfig, PipelineReport};
+
+    let shadow_src = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/presets/baseline-shadow.conf"
+    ))
+    .expect("read baseline-shadow.conf");
+    let enforce_src = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/presets/baseline-enforce.conf"
+    ))
+    .expect("read baseline-enforce.conf");
+
+    let shadow = parse_rules_file(&shadow_src).expect("compile baseline-shadow.conf");
+    let enforce = parse_rules_file(&enforce_src).expect("compile baseline-enforce.conf");
+    assert_eq!(shadow.snapshot.rule_count(), 8);
+    assert_eq!(enforce.snapshot.rule_count(), 8);
+    assert!(!shadow.evict_existing);
+    assert!(!enforce.evict_existing);
+
+    let client = [10, 1, 0, 10];
+    let server = [10, 1, 0, 2];
+
+    let benign_http = build_tcp_eth(
+        client,
+        server,
+        50001,
+        80,
+        b"GET /api/v1/../v2/status HTTP/1.1\r\nHost: app.test\r\n\r\n",
+    );
+    let benign_dns = build_udp_eth(
+        client,
+        [8, 8, 8, 8],
+        50002,
+        53,
+        b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01",
+    );
+    let benign_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
+    let mut benign_ra = vec![
+        134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+    ];
+    benign_ra.extend_from_slice(&benign_mac);
+    let benign_ndp = build_ipv6_ndp_eth(benign_mac, 255, &benign_ra);
+    let benign_tls = build_tcp_eth(
+        client,
+        server,
+        50003,
+        443,
+        b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00",
+    );
+
+    let attack_clte = build_tcp_eth(
+        client,
+        server,
+        51001,
+        80,
+        b"POST /x HTTP/1.1\r\nHost: app.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    );
+    let attack_trav = build_tcp_eth(
+        client,
+        server,
+        51002,
+        80,
+        b"GET /api/%2e%2e/%2e%2e/etc/passwd HTTP/1.1\r\nHost: app.test\r\n\r\n",
+    );
+    let attack_dns = build_udp_eth(
+        client,
+        [8, 8, 8, 8],
+        51003,
+        53,
+        b"\xde\xad\xbe\xef\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x01\x02\x03\x04",
+    );
+    let attack_ndp_spoof =
+        build_ipv6_ndp_eth([0xde, 0xad, 0xbe, 0xef, 0x00, 0x99], 255, &benign_ra);
+    let gre_inner = build_tcp_eth(
+        client,
+        server,
+        51004,
+        80,
+        b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n",
+    );
+    let mut gre_payload = vec![0x00, 0x00, 0x08, 0x00];
+    gre_payload.extend_from_slice(&gre_inner[14..]);
+    let attack_gre = build_ipv4_l4([172, 16, 0, 1], [172, 16, 0, 2], 47, &mut gre_payload);
+
+    let mut p_shadow = Phase0Pipeline::new(shadow.snapshot, &PipelineConfig::default());
+    let mut p_enforce = Phase0Pipeline::new(enforce.snapshot, &PipelineConfig::default());
+    let mut rep = PipelineReport::default();
+
+    for benign in [&benign_http, &benign_dns, &benign_ndp, &benign_tls] {
+        assert_eq!(
+            p_shadow.inspect_frame(benign, 10, &mut rep).verdict,
+            PacketVerdict::Forward
+        );
+        assert_eq!(
+            p_enforce.inspect_frame(benign, 10, &mut rep).verdict,
+            PacketVerdict::Forward
+        );
+    }
+
+    for (attack, expected_sig) in [
+        (&attack_clte, EVASION_SIGNAL_HTTP_CL_TE_CONFLICT),
+        (&attack_trav, EVASION_SIGNAL_HTTP_PATH_TRAVERSAL),
+        (&attack_dns, EVASION_SIGNAL_DNS_INVALID_PROTO),
+        (&attack_ndp_spoof, EVASION_SIGNAL_NDP_MAC_MISMATCH),
+        (&attack_gre, 0),
+    ] {
+        rep.decisions.clear();
+        let o_s = p_shadow.inspect_frame(attack, 10, &mut rep);
+        assert_eq!(o_s.verdict, PacketVerdict::Forward, "shadow must not drop");
+        let d_s = rep.decisions.last().expect("shadow decision");
+        assert_eq!(d_s.mode, RuleMode::Shadow);
+        assert_eq!(d_s.action, RuleAction::Drop);
+        if expected_sig != 0 {
+            assert_ne!(d_s.evasion_signals & expected_sig, 0);
+        }
+
+        rep.decisions.clear();
+        let o_e = p_enforce.inspect_frame(attack, 10, &mut rep);
+        assert_eq!(o_e.verdict, PacketVerdict::Drop, "enforce must drop");
+    }
+}

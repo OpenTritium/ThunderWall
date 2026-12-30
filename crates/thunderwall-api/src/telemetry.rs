@@ -52,10 +52,26 @@ impl CloseReason {
     }
 }
 
+/// Directional 5-tuple metadata carried inside [`FlowEventKind::Verdict`].
+///
+/// Unlike `CanonicalFlowKey`, `src_ip`/`src_port` always identify the deciding packet's source.
+/// For `ip_version == 4`, IPv4 octets occupy bytes `[0..4]` and `[4..16]` are zeroed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TelemetryFlowKey {
+    pub src_ip: [u8; 16],
+    pub dst_ip: [u8; 16],
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub vlan_id: u16,
+    pub ip_proto: u8,
+    pub ip_version: u8,
+}
+
 /// Compact, zero-allocation flow lifecycle payload matching `FlowEvent.payload`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FlowEventKind {
     Verdict {
+        key: Option<TelemetryFlowKey>,
         action: Action,
         rule_id: u32,
         app_proto_id: u16,
@@ -469,6 +485,7 @@ mod tests {
             flow_id,
             timestamp_unix_ms: flow_id * 10,
             kind: FlowEventKind::Verdict {
+                key: None,
                 action,
                 rule_id: 7,
                 app_proto_id: 443,
@@ -664,5 +681,57 @@ mod tests {
                 close_reason: CloseReason::OverrideBlocked,
             }
         );
+    }
+
+    #[test]
+    fn telemetry_flow_key_roundtrips_through_dual_ring() {
+        let mut src_ip = [0u8; 16];
+        src_ip[..4].copy_from_slice(&[198, 51, 100, 9]);
+        let mut dst_ip = [0u8; 16];
+        dst_ip[..4].copy_from_slice(&[10, 0, 0, 2]);
+        let key = TelemetryFlowKey {
+            src_ip,
+            dst_ip,
+            src_port: 54_321,
+            dst_port: 80,
+            vlan_id: 10,
+            ip_proto: 6,
+            ip_version: 4,
+        };
+        let ring = DualTelemetryRing::new(4, 4);
+        assert!(ring.push_high(FlowEventRecord {
+            flow_id: 99,
+            timestamp_unix_ms: 1_234,
+            kind: FlowEventKind::Verdict {
+                key: Some(key),
+                action: Action::Drop,
+                rule_id: 3,
+                app_proto_id: 0,
+                sni_hash: 0,
+                etld1_hash: 0,
+                ja4_hash: 0,
+                tls_has_ech: false,
+                dns_valid_proto: false,
+                dns_qtype: 0,
+                dns_label_max_len: 0,
+                dns_rcode: 0,
+                fet_yes: false,
+                evasion_confidence: 0.0,
+                evasion_signals: 0x10,
+            },
+        }));
+        let batch = ring.drain_batch(4);
+        assert_eq!(batch.events.len(), 1);
+        match batch.events[0].kind {
+            FlowEventKind::Verdict {
+                key: got_key,
+                evasion_signals,
+                ..
+            } => {
+                assert_eq!(got_key, Some(key));
+                assert_eq!(evasion_signals, 0x10);
+            }
+            other => panic!("expected Verdict, got {other:?}"),
+        }
     }
 }

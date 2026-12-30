@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use buffa::EnumValue;
 use thunderwall_api::{
     Action as ApiAction, CloseReason, DualTelemetryRing, FlowEventBatch as ApiFlowEventBatch,
-    FlowEventKind, FlowEventRecord,
+    FlowEventKind, FlowEventRecord, TelemetryFlowKey,
 };
 use thunderwall_common::CanonicalFlowKey;
 use thunderwall_policy::{PolicyCompiler, RuleAction};
@@ -578,6 +578,7 @@ fn apply_policy_forwards_snapshot_and_handles_closed_and_timeout_channels() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn convert_event_batch_preserves_all_variants_and_drop_counters() {
     let api_batch = ApiFlowEventBatch {
         sequence: 42,
@@ -588,6 +589,15 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
                 flow_id: 101,
                 timestamp_unix_ms: 1_700_000_000_100,
                 kind: FlowEventKind::Verdict {
+                    key: Some(TelemetryFlowKey {
+                        src_ip: [198, 51, 100, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        dst_ip: [10, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        src_port: 51_234,
+                        dst_port: 80,
+                        vlan_id: 7,
+                        ip_proto: 6,
+                        ip_version: 4,
+                    }),
                     action: ApiAction::Drop,
                     rule_id: 12,
                     app_proto_id: 443,
@@ -602,6 +612,39 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
                     fet_yes: true,
                     evasion_confidence: 0.75,
                     evasion_signals: 0b1011,
+                },
+            },
+            FlowEventRecord {
+                flow_id: 104,
+                timestamp_unix_ms: 1_700_000_000_150,
+                kind: FlowEventKind::Verdict {
+                    key: Some(TelemetryFlowKey {
+                        src_ip: [
+                            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20,
+                        ],
+                        dst_ip: [
+                            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+                        ],
+                        src_port: 40_000,
+                        dst_port: 443,
+                        vlan_id: 0,
+                        ip_proto: 6,
+                        ip_version: 6,
+                    }),
+                    action: ApiAction::ShadowLog,
+                    rule_id: 9,
+                    app_proto_id: 0,
+                    sni_hash: 0,
+                    etld1_hash: 0,
+                    ja4_hash: 0,
+                    tls_has_ech: false,
+                    dns_valid_proto: false,
+                    dns_qtype: 0,
+                    dns_label_max_len: 0,
+                    dns_rcode: 0,
+                    fet_yes: false,
+                    evasion_confidence: 0.0,
+                    evasion_signals: 0x20,
                 },
             },
             FlowEventRecord {
@@ -631,12 +674,19 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
     assert_eq!(rpc.sequence, 42);
     assert_eq!(rpc.dropped_low_prio_since_last, 7);
     assert_eq!(rpc.dropped_high_prio_since_last, 3);
-    assert_eq!(rpc.events.len(), 3);
+    assert_eq!(rpc.events.len(), 4);
 
     assert_eq!(rpc.events[0].flow_id, 101);
     assert_eq!(rpc.events[0].timestamp_unix_ms, 1_700_000_000_100);
     match rpc.events[0].payload.as_ref() {
         Some(EventPayload::Verdict(v)) => {
+            let k = v.key.as_option().expect("IPv4 FlowKey populated");
+            assert_eq!(k.src_ip, vec![198, 51, 100, 10]);
+            assert_eq!(k.dst_ip, vec![10, 0, 0, 2]);
+            assert_eq!(k.src_port, 51_234);
+            assert_eq!(k.dst_port, 80);
+            assert_eq!(k.vlan_id, 7);
+            assert_eq!(k.ip_proto, 6);
             assert_eq!(v.action, EnumValue::Known(RpcAction::ACTION_DROP));
             assert_eq!(v.rule_id, 12);
             assert_eq!(v.app_proto, "443");
@@ -655,8 +705,30 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
         other => panic!("expected Verdict, got {other:?}"),
     }
 
-    assert_eq!(rpc.events[1].flow_id, 102);
+    assert_eq!(rpc.events[1].flow_id, 104);
     match rpc.events[1].payload.as_ref() {
+        Some(EventPayload::Verdict(v)) => {
+            let k = v.key.as_option().expect("IPv6 FlowKey populated");
+            assert_eq!(
+                k.src_ip,
+                vec![
+                    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20
+                ]
+            );
+            assert_eq!(
+                k.dst_ip,
+                vec![
+                    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01
+                ]
+            );
+            assert_eq!(v.action, EnumValue::Known(RpcAction::ACTION_SHADOW_LOG));
+            assert_eq!(v.evasion_signals, 0x20);
+        }
+        other => panic!("expected IPv6 Verdict, got {other:?}"),
+    }
+
+    assert_eq!(rpc.events[2].flow_id, 102);
+    match rpc.events[2].payload.as_ref() {
         Some(EventPayload::InterimUpdate(u)) => {
             assert_eq!(u.total_packets, 90);
             assert_eq!(u.total_bytes, 102_400);
@@ -665,8 +737,8 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
         other => panic!("expected InterimUpdate, got {other:?}"),
     }
 
-    assert_eq!(rpc.events[2].flow_id, 103);
-    match rpc.events[2].payload.as_ref() {
+    assert_eq!(rpc.events[3].flow_id, 103);
+    match rpc.events[3].payload.as_ref() {
         Some(EventPayload::Summary(s)) => {
             assert_eq!(
                 s.final_action,
@@ -720,6 +792,7 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
         flow_id: 777,
         timestamp_unix_ms: 1_700_000_000_777,
         kind: FlowEventKind::Verdict {
+            key: None,
             action: ApiAction::Drop,
             rule_id: 1,
             app_proto_id: 0,

@@ -6,37 +6,33 @@
 
 ## 一、安全联动与开箱体验（吸收自雷池 SafeLine 的设计哲学）
 
-- [ ] **高频攻击自动升级封禁闭环（Tier C L2 → L0 TTL `UpsertFlowOverride`）**
+- [x] **高频攻击自动升级封禁闭环（Tier C L2 → L0 TTL `UpsertFlowOverride`）** *(Wave 15 已验证：`crates/thunderwall-l2` + `TRACK2_WAVE15_ALL_PASS`)*
   - **所属层级**：Tier C（独立 L2 旁路服务）→ Core 0 ConnectRPC → L0 eBPF `OVERRIDE_*`
-  - **切入点与设计**：
-    - 订阅 `StreamFlowEvents`，按 `src_ip` 维护固定容量滑动窗口 / Count-Min Sketch，统计单位时间内命中的 `DROP`、`evasion.tcp_overlap`、`dns.mismatch`、`ndp.mac_mismatch`、超深隧道丢弃以及高频端口 / `SYN` 扫描。
-    - 超过阈值后自动调用 `UpsertFlowOverride(src_ip, DROP, ttl=300s)` 下沉至 L0 XDP 线速拦截。
-    - 复用现有 `OverrideTracker` 的 TTL 到期自动回收机制，防止永久误封；必须支持白名单 CIDR（`stage0_bypass` / 配置排除列表）防止网关或核心业务自锁。
-  - **约束与验收**：旁路服务故障不得影响 L1 转发；超阈值来源在设定窗口内写入 L0 `OVERRIDE_*`，TTL 到期后自动清除并恢复放行，白名单源 IP 永不被自动封禁。
+  - **已落地实现**：
+    - `thunderwall-api` / `thunderwall-engine` / `thunderwall-loader` 打通定向 `TelemetryFlowKey`（保留真实包方向 `src_ip`）与 `EVASION_SIGNAL_*` 位掩码遥测（含 Shadow / 阻断 / 未卸载 TCP Keep-Alive 与 DNS UDP/53 路径）。
+    - 独立进程 `crates/thunderwall-l2` 订阅 `StreamFlowEvents`，按 `src_ip` 维护固定容量双桶滑动窗口（`AutoEscalator`，`ShadowLog` 默认权重 `0` 且不计入端口扫描），超阈值自动调用 `UpsertFlowOverride(src_ip, DROP, ttl=300s)` 下沉至 L0 XDP 线速拦截，复用 `OverrideTracker` TTL 到期自动回收，并通过 `IpAllowlist` 保护指定 CIDR、未指定地址与多播地址。
+  - **实机结果**：Debian 13 KVM Case 3 实测 `10.1.0.20` 触发 `L2_ESCALATE` 并进入 `OVERRIDE_IPV4_MAP`，后续良性请求在 L0 丢弃（`0` 新增 `L1_PKT`），TTL 到期后自动回收恢复放行。
 
-- [ ] **明文 HTTP 协议结构走私信号（Tier B / Tier C 插件，结构化而非堆正则）**
-  - **所属层级**：Tier B 可选 Wasm 插件或 Tier C 旁路插件 → CEL 规则字段
-  - **切入点与设计**：提取高确定性的协议结构异常客观事实交由 CEL 判决，不堆叠海量正则、不在 L1 热路径执行多层递归解码：
-    - 多 `Host` 头冲突（同名首部值不一致）
-    - `Content-Length` 与 `Transfer-Encoding` 同时出现冲突（CL.TE / TE.CL 走私信号）
-    - 请求行 / 首部非法控制字符（如裸 `CR`、`NUL`、非法分隔符）
-    - 有界**单次** percent-decode 后的 URI 路径穿越规范化异常（归一化后越过根路径 `..`）
-  - **约束与验收**：每项信号提供正向走私样本与反向正常请求样本；无规则引用时保持零额外开销，触发单次解码预算上限时不 panic、不阻塞转发核。
+- [x] **明文 HTTP 协议结构走私信号（结构化而非堆正则）** *(Wave 15 已验证：`thunderwall-dpi` / `thunderwall-policy` / `thunderwall-engine` + `TRACK2_WAVE15_ALL_PASS`)*
+  - **所属层级**：L1 零分配 HTTP/1.x 解析器 → CEL 规则字段（无规则引用时懒跳过）
+  - **已落地实现**：在 `HttpFacts` 零堆分配提取 4 个客观结构异常事实并暴露至 CEL：
+    - `http.host_conflict`：多 `Host` 头值冲突（保留首个 `Host` 不被后置诱饵覆盖）
+    - `http.cl_te_conflict`：`Content-Length` 与 `Transfer-Encoding` 同时出现冲突（CL.TE / TE.CL）或不一致的多重/逗号分隔 `Content-Length`（CL.CL）
+    - `http.invalid_ctl`：请求行/首部非法控制字符（允许合法 `HTAB`）、obs-fold、首部名与 `:` 间空白（且仍继续识别 CL.TE），以及单次解码产生的 `NUL`/`CR`/`LF`
+    - `http.path_traversal`：有界（`2048B`）**单次** percent-decode 后的 URI 路径穿越规范化异常（不递归解码 `%252e`，不误报 `/api/v1/../v2` 与查询参数）
+  - **实机结果**：Debian 13 KVM Case 2 实测 HTTP/1.1 Keep-Alive Request #1 放行、Request #2 CL.TE 走私阻断，多 `Host` 与 `/api/%2e%2e/%2e%2e/etc/passwd` 阻断，良性 `/api/v1/../v2/status` 零误报放行。
 
-- [ ] **外部反代 / 雷池 Tier 2 协同桥接（极简窄契约解耦）**
+- [x] **外部反代 / 雷池 Tier 2 协同桥接（极简窄契约解耦）** *(Wave 15 已验证：`crates/thunderwall-l2/src/webhook.rs` + `TRACK2_WAVE15_ALL_PASS`)*
   - **所属层级**：独立桥接器进程（外部 WAF / 反代 ↔ ConnectRPC `UpsertFlowOverride`）
-  - **切入点与设计**：
-    - 保持 L1 转发核与外部 WAF / 旁路检测进程彻底物理隔离。
-    - 提供独立轻量桥接器（HTTP Webhook / 结构化日志尾随 → ConnectRPC `UpsertFlowOverride`），将外部雷池（SafeLine）、Nginx、Caddy 或 Envoy 在 L7 捕获的恶意源 IP 自动下沉至 ThunderWall L0 XDP 线速丢弃（如 `ttl=600s`）。
-    - 形成“外置 WAF 管 HTTPS L7 语义 + ThunderWall 管全端口 L0/L4 线速封禁与防逃逸”的纵深防御；内部 Tier C 进程复刻同一窄契约（`StreamFlowEvents` + `UpsertFlowOverride`），保证旁路崩溃绝不影响转发面。
-  - **约束与验收**：零新增 L1 热路径依赖；桥接器支持鉴权与白名单 CIDR 过滤，断连/重启期间 L0 既有封禁与 TTL 正常运转。
+  - **已落地实现**：
+    - `crates/thunderwall-l2` 内置有界 HTTP/1.1 JSON Webhook 服务（头 `8 KiB`、体 `16 KiB`、超时 `5s`、并发上限 `64`、拒重复 `Content-Length` 与 chunked、非 loopback 默认拒绝除非显式 opt-in 且配置 token、常量时间 token 校验）。
+    - `GET /healthz` 健康检查与 `POST /v1/ban`（兼容 `ip`/`src_ip`/`client_ip`/`cidr`、`source`、`reason`、`ttl_sec` 默认 `600s`），命中 `IpAllowlist` 返回 `403`。
+  - **实机结果**：Debian 13 KVM Case 4 实测 SafeLine 风格 JSON 封禁 `10.1.0.21` 进入 `OVERRIDE_IPV4_MAP`（`0` 新增 `L1_PKT`），白名单 `10.1.0.99` 返回 `403`，`SIGKILL` 强杀 `thunderwall-l2` 后转发面零中断且存量 L0 封禁持续生效至 TTL 到期。
 
-- [ ] **面向中小企业的低误报开箱基线规则包（Presets）**
-  - **所属层级**：策略模板（如 `examples/presets/`）
-  - **切入点与设计**：
-    - 提供分级预设 `rules.conf` 模板，默认覆盖近零误报的边界防逃逸项：`evasion.tcp_overlap`、异常校验和、>2 层嵌套隧道（已内置 Fail-Closed）及未授权 `GRE`/`IPIP`、53 端口非 DNS 密文与高熵长标签隧道（`dns.valid_proto == false`、`dns.label_max_len`）、IPv6 Rogue RA（非白名单 link-local RA、非 255 `hop_limit`）与 `ndp.mac_mismatch`。
-    - 全套预设支持默认 `Shadow` 模式观察，确认零误报后一键切换 `Enforce`。
-  - **约束与验收**：所有预设文件通过策略编译器严格校验且零错误；附带 `Shadow` → `Enforce` 上线检查清单与已知豁免说明。
+- [x] **面向中小企业的低误报开箱基线规则包（Presets）** *(Wave 15 已验证：`examples/presets/` + `TRACK2_WAVE15_ALL_PASS`)*
+  - **所属层级**：策略模板（[examples/presets/](../examples/presets/)）
+  - **已落地实现**：提供严格一一对应的 `baseline-shadow.conf`（默认 Day-1 零中断观察）与 `baseline-enforce.conf`（确认零误报后原子切换拦截），以及 `README.md` 切换核对清单与内置硬守卫说明；覆盖 `evasion.tcp_overlap`、53 端口非 DNS 与长标签隧道、IPv6 Rogue RA / `ndp.mac_mismatch`、HTTP 走私与路径穿越、以及未授权隧道。
+  - **实机结果**：`crates/thunderwall-loader/tests/file_reload.rs` 与 Debian 13 KVM Case 1–2 均验证两份预设正常编译、Shadow 下零阻断且带 `evasionSignals`、Enforce 下攻击阻断且良性流量零误报放行。
 
 ### 明确红线（Non-Goals，坚决不做）
 
@@ -69,14 +65,12 @@
   - **切入点与设计**：将已实机验证的 `ZeroTier` / `SOCKS5` / 明文 `h2c` 原型沉淀为独立插件包与发布构建流程；按需扩展 `SOCKS4`、明文 `IKE`、内网 `SMB`/`RDP`/`DHCP`/`LLMNR`/`NBNS` 及工控 OT 协议。
   - **约束与验收**：默认 `thunderwall-loader` 不引入 `wasmtime`/`thunderwall-wasm`；插件触发 Fuel 超限或 trap 时转发核零崩溃、零阻塞。
 
-- [ ] **Tier C L2 独立旁路服务（`thunderwall-l2`）**
+- [~] **Tier C L2 独立旁路服务（`thunderwall-l2`）**
   - **所属层级**：独立旁路进程（经 `StreamFlowEvents` + `UpsertFlowOverride` 与引擎通信）
-  - **切入点与设计**：统一承载慢速/跨流/统计启发式检测与自动封禁联动：
-    - 高频攻击自动升级封禁（见 §一）
+  - **进度**：基础框架、高频攻击自动升级封禁（见 §一）与外部 WAF Webhook 桥接已在 Wave 15 落地并通过 `SIGKILL` 隔离实测；以下进阶启发式检测待按需补充：
     - 慢速跨流 DNS 隧道 Sketch
     - `Hysteria2` 端口跳跃关联
     - `PT` / `VLESS` / `MTProto` / `Stratum` 统计启发式
-  - **约束与验收**：保持与 L1 转发面零共享内存、零进程耦合；模拟旁路 `SIGKILL` 后转发面与既有 L0 规则零中断。
 
 ---
 
@@ -106,3 +100,4 @@
 - **DNSSEC 元数据与双向 TCP/53**：零分配提取 `dns.ad`/`dns.cd`/`dns.do`/`dns.has_rrsig` 与 DNSSEC 记录类型符号，修复 TCP/53 `Enforce Allow` 过早锁死双向卸载问题（9/9 离线 BIND 9 PCAP + 6/6 KVM 实机验证）。
 - **Tier B 可选 `Wasmtime` 运行时**：独立 `crates/thunderwall-wasm`（零导入、Fuel、内存上限、`.cwasm` 支持）及全链路接入（KVM `--features rpc,wasm` 实机 4/4 验证）。
 - **Wave 14 核心 L3/L4 协议补齐**：`JA4T` TCP SYN 指纹、`NDP` Rogue RA 与 `mac_mismatch` 防护、有界 `GRE`/`IPIP`/`6in4`/`6in6` 解封装（最多 2 层、超限 Fail-Closed），以及 `flow_tunnel_hash` 跨隧道防碰撞隔离（KVM 实机验证通过）。
+- **Wave 15 安全联动与开箱体验闭环**：零分配明文 HTTP 结构走私信号（`http.{host_conflict,cl_te_conflict,invalid_ctl,path_traversal}`）、定向 `TelemetryFlowKey` 与 `EVASION_SIGNAL_*` 遥测闭环、低误报开箱基线规则包（`examples/presets/`），以及独立 Tier C 旁路进程 `crates/thunderwall-l2`（自动升级 L0 TTL 封禁 + 外部雷池/反代 Webhook 桥接；Debian 13 KVM `TRACK2_WAVE15_ALL_PASS`）。

@@ -24,14 +24,15 @@ use aya::maps::{Array, HashMap, LpmTrie, MapData, MapError};
 #[cfg(feature = "rpc")]
 use thunderwall_api::{
     Action as ApiAction, DualTelemetryRing, FlowEventKind, FlowEventRecord, StatsDeltaTracker,
+    TelemetryFlowKey,
 };
 use thunderwall_common::{BlockFlowVal, CanonicalFlowKey};
-#[cfg(feature = "rpc")]
-use thunderwall_engine::FlowOffload;
 use thunderwall_engine::run_eviction_scan;
+#[cfg(feature = "rpc")]
+use thunderwall_engine::{FlowDecision, FlowOffload};
 use thunderwall_policy::PolicySnapshot;
 #[cfg(feature = "rpc")]
-use thunderwall_policy::{LiveDataSetKind, LiveDataSetStore, RuleAction};
+use thunderwall_policy::{LiveDataSetKind, LiveDataSetStore, RuleAction, RuleMode};
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::HookError;
 
@@ -110,37 +111,58 @@ pub fn read_rss_bytes() -> u64 {
 
 /// Emits a compact `FlowEventKind::Verdict` event onto `ring` without blocking L1.
 #[cfg(feature = "rpc")]
-pub fn emit_offload_verdict(ring: &DualTelemetryRing, off: &FlowOffload) {
-    let action = match off.action {
-        RuleAction::Allow => ApiAction::Allow,
-        RuleAction::Drop => ApiAction::Drop,
-        RuleAction::ShadowLog => ApiAction::ShadowLog,
+pub fn emit_decision_verdict(ring: &DualTelemetryRing, decision: &FlowDecision) {
+    let action = if decision.mode == RuleMode::Shadow {
+        ApiAction::ShadowLog
+    } else {
+        match decision.action {
+            RuleAction::Allow => ApiAction::Allow,
+            RuleAction::Drop => ApiAction::Drop,
+            RuleAction::ShadowLog => ApiAction::ShadowLog,
+        }
+    };
+    let (src_ip, dst_ip, src_port, dst_port) = decision.directional_endpoints();
+    let key = TelemetryFlowKey {
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        vlan_id: decision.flow_key.vlan_id,
+        ip_proto: decision.flow_key.ip_proto,
+        ip_version: decision.flow_key.ip_version,
     };
     let evt = FlowEventRecord {
-        flow_id: flow_key_to_id(&off.flow_key),
+        flow_id: flow_key_to_id(&decision.flow_key),
         timestamp_unix_ms: now_unix_ms(),
         kind: FlowEventKind::Verdict {
+            key: Some(key),
             action,
-            rule_id: off.decision.matched_rule_id.map_or(0, |id| id as u32),
+            rule_id: decision.matched_rule_id.map_or(0, |id| id as u32),
             app_proto_id: 0,
-            sni_hash: off.decision.sni_hash,
-            etld1_hash: off.decision.etld1_hash,
-            ja4_hash: off.decision.ja4_hash,
-            tls_has_ech: false,
-            dns_valid_proto: false,
+            sni_hash: decision.sni_hash,
+            etld1_hash: decision.etld1_hash,
+            ja4_hash: decision.ja4_hash,
+            tls_has_ech: decision.tls_has_ech,
+            dns_valid_proto: decision.dns_valid_proto,
             dns_qtype: 0,
             dns_label_max_len: 0,
             dns_rcode: 0,
-            fet_yes: false,
+            fet_yes: decision.fet_yes,
             evasion_confidence: 0.0,
-            evasion_signals: 0,
+            evasion_signals: decision.evasion_signals,
         },
     };
-    if off.action == RuleAction::Allow {
+    if action == ApiAction::Allow && decision.evasion_signals == 0 {
         let _ = ring.push_low(evt);
     } else {
         let _ = ring.push_high(evt);
     }
+}
+
+/// Emits a compact `FlowEventKind::Verdict` event for an offloaded decision onto `ring`.
+#[cfg(feature = "rpc")]
+pub fn emit_offload_verdict(ring: &DualTelemetryRing, off: &FlowOffload) {
+    emit_decision_verdict(ring, &off.decision);
 }
 
 /// Owned handles to Stage 0, override, and per-CPU stats eBPF maps driven on the L1 thread.

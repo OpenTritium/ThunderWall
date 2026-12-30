@@ -21,14 +21,16 @@ use thunderwall_common::{
     AllowFlowVal, BlockFlowVal, FLOW_STATE_ALLOW, FLOW_STATE_CLOSING, WorkerState,
 };
 use thunderwall_engine::{
-    BackpressureMonitor, FlowOffload, Occupancy, PacketOutcome, PacketVerdict, Phase0Pipeline,
-    PipelineConfig, PipelineReport,
+    BackpressureMonitor, FlowDecision, FlowOffload, Occupancy, PacketOutcome, PacketVerdict,
+    Phase0Pipeline, PipelineConfig, PipelineReport,
 };
 use thunderwall_io::afxdp_abi::XdpDesc;
 use thunderwall_io::afxdp_linux::{AfXdpSocket, clock_monotonic_ns, pin_current_thread, poll_fds};
 use thunderwall_io::parse::{IP_PROTO_TCP, ParsedFrame, parse_frame};
 use thunderwall_io::poller::{AdaptivePoller, POLLIN_BIT, PollAction};
 use thunderwall_io::umem::FramePool;
+#[cfg(feature = "rpc")]
+use thunderwall_policy::RuleMode;
 use thunderwall_policy::{LiveDataSetStore, PolicySnapshot, RuleAction};
 
 use crate::control_bridge::{OverrideTargetSpec, PodAllow, PodBlock, PodKey};
@@ -503,21 +505,27 @@ fn handle_lifecycle_ctrl(
 
 fn emit_drop_verdict_if_enabled(
     outcome: Option<PacketOutcome>,
+    last_decision: Option<&FlowDecision>,
     #[cfg(feature = "rpc")] telemetry_ring: Option<&DualTelemetryRing>,
 ) {
     #[cfg(feature = "rpc")]
-    if let (
-        Some(ring),
-        Some(PacketOutcome {
+    if let Some(ring) = telemetry_ring {
+        if let Some(PacketOutcome {
             offload: Some(off), ..
-        }),
-    ) = (telemetry_ring, outcome)
-        && off.action == RuleAction::Drop
-    {
-        live_control::emit_offload_verdict(ring, &off);
+        }) = outcome
+            && off.action == RuleAction::Drop
+        {
+            live_control::emit_decision_verdict(ring, &off.decision);
+        } else if let Some(decision) = last_decision
+            && (decision.action == RuleAction::Drop
+                || decision.mode == RuleMode::Shadow
+                || decision.evasion_signals != 0)
+        {
+            live_control::emit_decision_verdict(ring, decision);
+        }
     }
     #[cfg(not(feature = "rpc"))]
-    let _ = outcome;
+    let _ = (outcome, last_decision);
 }
 
 fn emit_allow_verdict_if_enabled(
@@ -761,6 +769,7 @@ fn run_l1_worker(
                             resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
                         emit_drop_verdict_if_enabled(
                             outcome,
+                            report.decisions.last(),
                             #[cfg(feature = "rpc")]
                             params.telemetry_ring.as_deref(),
                         );
@@ -861,6 +870,7 @@ fn run_l1_worker(
                             resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
                         emit_drop_verdict_if_enabled(
                             outcome,
+                            report.decisions.last(),
                             #[cfg(feature = "rpc")]
                             params.telemetry_ring.as_deref(),
                         );
@@ -1130,6 +1140,7 @@ fn run_frag_worker(
                             resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
                         emit_drop_verdict_if_enabled(
                             outcome,
+                            report.decisions.last(),
                             #[cfg(feature = "rpc")]
                             params.telemetry_ring.as_deref(),
                         );

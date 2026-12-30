@@ -25,7 +25,7 @@ pub use file_watch::{DirSnapshot, FileChangeSet, FileStamp, FileWatchConfig};
 pub use telemetry::{
     CloseReason, DualTelemetryRing, FlowEventBatch, FlowEventKind, FlowEventRecord,
     INTERIM_BYTES_THRESHOLD, INTERIM_INTERVAL_SEC, LOW_PRIO_SHED_DEN, LOW_PRIO_SHED_NUM,
-    StatsDeltaTracker,
+    StatsDeltaTracker, TelemetryFlowKey,
 };
 
 /// Selectable RPC transport and authentication mode.

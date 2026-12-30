@@ -26,21 +26,24 @@ thunderwall/
 │   ├── thunderwall-api/        # Transport/auth guards, DualTelemetryRing, stats delta tracker, control dispatcher
 │   ├── thunderwall-engine/     # Phase0Pipeline, eviction scanner, BackpressureMonitor
 │   ├── thunderwall-ebpf/       # Standalone excluded crate: Aya 0.3 XDP fast path (bpfel-unknown-none)
-│   ├── thunderwall-loader/     # Standalone excluded crate: Aya 0.16 loader, AF_XDP loop, FragBridge, optional --features rpc
-│   └── thunderwall-rpc/        # Standalone excluded crate: ConnectRPC 0.10 + buffa 0.9 server for engine.proto
+│   ├── thunderwall-loader/     # Standalone excluded crate: Aya 0.16 loader, AF_XDP loop, FragBridge, optional --features rpc,wasm
+│   ├── thunderwall-rpc/        # Standalone excluded crate: ConnectRPC 0.10 + buffa 0.9 server for engine.proto
+│   ├── thunderwall-wasm/       # Standalone excluded crate: optional zero-import Wasmtime Tier B plugin runtime
+│   └── thunderwall-l2/         # Standalone excluded crate: optional Tier C sidecar (auto-escalation + WAF webhook bridge)
 ├── deploy/docker/              # Multi-stage Dockerfile & minimal-cap docker-compose.yml
+├── examples/presets/           # Low-FP Shadow/Enforce baseline rules.conf templates & rollout checklist
 ├── docs/
-│   ├── architecture.md         # Finalized architecture design, honest boundaries & Waves 1–14 status
+│   ├── architecture.md         # Finalized architecture design, honest boundaries & Waves 1–15 status
 │   ├── deployment-runbook.md   # PVE VM (preferred), Docker/Compose rolling upgrade & ops runbook
 │   └── todo.md                 # Prioritized roadmap backlog (SafeLine-inspired capabilities, QUIC migration, Tier B/C & ops)
 └── tests/pcap-corpus/          # Offline regression corpus directory
 ```
 
-`crates/thunderwall-ebpf`, `crates/thunderwall-loader`, and `crates/thunderwall-rpc` are excluded from the root workspace (`exclude = [...]`) so the core data-plane workspace stays minimal and builds without `bpf-linker`, `aya`, or `connectrpc`.
+`crates/thunderwall-ebpf`, `crates/thunderwall-loader`, `crates/thunderwall-rpc`, `crates/thunderwall-wasm`, and `crates/thunderwall-l2` are excluded from the root workspace (`exclude = [...]`) so the core data-plane workspace stays zero-dependency and builds without `bpf-linker`, `aya`, `connectrpc`, or `wasmtime`.
 
 ## Status
 
-Verified milestones across Waves 1–13:
+Verified milestones across Waves 1–15:
 - **L0 eBPF XDP (`thunderwall-ebpf`)**: 23-map `aya-ebpf 0.3` XDP program verified on Linux `6.12.122+deb13-amd64` (verifier PASS: `xlated 27664B`, `jited 16777B`, max stack `248B`, zero `UND` symbols), **42/42 `bpftool prog run`** tests, pinned links/maps surviving `SIGABRT`/`SIGKILL`, bidirectional `FIN`/`FIN-ACK` closing TTL, and `SYN`/`SYN-ACK` 5-tuple reuse reset.
 - **`AF_XDP` I/O (`thunderwall-io`, `thunderwall-loader`)**: `XDP_COPY`, `XDP_SHARED_UMEM`, `PromiscGuard` (`IFF_PROMISC` auto-management), checked `UmemRegion::write_chunk` TX, atomic `AfXdpSocket::tx_enqueue_batch`, and `--cpu` L1 thread pinning (`taskset -cp` verified `cpu=1`, applied after spawning Core 0 `tw-core0-rpc`).
 - **IP fragment reassembly & egress re-fragmentation**: IPv4/IPv6 `IpFragReasm` + `FragBridge` + zero-heap `fragment_egress_frame` (`DEFAULT_EGRESS_L3_MTU = 1500`, `MAX_EGRESS_FRAGS = 16`, atomic batch TX preserving iron rule #1). Verified live on KVM with `2042B` allowed UDP (`frags=2`, byte-exact reassembly on peer) and `>1600B` blocked TLS ClientHello drop.
@@ -56,6 +59,11 @@ Verified milestones across Waves 1–13:
   - **Active TCP `RST|ACK` disruption**: `UpsertFlowOverride(send_rst=true)` (rejects `send_rst && bypass`) and `--send-rst` policy drops (including Tier 1A `--span --send-rst`) inject checksum-verified IPv4/VLAN/IPv6 `TCP RST|ACK` pairs (`RST_INJECT`).
   - **In-kernel `BPF_PROG_TYPE_SYSCALL` (`BPF_F_SLEEPABLE`) atomic eviction**: pure-Rust `syscall_evict.rs` (`BPF_PROG_TYPE_SYSCALL = 31`, `BPF_F_SLEEPABLE = 1 << 4`) verifies `flow_gen`, inserts `BLOCK_FLOW_MAP`, and deletes `ALLOW_FLOW_MAP` in one `BPF_PROG_TEST_RUN` syscall (`EVICT_PROG mode=bpf_syscall`).
   - **Multi-queue symmetric RSS TPC workers & cross-queue fragment worker**: `--queues N`, `--cpus list` (`--cpu` alias), and `--frag-worker` give each queue isolated `UmemRegion`/`FramePool`/`(sock_a, sock_b)` sockets plus a dedicated `tw-frag` thread that reassembles/re-fragments cross-queue IP fragments without violating `net/xdp/xsk.c:xsk_rcv_check` (`(dev, queue_id)` binding requirement). Verified on 2-queue `veth` (`mode=drv`, `worker0_rx=21`, `worker1_rx=19`, `2042B` UDP `frags=2` byte-exact reassembly).
+- **Wave 15 security escalation, HTTP smuggling signals, presets & Tier C sidecar (`TRACK2_WAVE15_ALL_PASS` on Debian 13 KVM)**:
+  - **Structured plaintext HTTP smuggling facts (`thunderwall-dpi`, `thunderwall-policy`, `thunderwall-engine`)**: zero-allocation `http.host_conflict`, `http.cl_te_conflict`, `http.invalid_ctl`, and bounded single-pass `http.path_traversal` (`2048B`, non-recursive percent-decode). Verified with HTTP/1.1 Keep-Alive Request #2 CL.TE drop and benign `/api/v1/../v2/status` passthrough.
+  - **Directional telemetry & `EVASION_SIGNAL_*` masks (`thunderwall-common`, `thunderwall-api`, `thunderwall-loader`)**: `FlowDecision.directional_endpoints()` and `TelemetryFlowKey` wire real packet-direction `FlowVerdict.key` (IPv4 4B / IPv6 16B) and `evasion_signals` over `StreamFlowEvents` with zero `proto/` or `thunderwall-ebpf` changes.
+  - **Low-FP baseline presets (`examples/presets/`)**: paired `baseline-shadow.conf` and `baseline-enforce.conf` templates for Day-1 observation to one-step enforcement via `--watch-dir`.
+  - **Tier C sidecar & external WAF webhook bridge (`crates/thunderwall-l2`)**: standalone out-of-process daemon (`4.2 MiB` release) auto-escalating repeat offenders to L0 TTL `OVERRIDE_*` bans (`ShadowLog` defaults to weight `0`, CIDR allowlist protected) and exposing bounded `GET /healthz` + `POST /v1/ban` for SafeLine/Nginx/Caddy integration. Verified `0` new `L1_PKT` during L0 ban, allowlist `403`, `SIGKILL` isolation, and automatic TTL recovery.
 
 ## Build & Test
 

@@ -248,6 +248,30 @@ fn field_ids_map_cleanly_to_types_and_fact_bits() {
         ),
         ("http.host", FieldId::HttpHost, FieldType::Str, FACT_HTTP),
         ("http.uri", FieldId::HttpUri, FieldType::Str, FACT_HTTP),
+        (
+            "http.host_conflict",
+            FieldId::HttpHostConflict,
+            FieldType::Bool,
+            FACT_HTTP,
+        ),
+        (
+            "http.cl_te_conflict",
+            FieldId::HttpClTeConflict,
+            FieldType::Bool,
+            FACT_HTTP,
+        ),
+        (
+            "http.invalid_ctl",
+            FieldId::HttpInvalidCtl,
+            FieldType::Bool,
+            FACT_HTTP,
+        ),
+        (
+            "http.path_traversal",
+            FieldId::HttpPathTraversal,
+            FieldType::Bool,
+            FACT_HTTP,
+        ),
         ("tls.sni", FieldId::TlsSni, FieldType::Str, FACT_TLS),
         ("tls.etld1", FieldId::TlsEtld1, FieldType::Str, FACT_TLS),
         ("tls.alpn", FieldId::TlsAlpn, FieldType::Str, FACT_TLS),
@@ -1479,4 +1503,75 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
         app_proto_id: 0,
     };
     assert_eq!(evict_policy.should_evict_established(&fp), None);
+}
+
+#[test]
+fn http_smuggling_fields_compile_evaluate_and_never_evict_established_flows() {
+    #[derive(Default)]
+    struct HttpBoolFacts(Option<FieldId>);
+    impl FactView for HttpBoolFacts {
+        fn get_bool(&self, field: FieldId) -> bool {
+            self.0 == Some(field)
+        }
+        fn get_u64(&self, _field: FieldId) -> u64 {
+            0
+        }
+        fn get_str(&self, _field: FieldId) -> &'static str {
+            ""
+        }
+    }
+
+    let policy = PolicyCompiler::compile(
+        &[rule(
+            "drop-smuggling",
+            10,
+            "http.host_conflict || http.cl_te_conflict || http.invalid_ctl || http.path_traversal",
+            RuleAction::Drop,
+        )],
+        RuleAction::Allow,
+    )
+    .expect("http smuggling policy compiles");
+    assert_eq!(policy.all_needed_facts() & FACT_HTTP, FACT_HTTP);
+
+    let meta = PacketMeta {
+        src_ip: [0u8; 16],
+        dst_ip: [0u8; 16],
+        ip_version: 4,
+        ip_proto: 6,
+        src_port: 50_000,
+        dst_port: 80,
+        vlan_id: 0,
+    };
+
+    let mut clean = HttpBoolFacts::default();
+    assert_eq!(
+        policy
+            .eval_lazy(&meta, &mut clean, FACT_L3_L4, |m, _| m)
+            .matched_rule_id,
+        None
+    );
+
+    for field in [
+        FieldId::HttpHostConflict,
+        FieldId::HttpClTeConflict,
+        FieldId::HttpInvalidCtl,
+        FieldId::HttpPathTraversal,
+    ] {
+        let mut f = HttpBoolFacts(Some(field));
+        assert_eq!(
+            policy
+                .eval_lazy(&meta, &mut f, FACT_L3_L4, |m, _| m)
+                .matched_rule_id,
+            Some(0)
+        );
+    }
+
+    let fp = EstablishedFingerprint {
+        ip_version: 4,
+        ip_proto: 6,
+        src_port: 50_000,
+        dst_port: 80,
+        ..EstablishedFingerprint::default()
+    };
+    assert_eq!(policy.should_evict_established(&fp), None);
 }
