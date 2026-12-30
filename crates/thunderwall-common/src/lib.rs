@@ -20,6 +20,18 @@ pub const FLOW_STATE_CLOSING: u8 = 2;
 pub const FLOW_FLAG_RECHECK_PENDING: u8 = 1 << 0;
 pub const FLOW_FLAG_HAS_ECH: u8 = 1 << 1;
 
+/// Extracted flow-fact presence bitmask shared by `thunderwall-dpi` and `thunderwall-policy`.
+pub const FACT_L3_L4: u32 = 1 << 0;
+pub const FACT_IP_FRAG: u32 = 1 << 1;
+pub const FACT_DNS: u32 = 1 << 2;
+pub const FACT_HTTP: u32 = 1 << 3;
+pub const FACT_TLS: u32 = 1 << 4;
+pub const FACT_FET: u32 = 1 << 5;
+pub const FACT_TCP_OVERLAP: u32 = 1 << 6;
+pub const FACT_DPI_TRUNCATED: u32 = 1 << 7;
+pub const FACT_DNS_CACHE_HIT: u32 = 1 << 8;
+pub const FACT_DNS_MISMATCH: u32 = 1 << 9;
+
 /// Action verdict shared across L0/L1.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
