@@ -5,7 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+afxdp = ["dep:libc"]
+
 [dependencies]
+libc = { version = "0.2", optional = true }
 thunderwall-common = { path = "../thunderwall-common" }
 
 [lints]

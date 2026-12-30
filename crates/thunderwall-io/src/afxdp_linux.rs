@@ -1,0 +1,687 @@
+//! Linux `AF_XDP` live socket backend (`XDP_COPY` + `XDP_SHARED_UMEM` + `poll(2)`).
+//!
+//! Gated behind `#[cfg(all(target_os = "linux", feature = "afxdp"))]` so offline
+//! Phase 0 builds stay zero-dependency and 100% safe Rust.
+
+use std::ffi::CString;
+use std::io;
+use std::mem::{size_of, zeroed};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::ptr::{self, NonNull};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering, fence};
+
+use crate::afxdp_abi::{
+    AF_XDP, AfXdpConfig, SOL_XDP, SockaddrXdp, XDP_MMAP_OFFSETS, XDP_PACKET_HEADROOM,
+    XDP_PGOFF_RX_RING, XDP_PGOFF_TX_RING, XDP_RING_NEED_WAKEUP, XDP_RX_RING, XDP_SHARED_UMEM,
+    XDP_TX_RING, XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING, XDP_UMEM_PGOFF_COMPLETION_RING,
+    XDP_UMEM_PGOFF_FILL_RING, XDP_UMEM_REG, XDP_USE_NEED_WAKEUP, XdpDesc, XdpMmapOffsets,
+    XdpRingOffset, XdpUmemReg,
+};
+use crate::poller::POLLIN_BIT;
+
+/// Page-aligned contiguous memory region shared across paired `AF_XDP` sockets.
+pub struct UmemRegion {
+    ptr: NonNull<u8>,
+    len: usize,
+    chunk_size: u32,
+    headroom: u32,
+}
+
+// SAFETY: Access to individual chunks is exclusively partitioned by `FramePool` ownership
+// and kernel RX/TX/FQ/CQ ring handoff; the mapping stays pinned for the lifetime of `Arc<UmemRegion>`.
+unsafe impl Send for UmemRegion {}
+unsafe impl Sync for UmemRegion {}
+
+impl std::fmt::Debug for UmemRegion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UmemRegion")
+            .field("len", &self.len)
+            .field("chunk_size", &self.chunk_size)
+            .field("headroom", &self.headroom)
+            .finish_non_exhaustive()
+    }
+}
+
+impl UmemRegion {
+    /// Allocates a page-aligned anonymous memory region for `cfg.umem_frames * cfg.chunk_size`.
+    ///
+    /// # Errors
+    /// Returns [`io::Error`] if `cfg.validate()` fails, size overflows, or `mmap(2)` fails.
+    pub fn allocate(cfg: &AfXdpConfig) -> io::Result<Arc<Self>> {
+        cfg.validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let len = usize::try_from(cfg.umem_frames)
+            .ok()
+            .and_then(|n| n.checked_mul(cfg.chunk_size as usize))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "UMEM size overflow"))?;
+
+        // SAFETY: `mmap` with `MAP_ANONYMOUS | MAP_PRIVATE` allocates zero-filled page-aligned
+        // memory of length `len` (> 0 because `cfg.validate()` enforces non-zero frames and chunk size).
+        let raw = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let ptr = NonNull::new(raw.cast::<u8>())
+            .ok_or_else(|| io::Error::other("mmap returned null pointer"))?;
+        Ok(Arc::new(Self {
+            ptr,
+            len,
+            chunk_size: cfg.chunk_size,
+            headroom: XDP_PACKET_HEADROOM,
+        }))
+    }
+
+    #[inline]
+    pub fn as_u64(&self) -> u64 {
+        self.ptr.as_ptr() as u64
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn chunk_size(&self) -> u32 {
+        self.chunk_size
+    }
+
+    #[inline]
+    pub const fn headroom(&self) -> u32 {
+        self.headroom
+    }
+
+    /// Reads an immutable packet slice at UMEM offset `addr` with length `len`.
+    ///
+    /// Returns `None` if `[addr, addr + len)` lies outside the UMEM mapping.
+    #[inline]
+    pub fn slice(&self, addr: u64, len: u32) -> Option<&[u8]> {
+        let start = usize::try_from(addr).ok()?;
+        let end = start.checked_add(len as usize)?;
+        if end > self.len {
+            return None;
+        }
+        // SAFETY: Bounds checked against `self.len`, and caller owns the descriptor via RX/TX ring.
+        Some(unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(start), len as usize) })
+    }
+
+    /// Reads a mutable packet slice at UMEM offset `addr` with length `len`.
+    ///
+    /// Returns `None` if `[addr, addr + len)` lies outside the UMEM mapping.
+    #[inline]
+    pub fn slice_mut(&mut self, addr: u64, len: u32) -> Option<&mut [u8]> {
+        let start = usize::try_from(addr).ok()?;
+        let end = start.checked_add(len as usize)?;
+        if end > self.len {
+            return None;
+        }
+        // SAFETY: Bounds checked against `self.len`, and `&mut self` grants exclusive access.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(start), len as usize) })
+    }
+}
+
+impl Drop for UmemRegion {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` come from a successful `mmap(2)` call in `allocate`.
+        unsafe {
+            let _ = libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.len);
+        }
+    }
+}
+
+struct MmapRing<T: Copy> {
+    map_ptr: NonNull<u8>,
+    map_len: usize,
+    mask: u32,
+    size: u32,
+    producer: *mut AtomicU32,
+    consumer: *mut AtomicU32,
+    flags: *const AtomicU32,
+    desc: *mut T,
+    cached_prod: u32,
+    cached_cons: u32,
+}
+
+impl<T: Copy> std::fmt::Debug for MmapRing<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MmapRing")
+            .field("size", &self.size)
+            .field("map_len", &self.map_len)
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: `MmapRing` exclusively owns its `mmap` region and is only driven by its owning worker.
+unsafe impl<T: Copy> Send for MmapRing<T> {}
+
+impl<T: Copy> MmapRing<T> {
+    fn mmap_socket_ring(
+        fd: RawFd,
+        pgoff: u64,
+        size: u32,
+        offsets: XdpRingOffset,
+    ) -> io::Result<Self> {
+        let desc_off = usize::try_from(offsets.desc)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ring desc offset overflow"))?;
+        let map_len = desc_off
+            .checked_add((size as usize).checked_mul(size_of::<T>()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "ring length overflow")
+            })?)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ring map_len overflow"))?;
+
+        // SAFETY: `fd` is a valid `AF_XDP` socket with the corresponding ring already configured
+        // via `setsockopt`, and `pgoff`/`map_len` match Linux `net/xdp/xsk.c`.
+        let raw = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_POPULATE,
+                fd,
+                pgoff.cast_signed(),
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let map_ptr = NonNull::new(raw.cast::<u8>())
+            .ok_or_else(|| io::Error::other("ring mmap returned null pointer"))?;
+        let base = map_ptr.as_ptr();
+
+        let prod_off = usize::try_from(offsets.producer).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "ring producer offset overflow")
+        })?;
+        let cons_off = usize::try_from(offsets.consumer).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "ring consumer offset overflow")
+        })?;
+        let flags_off = usize::try_from(offsets.flags).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "ring flags offset overflow")
+        })?;
+        let u32_align = std::mem::align_of::<AtomicU32>();
+        let t_align = std::mem::align_of::<T>();
+        if !prod_off.is_multiple_of(u32_align)
+            || !cons_off.is_multiple_of(u32_align)
+            || !flags_off.is_multiple_of(u32_align)
+            || !desc_off.is_multiple_of(t_align)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "kernel ring mmap offsets are misaligned",
+            ));
+        }
+
+        // SAFETY: `base` is page-aligned from `mmap(2)`, and all offsets returned by the kernel
+        // via `getsockopt(XDP_MMAP_OFFSETS)` were validated for alignment and lie within `[0, map_len)`.
+        #[expect(clippy::cast_ptr_alignment)]
+        let producer = unsafe { base.add(prod_off) }.cast::<AtomicU32>();
+        #[expect(clippy::cast_ptr_alignment)]
+        let consumer = unsafe { base.add(cons_off) }.cast::<AtomicU32>();
+        #[expect(clippy::cast_ptr_alignment)]
+        let flags = unsafe { base.add(flags_off) }.cast::<AtomicU32>();
+        let desc = unsafe { base.add(desc_off) }.cast::<T>();
+
+        Ok(Self {
+            map_ptr,
+            map_len,
+            mask: size - 1,
+            size,
+            producer,
+            consumer,
+            flags,
+            desc,
+            cached_prod: 0,
+            cached_cons: 0,
+        })
+    }
+
+    #[inline]
+    fn needs_wakeup(&self) -> bool {
+        fence(Ordering::SeqCst);
+        // SAFETY: `self.flags` points to the kernel-mapped ring flags word for the lifetime of `self`.
+        (unsafe { (*self.flags).load(Ordering::Relaxed) } & XDP_RING_NEED_WAKEUP) != 0
+    }
+
+    #[inline]
+    fn prod_reserve(&mut self, n: u32) -> Option<u32> {
+        let mut free = self
+            .size
+            .wrapping_sub(self.cached_prod.wrapping_sub(self.cached_cons));
+        if free < n {
+            // SAFETY: `self.consumer` points to the kernel-updated consumer cursor in the ring mmap.
+            self.cached_cons = unsafe { (*self.consumer).load(Ordering::Acquire) };
+            free = self
+                .size
+                .wrapping_sub(self.cached_prod.wrapping_sub(self.cached_cons));
+            if free < n {
+                return None;
+            }
+        }
+        let start = self.cached_prod;
+        self.cached_prod = start.wrapping_add(n);
+        Some(start)
+    }
+
+    #[inline]
+    fn prod_write(&mut self, idx: u32, val: T) {
+        let slot = (idx & self.mask) as usize;
+        // SAFETY: Caller obtained `idx` from `prod_reserve` prior to `prod_submit`, so kernel does
+        // not read this slot until the Release store in `prod_submit`.
+        unsafe {
+            self.desc.add(slot).write(val);
+        }
+    }
+
+    #[inline]
+    fn prod_submit(&mut self, _n: u32) {
+        // SAFETY: `self.producer` points to the kernel-mapped producer cursor.
+        unsafe {
+            (*self.producer).store(self.cached_prod, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn prod_pending(&self) -> u32 {
+        // SAFETY: `self.consumer` points to the kernel-mapped consumer cursor.
+        let cons = unsafe { (*self.consumer).load(Ordering::Acquire) };
+        self.cached_prod.wrapping_sub(cons)
+    }
+
+    #[inline]
+    fn cons_peek(&mut self, max: u32) -> (u32, u32) {
+        let mut avail = self.cached_prod.wrapping_sub(self.cached_cons);
+        if avail < max {
+            // SAFETY: `self.producer` points to the kernel-updated producer cursor in the ring mmap.
+            self.cached_prod = unsafe { (*self.producer).load(Ordering::Acquire) };
+            avail = self.cached_prod.wrapping_sub(self.cached_cons);
+        }
+        let n = avail.min(max);
+        let start = self.cached_cons;
+        (start, n)
+    }
+
+    #[inline]
+    fn cons_read(&self, idx: u32) -> T {
+        let slot = (idx & self.mask) as usize;
+        // SAFETY: Caller obtained `idx` from `cons_peek` prior to `cons_release`.
+        unsafe { self.desc.add(slot).read() }
+    }
+
+    #[inline]
+    fn cons_release(&mut self, n: u32) {
+        self.cached_cons = self.cached_cons.wrapping_add(n);
+        // SAFETY: `self.consumer` points to the kernel-mapped consumer cursor.
+        unsafe {
+            (*self.consumer).store(self.cached_cons, Ordering::Release);
+        }
+    }
+}
+
+impl<T: Copy> Drop for MmapRing<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.map_ptr` and `self.map_len` come from a successful `mmap(2)` call.
+        unsafe {
+            let _ = libc::munmap(self.map_ptr.as_ptr().cast::<libc::c_void>(), self.map_len);
+        }
+    }
+}
+
+/// Bound Linux `AF_XDP` socket with dedicated Fill/Completion/RX/TX rings.
+#[derive(Debug)]
+pub struct AfXdpSocket {
+    fd: OwnedFd,
+    ifindex: u32,
+    queue_id: u32,
+    umem: Arc<UmemRegion>,
+    fill: MmapRing<u64>,
+    comp: MmapRing<u64>,
+    rx: MmapRing<XdpDesc>,
+    tx: MmapRing<XdpDesc>,
+}
+
+impl AfXdpSocket {
+    /// Creates and binds an `AF_XDP` socket on `(ifname, queue_id)`.
+    ///
+    /// Pass `shared_umem_fd = None` for the primary socket owning `umem` registration,
+    /// and `Some(primary.raw_fd())` for peer sockets sharing the same [`UmemRegion`]
+    /// via `XDP_SHARED_UMEM`. Note that Linux 5.10+ requires per-socket Fill and
+    /// Completion rings when binding distinct `(ifindex, queue_id)` pairs.
+    ///
+    /// # Errors
+    /// Returns [`io::Error`] if interface lookup, socket creation, `setsockopt`, `mmap`, or `bind` fails.
+    pub fn bind(
+        ifname: &str,
+        queue_id: u32,
+        cfg: &AfXdpConfig,
+        umem: Arc<UmemRegion>,
+        shared_umem_fd: Option<RawFd>,
+    ) -> io::Result<Self> {
+        cfg.validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let ifindex = if_nametoindex(ifname)?;
+
+        // SAFETY: Standard POSIX socket creation for `AF_XDP`.
+        let raw_fd = unsafe { libc::socket(AF_XDP, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
+        if raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw_fd` is newly created and owned exclusively by `fd`.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let sock_fd = fd.as_raw_fd();
+
+        let tag = if shared_umem_fd.is_some() {
+            "shared"
+        } else {
+            "primary"
+        };
+        if shared_umem_fd.is_none() {
+            let reg = XdpUmemReg {
+                addr: umem.as_u64(),
+                len: umem.len() as u64,
+                chunk_size: umem.chunk_size(),
+                headroom: umem.headroom(),
+                flags: 0,
+                tx_metadata_len: 0,
+            };
+            setsockopt(sock_fd, XDP_UMEM_REG, &reg)
+                .map_err(|e| io::Error::new(e.kind(), format!("{tag} XDP_UMEM_REG: {e}")))?;
+        }
+
+        let depth = cfg.ring_depth;
+        setsockopt(sock_fd, XDP_UMEM_FILL_RING, &depth)
+            .map_err(|e| io::Error::new(e.kind(), format!("{tag} XDP_UMEM_FILL_RING: {e}")))?;
+        setsockopt(sock_fd, XDP_UMEM_COMPLETION_RING, &depth).map_err(|e| {
+            io::Error::new(e.kind(), format!("{tag} XDP_UMEM_COMPLETION_RING: {e}"))
+        })?;
+        setsockopt(sock_fd, XDP_RX_RING, &depth)
+            .map_err(|e| io::Error::new(e.kind(), format!("{tag} XDP_RX_RING: {e}")))?;
+        setsockopt(sock_fd, XDP_TX_RING, &depth)
+            .map_err(|e| io::Error::new(e.kind(), format!("{tag} XDP_TX_RING: {e}")))?;
+
+        let offsets = getsockopt_mmap_offsets(sock_fd)
+            .map_err(|e| io::Error::new(e.kind(), format!("{tag} XDP_MMAP_OFFSETS: {e}")))?;
+        let fill = MmapRing::mmap_socket_ring(sock_fd, XDP_UMEM_PGOFF_FILL_RING, depth, offsets.fr)
+            .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap fill: {e}")))?;
+        let comp =
+            MmapRing::mmap_socket_ring(sock_fd, XDP_UMEM_PGOFF_COMPLETION_RING, depth, offsets.cr)
+                .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap comp: {e}")))?;
+        let rx = MmapRing::mmap_socket_ring(sock_fd, XDP_PGOFF_RX_RING, depth, offsets.rx)
+            .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap rx: {e}")))?;
+        let tx = MmapRing::mmap_socket_ring(sock_fd, XDP_PGOFF_TX_RING, depth, offsets.tx)
+            .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap tx: {e}")))?;
+
+        // On Linux 6.12 `net/xdp/xsk.c`, `XDP_SHARED_UMEM` inherits copy/need-wakeup mode
+        // from the primary socket and rejects `XDP_COPY` or `XDP_USE_NEED_WAKEUP` with EINVAL.
+        let (flags, umem_fd_arg) = if let Some(primary_fd) = shared_umem_fd {
+            (XDP_SHARED_UMEM, primary_fd.cast_unsigned())
+        } else {
+            (cfg.bind_mode.sxdp_flag() | XDP_USE_NEED_WAKEUP, 0)
+        };
+        let addr = SockaddrXdp::new(flags, ifindex, queue_id, umem_fd_arg);
+        // SAFETY: `addr` is a properly initialized `struct sockaddr_xdp` matching kernel ABI.
+        let rc = unsafe {
+            libc::bind(
+                sock_fd,
+                (&raw const addr).cast::<libc::sockaddr>(),
+                libc::socklen_t::try_from(size_of::<SockaddrXdp>())
+                    .map_err(|_| io::Error::other("sockaddr size overflow"))?,
+            )
+        };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "{tag} bind(ifname={ifname}, ifidx={ifindex}, q={queue_id}, flags=0x{flags:x}, shared={umem_fd_arg}): {e}"
+                ),
+            ));
+        }
+
+        Ok(Self {
+            fd,
+            ifindex,
+            queue_id,
+            umem,
+            fill,
+            comp,
+            rx,
+            tx,
+        })
+    }
+
+    #[inline]
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    #[inline]
+    pub const fn ifindex(&self) -> u32 {
+        self.ifindex
+    }
+
+    #[inline]
+    pub const fn queue_id(&self) -> u32 {
+        self.queue_id
+    }
+
+    #[inline]
+    pub fn umem(&self) -> &UmemRegion {
+        &self.umem
+    }
+
+    /// Pushes up to `addrs.len()` frame base addresses into the kernel Fill Queue.
+    pub fn fill_push(&mut self, addrs: &[u64]) -> usize {
+        let mut pushed = 0usize;
+        let Ok(want) = u32::try_from(addrs.len()) else {
+            return 0;
+        };
+        if want == 0 {
+            return 0;
+        }
+        // Push greedily down to available ring space.
+        let Some(start) = self.fill.prod_reserve(want) else {
+            for &addr in addrs {
+                let Some(idx) = self.fill.prod_reserve(1) else {
+                    break;
+                };
+                self.fill.prod_write(idx, addr);
+                pushed += 1;
+            }
+            if pushed > 0 {
+                self.fill.prod_submit(pushed as u32);
+            }
+            return pushed;
+        };
+        for (i, &addr) in addrs.iter().enumerate() {
+            self.fill.prod_write(start.wrapping_add(i as u32), addr);
+        }
+        self.fill.prod_submit(want);
+        addrs.len()
+    }
+
+    /// Wakes the kernel RX refill path if `XDP_RING_NEED_WAKEUP` is set on the Fill ring.
+    pub fn wakeup_rx_if_needed(&self) {
+        if self.fill.needs_wakeup() {
+            let mut pfd = libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: POLLIN_BIT,
+                revents: 0,
+            };
+            // SAFETY: Single valid `pollfd` with non-blocking timeout `0`.
+            unsafe {
+                let _ = libc::poll(&raw mut pfd, 1, 0);
+            }
+        }
+    }
+
+    /// Drains up to `out.len()` completed frame addresses from the Completion Queue.
+    pub fn drain_completion(&mut self, out: &mut [u64]) -> usize {
+        let max = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        let (start, n) = self.comp.cons_peek(max);
+        for (i, slot) in out.iter_mut().take(n as usize).enumerate() {
+            *slot = self.comp.cons_read(start.wrapping_add(i as u32));
+        }
+        if n > 0 {
+            self.comp.cons_release(n);
+        }
+        n as usize
+    }
+
+    /// Receives up to `out.len()` descriptors from the RX ring.
+    pub fn rx_burst(&mut self, out: &mut [XdpDesc]) -> usize {
+        let max = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        let (start, n) = self.rx.cons_peek(max);
+        for (i, slot) in out.iter_mut().take(n as usize).enumerate() {
+            *slot = self.rx.cons_read(start.wrapping_add(i as u32));
+        }
+        if n > 0 {
+            self.rx.cons_release(n);
+        }
+        n as usize
+    }
+
+    /// Enqueues a single TX descriptor onto the TX ring. Returns `false` if the ring is full.
+    pub fn tx_enqueue(&mut self, desc: XdpDesc) -> bool {
+        let Some(idx) = self.tx.prod_reserve(1) else {
+            return false;
+        };
+        self.tx.prod_write(idx, desc);
+        self.tx.prod_submit(1);
+        true
+    }
+
+    /// Returns `true` when the TX ring cannot currently accept another descriptor.
+    pub fn tx_is_full(&mut self) -> bool {
+        let avail = self.tx.size.wrapping_sub(self.tx.prod_pending());
+        avail == 0
+    }
+
+    /// Kicks the kernel TX path when `XDP_RING_NEED_WAKEUP` is set and descriptors are pending.
+    pub fn wakeup_tx_if_needed(&self) {
+        if self.tx.needs_wakeup() && self.tx.prod_pending() > 0 {
+            // SAFETY: Non-blocking zero-length `sendto` wakes the kernel `AF_XDP` TX worker.
+            unsafe {
+                let _ = libc::sendto(
+                    self.fd.as_raw_fd(),
+                    ptr::null(),
+                    0,
+                    libc::MSG_DONTWAIT,
+                    ptr::null(),
+                    0,
+                );
+            }
+        }
+    }
+}
+
+/// Resolves a network interface name to its kernel `ifindex`.
+///
+/// # Errors
+/// Returns [`io::Error`] if `ifname` contains an interior NUL byte or does not exist.
+pub fn if_nametoindex(ifname: &str) -> io::Result<u32> {
+    let c_name = CString::new(ifname)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
+    // SAFETY: `c_name` is a valid NUL-terminated string.
+    let idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    if idx == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(idx)
+}
+
+/// Blocks on `poll(2)` for one or more `AF_XDP` socket file descriptors.
+///
+/// # Errors
+/// Returns [`io::Error`] if `poll(2)` fails with an error other than `EINTR`.
+pub fn poll_fds(fds: &[(RawFd, i16)], timeout_ms: i32) -> io::Result<usize> {
+    let mut pfds: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&(fd, events)| libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        })
+        .collect();
+    // SAFETY: `pfds` is a valid contiguous buffer of `pollfd` entries matching `pfds.len()`.
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(0);
+        }
+        return Err(err);
+    }
+    Ok(rc.cast_unsigned() as usize)
+}
+
+/// Reads `CLOCK_MONOTONIC` nanoseconds matching kernel `bpf_ktime_get_ns()`.
+///
+/// # Errors
+/// Returns [`io::Error`] if `clock_gettime(CLOCK_MONOTONIC)` fails.
+pub fn clock_monotonic_ns() -> io::Result<u64> {
+    // SAFETY: `timespec` is plain-old-data initialized by `clock_gettime`.
+    let mut ts: libc::timespec = unsafe { zeroed() };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sec = u64::try_from(ts.tv_sec)
+        .map_err(|_| io::Error::other("negative CLOCK_MONOTONIC seconds"))?;
+    let nsec = u64::try_from(ts.tv_nsec)
+        .map_err(|_| io::Error::other("negative CLOCK_MONOTONIC nanoseconds"))?;
+    Ok(sec.saturating_mul(1_000_000_000).saturating_add(nsec))
+}
+
+fn setsockopt<T>(fd: RawFd, optname: i32, val: &T) -> io::Result<()> {
+    let len = libc::socklen_t::try_from(size_of::<T>())
+        .map_err(|_| io::Error::other("setsockopt value size overflow"))?;
+    // SAFETY: `val` points to `size_of::<T>()` readable bytes matching the `SOL_XDP` option type.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            SOL_XDP,
+            optname,
+            ptr::from_ref(val).cast::<libc::c_void>(),
+            len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn getsockopt_mmap_offsets(fd: RawFd) -> io::Result<XdpMmapOffsets> {
+    // SAFETY: `XdpMmapOffsets` is plain-old-data matching Linux 6.6+ `struct xdp_mmap_offsets`.
+    let mut offsets: XdpMmapOffsets = unsafe { zeroed() };
+    let mut len = libc::socklen_t::try_from(size_of::<XdpMmapOffsets>())
+        .map_err(|_| io::Error::other("mmap offsets size overflow"))?;
+    // SAFETY: `offsets` is writable for `len` bytes.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_XDP,
+            XDP_MMAP_OFFSETS,
+            (&raw mut offsets).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(offsets)
+}

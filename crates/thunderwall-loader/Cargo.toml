@@ -1,0 +1,29 @@
+[package]
+name = "thunderwall-loader"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+
+[[bin]]
+name = "thunderwall-loader"
+path = "src/main.rs"
+
+[dependencies]
+aya = "0.16"
+libc = "0.2"
+thunderwall-common = { path = "../thunderwall-common" }
+thunderwall-dpi = { path = "../thunderwall-dpi" }
+thunderwall-io = { path = "../thunderwall-io", features = ["afxdp"] }
+thunderwall-policy = { path = "../thunderwall-policy" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cast_possible_truncation = "allow"
