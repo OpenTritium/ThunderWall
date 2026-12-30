@@ -7,6 +7,7 @@
 //! - Best-effort [`EvictMapOps`] adapter over `ALLOW_FLOW_MAP` and `BLOCK_FLOW_MAP`.
 //! - `FLOW_STATS_MAP` per-CPU aggregation feeding [`StatsDeltaTracker`] and [`DualTelemetryRing`].
 
+use std::collections::HashMap as StdHashMap;
 use std::fmt;
 use std::net::IpAddr;
 
@@ -212,6 +213,44 @@ pub trait OverrideOps {
         val: &BlockFlowVal,
     ) -> Result<(), String>;
 
+    /// Deletes a flow-level override entry from `OVERRIDE_FLOW_MAP`, returning `true` if it existed.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying map delete fails unexpectedly.
+    fn delete_flow(&mut self, key: &CanonicalFlowKey) -> Result<bool, String>;
+
+    /// Deletes an IPv4 override entry from `OVERRIDE_IPV4_MAP`, returning `true` if it existed.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying map delete fails unexpectedly.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "matches cross-slice OverrideOps contract and aya key references"
+    )]
+    fn delete_ipv4(&mut self, ip: &[u8; 4]) -> Result<bool, String>;
+
+    /// Deletes an IPv6 override entry from `OVERRIDE_IPV6_MAP`, returning `true` if it existed.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying map delete fails unexpectedly.
+    fn delete_ipv6(&mut self, ip: &[u8; 16]) -> Result<bool, String>;
+
+    /// Deletes a canonical IPv4 CIDR override entry from `OVERRIDE_CIDR_V4`, returning `true` if it existed.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying map delete fails unexpectedly.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "matches cross-slice OverrideOps contract and aya key references"
+    )]
+    fn delete_cidr_v4(&mut self, prefix_len: u8, addr: &[u8; 4]) -> Result<bool, String>;
+
+    /// Deletes a canonical IPv6 CIDR override entry from `OVERRIDE_CIDR_V6`, returning `true` if it existed.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying map delete fails unexpectedly.
+    fn delete_cidr_v6(&mut self, prefix_len: u8, addr: &[u8; 16]) -> Result<bool, String>;
+
     /// Reads the current `GLOBAL_CFG.override_active_mask`.
     ///
     /// # Errors
@@ -226,7 +265,6 @@ pub trait OverrideOps {
 }
 
 /// Computes `GLOBAL_CFG.override_active_mask` from per-map occupancy flags.
-#[allow(dead_code)]
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "matches four independent OVERRIDE_MASK_* map flags"
@@ -307,6 +345,171 @@ pub fn apply_override(
     let new_mask = ops.get_override_mask()? | bit;
     ops.set_override_mask(new_mask)?;
     Ok(new_mask)
+}
+
+const fn is_override_expired(expire_sec: u32, now_mono_sec: u32) -> bool {
+    expire_sec != 0 && now_mono_sec >= expire_sec
+}
+
+/// Tracks active L0 emergency overrides and their monotonic expiry timestamps so expired entries
+/// can be deleted and `GLOBAL_CFG.override_active_mask` bits cleared once a map empties.
+#[derive(Debug, Default)]
+pub struct OverrideTracker {
+    flows: StdHashMap<CanonicalFlowKey, u32>,
+    ipv4: StdHashMap<[u8; 4], u32>,
+    ipv6: StdHashMap<[u8; 16], u32>,
+    cidr_v4: StdHashMap<(u8, [u8; 4]), u32>,
+    cidr_v6: StdHashMap<(u8, [u8; 16]), u32>,
+}
+
+impl OverrideTracker {
+    /// Creates an empty override tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the total number of tracked override entries across all target maps.
+    pub fn len(&self) -> usize {
+        self.flows.len()
+            + self.ipv4.len()
+            + self.ipv6.len()
+            + self.cidr_v4.len()
+            + self.cidr_v6.len()
+    }
+
+    /// Returns `true` when no override entries are tracked.
+    pub fn is_empty(&self) -> bool {
+        self.flows.is_empty()
+            && self.ipv4.is_empty()
+            && self.ipv6.is_empty()
+            && self.cidr_v4.is_empty()
+            && self.cidr_v6.is_empty()
+    }
+
+    /// Computes `GLOBAL_CFG.override_active_mask` from the tracker's per-map occupancy.
+    pub fn active_mask(&self) -> u32 {
+        recompute_override_mask(
+            !self.flows.is_empty(),
+            !self.ipv4.is_empty(),
+            !self.ipv6.is_empty(),
+            !(self.cidr_v4.is_empty() && self.cidr_v6.is_empty()),
+        )
+    }
+
+    /// Applies an override via [`apply_override`] and records its canonical key and expiry only
+    /// when the underlying map and mask updates succeed.
+    ///
+    /// # Errors
+    /// Returns any error produced by [`apply_override`] or CIDR prefix validation without
+    /// modifying the tracker.
+    pub fn apply_and_track(
+        &mut self,
+        ops: &mut impl OverrideOps,
+        target: OverrideTargetSpec,
+        bypass: bool,
+        ttl_sec: u32,
+        now_mono_sec: u32,
+        rule_id: u32,
+    ) -> Result<u32, String> {
+        let mask = apply_override(ops, target, bypass, ttl_sec, now_mono_sec, rule_id)?;
+        let expire_sec = now_mono_sec.saturating_add(ttl_sec);
+        match target {
+            OverrideTargetSpec::Flow(key) => {
+                self.flows.insert(key, expire_sec);
+            }
+            OverrideTargetSpec::Ipv4(ip) => {
+                self.ipv4.insert(ip, expire_sec);
+            }
+            OverrideTargetSpec::Ipv6(ip) => {
+                self.ipv6.insert(ip, expire_sec);
+            }
+            OverrideTargetSpec::CidrV4 { prefix_len, addr } => {
+                let masked = mask_ipv4(addr, prefix_len)?;
+                self.cidr_v4.insert((prefix_len, masked), expire_sec);
+            }
+            OverrideTargetSpec::CidrV6 { prefix_len, addr } => {
+                let masked = mask_ipv6(addr, prefix_len)?;
+                self.cidr_v6.insert((prefix_len, masked), expire_sec);
+            }
+        }
+        Ok(mask)
+    }
+
+    /// Deletes all tracked overrides with `expire_sec != 0 && now_mono_sec >= expire_sec`
+    /// (matching `thunderwall-ebpf`'s `is_expired`) and updates `GLOBAL_CFG.override_active_mask`
+    /// if any entries were reaped and the mask changed.
+    ///
+    /// Returns `(reaped_count, active_mask)`. Missing (`Ok(false)`) entries are still evicted from
+    /// the tracker and counted so the mask bit cannot remain stuck. If a map delete fails, the
+    /// failing key stays tracked and the error is returned immediately.
+    ///
+    /// # Errors
+    /// Returns an error if deleting an expired entry or reading/updating
+    /// `GLOBAL_CFG.override_active_mask` fails.
+    pub fn reap_expired(
+        &mut self,
+        ops: &mut impl OverrideOps,
+        now_mono_sec: u32,
+    ) -> Result<(usize, u32), String> {
+        let expired_flows: Vec<CanonicalFlowKey> = self
+            .flows
+            .iter()
+            .filter_map(|(&key, &exp)| is_override_expired(exp, now_mono_sec).then_some(key))
+            .collect();
+        let expired_ipv4: Vec<[u8; 4]> = self
+            .ipv4
+            .iter()
+            .filter_map(|(&ip, &exp)| is_override_expired(exp, now_mono_sec).then_some(ip))
+            .collect();
+        let expired_ipv6: Vec<[u8; 16]> = self
+            .ipv6
+            .iter()
+            .filter_map(|(&ip, &exp)| is_override_expired(exp, now_mono_sec).then_some(ip))
+            .collect();
+        let expired_cidr_v4: Vec<(u8, [u8; 4])> = self
+            .cidr_v4
+            .iter()
+            .filter_map(|(&key, &exp)| is_override_expired(exp, now_mono_sec).then_some(key))
+            .collect();
+        let expired_cidr_v6: Vec<(u8, [u8; 16])> = self
+            .cidr_v6
+            .iter()
+            .filter_map(|(&key, &exp)| is_override_expired(exp, now_mono_sec).then_some(key))
+            .collect();
+
+        let mut reaped = 0usize;
+        for key in expired_flows {
+            ops.delete_flow(&key)?;
+            self.flows.remove(&key);
+            reaped = reaped.saturating_add(1);
+        }
+        for ip in expired_ipv4 {
+            ops.delete_ipv4(&ip)?;
+            self.ipv4.remove(&ip);
+            reaped = reaped.saturating_add(1);
+        }
+        for ip in expired_ipv6 {
+            ops.delete_ipv6(&ip)?;
+            self.ipv6.remove(&ip);
+            reaped = reaped.saturating_add(1);
+        }
+        for (prefix_len, addr) in expired_cidr_v4 {
+            ops.delete_cidr_v4(prefix_len, &addr)?;
+            self.cidr_v4.remove(&(prefix_len, addr));
+            reaped = reaped.saturating_add(1);
+        }
+        for (prefix_len, addr) in expired_cidr_v6 {
+            ops.delete_cidr_v6(prefix_len, &addr)?;
+            self.cidr_v6.remove(&(prefix_len, addr));
+            reaped = reaped.saturating_add(1);
+        }
+
+        let next_mask = self.active_mask();
+        if reaped > 0 && ops.get_override_mask()? != next_mask {
+            ops.set_override_mask(next_mask)?;
+        }
+        Ok((reaped, next_mask))
+    }
 }
 
 /// Counts of applied upserts and deletes returned by Stage 0 dataset delta helpers.

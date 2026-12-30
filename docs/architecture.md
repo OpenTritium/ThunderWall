@@ -425,3 +425,20 @@ flowchart LR
 | **Phase 1：L0/L1 真机 Tier 1A/1B MVP** | 6~8 周 | `fw-ebpf`（**含 `BPF Link + Maps Pinning`**、`XDP_DRV + XDP_COPY`、`OverrideMap` 位图快跳、分离 `Allow/BlockFlowMap` + `PerCpuStats`（`FLOW_STATS_MAP`）+ `IpTagMap`、EtherType 白名单、分片固定核分流、背压/心跳 `DEVMAP` 降级）；自持 AF_XDP + 40 行 `poll()`（支持对称 RSS 与单 L1 核多队列模式）；Core 0 ConnectRPC（`uds`/`tls_token`/`plaintext`）+ `FileWatch` + 分级 `rtrb` 遥测 | 1G/2.5G/10G 真机打流：大象流 Bypass 率 >90% 且真正 0 拷贝直通、空载 CPU <3%；**`SIGKILL` 强杀 `fw-engine`，200ms 内触发 `DEVMAP` 降级且 L0 黑名单不撤、办公网 ping 丢包 ≤1**；伪造 `SYN`/`FIN` 洪泛与 `ReasmSlab` 4,096 块压测不触发误降级且 RSS 平直。 |
 | **Phase 2：QUIC/现代流量补齐与零中断加固** | 6~8 周 | **QUIC v1/v2 Initial 解密 + 后量子多包 `CRYPTO` 帧重组（严禁 0-RTT 透传）**；Tier 1B 跨分段原始帧暂存重放与反重叠；纯 Rust **`aho-corasick` + `regex-automata`**；**Core 0 后台批量扫描 `AllowFlowMap` 实现零惊群存量急刹**（含 `etld1_hash` 泛域名）与 `FlowInterimUpdate`/`FlowSummary`；**原地热重启（`XDP_COPY` 零硬件队列重置）**；补齐 `SSH`/`OpenVPN`/`WireGuard` 外层识别 + 7×24h 混沌 Soak 压测 | 热重启期间持续 SSH / 大文件下载 **0 断链**；`evict_existing` 泛域名封禁 50ms 内阻断存量加密连接且**零正常流回踢惊群**；Keep-Alive 请求#2 与 PQ Chrome HTTP/3 100% 检出；7×24h 混沌/碎片洪泛 Soak 零泄漏零崩溃。 |
 | **Phase 3：需求驱动的生态与扩展能力** | 按需排期 | 生产运维刚需：双机 HA / 硬件 Bypass 网卡联调、Prometheus `/metrics`、**反向出站 ConnectRPC 双向流穿 NAT 纳管**、mTLS 证书热轮换；按客户真实需求通过 feature-gated `CustomDissector` 扩展 `SMB`/`RDP`/`PT`/实验性反规避行为分析或行业私有协议。 | 反向出站穿多层 NAT 稳定纳管；HA 主备倒换与硬件 Bypass 掉电实测业务不断链。 |
+
+---
+
+## 10. 当前实现状态（Waves 1–9 已验证）
+
+本节仅记录截至 Wave 9 已验证落地的事实状态，不改变上文设计契约：
+
+- **Workspace 结构**：核心 6 个 crate 保留在根 workspace（`common`/`io`/`dpi`/`policy`/`api`/`engine`）；`thunderwall-ebpf`（`aya-ebpf 0.3`）、`thunderwall-loader`（`aya 0.16` + `AF_XDP`）与 `thunderwall-rpc`（`connectrpc 0.10` + `buffa 0.9`）作为独立 `exclude` crate 单独构建。
+- **L0 eBPF 快路径**：`thunderwall-ebpf` 已实现 23 张 map 的 `thunderwall_xdp`，在 Debian 13（Linux `6.12.122+deb13-amd64`）KVM 上通过 verifier（`xlated 27664B`、`jited 16777B`、栈 `248B`、零 `UND`）、**42/42 `bpftool prog run`**、`bpffs` pin 抗 `SIGABRT`/`SIGKILL`、双向 `FIN`/`FIN-ACK` 缩 TTL 与 `SYN`/`SYN-ACK` 五元组复用重置。
+- **L1 I/O、分片与安全守卫**：`thunderwall-io --features afxdp` 已实现 `XDP_COPY`、`XDP_SHARED_UMEM`、`PromiscGuard` 与受检 `UmemRegion::write_chunk` TX（≤1522B）；`IpFragReasm` + `FragBridge` 支持 ≤1522B 重组分片回传；`thunderwall-engine` 已落地 P0.1 对端 `ACK` 确认后才卸载 TCP `ALLOW`、P0.2 HTTP/1.x Keep-Alive 禁卸载守卫、`BackpressureMonitor` 迟滞背压与 `Phase0Pipeline::replace_policy`；`thunderwall-dpi` 的 QUIC v1/v2 Initial 解密与 `CRYPTO` 重组已在离线测试（`wave4_quic_tunnels`）验证。
+- **Core 0 控制面与实机 E2E**：`thunderwall-loader --features rpc` 已打通 `ConnectRPC` + `buffa` 控制面（Bearer RBAC、`ControlPlaneHook`、`OVERRIDE_*`、`IP_TAG_V4_MAP`、`STAGE0_DENY`/`STAGE0_BYPASS`、选择性 `ALLOW_FLOW_MAP` 驱逐 `EbpfEvictOps` 与 `DualTelemetryRing`/`StreamFlowEvents`），并通过 Debian 13 KVM **8/8 Wave 9 E2E** 验证（含 `INVALID_CEL` NACK、热切换 `evictExisting=true` 精确驱逐、IPv4/CIDR 急刹、`ip_tag_v4` 开关与实时 `ACTION_DROP` 事件流）。
+- **尚存诚实缺口**：
+  1. 初始策略无 TLS 规则时懒 DPI 不解析 TLS，存量流记录 `sni_hash=0`，无法在后续策略变更时按 SNI 回溯驱逐。
+  2. 重组后超过 1522B 的 IP 分片直接丢弃（尚无出口 IP 分片能力）。
+  3. KVM 实测环境为单队列 `virtio-net-pci`（`Combined: 1`），尚未在多队列对称 RSS 硬件网卡压测。
+  4. 未实现主动发 `send_rst`；`EbpfEvictOps` 仍为用户态非 `BPF_PROG_TYPE_SYSCALL` 尽力而为驱逐。
+  5. `PatchDataSet` 尚未支持 `replace_all` 以及 `DOMAIN`/`JA4` 的 L0 实时集合同步；无 TLS MITM 解密。
