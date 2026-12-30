@@ -1343,7 +1343,11 @@ impl UdpQuicCtx<'_> {
                         .get_by_idx_mut(flow_idx)
                         .expect("QUIC flow slot must remain live");
                     record_flow_decision(entry, decision);
-                } else if *explicit_zero_rtt_drop {
+                } else if *explicit_zero_rtt_drop
+                    || (decision.mode == RuleMode::Enforce
+                        && decision.action == RuleAction::Drop
+                        && decision.facts_requested != 0)
+                {
                     let (flow_idx, evicted) = self.flows.insert_or_evict(flow_key, now_sec);
                     if let Some(evicted) = evicted {
                         report.flow_evictions += 1;
@@ -1453,6 +1457,22 @@ fn tracked_outcome(
     report: &PipelineReport,
 ) -> PacketOutcome {
     if after & FLOW_DECIDED == 0 {
+        if let Some(decision) = report
+            .decisions
+            .get(decisions_before..)
+            .and_then(<[FlowDecision]>::last)
+            && decision.mode == RuleMode::Enforce
+            && decision.action == RuleAction::Drop
+        {
+            return PacketOutcome {
+                verdict: PacketVerdict::Drop,
+                offload: Some(FlowOffload {
+                    flow_key: decision.flow_key,
+                    action: RuleAction::Drop,
+                    decision: *decision,
+                }),
+            };
+        }
         let verdict = if report.quic_0rtt_held > zero_rtt_before {
             PacketVerdict::Hold
         } else {
@@ -1579,8 +1599,25 @@ fn evaluate_packet<'a>(
 
         let outcome = policy.eval_lazy(meta, &mut view, initial_bits, |missing, v| {
             let mut provided = 0u32;
+            let dns_entry = if (missing & (FACT_DNS_CACHE_HIT | FACT_DNS_MISMATCH)) != 0 {
+                dns_cache.lookup(meta.src_ip, meta.dst_ip, now_sec)
+            } else {
+                None
+            };
+            let mut want = missing;
+            if (missing & FACT_DNS_MISMATCH) != 0
+                && dns_entry.is_some()
+                && v.tls_sni().is_none()
+                && v.http.is_none()
+            {
+                if is_tcp {
+                    want |= (FACT_TLS | FACT_HTTP) & !(initial_bits | pass_attempted);
+                } else if !quic_attempted {
+                    want |= FACT_TLS | FACT_QUIC;
+                }
+            }
 
-            if (missing & FACT_DNS) != 0 {
+            if (want & FACT_DNS) != 0 {
                 let dns = if is_tcp {
                     parse_dns_tcp(payload)
                 } else {
@@ -1591,7 +1628,7 @@ fn evaluate_packet<'a>(
             }
 
             if is_tcp {
-                if (missing & FACT_TLS) != 0 {
+                if (want & FACT_TLS) != 0 {
                     let mut ja4 = [0u8; 36];
                     match parse_tls_client_hello_buffered(payload, &mut ja4, tls_scratch) {
                         TlsParseStatus::Complete(tls) => {
@@ -1616,13 +1653,13 @@ fn evaluate_packet<'a>(
                         TlsParseStatus::NotTls => {}
                     }
                 }
-                if (missing & FACT_QUIC) != 0 {
+                if (want & FACT_QUIC) != 0 {
                     v.quic_is_quic = false;
                     v.quic_version = 0;
                     v.quic_is_0rtt = false;
                     provided |= FACT_QUIC;
                 }
-            } else if (missing & (FACT_TLS | FACT_QUIC)) != 0 && !quic_attempted {
+            } else if (want & (FACT_TLS | FACT_QUIC)) != 0 && !quic_attempted {
                 quic_attempted = true;
                 if let Some(ctx) = quic_ctx.as_deref_mut() {
                     match classify_quic_packet(payload) {
@@ -1726,7 +1763,7 @@ fn evaluate_packet<'a>(
                 }
             }
 
-            if (missing & FACT_HTTP) != 0 {
+            if (want & FACT_HTTP) != 0 && (v.tls_sni().is_none() || (missing & FACT_HTTP) != 0) {
                 match parse_http1_request(payload) {
                     HttpParseStatus::Complete(http) => {
                         v.http = Some(http);
@@ -1769,22 +1806,31 @@ fn evaluate_packet<'a>(
             }
 
             if (missing & (FACT_DNS_CACHE_HIT | FACT_DNS_MISMATCH)) != 0 {
-                if let Some(entry) = dns_cache.lookup(meta.src_ip, meta.dst_ip, now_sec) {
+                if let Some(entry) = dns_entry {
                     v.dns_cache_hit = true;
+                    provided |= FACT_DNS_CACHE_HIT;
                     let domain = v.tls_sni().or_else(|| v.http.and_then(|h| h.host));
                     if let Some(dom) = domain {
                         let d_hash = fnv1a_64_ascii_lower(dom.as_bytes());
                         let e_hash = fnv1a_64_ascii_lower(extract_etld1(dom).as_bytes());
                         v.dns_mismatch = d_hash != entry.domain_hash && e_hash != entry.etld1_hash;
+                        provided |= FACT_DNS_MISMATCH;
+                    } else if !need_more {
+                        v.dns_mismatch = false;
+                        provided |= FACT_DNS_MISMATCH;
                     }
                 } else {
                     v.dns_cache_hit = false;
                     v.dns_mismatch = false;
+                    provided |= FACT_DNS_CACHE_HIT | FACT_DNS_MISMATCH;
                 }
-                provided |= FACT_DNS_CACHE_HIT | FACT_DNS_MISMATCH;
             }
 
-            pass_attempted |= missing | provided;
+            pass_attempted |= if need_more {
+                (missing & !FACT_DNS_MISMATCH) | provided
+            } else {
+                missing | provided
+            };
             provided
         });
 

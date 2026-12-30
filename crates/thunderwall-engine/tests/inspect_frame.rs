@@ -439,3 +439,293 @@ fn ssh_banner_rule_drops_via_tunnel_parser_on_live_path() {
     );
     assert_eq!(out2.verdict, PacketVerdict::Forward);
 }
+
+fn udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+    let udp_len = 8 + payload.len();
+    let ip_len = 20 + udp_len;
+    let mut f = Vec::new();
+    f.extend_from_slice(&[0xaa; 6]);
+    f.extend_from_slice(&[0xbb; 6]);
+    f.extend_from_slice(&0x0800u16.to_be_bytes());
+    let mut ip = [0u8; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 17;
+    ip[12..16].copy_from_slice(&src);
+    ip[16..20].copy_from_slice(&dst);
+    let c = internet_checksum(&ip);
+    ip[10..12].copy_from_slice(&c.to_be_bytes());
+    f.extend_from_slice(&ip);
+    let mut udp = vec![0u8; udp_len];
+    udp[0..2].copy_from_slice(&sp.to_be_bytes());
+    udp[2..4].copy_from_slice(&dp.to_be_bytes());
+    udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    udp[8..].copy_from_slice(payload);
+    let mut pseudo = Vec::new();
+    pseudo.extend_from_slice(&src);
+    pseudo.extend_from_slice(&dst);
+    pseudo.push(0);
+    pseudo.push(17);
+    pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    pseudo.extend_from_slice(&udp);
+    let mut csum = internet_checksum(&pseudo);
+    if csum == 0 {
+        csum = 0xffff;
+    }
+    udp[6..8].copy_from_slice(&csum.to_be_bytes());
+    f.extend_from_slice(&udp);
+    f
+}
+
+fn pseudo_random_bytes(len: usize) -> Vec<u8> {
+    let mut x = 0x1234_5678_9abc_def0u64;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x & 0xff) as u8
+        })
+        .collect()
+}
+
+#[test]
+fn non_quic_udp_enforced_drops_record_decision_and_offload_block() {
+    let mut p = pipeline(&[
+        spec(
+            "drop-wg-init",
+            5353,
+            17,
+            "wg.present && wg.kind == 1",
+            RuleMode::Enforce,
+        ),
+        spec(
+            "drop-ovpn-reset",
+            8444,
+            17,
+            "ovpn.present && ovpn.is_control_reset",
+            RuleMode::Enforce,
+        ),
+        spec(
+            "drop-fet-udp",
+            9999,
+            17,
+            "dst.port == 9999 && fet.yes",
+            RuleMode::Enforce,
+        ),
+        spec(
+            "shadow-wg",
+            5355,
+            17,
+            "wg.present && wg.kind == 1",
+            RuleMode::Shadow,
+        ),
+    ]);
+    let mut rep = PipelineReport::default();
+
+    // WireGuard Handshake Initiation (148B).
+    let mut wg_init = [0u8; 148];
+    wg_init[0] = 1;
+    let wg_pkt = udp_frame(CLIENT, SERVER, 40001, 5353, &wg_init);
+    let out = p.inspect_frame(&wg_pkt, 100, &mut rep);
+    assert_eq!(out.verdict, PacketVerdict::Drop);
+    assert_eq!(out.offload.expect("wg offload").action, RuleAction::Drop);
+    let out_repeat = p.inspect_frame(&wg_pkt, 101, &mut rep);
+    assert_eq!(out_repeat.verdict, PacketVerdict::Drop);
+    assert!(out_repeat.offload.is_none());
+
+    // Real OpenVPN UDP P_CONTROL_HARD_RESET_CLIENT_V2 (14B).
+    let ovpn_reset = [
+        0x38, 0xe3, 0x40, 0x90, 0x71, 0x2f, 0xb9, 0xa8, 0xc9, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let ovpn_out = p.inspect_frame(
+        &udp_frame(CLIENT, SERVER, 40002, 8444, &ovpn_reset),
+        100,
+        &mut rep,
+    );
+    assert_eq!(ovpn_out.verdict, PacketVerdict::Drop);
+    assert_eq!(
+        ovpn_out.offload.expect("ovpn offload").action,
+        RuleAction::Drop
+    );
+
+    // Random 256B UDP triggering FET on port 9999.
+    let rand_buf = pseudo_random_bytes(256);
+    let fet_out = p.inspect_frame(
+        &udp_frame(CLIENT, SERVER, 40003, 9999, &rand_buf),
+        100,
+        &mut rep,
+    );
+    assert_eq!(fet_out.verdict, PacketVerdict::Drop);
+    assert_eq!(
+        fet_out.offload.expect("fet offload").action,
+        RuleAction::Drop
+    );
+
+    // Shadow rule must forward without offloading.
+    let shadow_out = p.inspect_frame(
+        &udp_frame(CLIENT, SERVER, 40004, 5355, &wg_init),
+        100,
+        &mut rep,
+    );
+    assert_eq!(shadow_out.verdict, PacketVerdict::Forward);
+    assert!(shadow_out.offload.is_none());
+
+    // Benign non-matching UDP must forward without allocating/offloading unconfirmed ALLOW.
+    let benign_out = p.inspect_frame(
+        &udp_frame(CLIENT, SERVER, 40005, 12345, b"hello udp"),
+        100,
+        &mut rep,
+    );
+    assert_eq!(benign_out.verdict, PacketVerdict::Forward);
+    assert!(benign_out.offload.is_none());
+}
+
+fn build_dns_query(txid: u16, qname: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&txid.to_be_bytes());
+    out.extend_from_slice(&0x0100u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    for label in qname.split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&1u16.to_be_bytes()); // A
+    out.extend_from_slice(&1u16.to_be_bytes()); // IN
+    out
+}
+
+fn build_dns_a_response(txid: u16, qname: &str, ip: [u8; 4], ttl: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&txid.to_be_bytes());
+    out.extend_from_slice(&0x8180u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    for label in qname.split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&[0xc0, 0x0c]);
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&ttl.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&ip);
+    out
+}
+
+#[test]
+fn standalone_dns_mismatch_rule_extracts_tls_and_http_domains() {
+    let mut p = pipeline(&[spec(
+        "dns-mismatch",
+        443,
+        6,
+        "dns.cache_hit == true && dns.mismatch == true",
+        RuleMode::Enforce,
+    )]);
+    let mut rep = PipelineReport::default();
+
+    // Populate DnsCache: CLIENT queried good.corp.test -> SERVER.
+    let q = build_dns_query(0x4242, "good.corp.test");
+    let r = build_dns_a_response(0x4242, "good.corp.test", SERVER, 60);
+    assert_eq!(
+        p.inspect_frame(&udp_frame(CLIENT, SERVER, 53000, 53, &q), 100, &mut rep)
+            .verdict,
+        PacketVerdict::Forward
+    );
+    assert_eq!(
+        p.inspect_frame(&udp_frame(SERVER, CLIENT, 53, 53000, &r), 100, &mut rep)
+            .verdict,
+        PacketVerdict::Forward
+    );
+    assert_eq!(rep.dns_cache_inserts, 1);
+
+    // 1. Matching TLS ClientHello -> Forward.
+    let good_ch = client_hello_record("good.corp.test");
+    let out_good = p.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 51001, 443, 1, &good_ch, false),
+        101,
+        &mut rep,
+    );
+    assert_eq!(out_good.verdict, PacketVerdict::Forward);
+
+    // 2. Mismatched TLS ClientHello -> Drop + offload Drop.
+    let bad_ch = client_hello_record("fronting.evil.test");
+    let out_bad = p.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 51002, 443, 1, &bad_ch, false),
+        101,
+        &mut rep,
+    );
+    assert_eq!(out_bad.verdict, PacketVerdict::Drop);
+    assert_eq!(
+        out_bad.offload.expect("tls offload").action,
+        RuleAction::Drop
+    );
+
+    // 3. Split 2-segment mismatched TLS ClientHello -> seg1 Forward (Pending), seg2 Drop.
+    let split = bad_ch.len() / 2;
+    let s1 = p.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 51003, 443, 1, &bad_ch[..split], false),
+        101,
+        &mut rep,
+    );
+    assert_eq!(s1.verdict, PacketVerdict::Forward);
+    assert!(s1.offload.is_none());
+    let s2 = p.inspect_frame(
+        &tcp_frame(
+            CLIENT,
+            SERVER,
+            51003,
+            443,
+            1 + split as u32,
+            &bad_ch[split..],
+            false,
+        ),
+        101,
+        &mut rep,
+    );
+    assert_eq!(s2.verdict, PacketVerdict::Drop);
+    assert_eq!(
+        s2.offload.expect("split tls offload").action,
+        RuleAction::Drop
+    );
+
+    // 4. Mismatched HTTP/1.1 Host -> Drop + offload Drop.
+    let bad_http = b"GET / HTTP/1.1\r\nHost: fronting.evil.test\r\n\r\n";
+    let out_http = p.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 51004, 443, 1, bad_http, false),
+        101,
+        &mut rep,
+    );
+    assert_eq!(out_http.verdict, PacketVerdict::Drop);
+    assert_eq!(
+        out_http.offload.expect("http offload").action,
+        RuleAction::Drop
+    );
+
+    // 5. Non-TLS/non-HTTP SSH banner -> Forward (must not stall or false-positive).
+    let out_ssh = p.inspect_frame(
+        &tcp_frame(
+            CLIENT,
+            SERVER,
+            51005,
+            443,
+            1,
+            b"SSH-2.0-OpenSSH_9.9\r\n",
+            false,
+        ),
+        101,
+        &mut rep,
+    );
+    assert_eq!(out_ssh.verdict, PacketVerdict::Forward);
+}

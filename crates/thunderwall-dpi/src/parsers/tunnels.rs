@@ -114,8 +114,15 @@ pub fn parse_openvpn_outer(payload: &[u8], is_tcp: bool) -> Option<OpenVpnFacts>
     }
 
     let valid_len = match opcode {
-        // Control messages: opcode(1) + session_id(8) + ack_len(1) + acks(4*n [+ remote_sid(8)]) + msg_pkt_id(4)
-        1 | 2 | 3 | 4 | 7 | 8 | 10 => validate_control_len(body, true),
+        // Control reset messages: require initial message_packet_id == 0 (or tls-crypt-v2 V3 layout).
+        1 | 2 | 3 | 7 | 8 => is_initial_control_reset(body),
+        // V3 client hard reset (opcode=10): standard pkt_id == 0 or --tls-crypt-v2 (key_id=0, pkt_id=1).
+        10 => {
+            is_initial_control_reset(body)
+                || (key_id == 0 && body.len() >= 49 && body[9..13] == [0, 0, 0, 1])
+        }
+        // P_CONTROL_V1: opcode(1) + session_id(8) + ack_len(1) + acks(4*n [+ remote_sid(8)]) + msg_pkt_id(4)
+        4 => validate_control_len(body, true),
         // P_ACK_V1: opcode(1) + session_id(8) + ack_len(1) + acks(4*n [+ remote_sid(8)])
         5 => validate_control_len(body, false),
         // P_DATA_V1: opcode(1) + at least 16B MAC/AEAD payload
@@ -145,6 +152,16 @@ fn validate_control_len(body: &[u8], has_msg_packet_id: bool) -> bool {
     let ack_bytes = ack_count * 4 + if ack_count > 0 { 8 } else { 0 };
     let required = min_base + ack_bytes;
     body.len() >= required
+}
+
+fn is_initial_control_reset(body: &[u8]) -> bool {
+    if !validate_control_len(body, true) {
+        return false;
+    }
+    let ack_count = usize::from(body[9]);
+    let ack_bytes = ack_count * 4 + if ack_count > 0 { 8 } else { 0 };
+    let id_off = 10 + ack_bytes;
+    body[id_off..id_off + 4] == [0, 0, 0, 0]
 }
 
 #[cfg(test)]
@@ -313,5 +330,63 @@ mod tests {
         assert_eq!(parse_openvpn_outer(&[0x38, 0x01, 0x02], false), None);
         assert_eq!(parse_openvpn_outer(&[0x48; 10], false), None);
         assert_eq!(parse_openvpn_outer(&[0x00, 0x00, 0x38], true), None);
+    }
+
+    #[test]
+    fn rejects_quic_1rtt_false_positives_and_accepts_real_openvpn_resets() {
+        // Real /usr/bin/openvpn UDP P_CONTROL_HARD_RESET_CLIENT_V2 (14B) & TCP (16B).
+        let real_udp = [
+            0x38, 0xe3, 0x40, 0x90, 0x71, 0x2f, 0xb9, 0xa8, 0xc9, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            parse_openvpn_outer(&real_udp, false),
+            Some(OpenVpnFacts {
+                opcode: 7,
+                key_id: 0,
+                is_control_reset: true,
+            })
+        );
+        let real_tcp = [
+            0x00, 0x0e, 0x38, 0x67, 0xd3, 0x91, 0x69, 0x39, 0xbf, 0xc5, 0x94, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(
+            parse_openvpn_outer(&real_tcp, true),
+            Some(OpenVpnFacts {
+                opcode: 7,
+                key_id: 0,
+                is_control_reset: true,
+            })
+        );
+
+        // --tls-crypt-v2 V3 client hard reset (opcode=10, key_id=0, len >= 49, pkt_id == 1).
+        let mut tc_v2_v3 = [0u8; 49];
+        tc_v2_v3[0] = 0x50;
+        tc_v2_v3[9..13].copy_from_slice(&[0, 0, 0, 1]);
+        assert_eq!(
+            parse_openvpn_outer(&tc_v2_v3, false),
+            Some(OpenVpnFacts {
+                opcode: 10,
+                key_id: 0,
+                is_control_reset: true,
+            })
+        );
+
+        // QUIC 1-RTT short-header payloads (0x42 => opcode 8, 0x53 => opcode 10) with random
+        // ciphertext bytes at [10..14] must NOT match OpenVPN control resets.
+        let mut quic_op8 = [0xaa; 31];
+        quic_op8[0] = 0x42;
+        quic_op8[9] = 0x00;
+        assert_eq!(parse_openvpn_outer(&quic_op8, false), None);
+
+        let mut quic_op10 = [0xbb; 31];
+        quic_op10[0] = 0x53;
+        quic_op10[9] = 0x00;
+        assert_eq!(parse_openvpn_outer(&quic_op10, false), None);
+
+        let mut quic_op10_long = [0xcc; 64];
+        quic_op10_long[0] = 0x50;
+        quic_op10_long[9..13].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        assert_eq!(parse_openvpn_outer(&quic_op10_long, false), None);
     }
 }
