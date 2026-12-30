@@ -18,6 +18,7 @@ use thunderwall_rpc::{
 use tokio::sync::watch;
 
 use crate::escalator::{AutoEscalator, extract_verdict_signal};
+use crate::heuristics::HeuristicEngine;
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
@@ -249,9 +250,23 @@ fn now_unix_sec() -> u64 {
 /// the sidecar loop.
 pub async fn run_telemetry_loop(
     client: Arc<ConnectRpcClient>,
+    escalator: AutoEscalator,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_telemetry_loop_with_heuristics(client, escalator, None, shutdown).await;
+}
+
+/// Like [`run_telemetry_loop`], optionally enabling Tier C cross-flow heuristics.
+///
+/// When `heuristics` is enabled, subscribes with `include_allow_verdicts: true`.
+#[expect(clippy::too_many_lines)]
+pub async fn run_telemetry_loop_with_heuristics(
+    client: Arc<ConnectRpcClient>,
     mut escalator: AutoEscalator,
+    mut heuristics: Option<HeuristicEngine>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let include_allow_verdicts = heuristics.as_ref().is_some_and(HeuristicEngine::is_enabled);
     let mut backoff = INITIAL_BACKOFF;
     loop {
         if *shutdown.borrow() {
@@ -261,7 +276,7 @@ pub async fn run_telemetry_loop(
             res = async {
                 let tel = client.connect_telemetry_client().await?;
                 tel.stream_flow_events(TelemetrySubscribe {
-                    include_allow_verdicts: false,
+                    include_allow_verdicts,
                     include_interim_updates: false,
                     include_summaries: false,
                     max_batch_size: TELEMETRY_BATCH_SIZE,
@@ -310,36 +325,79 @@ pub async fn run_telemetry_loop(
 
             let now_sec = now_unix_sec();
             for event in &maybe_batch.events {
-                let Some(signal) = extract_verdict_signal(event) else {
-                    continue;
-                };
-                let Some(action) = escalator.observe(signal, now_sec) else {
-                    continue;
-                };
-                let reason_text = format!("tw-l2:auto:{}", action.reason);
-                match client
-                    .upsert_override(
-                        OverrideTargetKind::Ip(action.ip),
-                        action.ttl_sec,
-                        action.send_rst,
-                        reason_text,
-                    )
-                    .await
+                if let Some(signal) = extract_verdict_signal(event)
+                    && let Some(action) = escalator.observe(signal, now_sec)
                 {
-                    Ok(receipt) => {
-                        println!(
-                            "L2_ESCALATE ip={} ttl={} score={} reason={} accepted={} override_id={}",
-                            action.ip,
+                    let reason_text = format!("tw-l2:auto:{}", action.reason);
+                    match client
+                        .upsert_override(
+                            OverrideTargetKind::Ip(action.ip),
                             action.ttl_sec,
-                            action.score,
-                            action.reason,
-                            receipt.accepted,
-                            receipt.override_id
-                        );
-                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                            action.send_rst,
+                            reason_text,
+                        )
+                        .await
+                    {
+                        Ok(receipt) => {
+                            println!(
+                                "L2_ESCALATE ip={} ttl={} score={} reason={} accepted={} override_id={}",
+                                action.ip,
+                                action.ttl_sec,
+                                action.score,
+                                action.reason,
+                                receipt.accepted,
+                                receipt.override_id
+                            );
+                            let _ = std::io::Write::flush(&mut std::io::stdout());
+                        }
+                        Err(err) => {
+                            eprintln!("WARN L2_ESCALATE ip={} err={err}", action.ip);
+                        }
                     }
-                    Err(err) => {
-                        eprintln!("WARN L2_ESCALATE ip={} err={err}", action.ip);
+                }
+                if let Some(engine) = heuristics.as_mut() {
+                    for action in engine.observe_event(event, now_sec) {
+                        if action.shadow_only {
+                            println!(
+                                "L2_HEURISTIC_ALERT kind={} ip={} action=shadow reason={}",
+                                action.kind.as_str(),
+                                action.ip,
+                                action.reason
+                            );
+                            let _ = std::io::Write::flush(&mut std::io::stdout());
+                            continue;
+                        }
+                        let reason_text =
+                            format!("tw-l2:heuristic:{}:{}", action.kind.as_str(), action.reason);
+                        match client
+                            .upsert_override(
+                                OverrideTargetKind::Ip(action.ip),
+                                action.ttl_sec,
+                                action.send_rst,
+                                reason_text,
+                            )
+                            .await
+                        {
+                            Ok(receipt) => {
+                                println!(
+                                    "L2_HEURISTIC_ESCALATE kind={} ip={} ttl={} reason={} accepted={} override_id={}",
+                                    action.kind.as_str(),
+                                    action.ip,
+                                    action.ttl_sec,
+                                    action.reason,
+                                    receipt.accepted,
+                                    receipt.override_id
+                                );
+                                let _ = std::io::Write::flush(&mut std::io::stdout());
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "WARN L2_HEURISTIC_ESCALATE kind={} ip={} err={err}",
+                                    action.kind.as_str(),
+                                    action.ip
+                                );
+                            }
+                        }
                     }
                 }
             }

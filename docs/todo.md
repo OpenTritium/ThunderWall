@@ -71,12 +71,16 @@
     - `crates/thunderwall-loader` 新增无 Cranelift `wasm-aot` feature（`--features rpc,wasm-aot` release `7.8M`，`cargo tree` 确认零 `cranelift`/`wat`），并保持默认 `loader` 仅依赖 `aya` + `libc`；`wasm-aot` 模式下拒绝加载原始 `.wasm`。
   - **实机结果**：Debian 13 KVM `sha256sum -c manifest.sha256` 10/10 OK，无 Cranelift `thunderwall-loader --features rpc,wasm-aot` 同时加载全部 10 个 `.cwasm`（各 `18472B`）并通过 3/3 实机场景（Case 1 `zerotier`/`socks4`/`socks4a`/`socks5`/`h2c` 阻断与良性放行；Case 2 `ike`/`ike_natt`/`smb2`/`rdp`/`dhcp`/`llmnr`/`nbns`/`modbus` 阻断与畸形/负样本放行；Case 3 前置恶意 `spin_loop` Fuel 耗尽与 `trap_abort` `unreachable` 后转发核零崩溃、零阻塞且后续 `socks5` 仍精确阻断入 `BLOCK_FLOW_MAP`）。
 
-- [~] **Tier C L2 独立旁路服务（`thunderwall-l2`）**
+- [x] **Tier C L2 独立旁路服务（`thunderwall-l2`）** *(Wave 18 已验证：`crates/thunderwall-l2/src/heuristics.rs` + `TRACK2_WAVE18_ALL_PASS`)*
   - **所属层级**：独立旁路进程（经 `StreamFlowEvents` + `UpsertFlowOverride` 与引擎通信）
-  - **进度**：基础框架、高频攻击自动升级封禁（见 §一）与外部 WAF Webhook 桥接已在 Wave 15 落地并通过 `SIGKILL` 隔离实测；以下进阶启发式检测待按需补充：
-    - 慢速跨流 DNS 隧道 Sketch
-    - `Hysteria2` 端口跳跃关联
-    - `PT` / `VLESS` / `MTProto` / `Stratum` 统计启发式
+  - **已落地实现**：
+    - 基础框架、高频攻击自动升级封禁（见 §一）与外部 WAF Webhook 桥接已在 Wave 15 落地并通过 `SIGKILL` 隔离实测。
+    - Wave 18 零 `proto/` / 零 `thunderwall-ebpf` 改动补齐 L1→Core 0 遥测元数据（`app_proto_id`、`dns_qname_hash`、`dns_etld1_hash`、`dns_qtype`、`dns_label_max_len`、`dns_rcode`、可选 `eager_fet_telemetry` 与非挂起 `ALLOW` 遥测），并在 `thunderwall-l2` 新增有界双桶跨流启发式引擎 `HeuristicEngine`（`--heuristics` / `--heuristics-shadow`，保护 `IpAllowlist`、冷却期与每表 `max_entries` 上限）：
+      - 慢速跨流 DNS 隧道 Sketch（64 寄存器 `Hll64` 基数估计 + `NXDOMAIN` / 可疑 qtype / 长标签占比，响应包归因客户端 `dst_ip` 不误封解析器）
+      - `Hysteria2` 同目标 IP UDP 高端口跳跃关联（`ExactSet32` 精确去重，零生日碰撞）
+      - `PT`（BitTorrent/uTP/MSE-PE）多对端 IP + 高端口扇出关联
+      - `VLESS` / `MTProto` 匿名全加密 TCP 与 `Stratum` 矿池端口统计启发式（豁免已识别 TLS/HTTP/SSH）
+  - **实机结果**：Debian 13 KVM 4/4 通过（`TRACK2_WAVE18_ALL_PASS`）：Case 1 慢速 DNS 隧道 `10.1.0.20` 触发 `dns_tunnel` 入 `OVERRIDE_IPV4_MAP` 且后续良性包 `0` 新增 `L1_PKT`、良性 DNS `10.1.0.30` 零误封；Case 2 `Hysteria2` `10.1.0.21` 端口跳跃入 `OVERRIDE_IPV4_MAP` 且 L0 丢弃；Case 3 `VLESS`/`PT`/`Stratum` 分别命中入 `OVERRIDE_IPV4_MAP` 且良性 HTTP/3333 `10.1.0.34` 零误封；Case 4 `--heuristics-shadow` 仅输出 `L2_HEURISTIC_ALERT ... action=shadow` 不写入 `OVERRIDE_IPV4_MAP`。
 
 ---
 
@@ -109,3 +113,4 @@
 - **Wave 15 安全联动与开箱体验闭环**：零分配明文 HTTP 结构走私信号（`http.{host_conflict,cl_te_conflict,invalid_ctl,path_traversal}`）、定向 `TelemetryFlowKey` 与 `EVASION_SIGNAL_*` 遥测闭环、低误报开箱基线规则包（`examples/presets/`），以及独立 Tier C 旁路进程 `crates/thunderwall-l2`（自动升级 L0 TTL 封禁 + 外部雷池/反代 Webhook 桥接；Debian 13 KVM `TRACK2_WAVE15_ALL_PASS`）。
 - **Wave 16 QUIC 连接迁移与流跟踪加固**：双向 Server Initial/Handshake 确认后卸载 `ALLOW_FLOW_MAP`、固定容量零堆分配 `QuicCidTable`（被动 NAT IP/端口迁移继承 `sni_hash`/`etld1_hash`/`ja4_hash` 与热更新策略阻断、被拒 `odcid` 防换端口绕过）、`quic.is_short_header`/`quic.migrated` CEL 字段与孤立 1-RTT 短包无状态丢弃（不污染 `BLOCK_FLOW_MAP`、支持同端口重握手）；Debian 13 KVM `TRACK2_WAVE16_ALL_PASS`。
 - **Wave 17 首批正式 Tier B Wasm 插件包与无 Cranelift AOT 流水线**：`plugins/tier-b/` 交付 10 个官方零导入 ABI v1 插件（`zerotier`/`socks5`/`socks4`/`h2c`/`ike`/`smb`/`rdp`/`dhcp`/`llmnr_nbns`/`modbus`），`tw-wasm-pack`（`--features pack`）完成 AOT `.cwasm`（各 `18472B`）预编译与 `manifest.sha256` 校验，`thunderwall-loader --features wasm-aot`（release `7.8M`）实现零 `cranelift`/`wat` 生产加载；Debian 13 KVM `TRACK2_WAVE17_ALL_PASS`（含恶意 Fuel 耗尽与 trap 故障隔离）。
+- **Wave 18 Tier C `thunderwall-l2` 进阶跨流启发式检测**：零 `proto/` 与 `thunderwall-ebpf` 改动打通 L1→Core 0 遥测元数据（`app_proto_id`、`dns_qname_hash`/`dns_etld1_hash`/`dns_qtype`/`dns_label_max_len`/`dns_rcode`、可选 `eager_fet_telemetry` 与非挂起 `ALLOW` 遥测）；`thunderwall-l2` 新增 `HeuristicEngine`（`Hll64` 慢速 DNS 隧道 Sketch、`Hysteria2` UDP 端口跳跃、`PT` 多对端扇出、`VLESS`/`MTProto` 与 `Stratum` 统计启发式，支持 `--heuristics` 与 `--heuristics-shadow`、`IpAllowlist` 与冷却保护）；Debian 13 KVM 4/4 `TRACK2_WAVE18_ALL_PASS`。

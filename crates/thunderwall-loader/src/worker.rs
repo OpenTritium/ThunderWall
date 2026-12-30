@@ -284,9 +284,10 @@ pub fn spawn_frag_worker(params: FragWorkerParams) -> Result<WorkerHandle, Strin
     })
 }
 
-fn pipeline_config(eager_tls_fingerprints: bool) -> PipelineConfig {
+fn pipeline_config(eager_tls_fingerprints: bool, eager_fet_telemetry: bool) -> PipelineConfig {
     PipelineConfig {
         eager_tls_fingerprints,
+        eager_fet_telemetry,
         ..PipelineConfig::default()
     }
 }
@@ -503,9 +504,10 @@ fn handle_lifecycle_ctrl(
     }
 }
 
-fn emit_drop_verdict_if_enabled(
+fn emit_verdict_if_enabled(
     outcome: Option<PacketOutcome>,
     last_decision: Option<&FlowDecision>,
+    allow_pending: bool,
     #[cfg(feature = "rpc")] telemetry_ring: Option<&DualTelemetryRing>,
 ) {
     #[cfg(feature = "rpc")]
@@ -519,13 +521,14 @@ fn emit_drop_verdict_if_enabled(
         } else if let Some(decision) = last_decision
             && (decision.action == RuleAction::Drop
                 || decision.mode == RuleMode::Shadow
-                || decision.evasion_signals != 0)
+                || decision.evasion_signals != 0
+                || (!allow_pending && outcome.is_none_or(|o| o.offload.is_none())))
         {
             live_control::emit_decision_verdict(ring, decision);
         }
     }
     #[cfg(not(feature = "rpc"))]
-    let _ = (outcome, last_decision);
+    let _ = (outcome, last_decision, allow_pending);
 }
 
 fn emit_allow_verdict_if_enabled(
@@ -585,7 +588,11 @@ fn run_l1_worker(
     let mut block_map: HashMap<MapData, PodKey, PodBlock> =
         open_pinned_hash_map(&params.maps_dir.join("BLOCK_FLOW_MAP"))?;
 
-    let pipe_cfg = pipeline_config(params.eager_tls_fingerprints);
+    #[cfg(feature = "rpc")]
+    let eager_fet = params.telemetry_ring.is_some();
+    #[cfg(not(feature = "rpc"))]
+    let eager_fet = false;
+    let pipe_cfg = pipeline_config(params.eager_tls_fingerprints, eager_fet);
     let mut pipeline = Phase0Pipeline::new((*params.initial_policy).clone(), &pipe_cfg);
     pipeline.replace_datasets(Arc::clone(&params.initial_datasets));
     #[cfg(feature = "wasm-aot")]
@@ -767,9 +774,14 @@ fn run_l1_worker(
                         let outcome = Some(pipeline.inspect_frame(frame, now_sec, &mut report));
                         let (should_forward, mut label, deferred_allow) =
                             resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
-                        emit_drop_verdict_if_enabled(
+                        let allow_pending = report
+                            .decisions
+                            .last()
+                            .is_some_and(|d| pipeline.is_flow_allow_pending(&d.flow_key));
+                        emit_verdict_if_enabled(
                             outcome,
                             report.decisions.last(),
+                            allow_pending,
                             #[cfg(feature = "rpc")]
                             params.telemetry_ring.as_deref(),
                         );
@@ -868,9 +880,14 @@ fn run_l1_worker(
                             Some(pipeline.inspect_frame(reasm_frame, now_sec, &mut report));
                         let (should_forward, mut label, deferred_allow) =
                             resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
-                        emit_drop_verdict_if_enabled(
+                        let allow_pending = report
+                            .decisions
+                            .last()
+                            .is_some_and(|d| pipeline.is_flow_allow_pending(&d.flow_key));
+                        emit_verdict_if_enabled(
                             outcome,
                             report.decisions.last(),
+                            allow_pending,
                             #[cfg(feature = "rpc")]
                             params.telemetry_ring.as_deref(),
                         );
@@ -1020,7 +1037,11 @@ fn run_frag_worker(
     let mut block_map: HashMap<MapData, PodKey, PodBlock> =
         open_pinned_hash_map(&params.maps_dir.join("BLOCK_FLOW_MAP"))?;
 
-    let pipe_cfg = pipeline_config(params.eager_tls_fingerprints);
+    #[cfg(feature = "rpc")]
+    let eager_fet = params.telemetry_ring.is_some();
+    #[cfg(not(feature = "rpc"))]
+    let eager_fet = false;
+    let pipe_cfg = pipeline_config(params.eager_tls_fingerprints, eager_fet);
     let mut pipeline = Phase0Pipeline::new((*params.initial_policy).clone(), &pipe_cfg);
     pipeline.replace_datasets(Arc::clone(&params.initial_datasets));
     #[cfg(feature = "wasm-aot")]
@@ -1138,9 +1159,14 @@ fn run_frag_worker(
                             Some(pipeline.inspect_frame(reasm_frame, now_sec, &mut report));
                         let (should_forward, mut label, deferred_allow) =
                             resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
-                        emit_drop_verdict_if_enabled(
+                        let allow_pending = report
+                            .decisions
+                            .last()
+                            .is_some_and(|d| pipeline.is_flow_allow_pending(&d.flow_key));
+                        emit_verdict_if_enabled(
                             outcome,
                             report.decisions.last(),
+                            allow_pending,
                             #[cfg(feature = "rpc")]
                             params.telemetry_ring.as_deref(),
                         );

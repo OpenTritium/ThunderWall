@@ -34,7 +34,7 @@ thunderwall/
 ├── examples/presets/           # Low-FP Shadow/Enforce baseline rules.conf templates & rollout checklist
 ├── plugins/tier-b/             # Official 10-plugin zero-import Tier B Wasm pack (.wat) & example rules
 ├── docs/
-│   ├── architecture.md         # Finalized architecture design, honest boundaries & Waves 1–17 status
+│   ├── architecture.md         # Finalized architecture design, honest boundaries & Waves 1–18 status
 │   ├── deployment-runbook.md   # PVE VM (preferred), Docker/Compose rolling upgrade & ops runbook
 │   └── todo.md                 # Prioritized roadmap backlog (SafeLine-inspired capabilities, QUIC migration, Tier B/C & ops)
 └── tests/pcap-corpus/          # Offline regression corpus directory
@@ -44,7 +44,7 @@ thunderwall/
 
 ## Status
 
-Verified milestones across Waves 1–17:
+Verified milestones across Waves 1–18:
 - **L0 eBPF XDP (`thunderwall-ebpf`)**: 23-map `aya-ebpf 0.3` XDP program verified on Linux `6.12.122+deb13-amd64` (verifier PASS: `xlated 27664B`, `jited 16777B`, max stack `248B`, zero `UND` symbols), **42/42 `bpftool prog run`** tests, pinned links/maps surviving `SIGABRT`/`SIGKILL`, bidirectional `FIN`/`FIN-ACK` closing TTL, and `SYN`/`SYN-ACK` 5-tuple reuse reset.
 - **`AF_XDP` I/O (`thunderwall-io`, `thunderwall-loader`)**: `XDP_COPY`, `XDP_SHARED_UMEM`, `PromiscGuard` (`IFF_PROMISC` auto-management), checked `UmemRegion::write_chunk` TX, atomic `AfXdpSocket::tx_enqueue_batch`, and `--cpu` L1 thread pinning (`taskset -cp` verified `cpu=1`, applied after spawning Core 0 `tw-core0-rpc`).
 - **IP fragment reassembly & egress re-fragmentation**: IPv4/IPv6 `IpFragReasm` + `FragBridge` + zero-heap `fragment_egress_frame` (`DEFAULT_EGRESS_L3_MTU = 1500`, `MAX_EGRESS_FRAGS = 16`, atomic batch TX preserving iron rule #1). Verified live on KVM with `2042B` allowed UDP (`frags=2`, byte-exact reassembly on peer) and `>1600B` blocked TLS ClientHello drop.
@@ -71,6 +71,9 @@ Verified milestones across Waves 1–17:
 - **Wave 17 official Tier B Wasm plugin pack & Cranelift-free AOT pipeline (`TRACK2_WAVE17_ALL_PASS` on Debian 13 KVM)**:
   - **Official 10-plugin pack (`plugins/tier-b/`) & `tw-wasm-pack`**: zero-import, WASI-free ABI v1 `.wat` plugins (`zerotier`, `socks5`, `socks4`/`4a`, `h2c`, `ike` incl. NAT-T, `smb`, `rdp`, `dhcp`/`bootp`, `llmnr_nbns`, `modbus`) precompiled via `tw-wasm-pack build|verify` (`--features pack`) into `18472B` AOT `.cwasm` artifacts with `sha256sum -c` compatible `manifest.sha256`.
   - **Cranelift-free loader (`--features wasm-aot`)**: `thunderwall-loader --features rpc,wasm-aot` (`7.8M` release, zero `cranelift`/`wat` in `cargo tree`, rejects raw `.wasm`) verified 10/10 live inline drops into `BLOCK_FLOW_MAP`, benign/negative passthrough, and fault isolation when hostile `spin_loop` (fuel exhaustion) and `trap_abort` (`unreachable`) run ahead of `socks5.cwasm`. Default `thunderwall-loader` still depends only on `aya` + `libc`.
+- **Wave 18 Tier C `thunderwall-l2` cross-flow heuristics (`TRACK2_WAVE18_ALL_PASS` on Debian 13 KVM)**:
+  - **L1 telemetry enrichment (`thunderwall-api`, `thunderwall-engine`, `thunderwall-loader`)**: zero `proto/` or `thunderwall-ebpf` changes; adds `app_proto_id`, `dns_qname_hash`, `dns_etld1_hash`, `dns_qtype`, `dns_label_max_len`, `dns_rcode`, opt-in `eager_fet_telemetry`, multi-batch pump draining, and low-priority non-pending `ALLOW` verdict emission.
+  - **Bounded cross-flow detectors (`crates/thunderwall-l2/src/heuristics.rs`)**: `Hll64` slow DNS tunnel sketch (attributing `NXDOMAIN` responses to client `dst_ip`), `ExactSet32` `Hysteria2` UDP port-hopping, `PT` peer/port fan-out, `VLESS`/`MTProto` opaque encrypted TCP, and `Stratum` mining heuristics (`--heuristics` / `--heuristics-shadow`, allowlist + cooldown protected). Verified 4/4 live KVM cases with zero benign false positives (`www.example.com` DNS & HTTP on port `3333`).
 
 ## Build & Test
 

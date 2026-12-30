@@ -77,6 +77,7 @@ pub enum FlowEventKind {
         app_proto_id: u16,
         sni_hash: u64,
         etld1_hash: u64,
+        dns_qname_hash: u64,
         ja4_hash: u64,
         tls_has_ech: bool,
         dns_valid_proto: bool,
@@ -491,6 +492,7 @@ mod tests {
                 app_proto_id: 443,
                 sni_hash: 0x1234,
                 etld1_hash: 0x5678,
+                dns_qname_hash: 0,
                 ja4_hash: 0x9abc,
                 tls_has_ech: false,
                 dns_valid_proto: false,
@@ -709,12 +711,13 @@ mod tests {
                 app_proto_id: 0,
                 sni_hash: 0,
                 etld1_hash: 0,
+                dns_qname_hash: 0xabcd_ef01_2345_6789,
                 ja4_hash: 0,
                 tls_has_ech: false,
-                dns_valid_proto: false,
-                dns_qtype: 0,
-                dns_label_max_len: 0,
-                dns_rcode: 0,
+                dns_valid_proto: true,
+                dns_qtype: 16,
+                dns_label_max_len: 32,
+                dns_rcode: 3,
                 fet_yes: false,
                 evasion_confidence: 0.0,
                 evasion_signals: 0x10,
@@ -725,10 +728,18 @@ mod tests {
         match batch.events[0].kind {
             FlowEventKind::Verdict {
                 key: got_key,
+                dns_qname_hash,
+                dns_qtype,
+                dns_label_max_len,
+                dns_rcode,
                 evasion_signals,
                 ..
             } => {
                 assert_eq!(got_key, Some(key));
+                assert_eq!(dns_qname_hash, 0xabcd_ef01_2345_6789);
+                assert_eq!(dns_qtype, 16);
+                assert_eq!(dns_label_max_len, 32);
+                assert_eq!(dns_rcode, 3);
                 assert_eq!(evasion_signals, 0x10);
             }
             other => panic!("expected Verdict, got {other:?}"),

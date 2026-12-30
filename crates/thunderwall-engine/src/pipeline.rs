@@ -79,6 +79,10 @@ pub struct PipelineConfig {
     /// when no policy rule requests `FACT_TLS`, enabling retroactive SNI/JA4 eviction after hot
     /// policy swaps. Defaults to `false` to preserve strict lazy-DPI behavior.
     pub eager_tls_fingerprints: bool,
+    /// When `true`, tag clear-text prefixes (`TLS`/`HTTP`/`SSH`) and run bounded `FET`
+    /// classification (first 256B) for telemetry export on otherwise unknown flows. Defaults to
+    /// `false` to preserve strict lazy-DPI behavior.
+    pub eager_fet_telemetry: bool,
     /// Fixed capacity of the L1 QUIC Server CID (and blocked ODCID) cache.
     pub quic_cid_capacity: usize,
     /// Lazy expiry TTL (seconds) for entries stored in `QuicCidTable`.
@@ -97,6 +101,7 @@ impl Default for PipelineConfig {
             pending_dns_capacity: 4_096,
             trusted_dns_servers: HashSet::new(),
             eager_tls_fingerprints: false,
+            eager_fet_telemetry: false,
             quic_cid_capacity: DEFAULT_QUIC_CID_CAPACITY,
             quic_cid_ttl_sec: DEFAULT_QUIC_CID_TTL_SEC,
         }
@@ -119,8 +124,14 @@ pub struct FlowDecision {
     pub dpi_truncated: bool,
     pub sni_hash: u64,
     pub etld1_hash: u64,
+    pub dns_qname_hash: u64,
+    pub dns_etld1_hash: u64,
     pub ja4_hash: u64,
     pub ja4t_hash: u32,
+    pub app_proto_id: u16,
+    pub dns_qtype: u16,
+    pub dns_label_max_len: u8,
+    pub dns_rcode: u8,
     /// `true` when the deciding packet traveled from `flow_key.ep0` to `flow_key.ep1`.
     pub src_is_ep0: bool,
     /// Bitmask of `thunderwall_common::EVASION_SIGNAL_*` flags observed on this decision.
@@ -714,6 +725,7 @@ pub struct Phase0Pipeline {
     policy: PolicySnapshot,
     datasets: Arc<LiveDataSetStore>,
     eager_tls_fingerprints: bool,
+    eager_fet_telemetry: bool,
     eager_quic: QuicCryptoReasm,
     quic_cids: QuicCidTable,
     flows: FlowSlab,
@@ -768,6 +780,7 @@ impl Phase0Pipeline {
             policy,
             datasets: Arc::new(LiveDataSetStore::default()),
             eager_tls_fingerprints: config.eager_tls_fingerprints,
+            eager_fet_telemetry: config.eager_fet_telemetry,
             eager_quic: QuicCryptoReasm::new(),
             quic_cids: QuicCidTable::new(config.quic_cid_capacity, config.quic_cid_ttl_sec),
             flows,
@@ -900,6 +913,14 @@ impl Phase0Pipeline {
         self.flows.get(key)
     }
 
+    /// Returns `true` when `key` currently holds a deferred `PendingAllow` awaiting peer confirmation.
+    #[inline]
+    pub fn is_flow_allow_pending(&self, key: &CanonicalFlowKey) -> bool {
+        self.flows
+            .get(key)
+            .is_some_and(|e| (e.hot.flags & FLOW_ALLOW_PENDING) != 0)
+    }
+
     /// Returns the number of in-flight DNS queries currently tracked in `PendingDnsTable`.
     #[inline]
     pub const fn pending_dns_len(&self) -> usize {
@@ -1010,6 +1031,7 @@ impl Phase0Pipeline {
                 &self.policy,
                 &self.datasets,
                 self.eager_tls_fingerprints,
+                self.eager_fet_telemetry,
                 &mut self.eager_quic,
                 &self.dns_cache,
                 &mut self.tls_scratch,
@@ -1060,6 +1082,7 @@ impl Phase0Pipeline {
                 &self.policy,
                 &self.datasets,
                 self.eager_tls_fingerprints,
+                self.eager_fet_telemetry,
                 &mut self.eager_quic,
                 &self.dns_cache,
                 &mut self.tls_scratch,
@@ -1179,6 +1202,7 @@ impl Phase0Pipeline {
             &self.policy,
             &self.datasets,
             self.eager_tls_fingerprints,
+            self.eager_fet_telemetry,
             &mut self.eager_quic,
             &self.dns_cache,
             &mut self.tls_scratch,
@@ -1239,6 +1263,7 @@ impl Phase0Pipeline {
             &self.policy,
             &self.datasets,
             self.eager_tls_fingerprints,
+            self.eager_fet_telemetry,
             &mut self.eager_quic,
             &self.dns_cache,
             &mut self.tls_scratch,
@@ -1468,6 +1493,7 @@ impl Phase0Pipeline {
                 &self.policy,
                 &self.datasets,
                 self.eager_tls_fingerprints,
+                self.eager_fet_telemetry,
                 &mut self.eager_quic,
                 &self.dns_cache,
                 &mut self.tls_scratch,
@@ -1561,6 +1587,7 @@ impl Phase0Pipeline {
                     &self.policy,
                     &self.datasets,
                     self.eager_tls_fingerprints,
+                    self.eager_fet_telemetry,
                     &mut self.eager_quic,
                     &self.dns_cache,
                     &mut self.tls_scratch,
@@ -1662,6 +1689,7 @@ impl Phase0Pipeline {
             &self.policy,
             &self.datasets,
             self.eager_tls_fingerprints,
+            self.eager_fet_telemetry,
             &mut self.eager_quic,
             &self.dns_cache,
             &mut self.tls_scratch,
@@ -2196,6 +2224,25 @@ fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecision) {
     entry.meta.ja4t_hash = decision.ja4t_hash;
 }
 
+fn classify_clear_proto_prefix(data: &[u8]) -> u16 {
+    if data.len() >= 3 && (0x14..=0x17).contains(&data[0]) && data[1] == 0x03 && data[2] <= 0x04 {
+        return 1; // TLS record
+    }
+    if data.starts_with(b"GET ")
+        || data.starts_with(b"POST ")
+        || data.starts_with(b"HEAD ")
+        || data.starts_with(b"PUT ")
+        || data.starts_with(b"OPTIONS ")
+        || data.starts_with(b"HTTP/")
+    {
+        return 3; // HTTP
+    }
+    if data.starts_with(b"SSH-") {
+        return 6; // SSH
+    }
+    0
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -2205,6 +2252,7 @@ fn evaluate_packet<'a>(
     policy: &PolicySnapshot,
     datasets: &LiveDataSetStore,
     eager_tls_fingerprints: bool,
+    eager_fet_telemetry: bool,
     eager_quic: &mut QuicCryptoReasm,
     dns_cache: &DnsCache,
     tls_scratch: &mut TlsScratch,
@@ -2815,6 +2863,62 @@ fn evaluate_packet<'a>(
         evasion_signals |= EVASION_SIGNAL_DNS_INVALID_PROTO;
     }
 
+    let (dns_qname_hash, dns_etld1_hash, dns_qtype, dns_label_max_len, dns_rcode) =
+        view.dns.as_ref().map_or((0, 0, 0, 0, 0), |dns| {
+            let (qname_hash, etld1_hash) = if dns.valid_proto {
+                let q = dns.qname();
+                let e = dns.etld1();
+                (
+                    if q.is_empty() {
+                        0
+                    } else {
+                        fnv1a_64_ascii_lower(q.as_bytes())
+                    },
+                    if e.is_empty() {
+                        0
+                    } else {
+                        fnv1a_64_ascii_lower(e.as_bytes())
+                    },
+                )
+            } else {
+                (0, 0)
+            };
+            (
+                qname_hash,
+                etld1_hash,
+                dns.qtype,
+                dns.label_max_len,
+                dns.rcode,
+            )
+        });
+    let mut app_proto_id = if let Some(dns) = view.dns.as_ref()
+        && dns.valid_proto
+    {
+        if dns.is_response { 5 } else { 4 }
+    } else if view.quic_is_quic {
+        2
+    } else if view.has_ja4 {
+        1
+    } else if view.http.is_some() {
+        3
+    } else if view.ssh.is_some() {
+        6
+    } else if view.wg_kind.is_some() {
+        7
+    } else if view.ovpn.is_some() {
+        8
+    } else {
+        0
+    };
+    if eager_fet_telemetry && !is_syn_no_payload && !payload.is_empty() {
+        if app_proto_id == 0 {
+            app_proto_id = classify_clear_proto_prefix(payload);
+        }
+        if (total_facts_requested & FACT_FET) == 0 && app_proto_id == 0 && view.dns.is_none() {
+            view.fet_yes = classify_fet(&payload[..payload.len().min(256)]).is_fully_encrypted;
+        }
+    }
+
     let decision = FlowDecision {
         flow_key: pkt.flow_key,
         action: outcome.action,
@@ -2828,8 +2932,14 @@ fn evaluate_packet<'a>(
         dpi_truncated: view.dpi_truncated,
         sni_hash,
         etld1_hash,
+        dns_qname_hash,
+        dns_etld1_hash,
         ja4_hash,
         ja4t_hash: pre_ja4t.map_or(0, |j| j.hash),
+        app_proto_id,
+        dns_qtype,
+        dns_label_max_len,
+        dns_rcode,
         src_is_ep0: pkt.is_forward,
         evasion_signals,
     };
@@ -2940,8 +3050,14 @@ mod tests {
             dpi_truncated: false,
             sni_hash: 0x11,
             etld1_hash: 0x22,
+            dns_qname_hash: 0,
+            dns_etld1_hash: 0,
             ja4_hash: 0x33,
             ja4t_hash: 0x44,
+            app_proto_id: 0,
+            dns_qtype: 0,
+            dns_label_max_len: 0,
+            dns_rcode: 0,
             src_is_ep0: true,
             evasion_signals: 0,
         };

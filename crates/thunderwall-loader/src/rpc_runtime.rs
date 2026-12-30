@@ -451,6 +451,7 @@ pub fn convert_event_batch(batch: thunderwall_api::FlowEventBatch) -> RpcFlowEve
                     app_proto_id,
                     sni_hash,
                     etld1_hash,
+                    dns_qname_hash,
                     ja4_hash,
                     tls_has_ech,
                     dns_valid_proto,
@@ -473,6 +474,7 @@ pub fn convert_event_batch(batch: thunderwall_api::FlowEventBatch) -> RpcFlowEve
                         tls_ja4: format_hash_label(ja4_hash),
                         tls_has_ech,
                         dns_valid_proto,
+                        dns_qname: format_hash_label(dns_qname_hash),
                         dns_etld1: format_hash_label(etld1_hash),
                         dns_qtype: u32::from(dns_qtype),
                         dns_label_max_len: u32::from(dns_label_max_len),
@@ -567,12 +569,18 @@ impl Drop for RpcRuntimeHandle {
 }
 
 fn pump_telemetry_once(ring: &DualTelemetryRing, state: &EngineState) {
-    let batch = ring.drain_batch(TELEMETRY_MAX_BATCH);
-    if !batch.events.is_empty()
-        || batch.dropped_low_prio_since_last > 0
-        || batch.dropped_high_prio_since_last > 0
-    {
-        state.publish_event_batch(convert_event_batch(batch));
+    for _ in 0..8 {
+        let batch = ring.drain_batch(TELEMETRY_MAX_BATCH);
+        let has_events = !batch.events.is_empty();
+        if has_events
+            || batch.dropped_low_prio_since_last > 0
+            || batch.dropped_high_prio_since_last > 0
+        {
+            state.publish_event_batch(convert_event_batch(batch));
+        }
+        if !has_events {
+            break;
+        }
     }
 }
 

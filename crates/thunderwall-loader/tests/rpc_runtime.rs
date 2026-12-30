@@ -603,6 +603,7 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
                     app_proto_id: 443,
                     sni_hash: 0x0102_0304_0506_0708,
                     etld1_hash: 0,
+                    dns_qname_hash: 0xfeed_face_cafe_babe,
                     ja4_hash: 0xdead_beef,
                     tls_has_ech: true,
                     dns_valid_proto: true,
@@ -636,6 +637,7 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
                     app_proto_id: 0,
                     sni_hash: 0,
                     etld1_hash: 0,
+                    dns_qname_hash: 0,
                     ja4_hash: 0,
                     tls_has_ech: false,
                     dns_valid_proto: false,
@@ -691,6 +693,7 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
             assert_eq!(v.rule_id, 12);
             assert_eq!(v.app_proto, "443");
             assert_eq!(v.tls_sni, "hash:0102030405060708");
+            assert_eq!(v.dns_qname, "hash:feedfacecafebabe");
             assert_eq!(v.dns_etld1, "");
             assert_eq!(v.tls_ja4, "hash:00000000deadbeef");
             assert!(v.tls_has_ech);
@@ -798,6 +801,7 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
             app_proto_id: 0,
             sni_hash: 0,
             etld1_hash: 0,
+            dns_qname_hash: 0,
             ja4_hash: 0,
             tls_has_ech: false,
             dns_valid_proto: false,
