@@ -308,27 +308,38 @@ fn apply_offload(
     }
 }
 
-/// Maps an engine outcome to `(forward?, log label)` and applies any L0 offload.
+/// Maps an engine outcome to `(forward?, log label, deferred allow offload)`.
+///
+/// Enforced `Drop` offloads are written to `BLOCK_FLOW_MAP` immediately without TX.
+/// Enforced `Allow` offloads are deferred until after `sock_peer.tx_enqueue` succeeds
+/// (iron rule #1: never install `ALLOW_FLOW_MAP` before the confirming packet is queued).
 fn resolve_outcome(
     outcome: Option<PacketOutcome>,
     now_sec: u32,
     allow_map: &mut HashMap<aya::maps::MapData, PodKey, PodAllow>,
     block_map: &mut HashMap<aya::maps::MapData, PodKey, PodBlock>,
-) -> (bool, &'static str) {
+) -> (bool, &'static str, Option<FlowOffload>) {
     let Some(outcome) = outcome else {
-        return (false, "oob");
+        return (false, "oob", None);
     };
-    let offloaded = outcome.offload.is_some();
-    if let Some(off) = &outcome.offload {
-        apply_offload(off, now_sec, allow_map, block_map);
+    let mut deferred_allow = None;
+    let mut offloaded = false;
+    if let Some(off) = outcome.offload {
+        if off.action == RuleAction::Drop {
+            apply_offload(&off, now_sec, allow_map, block_map);
+            offloaded = true;
+        } else {
+            deferred_allow = Some(off);
+        }
     }
-    match (outcome.verdict, offloaded) {
+    let (forward, label) = match (outcome.verdict, offloaded || deferred_allow.is_some()) {
         (PacketVerdict::Forward, true) => (true, "allow_offload"),
         (PacketVerdict::Forward, false) => (true, "forward"),
         (PacketVerdict::Drop, true) => (false, "drop_block_offload"),
         (PacketVerdict::Drop, false) => (false, "drop"),
         (PacketVerdict::Hold, _) => (false, "hold"),
-    }
+    };
+    (forward, label, deferred_allow)
 }
 
 /// Runs bidirectional TCP lifecycle confirmation for control packets arriving on already-allowed flows.
@@ -603,7 +614,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let frame_opt = sock_a.umem().slice(desc.addr, desc.len);
             let outcome =
                 frame_opt.map(|frame| pipeline.inspect_frame(frame, now_sec, &mut report));
-            let action = resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
+            let (should_forward, mut label, deferred_allow) =
+                resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
             if let Some(frame) = frame_opt {
                 let already_allowed = matches!(
                     outcome,
@@ -621,14 +633,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     now_sec,
                 );
             }
-            if action.0 && cfg.deploy_mode == 0 && sock_b.tx_enqueue(*desc) {
+            if should_forward && cfg.deploy_mode == 0 && sock_b.tx_enqueue(*desc) {
                 tx_total += 1;
                 sock_b.wakeup_tx_if_needed();
+                if let Some(off) = deferred_allow {
+                    apply_offload(&off, now_sec, &mut allow_map, &mut block_map);
+                }
             } else {
+                if deferred_allow.is_some() {
+                    label = "drop";
+                }
                 drop_total += 1;
                 let _ = pool.release_cq_addr(desc.addr);
             }
-            println!("L1_PKT dir=A->B len={} verdict={}", desc.len, action.1);
+            println!("L1_PKT dir=A->B len={} verdict={label}", desc.len);
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
 
@@ -642,7 +660,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let frame_opt = sock_b.umem().slice(desc.addr, desc.len);
             let outcome =
                 frame_opt.map(|frame| pipeline.inspect_frame(frame, now_sec, &mut report));
-            let action = resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
+            let (should_forward, mut label, deferred_allow) =
+                resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
             if let Some(frame) = frame_opt {
                 let already_allowed = matches!(
                     outcome,
@@ -660,14 +679,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     now_sec,
                 );
             }
-            if action.0 && cfg.deploy_mode == 0 && sock_a.tx_enqueue(*desc) {
+            if should_forward && cfg.deploy_mode == 0 && sock_a.tx_enqueue(*desc) {
                 tx_total += 1;
                 sock_a.wakeup_tx_if_needed();
+                if let Some(off) = deferred_allow {
+                    apply_offload(&off, now_sec, &mut allow_map, &mut block_map);
+                }
             } else {
+                if deferred_allow.is_some() {
+                    label = "drop";
+                }
                 drop_total += 1;
                 let _ = pool.release_cq_addr(desc.addr);
             }
-            println!("L1_PKT dir=B->A len={} verdict={}", desc.len, action.1);
+            println!("L1_PKT dir=B->A len={} verdict={label}", desc.len);
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
 
