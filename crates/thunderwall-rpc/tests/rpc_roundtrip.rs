@@ -5,16 +5,18 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use buffa::EnumValue;
-use connectrpc::Protocol;
 use connectrpc::client::{ClientConfig, Http2Connection, HttpClient};
 use connectrpc::http::Uri;
+use connectrpc::{ErrorCode, Protocol};
+use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
     Action, BindMode, BindValidationError, DEFAULT_ENGINE_VERSION, DataSetDelta, DataSetEntry,
     DataSetKind, FirewallControlClient, FirewallTelemetryClient, FlowEvent, FlowEventBatch,
     FlowKey, FlowOverrideRequest, FlowSummary, FlowVerdict, MAX_OVERRIDE_TTL_SEC, PortRange, Rule,
-    RuleMode, RuleSetSnapshot, StatusRequest, TelemetrySubscribe, build_router, serve_uds,
+    RuleMode, RuleSetSnapshot, StatusRequest, TelemetrySubscribe, ThunderwallRpcService,
+    build_router, build_router_for_service, serve_uds,
 };
 use tokio::sync::oneshot;
 
@@ -27,8 +29,16 @@ struct RunningServer {
 
 impl RunningServer {
     async fn start() -> Self {
+        Self::start_with_authorizer(None).await
+    }
+
+    async fn start_with_authorizer(authorizer: Option<TokenAuthorizer>) -> Self {
         let state = Arc::new(thunderwall_rpc::EngineState::default());
-        let router = build_router(Arc::clone(&state));
+        let mut service = ThunderwallRpcService::new(Arc::clone(&state));
+        if let Some(auth) = authorizer {
+            service = service.with_authorizer(auth);
+        }
+        let router = build_router_for_service(service);
         let bound = connectrpc::Server::bind("127.0.0.1:0")
             .await
             .expect("bind ephemeral loopback port");
@@ -637,4 +647,546 @@ fn bind_mode_refuses_non_loopback_plaintext_by_default() {
         socket_path: "/run/thunderwall/control.sock".into(),
     };
     assert!(uds.validate_bind().is_ok());
+}
+
+fn valid_rule(id: &str, cel_expr: &str) -> Rule {
+    Rule {
+        priority: 10,
+        id: id.to_owned(),
+        dst_ports: vec![PortRange {
+            start: 443,
+            end: 443,
+            ..PortRange::default()
+        }],
+        cel_expr: cel_expr.to_owned(),
+        action: EnumValue::Known(Action::ACTION_DROP),
+        mode: EnumValue::Known(RuleMode::RULE_MODE_ENFORCE),
+        ..Rule::default()
+    }
+}
+
+#[tokio::test]
+async fn apply_rule_set_compiles_cel_and_preserves_previous_snapshot_on_failure() {
+    let server = RunningServer::start().await;
+    let uri = server.base_uri();
+    let conn = Http2Connection::connect_plaintext(uri.clone())
+        .await
+        .expect("connect HTTP/2")
+        .shared(32);
+    let control = FirewallControlClient::new(conn, ClientConfig::new(uri));
+
+    assert!(server.state.active_policy().is_none());
+
+    let accepted = control
+        .apply_rule_set(RuleSetSnapshot {
+            version: "cel-v1".to_owned(),
+            rules: vec![valid_rule("block-sni", "tls.sni == 'blocked.example'")],
+            ..RuleSetSnapshot::default()
+        })
+        .await
+        .expect("apply valid CEL rule")
+        .into_owned();
+    assert!(accepted.accepted);
+    assert_eq!(accepted.active_version, "cel-v1");
+    assert_eq!(accepted.generation, 1);
+    assert_eq!(accepted.error_code, "");
+
+    let initial_snapshot = server
+        .state
+        .active_policy()
+        .expect("compiled policy snapshot should be stored");
+    assert_eq!(initial_snapshot.rule_count(), 1);
+    assert_ne!(initial_snapshot.all_needed_facts(), 0);
+
+    assert_invalid_cel_preserves_snapshot(&control, &server.state, &initial_snapshot).await;
+    assert_invalid_argument_rules_rejected(&control).await;
+
+    let next_ok = control
+        .apply_rule_set(RuleSetSnapshot {
+            version: "cel-v2".to_owned(),
+            rules: vec![
+                valid_rule("block-sni", "tls.sni == 'blocked.example'"),
+                valid_rule("block-sni-2", "tls.sni == 'other.example'"),
+            ],
+            ..RuleSetSnapshot::default()
+        })
+        .await
+        .expect("apply second valid rule set")
+        .into_owned();
+    assert!(next_ok.accepted);
+    assert_eq!(next_ok.active_version, "cel-v2");
+    assert_eq!(next_ok.generation, 2);
+    assert_eq!(server.state.active_rule_count(), 2);
+
+    server.shutdown().await;
+}
+
+async fn assert_invalid_cel_preserves_snapshot(
+    control: &SharedControlClient,
+    state: &thunderwall_rpc::EngineState,
+    initial_snapshot: &Arc<thunderwall_policy::PolicySnapshot>,
+) {
+    for (label, rule) in [
+        ("type mismatch", valid_rule("bad-type", "tls.sni == 123")),
+        (
+            "unknown field",
+            valid_rule("bad-field", "unknown.field == 'x'"),
+        ),
+        ("syntax error", valid_rule("bad-syntax", "(((")),
+        (
+            "invalid CIDR",
+            Rule {
+                src_cidrs: vec!["not-a-cidr".to_owned()],
+                ..valid_rule("bad-cidr", "")
+            },
+        ),
+    ] {
+        let nack = control
+            .apply_rule_set(RuleSetSnapshot {
+                version: "cel-v2-bad".to_owned(),
+                rules: vec![rule],
+                ..RuleSetSnapshot::default()
+            })
+            .await
+            .expect("apply invalid CEL rule")
+            .into_owned();
+        assert!(!nack.accepted, "expected NACK for {label}");
+        assert_eq!(
+            nack.error_code, "INVALID_CEL",
+            "wrong error_code for {label}"
+        );
+        assert!(!nack.error_detail.is_empty(), "expected detail for {label}");
+        assert_eq!(nack.active_version, "cel-v1", "version changed for {label}");
+        assert_eq!(nack.generation, 1, "generation changed for {label}");
+
+        let current = state
+            .active_policy()
+            .expect("previous snapshot must stay active");
+        assert!(
+            Arc::ptr_eq(initial_snapshot, &current),
+            "snapshot replaced on failure for {label}"
+        );
+    }
+}
+
+async fn assert_invalid_argument_rules_rejected(control: &SharedControlClient) {
+    for (label, rule) in [
+        ("empty id", valid_rule("  ", "")),
+        (
+            "ip_proto overflow",
+            Rule {
+                ip_protos: vec![256],
+                ..valid_rule("bad-proto", "")
+            },
+        ),
+        (
+            "unspecified action",
+            Rule {
+                action: EnumValue::Known(Action::ACTION_UNSPECIFIED),
+                ..valid_rule("bad-action", "")
+            },
+        ),
+        (
+            "unspecified mode",
+            Rule {
+                mode: EnumValue::Known(RuleMode::RULE_MODE_UNSPECIFIED),
+                ..valid_rule("bad-mode", "")
+            },
+        ),
+    ] {
+        let nack = control
+            .apply_rule_set(RuleSetSnapshot {
+                version: "arg-bad".to_owned(),
+                rules: vec![rule],
+                ..RuleSetSnapshot::default()
+            })
+            .await
+            .expect("apply invalid argument rule")
+            .into_owned();
+        assert!(!nack.accepted, "expected NACK for {label}");
+        assert_eq!(
+            nack.error_code, "INVALID_ARGUMENT",
+            "wrong code for {label}"
+        );
+        assert_eq!(nack.active_version, "cel-v1");
+        assert_eq!(nack.generation, 1);
+    }
+}
+
+fn sample_rule_req() -> RuleSetSnapshot {
+    RuleSetSnapshot {
+        version: "auth-v1".to_owned(),
+        rules: vec![valid_rule("allow-sni", "tls.sni == 'ok.example'")],
+        ..RuleSetSnapshot::default()
+    }
+}
+
+fn sample_dataset_req() -> DataSetDelta {
+    DataSetDelta {
+        set_id: "intel-set".to_owned(),
+        kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR),
+        upserts: vec![DataSetEntry {
+            key: "203.0.113.0/24".to_owned(),
+            ..DataSetEntry::default()
+        }],
+        ..DataSetDelta::default()
+    }
+}
+
+fn sample_override_req() -> FlowOverrideRequest {
+    FlowOverrideRequest {
+        target: Some(OverrideTarget::Ip("192.0.2.9".to_owned())),
+        action: EnumValue::Known(Action::ACTION_DROP),
+        ttl_sec: 60,
+        ..FlowOverrideRequest::default()
+    }
+}
+
+#[tokio::test]
+async fn bearer_token_authorizer_enforces_rbac_over_http() {
+    let authorizer = TokenAuthorizer::new([
+        TokenEntry {
+            token: "admin-tok".to_owned(),
+            scope: Scope::Admin,
+        },
+        TokenEntry {
+            token: "intel-tok".to_owned(),
+            scope: Scope::Intel,
+        },
+        TokenEntry {
+            token: "readonly-tok".to_owned(),
+            scope: Scope::ReadOnly,
+        },
+    ]);
+    let server = RunningServer::start_with_authorizer(Some(authorizer)).await;
+    let uri = server.base_uri();
+    let conn = Http2Connection::connect_plaintext(uri.clone())
+        .await
+        .expect("connect HTTP/2")
+        .shared(32);
+
+    let client_with = |auth_header: Option<&str>| {
+        let mut cfg = ClientConfig::new(uri.clone());
+        if let Some(val) = auth_header {
+            cfg = cfg.with_default_header("authorization", val);
+        }
+        (
+            FirewallControlClient::new(conn.clone(), cfg.clone()),
+            FirewallTelemetryClient::new(conn.clone(), cfg),
+        )
+    };
+
+    let (unauth_ctrl, unauth_tel) = client_with(None);
+    let (bad_ctrl, _) = client_with(Some("Bearer wrong-tok"));
+    let (malformed_ctrl, _) = client_with(Some("Basic admin-tok"));
+    assert_unauthenticated_calls(
+        &unauth_ctrl,
+        &unauth_tel,
+        &bad_ctrl,
+        &malformed_ctrl,
+        &server.state,
+    )
+    .await;
+
+    let (ro_ctrl, ro_tel) = client_with(Some("Bearer readonly-tok"));
+    assert_readonly_rbac(&ro_ctrl, &ro_tel, &server.state).await;
+
+    let (intel_ctrl, intel_tel) = client_with(Some("Bearer intel-tok"));
+    assert_intel_rbac(&intel_ctrl, &intel_tel, &server.state).await;
+
+    let (admin_ctrl, admin_tel) = client_with(Some("Bearer admin-tok"));
+    assert_admin_rbac(&admin_ctrl, &admin_tel, &server.state).await;
+
+    server.shutdown().await;
+}
+
+async fn assert_unauthenticated_calls(
+    unauth_ctrl: &SharedControlClient,
+    unauth_tel: &SharedTelemetryClient,
+    bad_ctrl: &SharedControlClient,
+    malformed_ctrl: &SharedControlClient,
+    state: &thunderwall_rpc::EngineState,
+) {
+    assert_eq!(
+        unauth_ctrl
+            .get_engine_status(StatusRequest::default())
+            .await
+            .expect_err("missing token must fail")
+            .code,
+        ErrorCode::Unauthenticated
+    );
+    let mut tel_stream = unauth_tel
+        .stream_flow_events(TelemetrySubscribe::default())
+        .await
+        .expect("connect server stream envelope");
+    assert_eq!(
+        tel_stream
+            .message::<FlowEventBatch>()
+            .await
+            .expect_err("missing token must fail telemetry stream")
+            .code,
+        ErrorCode::Unauthenticated
+    );
+    assert_eq!(state.subscriber_count(), 0);
+    assert_eq!(
+        bad_ctrl
+            .get_engine_status(StatusRequest::default())
+            .await
+            .expect_err("wrong token must fail")
+            .code,
+        ErrorCode::Unauthenticated
+    );
+    assert_eq!(
+        malformed_ctrl
+            .get_engine_status(StatusRequest::default())
+            .await
+            .expect_err("malformed header must fail")
+            .code,
+        ErrorCode::Unauthenticated
+    );
+}
+
+async fn assert_readonly_rbac(
+    ctrl: &SharedControlClient,
+    tel: &SharedTelemetryClient,
+    state: &thunderwall_rpc::EngineState,
+) {
+    assert_eq!(
+        ctrl.apply_rule_set(sample_rule_req())
+            .await
+            .expect_err("readonly ApplyRuleSet")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        ctrl.patch_data_set(sample_dataset_req())
+            .await
+            .expect_err("readonly PatchDataSet")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        ctrl.upsert_flow_override(sample_override_req())
+            .await
+            .expect_err("readonly UpsertFlowOverride")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert!(
+        ctrl.get_engine_status(StatusRequest::default())
+            .await
+            .is_ok()
+    );
+    assert_stream_authorized(tel, state, "readonly").await;
+}
+
+async fn assert_intel_rbac(
+    ctrl: &SharedControlClient,
+    tel: &SharedTelemetryClient,
+    state: &thunderwall_rpc::EngineState,
+) {
+    // Per `thunderwall_api::Scope::Intel`: PatchDataSet, UpsertFlowOverride,
+    // GetEngineStatus, and StreamFlowEvents are allowed; ApplyRuleSet is denied.
+    assert_eq!(
+        ctrl.apply_rule_set(sample_rule_req())
+            .await
+            .expect_err("intel ApplyRuleSet")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert!(
+        ctrl.patch_data_set(sample_dataset_req())
+            .await
+            .expect("intel PatchDataSet")
+            .into_owned()
+            .accepted
+    );
+    assert!(
+        ctrl.upsert_flow_override(sample_override_req())
+            .await
+            .expect("intel UpsertFlowOverride per Scope::Intel")
+            .into_owned()
+            .accepted
+    );
+    assert!(
+        ctrl.get_engine_status(StatusRequest::default())
+            .await
+            .is_ok()
+    );
+    assert_stream_authorized(tel, state, "intel").await;
+}
+
+async fn assert_admin_rbac(
+    ctrl: &SharedControlClient,
+    tel: &SharedTelemetryClient,
+    state: &thunderwall_rpc::EngineState,
+) {
+    assert!(
+        ctrl.apply_rule_set(sample_rule_req())
+            .await
+            .expect("admin ApplyRuleSet")
+            .into_owned()
+            .accepted
+    );
+    assert!(
+        ctrl.patch_data_set(sample_dataset_req())
+            .await
+            .expect("admin PatchDataSet")
+            .into_owned()
+            .accepted
+    );
+    assert!(
+        ctrl.upsert_flow_override(sample_override_req())
+            .await
+            .expect("admin UpsertFlowOverride")
+            .into_owned()
+            .accepted
+    );
+    let status = ctrl
+        .get_engine_status(StatusRequest::default())
+        .await
+        .expect("admin GetEngineStatus")
+        .into_owned();
+    assert_eq!(status.active_policy_version, "auth-v1");
+    assert_eq!(status.policy_generation, 1);
+    assert_stream_authorized(tel, state, "admin").await;
+}
+
+async fn assert_stream_authorized(
+    telemetry: &SharedTelemetryClient,
+    state: &thunderwall_rpc::EngineState,
+    label: &str,
+) {
+    let mut stream = telemetry
+        .stream_flow_events(TelemetrySubscribe::default())
+        .await
+        .unwrap_or_else(|err| panic!("{label} stream open failed: {err:?}"));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.subscriber_count() < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label} stream did not subscribe"));
+    assert_eq!(
+        state.publish_event_batch(FlowEventBatch {
+            events: vec![FlowEvent {
+                flow_id: 77,
+                payload: Some(EventPayload::Verdict(Box::new(FlowVerdict {
+                    action: EnumValue::Known(Action::ACTION_DROP),
+                    ..FlowVerdict::default()
+                }))),
+                ..FlowEvent::default()
+            }],
+            ..FlowEventBatch::default()
+        }),
+        1
+    );
+    let msg = tokio::time::timeout(Duration::from_secs(2), stream.message::<FlowEventBatch>())
+        .await
+        .unwrap_or_else(|_| panic!("{label} stream timed out"))
+        .unwrap_or_else(|err| panic!("{label} stream returned error: {err:?}"))
+        .unwrap_or_else(|| panic!("{label} stream ended early"))
+        .to_owned_message();
+    assert_eq!(msg.events.len(), 1);
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.subscriber_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label} stream did not unsubscribe"));
+}
+
+#[tokio::test]
+async fn stream_flow_events_chunks_batches_by_max_batch_size_without_double_counting_drops() {
+    let server = RunningServer::start().await;
+    let uri = server.base_uri();
+    let conn = Http2Connection::connect_plaintext(uri.clone())
+        .await
+        .expect("connect HTTP/2")
+        .shared(16);
+    let telemetry = FirewallTelemetryClient::new(conn, ClientConfig::new(uri));
+
+    let mut stream = telemetry
+        .stream_flow_events(TelemetrySubscribe {
+            include_allow_verdicts: false,
+            include_interim_updates: false,
+            include_summaries: true,
+            max_batch_size: 2,
+            ..TelemetrySubscribe::default()
+        })
+        .await
+        .expect("subscribe StreamFlowEvents");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while server.state.subscriber_count() < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("subscriber did not register");
+
+    let mut events = Vec::new();
+    // Filtered out before chunking so remaining event count is 5.
+    events.push(FlowEvent {
+        flow_id: 999,
+        payload: Some(EventPayload::Verdict(Box::new(FlowVerdict {
+            action: EnumValue::Known(Action::ACTION_ALLOW),
+            ..FlowVerdict::default()
+        }))),
+        ..FlowEvent::default()
+    });
+    for flow_id in 1..=5u64 {
+        events.push(FlowEvent {
+            flow_id,
+            payload: Some(EventPayload::Verdict(Box::new(FlowVerdict {
+                action: EnumValue::Known(Action::ACTION_DROP),
+                ..FlowVerdict::default()
+            }))),
+            ..FlowEvent::default()
+        });
+    }
+
+    assert_eq!(
+        server.state.publish_event_batch(FlowEventBatch {
+            sequence: 42,
+            events,
+            dropped_low_prio_since_last: 11,
+            dropped_high_prio_since_last: 3,
+            ..FlowEventBatch::default()
+        }),
+        1
+    );
+
+    let mut chunks = Vec::new();
+    for _ in 0..3 {
+        let batch =
+            tokio::time::timeout(Duration::from_secs(2), stream.message::<FlowEventBatch>())
+                .await
+                .expect("timed out waiting for chunk")
+                .expect("stream error")
+                .expect("stream ended early")
+                .to_owned_message();
+        chunks.push(batch);
+    }
+
+    let lengths: Vec<usize> = chunks.iter().map(|b| b.events.len()).collect();
+    assert_eq!(lengths, vec![2, 2, 1]);
+    let flow_ids: Vec<u64> = chunks
+        .iter()
+        .flat_map(|b| b.events.iter().map(|e| e.flow_id))
+        .collect();
+    assert_eq!(flow_ids, vec![1, 2, 3, 4, 5]);
+    assert!(chunks.iter().all(|b| b.sequence == 42));
+    assert_eq!(chunks[0].dropped_low_prio_since_last, 11);
+    assert_eq!(chunks[0].dropped_high_prio_since_last, 3);
+    assert_eq!(chunks[1].dropped_low_prio_since_last, 0);
+    assert_eq!(chunks[1].dropped_high_prio_since_last, 0);
+    assert_eq!(chunks[2].dropped_low_prio_since_last, 0);
+    assert_eq!(chunks[2].dropped_high_prio_since_last, 0);
+
+    drop(stream);
+    server.shutdown().await;
 }

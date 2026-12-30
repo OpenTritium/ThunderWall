@@ -3,7 +3,7 @@
 //! Service stubs and wire types are generated directly from
 //! `proto/thunderwall/v1/engine.proto` at build time via `connectrpc-build`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -15,8 +15,15 @@ use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use buffa::EnumValue;
+use connectrpc::http::HeaderMap;
+use connectrpc::http::header::AUTHORIZATION;
 use connectrpc::{
-    RequestContext, Response, Router, Server, ServiceRequest, ServiceResult, ServiceStream,
+    ConnectError, ErrorCode, RequestContext, Response, Router, Server, ServiceRequest,
+    ServiceResult, ServiceStream,
+};
+use thunderwall_api::{AuthError, ControlMethod, TokenAuthorizer};
+use thunderwall_policy::{
+    PolicyCompiler, PolicySnapshot, RuleAction, RuleMode as PolicyRuleMode, RuleSpec,
 };
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, watch};
@@ -120,10 +127,10 @@ struct InnerState {
     engine_version: String,
     active_policy_version: String,
     policy_generation: u32,
+    active_policy: Option<Arc<PolicySnapshot>>,
     degraded: bool,
     rss_bytes: u64,
     workers: Vec<WorkerStatus>,
-    active_rules: Vec<Rule>,
     datasets: HashMap<String, DataSetState>,
     dataset_revision: u64,
     next_override_id: u64,
@@ -167,10 +174,10 @@ impl EngineState {
                 engine_version: engine_version.into(),
                 active_policy_version: String::new(),
                 policy_generation: 0,
+                active_policy: None,
                 degraded: false,
                 rss_bytes: 0,
                 workers: vec![default_worker],
-                active_rules: Vec::new(),
                 datasets: HashMap::new(),
                 dataset_revision: 0,
                 next_override_id: 1,
@@ -201,15 +208,17 @@ impl EngineState {
         self.event_tx.receiver_count()
     }
 
-    /// Returns the currently active policy version and generation.
-    pub fn active_policy(&self) -> (String, u32) {
-        let state = self.lock();
-        (state.active_policy_version.clone(), state.policy_generation)
+    /// Returns the currently active compiled policy snapshot, if any.
+    pub fn active_policy(&self) -> Option<Arc<PolicySnapshot>> {
+        self.lock().active_policy.clone()
     }
 
     /// Returns the number of stored rules in the active snapshot.
     pub fn active_rule_count(&self) -> usize {
-        self.lock().active_rules.len()
+        self.lock()
+            .active_policy
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.rule_count())
     }
 
     /// Returns the number of entries stored in the given dataset, if present.
@@ -249,18 +258,37 @@ impl EngineState {
             };
         }
 
-        if let Err(detail) = validate_rules(&req.rules) {
-            let state = self.lock();
-            return ApplyReceipt {
-                accepted: false,
-                active_version: state.active_policy_version.clone(),
-                generation: state.policy_generation,
-                error_code: "INVALID_ARGUMENT".to_owned(),
-                error_detail: detail,
-                evicted_flows: 0,
-                ..ApplyReceipt::default()
-            };
-        }
+        let specs = match convert_rules(&req.rules) {
+            Ok(specs) => specs,
+            Err(detail) => {
+                let state = self.lock();
+                return ApplyReceipt {
+                    accepted: false,
+                    active_version: state.active_policy_version.clone(),
+                    generation: state.policy_generation,
+                    error_code: "INVALID_ARGUMENT".to_owned(),
+                    error_detail: detail,
+                    evicted_flows: 0,
+                    ..ApplyReceipt::default()
+                };
+            }
+        };
+
+        let compiled = match PolicyCompiler::compile(&specs, RuleAction::Allow) {
+            Ok(snapshot) => Arc::new(snapshot),
+            Err(err) => {
+                let state = self.lock();
+                return ApplyReceipt {
+                    accepted: false,
+                    active_version: state.active_policy_version.clone(),
+                    generation: state.policy_generation,
+                    error_code: "INVALID_CEL".to_owned(),
+                    error_detail: err.to_string(),
+                    evicted_flows: 0,
+                    ..ApplyReceipt::default()
+                };
+            }
+        };
 
         let mut state = self.lock();
         let Some(next_generation) = state.policy_generation.checked_add(1) else {
@@ -277,7 +305,7 @@ impl EngineState {
 
         state.policy_generation = next_generation;
         state.active_policy_version = req.version;
-        state.active_rules = req.rules;
+        state.active_policy = Some(compiled);
 
         ApplyReceipt {
             accepted: true,
@@ -456,25 +484,101 @@ impl EngineState {
     }
 }
 
-fn validate_rules(rules: &[Rule]) -> Result<(), String> {
-    let max_port = u32::from(u16::MAX);
+fn convert_rules(rules: &[Rule]) -> Result<Vec<RuleSpec>, String> {
+    let mut specs = Vec::with_capacity(rules.len());
     for (rule_idx, rule) in rules.iter().enumerate() {
-        for range in &rule.dst_ports {
-            if range.start > range.end {
-                return Err(format!(
-                    "rule {rule_idx} ({:?}) has inverted port range {}..={}",
-                    rule.id, range.start, range.end
-                ));
-            }
-            if range.end > max_port {
-                return Err(format!(
-                    "rule {rule_idx} ({:?}) has port {} exceeding {max_port}",
-                    rule.id, range.end
-                ));
-            }
+        if rule.id.trim().is_empty() {
+            return Err(format!("rule {rule_idx} id must not be empty"));
         }
+
+        let action = match rule.action {
+            EnumValue::Known(Action::ACTION_ALLOW) => RuleAction::Allow,
+            EnumValue::Known(Action::ACTION_DROP) => RuleAction::Drop,
+            EnumValue::Known(Action::ACTION_SHADOW_LOG) => RuleAction::ShadowLog,
+            EnumValue::Known(Action::ACTION_UNSPECIFIED) => {
+                return Err(format!(
+                    "rule {rule_idx} ({:?}) action must be specified",
+                    rule.id
+                ));
+            }
+            EnumValue::Unknown(raw) => {
+                return Err(format!(
+                    "rule {rule_idx} ({:?}) has unknown action value {raw}",
+                    rule.id
+                ));
+            }
+        };
+
+        let mode = match rule.mode {
+            EnumValue::Known(RuleMode::RULE_MODE_ENFORCE) => PolicyRuleMode::Enforce,
+            EnumValue::Known(RuleMode::RULE_MODE_SHADOW) => PolicyRuleMode::Shadow,
+            EnumValue::Known(RuleMode::RULE_MODE_UNSPECIFIED) => {
+                return Err(format!(
+                    "rule {rule_idx} ({:?}) mode must be specified",
+                    rule.id
+                ));
+            }
+            EnumValue::Unknown(raw) => {
+                return Err(format!(
+                    "rule {rule_idx} ({:?}) has unknown mode value {raw}",
+                    rule.id
+                ));
+            }
+        };
+
+        let mut ip_protos = Vec::with_capacity(rule.ip_protos.len());
+        for &proto in &rule.ip_protos {
+            let proto_u8 = u8::try_from(proto).map_err(|_| {
+                format!(
+                    "rule {rule_idx} ({:?}) has ip_proto {proto} exceeding 255",
+                    rule.id
+                )
+            })?;
+            ip_protos.push(proto_u8);
+        }
+
+        let mut dst_ports = Vec::with_capacity(rule.dst_ports.len());
+        for range in &rule.dst_ports {
+            let start = u16::try_from(range.start).map_err(|_| {
+                format!(
+                    "rule {rule_idx} ({:?}) has port {} exceeding {}",
+                    rule.id,
+                    range.start,
+                    u16::MAX
+                )
+            })?;
+            let end = u16::try_from(range.end).map_err(|_| {
+                format!(
+                    "rule {rule_idx} ({:?}) has port {} exceeding {}",
+                    rule.id,
+                    range.end,
+                    u16::MAX
+                )
+            })?;
+            if start > end {
+                return Err(format!(
+                    "rule {rule_idx} ({:?}) has inverted port range {start}..={end}",
+                    rule.id
+                ));
+            }
+            dst_ports.push((start, end));
+        }
+
+        specs.push(RuleSpec {
+            priority: rule.priority,
+            id: rule.id.clone(),
+            src_cidrs: rule.src_cidrs.clone(),
+            dst_cidrs: rule.dst_cidrs.clone(),
+            ip_protos,
+            dst_ports,
+            cel_expr: rule.cel_expr.clone(),
+            action,
+            mode,
+            max_packets: rule.max_packets,
+            max_bytes: rule.max_bytes,
+        });
     }
-    Ok(())
+    Ok(specs)
 }
 
 fn validate_override_target(target: Option<&OverrideTarget>) -> Result<(), String> {
@@ -575,23 +679,35 @@ impl SubscriptionFilter {
 struct EventBatchStream {
     inner: BroadcastStream<FlowEventBatch>,
     filter: SubscriptionFilter,
+    max_batch_size: usize,
+    pending_chunks: VecDeque<FlowEventBatch>,
     pending_lagged: u64,
 }
 
 impl EventBatchStream {
-    fn new(rx: broadcast::Receiver<FlowEventBatch>, filter: SubscriptionFilter) -> Self {
+    fn new(
+        rx: broadcast::Receiver<FlowEventBatch>,
+        filter: SubscriptionFilter,
+        max_batch_size: u32,
+    ) -> Self {
         Self {
             inner: BroadcastStream::new(rx),
             filter,
+            max_batch_size: usize::try_from(max_batch_size).unwrap_or(usize::MAX),
+            pending_chunks: VecDeque::new(),
             pending_lagged: 0,
         }
     }
 }
 
 impl Stream for EventBatchStream {
-    type Item = Result<FlowEventBatch, connectrpc::ConnectError>;
+    type Item = Result<FlowEventBatch, ConnectError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(chunk) = self.pending_chunks.pop_front() {
+            return Poll::Ready(Some(Ok(chunk)));
+        }
+
         loop {
             match Pin::new(&mut self.inner).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -611,6 +727,38 @@ impl Stream for EventBatchStream {
                             .saturating_add(self.pending_lagged);
                         self.pending_lagged = 0;
                     }
+                    if self.max_batch_size > 0 && batch.events.len() > self.max_batch_size {
+                        let mut iter = batch.events.into_iter();
+                        let mut first_chunk = true;
+                        loop {
+                            let chunk_events: Vec<FlowEvent> =
+                                iter.by_ref().take(self.max_batch_size).collect();
+                            if chunk_events.is_empty() {
+                                break;
+                            }
+                            let chunk = FlowEventBatch {
+                                sequence: batch.sequence,
+                                events: chunk_events,
+                                dropped_low_prio_since_last: if first_chunk {
+                                    batch.dropped_low_prio_since_last
+                                } else {
+                                    0
+                                },
+                                dropped_high_prio_since_last: if first_chunk {
+                                    batch.dropped_high_prio_since_last
+                                } else {
+                                    0
+                                },
+                                ..FlowEventBatch::default()
+                            };
+                            first_chunk = false;
+                            self.pending_chunks.push_back(chunk);
+                        }
+                        let Some(first) = self.pending_chunks.pop_front() else {
+                            continue;
+                        };
+                        return Poll::Ready(Some(Ok(first)));
+                    }
                     return Poll::Ready(Some(Ok(batch)));
                 }
             }
@@ -618,21 +766,76 @@ impl Stream for EventBatchStream {
     }
 }
 
+fn authorize_request(
+    authorizer: Option<&TokenAuthorizer>,
+    headers: &HeaderMap,
+    method: ControlMethod,
+) -> Result<(), ConnectError> {
+    let Some(authorizer) = authorizer else {
+        return Ok(());
+    };
+
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let header_value = match (values.next(), values.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => {
+            return Err(ConnectError::new(
+                ErrorCode::Unauthenticated,
+                "multiple authorization headers",
+            ));
+        }
+        (Some(val), None) => Some(val.to_str().map_err(|_| {
+            ConnectError::new(
+                ErrorCode::Unauthenticated,
+                "malformed bearer authorization header",
+            )
+        })?),
+    };
+
+    authorizer
+        .authorize_bearer(header_value, method)
+        .map(|_| ())
+        .map_err(|err| {
+            let code = match err {
+                AuthError::MissingToken | AuthError::MalformedHeader | AuthError::InvalidToken => {
+                    ErrorCode::Unauthenticated
+                }
+                AuthError::InsufficientScope { .. } => ErrorCode::PermissionDenied,
+            };
+            ConnectError::new(code, err.to_string())
+        })
+}
+
 /// Service handler implementing `FirewallControl` and `FirewallTelemetry`.
 #[derive(Clone, Debug)]
 pub struct ThunderwallRpcService {
     state: Arc<EngineState>,
+    authorizer: Option<Arc<TokenAuthorizer>>,
 }
 
 impl ThunderwallRpcService {
     /// Wraps shared engine state in a `ConnectRPC` service handler.
     pub fn new(state: Arc<EngineState>) -> Self {
-        Self { state }
+        Self {
+            state,
+            authorizer: None,
+        }
+    }
+
+    /// Enables Bearer token RBAC enforcement on all control and telemetry RPC methods.
+    #[must_use]
+    pub fn with_authorizer(mut self, authorizer: TokenAuthorizer) -> Self {
+        self.authorizer = Some(Arc::new(authorizer));
+        self
     }
 
     /// Returns a clone of the backing engine state handle.
     pub fn state(&self) -> Arc<EngineState> {
         Arc::clone(&self.state)
+    }
+
+    fn check_auth(&self, ctx: &RequestContext, method: ControlMethod) -> Result<(), ConnectError> {
+        authorize_request(self.authorizer.as_deref(), ctx.headers(), method)
     }
 }
 
@@ -640,40 +843,46 @@ impl ThunderwallRpcService {
 impl FirewallControl for ThunderwallRpcService {
     fn apply_rule_set(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, RuleSetSnapshot>,
     ) -> impl Future<Output = ServiceResult<ApplyReceipt>> + Send {
-        std::future::ready(Ok(Response::new(
-            self.state.apply_rule_set(request.to_owned_message()),
-        )))
+        let result = self
+            .check_auth(&ctx, ControlMethod::ApplyRuleSet)
+            .map(|()| Response::new(self.state.apply_rule_set(request.to_owned_message())));
+        std::future::ready(result)
     }
 
     fn patch_data_set(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, DataSetDelta>,
     ) -> impl Future<Output = ServiceResult<PatchReceipt>> + Send {
-        std::future::ready(Ok(Response::new(
-            self.state.patch_data_set(request.to_owned_message()),
-        )))
+        let result = self
+            .check_auth(&ctx, ControlMethod::PatchDataSet)
+            .map(|()| Response::new(self.state.patch_data_set(request.to_owned_message())));
+        std::future::ready(result)
     }
 
     fn upsert_flow_override(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, FlowOverrideRequest>,
     ) -> impl Future<Output = ServiceResult<OverrideReceipt>> + Send {
-        std::future::ready(Ok(Response::new(
-            self.state.upsert_flow_override(request.to_owned_message()),
-        )))
+        let result = self
+            .check_auth(&ctx, ControlMethod::UpsertFlowOverride)
+            .map(|()| Response::new(self.state.upsert_flow_override(request.to_owned_message())));
+        std::future::ready(result)
     }
 
     fn get_engine_status(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         _request: ServiceRequest<'_, StatusRequest>,
     ) -> impl Future<Output = ServiceResult<EngineStatus>> + Send {
-        std::future::ready(Ok(Response::new(self.state.engine_status())))
+        let result = self
+            .check_auth(&ctx, ControlMethod::GetEngineStatus)
+            .map(|()| Response::new(self.state.engine_status()));
+        std::future::ready(result)
     }
 }
 
@@ -681,22 +890,34 @@ impl FirewallControl for ThunderwallRpcService {
 impl FirewallTelemetry for ThunderwallRpcService {
     fn stream_flow_events(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, TelemetrySubscribe>,
     ) -> impl Future<Output = ServiceResult<ServiceStream<FlowEventBatch>>> + Send {
-        let sub = request.to_owned_message();
-        let filter = SubscriptionFilter::from_request(&sub);
-        let rx = self.state.event_tx.subscribe();
-        let stream: ServiceStream<FlowEventBatch> = Box::pin(EventBatchStream::new(rx, filter));
-        std::future::ready(Ok(Response::new(stream)))
+        let result = self
+            .check_auth(&ctx, ControlMethod::StreamFlowEvents)
+            .map(|()| {
+                let sub = request.to_owned_message();
+                let filter = SubscriptionFilter::from_request(&sub);
+                let rx = self.state.event_tx.subscribe();
+                let stream: ServiceStream<FlowEventBatch> =
+                    Box::pin(EventBatchStream::new(rx, filter, sub.max_batch_size));
+                Response::new(stream)
+            });
+        std::future::ready(result)
     }
+}
+
+/// Builds a `ConnectRPC` [`Router`] serving both `FirewallControl` and `FirewallTelemetry`
+/// from the supplied service handler.
+pub fn build_router_for_service(service: ThunderwallRpcService) -> Router {
+    let svc = Arc::new(service);
+    let router = FirewallControlExt::register(Arc::clone(&svc), Router::new());
+    FirewallTelemetryExt::register(svc, router)
 }
 
 /// Builds a `ConnectRPC` [`Router`] serving both `FirewallControl` and `FirewallTelemetry`.
 pub fn build_router(state: Arc<EngineState>) -> Router {
-    let svc = Arc::new(ThunderwallRpcService::new(state));
-    let router = FirewallControlExt::register(Arc::clone(&svc), Router::new());
-    FirewallTelemetryExt::register(svc, router)
+    build_router_for_service(ThunderwallRpcService::new(state))
 }
 
 /// Serves `router` over a Unix domain socket until `shutdown` resolves.
