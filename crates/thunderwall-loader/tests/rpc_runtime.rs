@@ -757,6 +757,7 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_lifecycle() {
     let state = Arc::new(EngineState::default());
     let ring = Arc::new(DualTelemetryRing::new(8, 8));
@@ -764,11 +765,13 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
     // Unsafe non-loopback plaintext bind fails loudly before spawning any thread.
     let err = spawn_rpc_runtime(
         RpcRuntimeConfig {
-            bind_mode: BindMode::TcpPlaintext {
+            bind_mode: Some(BindMode::TcpPlaintext {
                 bind: "0.0.0.0:9443".parse().unwrap(),
                 unsafe_allow_plaintext_bind: false,
-            },
+            }),
             authorizer: None,
+            metrics: None,
+            reverse: None,
         },
         Arc::clone(&state),
         Arc::clone(&ring),
@@ -776,13 +779,75 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
     .expect_err("non-loopback plaintext must be refused");
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
+    // Unsafe non-loopback metrics bind fails loudly before spawning any thread.
+    let m_err = spawn_rpc_runtime(
+        RpcRuntimeConfig {
+            bind_mode: None,
+            authorizer: None,
+            metrics: Some(thunderwall_rpc::metrics::MetricsConfig {
+                bind: "0.0.0.0:19100".parse().unwrap(),
+                unsafe_allow_non_loopback: false,
+            }),
+            reverse: None,
+        },
+        Arc::clone(&state),
+        Arc::clone(&ring),
+    )
+    .expect_err("non-loopback metrics bind must be refused");
+    assert_eq!(m_err.kind(), io::ErrorKind::InvalidInput);
+
+    // Missing TLS cert fails loudly before spawning any thread.
+    let tls_err = spawn_rpc_runtime(
+        RpcRuntimeConfig {
+            bind_mode: Some(BindMode::TcpTls {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                tls: thunderwall_rpc::tls::TlsServerConfig {
+                    cert_path: "/nonexistent-thunderwall-dir/server.crt".into(),
+                    key_path: "/nonexistent-thunderwall-dir/server.key".into(),
+                    client_ca_path: None,
+                    reload_interval: Duration::from_secs(1),
+                },
+            }),
+            authorizer: None,
+            metrics: None,
+            reverse: None,
+        },
+        Arc::clone(&state),
+        Arc::clone(&ring),
+    )
+    .expect_err("missing TLS cert must fail fast");
+    assert_eq!(tls_err.kind(), io::ErrorKind::InvalidInput);
+
+    // Remote plaintext reverse connect fails loudly before spawning any thread.
+    let rev_err = spawn_rpc_runtime(
+        RpcRuntimeConfig {
+            bind_mode: None,
+            authorizer: None,
+            metrics: None,
+            reverse: Some(thunderwall_rpc::reverse::ReverseAgentConfig {
+                controller_addr: "203.0.113.10:443".to_owned(),
+                agent_id: "edge-test".to_owned(),
+                tls: None,
+                unsafe_allow_plaintext_remote: false,
+                keepalive_interval: Duration::from_secs(15),
+                keepalive_timeout: Duration::from_secs(10),
+            }),
+        },
+        Arc::clone(&state),
+        Arc::clone(&ring),
+    )
+    .expect_err("remote plaintext reverse must be refused");
+    assert_eq!(rev_err.kind(), io::ErrorKind::InvalidInput);
+
     // Missing UDS parent directory fails loudly before spawning any thread.
     let missing_err = spawn_rpc_runtime(
         RpcRuntimeConfig {
-            bind_mode: BindMode::Uds {
+            bind_mode: Some(BindMode::Uds {
                 socket_path: "/nonexistent-thunderwall-dir/control.sock".into(),
-            },
+            }),
             authorizer: None,
+            metrics: None,
+            reverse: None,
         },
         Arc::clone(&state),
         Arc::clone(&ring),
@@ -820,10 +885,12 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
 
     let handle = spawn_rpc_runtime(
         RpcRuntimeConfig {
-            bind_mode: BindMode::Uds {
+            bind_mode: Some(BindMode::Uds {
                 socket_path: socket_path.clone(),
-            },
+            }),
             authorizer: None,
+            metrics: None,
+            reverse: None,
         },
         Arc::clone(&state),
         Arc::clone(&ring),
@@ -857,11 +924,13 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
     // Loopback TCP plaintext starts and shuts down cleanly.
     let tcp_handle = spawn_rpc_runtime(
         RpcRuntimeConfig {
-            bind_mode: BindMode::TcpPlaintext {
+            bind_mode: Some(BindMode::TcpPlaintext {
                 bind: "127.0.0.1:0".parse().unwrap(),
                 unsafe_allow_plaintext_bind: false,
-            },
+            }),
             authorizer: None,
+            metrics: None,
+            reverse: None,
         },
         state,
         ring,

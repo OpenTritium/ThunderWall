@@ -91,14 +91,15 @@
   - **切入点与设计**：在物理多队列网卡（如 `i226-V` / `X710`）实测 `--queues N --cpus ... --frag-worker` 与 `XDP_ZEROCOPY` 的吞吐、延迟与丢包基线，补齐此前仅在 2 队列 `veth` 上完成的验证。
   - **约束与验收**：记录网卡型号、内核版本、驱动队列配置、PPS/吞吐与 RSS 分流均匀度数据。
 
-- [ ] **运维与纳管能力**
+- [ ] **运维与纳管能力（软件可实现项已清零；硬件项待实机联调）**
   - **所属层级**：`thunderwall-rpc` / `thunderwall-loader` / 高可用部署
-  - **切入点与设计**：
-    - 反向出站 ConnectRPC 双向流穿 NAT 纳管
-    - mTLS 证书热轮换
-    - Prometheus `/metrics` 指标导出
-    - 双机 HA 与硬件 Bypass 网卡联调
-  - **约束与验收**：反向出站纳管可穿透多层 NAT 保持控制通道稳定；mTLS 轮换无连接中断；HA 倒换与掉电 Bypass 实测业务不断链。
+  - **已落地软件能力** *(Wave 19 已验证：`crates/thunderwall-rpc/src/{metrics,tls,reverse}.rs` + `thunderwall-loader --features rpc` + `TRACK2_WAVE19_ALL_PASS`)*：
+    - [x] **Prometheus `/metrics` 指标导出**：`--metrics-bind`（默认仅 loopback，非 loopback 须 `--unsafe-allow-metrics-non-loopback`），提供 `0.0.4` 文本格式 `GET /metrics` 与 `GET /healthz`（头 `8 KiB`、超时 `5s`、并发 `32`，非 GET 返 `405`、其他返 `404`），暴露策略代数、RSS、活跃急刹、TLS 凭证代数/轮换计数、反向隧道连接/重连状态与各 worker RX/活跃流/背压/遥测丢弃指标。
+    - [x] **mTLS 证书热轮换**：纯 Rust `rustls`（仅 `ring`，零 `aws-lc`/`openssl`）服务端/客户端双向 TLS（`--rpc-tls-cert`/`--rpc-tls-key`/`--rpc-tls-client-ca`/`--rpc-tls-reload-ms`），支持定时内容指纹校验与 **`SIGHUP`** 即时原子热重载；损坏 PEM 保留 LKG 不中断存量已建立的 HTTP/2 流。
+    - [x] **反向出站 ConnectRPC 双向流穿 NAT 纳管**：基于 `TW-REV-1` 握手前导 + `hyper`/`tower` 一次性连接器的 HTTP/2 角色反转（`--reverse-connect`/`--reverse-agent-id`/`--reverse-tls-*`），默认拒绝非 loopback 明文远端隧道，`250ms -> 5s` 退避重连并在拨号前热重载客户端 TLS 凭证。
+  - **待硬件条件项（诚实保留，不伪造验证）**：
+    - [ ] **双机 HA 与硬件 Bypass 网卡联调**（需要双机物理节点与带继电器的硬件 Bypass 网卡实测主备倒换及掉电直通不断链）
+  - **实机结果（Wave 19）**：Debian 13 KVM 3/3 通过（`TRACK2_WAVE19_ALL_PASS`）：Case 1 `/metrics`（`200` / `text/plain; version=0.0.4`）、`/healthz`（`200`）、`POST /metrics`（`405`）、`/nope`（`404`）及实时 `rx_packets_total` 增长；Case 2 无证书与 `CA2` 客户端被拒、损坏 PEM `SIGHUP` 保留 LKG（`generation=1`）、原子切换 `cert2/CA2` 后存量 `cert1/CA1` 流继续接收 verdict 与 `GetEngineStatus`，新 `CA2` 连接拿到新指纹且旧 `CA1` 被拒；Case 3 经真实 `iptables MASQUERADE` NAT（控制端确认无到内网 `10.98.0.2` 的路由）建立反向 mTLS 隧道，完成 `GetEngineStatus`、`UpsertFlowOverride(10.1.0.55)`（L0 拦截 `0` 泄漏 `L1_PKT`）、`StreamFlowEvents` 遥测回传、实时 `connected=1` 指标与断线重连（`reconnects_total >= 1`）。
 
 ---
 
@@ -114,3 +115,4 @@
 - **Wave 16 QUIC 连接迁移与流跟踪加固**：双向 Server Initial/Handshake 确认后卸载 `ALLOW_FLOW_MAP`、固定容量零堆分配 `QuicCidTable`（被动 NAT IP/端口迁移继承 `sni_hash`/`etld1_hash`/`ja4_hash` 与热更新策略阻断、被拒 `odcid` 防换端口绕过）、`quic.is_short_header`/`quic.migrated` CEL 字段与孤立 1-RTT 短包无状态丢弃（不污染 `BLOCK_FLOW_MAP`、支持同端口重握手）；Debian 13 KVM `TRACK2_WAVE16_ALL_PASS`。
 - **Wave 17 首批正式 Tier B Wasm 插件包与无 Cranelift AOT 流水线**：`plugins/tier-b/` 交付 10 个官方零导入 ABI v1 插件（`zerotier`/`socks5`/`socks4`/`h2c`/`ike`/`smb`/`rdp`/`dhcp`/`llmnr_nbns`/`modbus`），`tw-wasm-pack`（`--features pack`）完成 AOT `.cwasm`（各 `18472B`）预编译与 `manifest.sha256` 校验，`thunderwall-loader --features wasm-aot`（release `7.8M`）实现零 `cranelift`/`wat` 生产加载；Debian 13 KVM `TRACK2_WAVE17_ALL_PASS`（含恶意 Fuel 耗尽与 trap 故障隔离）。
 - **Wave 18 Tier C `thunderwall-l2` 进阶跨流启发式检测**：零 `proto/` 与 `thunderwall-ebpf` 改动打通 L1→Core 0 遥测元数据（`app_proto_id`、`dns_qname_hash`/`dns_etld1_hash`/`dns_qtype`/`dns_label_max_len`/`dns_rcode`、可选 `eager_fet_telemetry` 与非挂起 `ALLOW` 遥测）；`thunderwall-l2` 新增 `HeuristicEngine`（`Hll64` 慢速 DNS 隧道 Sketch、`Hysteria2` UDP 端口跳跃、`PT` 多对端扇出、`VLESS`/`MTProto` 与 `Stratum` 统计启发式，支持 `--heuristics` 与 `--heuristics-shadow`、`IpAllowlist` 与冷却保护）；Debian 13 KVM 4/4 `TRACK2_WAVE18_ALL_PASS`。
+- **Wave 19 生产运维加固（Prometheus `/metrics`、mTLS 热轮换与反向出站穿 NAT 纳管）**：零 `proto/` 与 `thunderwall-ebpf` 改动、纯 `rustls`+`ring`（零 `aws-lc`/`openssl`），在 `thunderwall-rpc` 与 `thunderwall-loader --features rpc` 落地 `--metrics-bind`（loopback 默认、`/metrics` & `/healthz`）、`--rpc-tls-*` + `SIGHUP` 内容指纹原子热轮换（LKG 保护、存量 HTTP/2 流不断链）及 `--reverse-connect` HTTP/2 角色反转反向出站隧道（`250ms -> 5s` 重连退避、拨号前重加载客户端 TLS）；Debian 13 KVM 3/3 `TRACK2_WAVE19_ALL_PASS`。

@@ -1,7 +1,7 @@
 # ThunderWall 部署与运维手册
 
 > [!NOTE]
-> **版本与验证边界**：当前 `main` 已通过 **Waves 1–13** 验证（含 Debian 13 Linux `6.12.122+deb13-amd64` KVM 端到端测试：Wave 10 9/9、Wave 11 生命周期 3/3、Wave 12 6/6，以及 Wave 13 4/4 套件：空策略 TLS 指纹预采集 + `BPF_PROG_TYPE_SYSCALL`（`BPF_F_SLEEPABLE`）内核原子驱逐、实时 `DOMAIN`/`JA4` Stage 1 数据集与 CEL `.inDataSet(...)`、`UpsertFlowOverride(send_rst=true)` 与 `--span --send-rst` 主动 `TCP RST|ACK` 干扰、2 队列 `veth` 多队列 RSS TPC `--queues 2 --cpus 1,2 --frag-worker` 双队列分流与 `2042B` 分片重组/重分片）。`deploy/docker/Dockerfile --target runtime-prebuilt` 亦在 Wave 11（`eaa4800`）通过本地 rootless Docker 冒烟构建（镜像 `103591799` 字节，约 `98.8 MiB`，并验证二进制拒收非法 `--xdp-mode`）。
+> **版本与验证边界**：当前 `main` 已通过 **Waves 1–19** 验证（含 Debian 13 Linux `6.12.122+deb13-amd64` KVM 端到端测试：Wave 10 9/9、Wave 11 生命周期 3/3、Wave 12 6/6、Wave 13 4/4、Wave 14 `TRACK2_WAVE14_ALL_PASS`、Wave 15 `TRACK2_WAVE15_ALL_PASS`、Wave 16 5/5 `TRACK2_WAVE16_ALL_PASS`、Wave 17 3/3 `TRACK2_WAVE17_ALL_PASS`、Wave 18 4/4 `TRACK2_WAVE18_ALL_PASS` 与 Wave 19 3/3 `TRACK2_WAVE19_ALL_PASS`）。`deploy/docker/Dockerfile --target runtime-prebuilt` 亦在 Wave 11（`eaa4800`）通过本地 rootless Docker 冒烟构建（镜像 `103591799` 字节，约 `98.8 MiB`，并验证二进制拒收非法 `--xdp-mode`）。
 
 ---
 
@@ -131,6 +131,14 @@ WantedBy=multi-user.target
 > - `--frag-worker`：启用独立 `tw-frag` 线程收敛跨队列 IP 分片（受 Linux `net/xdp/xsk.c:xsk_rcv_check` 要求 `(dev, queue_id)` 匹配约束，不在内核将多队列分片重定向到同一 `XSKMAP` 槽位）。
 > - `--send-rst`：对策略阻断的 TCP 流主动注入双向 `TCP RST|ACK` 帧（同样支持 Tier 1A `--span --send-rst`；RPC `UpsertFlowOverride(send_rst=true)` 无需此参数，且拒收 `send_rst && bypass`）。
 > - `--no-eager-tls`：关闭默认开启的空策略 TLS/QUIC 指纹预采集，以节省空策略场景的首次握手解析开销（关闭后空策略存量流无法按 SNI/JA4 回溯驱逐）。
+>
+> **Wave 19 新增运维参数（`--features rpc`）**：
+> - **Prometheus 指标**：`--metrics-bind <addr>`（默认仅允许 loopback，非 loopback 须显式加 `--unsafe-allow-metrics-non-loopback`），暴露 `GET /metrics`（Prometheus `0.0.4` 文本格式）与 `GET /healthz`（非 GET 返 `405`，其余返 `404`；头上限 `8 KiB`、超时 `5s`、并发 `32`）。
+> - **mTLS 与证书热轮换**：`--rpc-tls-cert <pem> --rpc-tls-key <pem>`（可选 `--rpc-tls-client-ca <pem>` 启用双向 mTLS，须与 `--rpc-bind` 联用）及 `--rpc-tls-reload-ms <ms>`（默认 `1000`）。支持定时检测内容指纹变更及发送 **`SIGHUP`** 立即触发原子热重载；PEM 损坏或校验失败时保留 LKG 凭证且不中断存量已建立的 HTTP/2 流。
+> - **反向出站穿 NAT 纳管**：`--reverse-connect <host:port>`、`--reverse-agent-id <id>`（默认 `thunderwall-edge`）、`--reverse-tls-ca <pem>`、`--reverse-tls-sni <name>`、可选 `--reverse-tls-cert`/`--reverse-tls-key`（双向 mTLS）。默认拒绝非 loopback 明文反向隧道（须显式传 `--unsafe-allow-plaintext-reverse`）；断线按 `250ms -> 5s` 退避重连，拨号前热重载客户端 TLS 凭证。
+>
+> **Wave 18 Tier C 旁路启发式参数（独立进程 `thunderwall-l2`）**：
+> - 在原有自动升级封禁与 Webhook 桥接（`--webhook-bind`）基础上，新增 `--heuristics`（命中跨流启发式自动调 `UpsertFlowOverride` 写入 L0 TTL 封禁，受 `IpAllowlist` 与冷却期保护）与 `--heuristics-shadow`（仅打印 `L2_HEURISTIC_ALERT ... action=shadow`，不写 `OVERRIDE_*`）。覆盖慢速 DNS 隧道（`Hll64` + `NXDOMAIN` 客户端归因）、`Hysteria2` UDP 高端口跳跃（`ExactSet32`）、`PT` 多对端扇出、`VLESS`/`MTProto` 与 `Stratum` 启发式。
 
 启用服务：
 
@@ -215,7 +223,12 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 | `FRAG_WORKER worker=<w> status=ready` | `--frag-worker` 独立跨队列分片收敛线程就绪 | 已在 Wave 13 实现并 2 队列 `veth` KVM 验证 |
 | `EVICT_PROG mode=bpf_syscall` | `BPF_PROG_TYPE_SYSCALL`（`BPF_F_SLEEPABLE`）内核原子驱逐辅助程序加载成功（失败回退用户态并打 `WARN`） | 已在 Wave 13 实现并 KVM 验证 |
 | `RST_INJECT sent=<n> reason=<override\|policy>` | 主动发送双方向校验和合法的 `TCP RST|ACK` 帧 | 已在 Wave 13 实现并 KVM 验证 |
-| `RPC_READY addr=unix:///run/thunderwall/control.sock` | ConnectRPC UDS（`0o600`）监听就绪 | 已在 `9da568d` 实现 |
+| `RPC_READY addr=unix:///run/thunderwall/control.sock` | ConnectRPC UDS（`0o600`）或 HTTP/HTTPS 监听就绪（mTLS 时为 `addr=https://<bind>`） | 已在 `9da568d` 实现（HTTPS/mTLS 在 Wave 19 KVM 验证） |
+| `METRICS_READY addr=http://<bind>` | Prometheus `/metrics` 与 `/healthz` 监听就绪 | 已在 Wave 19 实现并 KVM 验证 |
+| `TLS_RELOAD generation=<n> mtls=<bool>` | 服务端 TLS/mTLS 凭证原子热轮换成功（失败时打 `WARN TLS_RELOAD ... keeping LKG` 且不断存量流） | 已在 Wave 19 实现并 KVM 验证 |
+| `REVERSE_READY addr=<addr> agent=<id> tls=<bool>` | 反向出站 ConnectRPC 纳管任务已启动 | 已在 Wave 19 实现并 KVM 验证 |
+| `REVERSE_TUNNEL state=<connected\|disconnected> agent=<id> addr=<addr>` | 反向出站隧道连接状态迁移（重连失败时打 `WARN REVERSE_TUNNEL ... retry_ms=<n>`） | 已在 Wave 19 实现并 KVM 验证 |
+| `L2_HEURISTIC_ALERT ... action=<escalate\|shadow>` | `thunderwall-l2` 跨流启发式命中（`--heuristics-shadow` 仅告警不写 `OVERRIDE_*`） | 已在 Wave 18 实现并 KVM 验证 |
 | `WATCH_POLICY rules=<n> evict=<bool> evicted=<m>` | `--watch-dir` 原子热加载 `rules.conf` 成功 | 已在 `9da568d` 实现 |
 | `WATCH_DATASET kind=<IpTagV4\|Stage0DenyCidr> upserts=... deletes=...` | `--watch-dir` 增量更新 Stage 0 map 成功 | 已在 `9da568d` 实现（`stage0_deny.list` 已在 Wave 12 KVM 实测） |
 | `RPC_DATASET kind=<...> replace_all=<bool> upserts=... deletes=...` | ConnectRPC `PatchDataSet` 增量或零盲区全量替换成功 | 已在 Wave 12 支持 `replace_all=true` 并 KVM 验证 |

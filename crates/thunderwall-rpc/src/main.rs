@@ -135,7 +135,7 @@ async fn main() -> ExitCode {
     };
 
     let state = Arc::new(EngineState::default());
-    let mut service = ThunderwallRpcService::new(state);
+    let mut service = ThunderwallRpcService::new(Arc::clone(&state));
     if let Some(authorizer) = config.authorizer {
         service = service.with_authorizer(authorizer);
     }
@@ -164,6 +164,30 @@ async fn main() -> ExitCode {
             bound
                 .serve_with_graceful_shutdown(router, shutdown_signal())
                 .await
+        }
+        BindMode::TcpTls { bind, tls } => {
+            let hot_tls = match thunderwall_rpc::tls::HotReloadServerTls::load(&tls) {
+                Ok(loaded) => Arc::new(loaded),
+                Err(err) => {
+                    eprintln!("error: failed to load TLS credentials: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            state.record_tls_cert_loaded(hot_tls.generation(), false);
+            eprintln!(
+                "thunderwall-rpc listening on https://{bind} mtls={}",
+                hot_tls.is_mtls()
+            );
+            thunderwall_rpc::tls::serve_tls(
+                bind,
+                router,
+                hot_tls,
+                Arc::new(tokio::sync::Notify::new()),
+                Some(state),
+                shutdown_signal(),
+            )
+            .await
+            .map_err(Into::into)
         }
     };
 

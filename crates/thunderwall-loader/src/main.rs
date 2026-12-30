@@ -55,6 +55,12 @@ use thunderwall_io::umem::FramePool;
 use thunderwall_policy::LiveDataSetStore;
 use thunderwall_policy::{PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec};
 #[cfg(feature = "rpc")]
+use thunderwall_rpc::metrics::MetricsConfig;
+#[cfg(feature = "rpc")]
+use thunderwall_rpc::reverse::ReverseAgentConfig;
+#[cfg(feature = "rpc")]
+use thunderwall_rpc::tls::{TlsClientConfig, TlsServerConfig};
+#[cfg(feature = "rpc")]
 use thunderwall_rpc::{BindMode, EngineState, WorkerStatus};
 use worker::{FragWorkerParams, L1WorkerParams, PodWorkerState, WorkerHandle};
 
@@ -181,6 +187,32 @@ fn parse_args() -> Result<Config, String> {
     #[cfg(feature = "rpc")]
     let mut unsafe_allow_plaintext_bind = false;
     #[cfg(feature = "rpc")]
+    let mut rpc_tls_cert: Option<PathBuf> = None;
+    #[cfg(feature = "rpc")]
+    let mut rpc_tls_key: Option<PathBuf> = None;
+    #[cfg(feature = "rpc")]
+    let mut rpc_tls_client_ca: Option<PathBuf> = None;
+    #[cfg(feature = "rpc")]
+    let mut rpc_tls_reload_ms: u64 = 1_000;
+    #[cfg(feature = "rpc")]
+    let mut metrics_bind: Option<std::net::SocketAddr> = None;
+    #[cfg(feature = "rpc")]
+    let mut unsafe_allow_metrics_non_loopback = false;
+    #[cfg(feature = "rpc")]
+    let mut reverse_connect: Option<String> = None;
+    #[cfg(feature = "rpc")]
+    let mut reverse_agent_id = "thunderwall-edge".to_owned();
+    #[cfg(feature = "rpc")]
+    let mut reverse_tls_ca: Option<PathBuf> = None;
+    #[cfg(feature = "rpc")]
+    let mut reverse_tls_sni: Option<String> = None;
+    #[cfg(feature = "rpc")]
+    let mut reverse_tls_cert: Option<PathBuf> = None;
+    #[cfg(feature = "rpc")]
+    let mut reverse_tls_key: Option<PathBuf> = None;
+    #[cfg(feature = "rpc")]
+    let mut unsafe_allow_plaintext_reverse = false;
+    #[cfg(feature = "rpc")]
     let mut rpc_tokens: Vec<TokenEntry> = Vec::new();
     #[cfg(feature = "wasm-aot")]
     let mut wasm_plugin_raws: Vec<String> = Vec::new();
@@ -257,6 +289,66 @@ fn parse_args() -> Result<Config, String> {
             #[cfg(feature = "rpc")]
             "--unsafe-allow-plaintext-bind" => unsafe_allow_plaintext_bind = true,
             #[cfg(feature = "rpc")]
+            "--rpc-tls-cert" => {
+                rpc_tls_cert = Some(PathBuf::from(it.next().ok_or("missing --rpc-tls-cert")?));
+            }
+            #[cfg(feature = "rpc")]
+            "--rpc-tls-key" => {
+                rpc_tls_key = Some(PathBuf::from(it.next().ok_or("missing --rpc-tls-key")?));
+            }
+            #[cfg(feature = "rpc")]
+            "--rpc-tls-client-ca" => {
+                rpc_tls_client_ca = Some(PathBuf::from(
+                    it.next().ok_or("missing --rpc-tls-client-ca")?,
+                ));
+            }
+            #[cfg(feature = "rpc")]
+            "--rpc-tls-reload-ms" => {
+                let s = it.next().ok_or("missing --rpc-tls-reload-ms")?;
+                rpc_tls_reload_ms = s
+                    .parse::<u64>()
+                    .map_err(|e| format!("bad --rpc-tls-reload-ms: {e}"))?;
+                if rpc_tls_reload_ms == 0 {
+                    return Err("--rpc-tls-reload-ms must be > 0".to_owned());
+                }
+            }
+            #[cfg(feature = "rpc")]
+            "--metrics-bind" => {
+                let s = it.next().ok_or("missing --metrics-bind")?;
+                metrics_bind = Some(s.parse().map_err(|e| format!("bad --metrics-bind: {e}"))?);
+            }
+            #[cfg(feature = "rpc")]
+            "--unsafe-allow-metrics-non-loopback" => unsafe_allow_metrics_non_loopback = true,
+            #[cfg(feature = "rpc")]
+            "--reverse-connect" => {
+                reverse_connect = Some(it.next().ok_or("missing --reverse-connect")?);
+            }
+            #[cfg(feature = "rpc")]
+            "--reverse-agent-id" => {
+                reverse_agent_id = it.next().ok_or("missing --reverse-agent-id")?;
+            }
+            #[cfg(feature = "rpc")]
+            "--reverse-tls-ca" => {
+                reverse_tls_ca = Some(PathBuf::from(it.next().ok_or("missing --reverse-tls-ca")?));
+            }
+            #[cfg(feature = "rpc")]
+            "--reverse-tls-sni" => {
+                reverse_tls_sni = Some(it.next().ok_or("missing --reverse-tls-sni")?);
+            }
+            #[cfg(feature = "rpc")]
+            "--reverse-tls-cert" => {
+                reverse_tls_cert = Some(PathBuf::from(
+                    it.next().ok_or("missing --reverse-tls-cert")?,
+                ));
+            }
+            #[cfg(feature = "rpc")]
+            "--reverse-tls-key" => {
+                reverse_tls_key =
+                    Some(PathBuf::from(it.next().ok_or("missing --reverse-tls-key")?));
+            }
+            #[cfg(feature = "rpc")]
+            "--unsafe-allow-plaintext-reverse" => unsafe_allow_plaintext_reverse = true,
+            #[cfg(feature = "rpc")]
             "--token-admin" => {
                 rpc_tokens.push(parse_token_arg("--token-admin", it.next(), Scope::Admin)?);
             }
@@ -317,32 +409,133 @@ fn parse_args() -> Result<Config, String> {
     }
 
     #[cfg(feature = "rpc")]
-    let rpc = match (rpc_bind, rpc_uds) {
-        (Some(_), Some(_)) => {
-            return Err("--rpc-bind and --rpc-uds are mutually exclusive".to_owned());
+    let rpc = {
+        if rpc_tls_client_ca.is_some() && rpc_tls_cert.is_none() {
+            return Err("--rpc-tls-client-ca requires --rpc-tls-cert and --rpc-tls-key".to_owned());
         }
-        (Some(bind), None) => {
-            let bind_mode = BindMode::TcpPlaintext {
+        let server_tls = match (rpc_tls_cert, rpc_tls_key) {
+            (Some(cert_path), Some(key_path)) => {
+                if rpc_bind.is_none() {
+                    return Err("--rpc-tls-cert/--rpc-tls-key require --rpc-bind".to_owned());
+                }
+                Some(TlsServerConfig {
+                    cert_path,
+                    key_path,
+                    client_ca_path: rpc_tls_client_ca,
+                    reload_interval: Duration::from_millis(rpc_tls_reload_ms),
+                })
+            }
+            (None, None) => None,
+            _ => return Err("--rpc-tls-cert and --rpc-tls-key must be passed together".to_owned()),
+        };
+
+        let bind_mode = match (rpc_bind, rpc_uds) {
+            (Some(_), Some(_)) => {
+                return Err("--rpc-bind and --rpc-uds are mutually exclusive".to_owned());
+            }
+            (Some(bind), None) => {
+                let bm = if let Some(tls) = server_tls {
+                    BindMode::TcpTls { bind, tls }
+                } else {
+                    BindMode::TcpPlaintext {
+                        bind,
+                        unsafe_allow_plaintext_bind,
+                    }
+                };
+                bm.validate_bind().map_err(|e| e.to_string())?;
+                Some(bm)
+            }
+            (None, Some(socket_path)) => Some(BindMode::Uds { socket_path }),
+            (None, None) => {
+                if unsafe_allow_plaintext_bind {
+                    return Err("--unsafe-allow-plaintext-bind requires --rpc-bind".to_owned());
+                }
+                None
+            }
+        };
+
+        let metrics = if let Some(bind) = metrics_bind {
+            let m = MetricsConfig {
                 bind,
-                unsafe_allow_plaintext_bind,
+                unsafe_allow_non_loopback: unsafe_allow_metrics_non_loopback,
             };
-            bind_mode.validate_bind().map_err(|e| e.to_string())?;
-            Some(RpcRuntimeConfig {
-                bind_mode,
-                authorizer: (!rpc_tokens.is_empty()).then(|| TokenAuthorizer::new(rpc_tokens)),
-            })
-        }
-        (None, Some(socket_path)) => Some(RpcRuntimeConfig {
-            bind_mode: BindMode::Uds { socket_path },
-            authorizer: (!rpc_tokens.is_empty()).then(|| TokenAuthorizer::new(rpc_tokens)),
-        }),
-        (None, None) => {
-            if !rpc_tokens.is_empty() || unsafe_allow_plaintext_bind {
+            m.validate()?;
+            Some(m)
+        } else {
+            if unsafe_allow_metrics_non_loopback {
                 return Err(
-                    "--token-* and --unsafe-allow-plaintext-bind require --rpc-bind or --rpc-uds"
+                    "--unsafe-allow-metrics-non-loopback requires --metrics-bind".to_owned(),
+                );
+            }
+            None
+        };
+
+        let reverse = if let Some(controller_addr) = reverse_connect {
+            let rev_tls = match (reverse_tls_ca, reverse_tls_cert, reverse_tls_key) {
+                (Some(ca_path), Some(c), Some(k)) => Some(TlsClientConfig {
+                    ca_path,
+                    server_name: reverse_tls_sni,
+                    client_cert_path: Some(c),
+                    client_key_path: Some(k),
+                }),
+                (Some(ca_path), None, None) => Some(TlsClientConfig {
+                    ca_path,
+                    server_name: reverse_tls_sni,
+                    client_cert_path: None,
+                    client_key_path: None,
+                }),
+                (None, None, None) => {
+                    if reverse_tls_sni.is_some() {
+                        return Err("--reverse-tls-sni requires --reverse-tls-ca".to_owned());
+                    }
+                    None
+                }
+                _ => {
+                    return Err(
+                        "--reverse-tls-cert and --reverse-tls-key must be passed together with --reverse-tls-ca"
+                            .to_owned(),
+                    );
+                }
+            };
+            let rev = ReverseAgentConfig {
+                controller_addr,
+                agent_id: reverse_agent_id,
+                tls: rev_tls,
+                unsafe_allow_plaintext_remote: unsafe_allow_plaintext_reverse,
+                keepalive_interval: Duration::from_secs(15),
+                keepalive_timeout: Duration::from_secs(10),
+            };
+            rev.validate()?;
+            Some(rev)
+        } else {
+            if reverse_tls_ca.is_some()
+                || reverse_tls_cert.is_some()
+                || reverse_tls_key.is_some()
+                || reverse_tls_sni.is_some()
+                || unsafe_allow_plaintext_reverse
+            {
+                return Err(
+                    "--reverse-tls-* and --unsafe-allow-plaintext-reverse require --reverse-connect"
                         .to_owned(),
                 );
             }
+            None
+        };
+
+        if !rpc_tokens.is_empty() && bind_mode.is_none() && reverse.is_none() {
+            return Err(
+                "--token-* requires --rpc-bind, --rpc-uds, or --reverse-connect".to_owned(),
+            );
+        }
+
+        if bind_mode.is_some() || metrics.is_some() || reverse.is_some() {
+            Some(RpcRuntimeConfig {
+                bind_mode,
+                authorizer: (!rpc_tokens.is_empty()).then(|| TokenAuthorizer::new(rpc_tokens)),
+                metrics,
+                reverse,
+            })
+        } else {
             None
         }
     };
@@ -729,12 +922,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             TELEMETRY_RING_CAPACITY,
         ));
         let state = Arc::new(EngineState::default().with_hook(hook));
-        let bind_label = match &rpc_cfg.bind_mode {
+        let bind_label = rpc_cfg.bind_mode.as_ref().map(|bm| match bm {
             BindMode::Uds { socket_path } => format!("unix://{}", socket_path.display()),
             BindMode::TcpPlaintext { bind, .. } => format!("http://{bind}"),
-        };
+            BindMode::TcpTls { bind, .. } => format!("https://{bind}"),
+        });
+        let metrics_label = rpc_cfg
+            .metrics
+            .as_ref()
+            .map(|m| format!("http://{}", m.bind));
+        let reverse_label = rpc_cfg.reverse.as_ref().map(|r| {
+            format!(
+                "addr={} agent={} tls={}",
+                r.controller_addr,
+                r.agent_id,
+                r.tls.is_some()
+            )
+        });
         let handle = spawn_rpc_runtime(rpc_cfg, Arc::clone(&state), Arc::clone(&ring))?;
-        println!("RPC_READY addr={bind_label}");
+        if let Some(addr) = bind_label {
+            println!("RPC_READY addr={addr}");
+        }
+        if let Some(addr) = metrics_label {
+            println!("METRICS_READY addr={addr}");
+        }
+        if let Some(info) = reverse_label {
+            println!("REVERSE_READY {info}");
+        }
         let _ = std::io::Write::flush(&mut std::io::stdout());
         Some((
             handle,

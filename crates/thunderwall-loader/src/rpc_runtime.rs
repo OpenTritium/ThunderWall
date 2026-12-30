@@ -14,15 +14,19 @@ use buffa::EnumValue;
 use thunderwall_api::{DualTelemetryRing, FlowEventKind, TelemetryFlowKey, TokenAuthorizer};
 use thunderwall_common::CanonicalFlowKey;
 use thunderwall_policy::PolicySnapshot;
+use thunderwall_rpc::metrics::{MetricsConfig, serve_metrics_listener};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
+use thunderwall_rpc::reverse::{ReverseAgentConfig, run_reverse_agent};
+use thunderwall_rpc::tls::{HotReloadClientTls, HotReloadServerTls, serve_tls_listener};
 use thunderwall_rpc::{
     Action as RpcAction, BindMode, ControlPlaneHook, DataSetDelta, DataSetKind, EngineState,
     FlowEvent, FlowEventBatch as RpcFlowEventBatch, FlowInterimUpdate, FlowKey,
     FlowOverrideRequest, FlowSummary, FlowVerdict, HookError, ThunderwallRpcService,
     build_router_for_service, serve_uds,
 };
-use tokio::sync::watch;
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, watch};
 
 use crate::control_bridge::{OverrideTargetSpec, parse_cidr_v4, parse_cidr_v6};
 
@@ -532,17 +536,21 @@ pub fn convert_event_batch(batch: thunderwall_api::FlowEventBatch) -> RpcFlowEve
     }
 }
 
-/// Configuration for the dedicated `ConnectRPC` server and telemetry pump thread.
+/// Configuration for the dedicated `ConnectRPC` server, metrics, reverse tunnel, and telemetry pump.
 #[derive(Debug)]
 pub struct RpcRuntimeConfig {
-    pub bind_mode: BindMode,
+    pub bind_mode: Option<BindMode>,
     pub authorizer: Option<TokenAuthorizer>,
+    pub metrics: Option<MetricsConfig>,
+    pub reverse: Option<ReverseAgentConfig>,
 }
 
-/// Handle owning the background `"tw-core0-rpc"` runtime thread and shutdown signal.
+/// Handle owning the background `"tw-core0-rpc"` runtime thread and shutdown/reload signals.
 #[derive(Debug)]
 pub struct RpcRuntimeHandle {
     shutdown_tx: Option<watch::Sender<bool>>,
+    #[allow(dead_code)]
+    tls_reload_notify: Arc<Notify>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -550,6 +558,12 @@ impl RpcRuntimeHandle {
     /// Signals graceful shutdown to the RPC server and telemetry pump, then joins the thread.
     pub fn shutdown(mut self) {
         self.stop();
+    }
+
+    /// Wakes background TLS reload watchers (also triggered automatically by `SIGHUP`).
+    #[allow(dead_code)]
+    pub fn trigger_tls_reload(&self) {
+        self.tls_reload_notify.notify_waiters();
     }
 
     fn stop(&mut self) {
@@ -584,11 +598,13 @@ fn pump_telemetry_once(ring: &DualTelemetryRing, state: &EngineState) {
     }
 }
 
+#[expect(clippy::too_many_lines)]
 fn run_rpc_thread(
     cfg: RpcRuntimeConfig,
     state: Arc<EngineState>,
     ring: Arc<DualTelemetryRing>,
     shutdown_rx: watch::Receiver<bool>,
+    tls_reload_notify: Arc<Notify>,
     ready_tx: &mpsc::SyncSender<io::Result<()>>,
 ) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -608,9 +624,21 @@ fn run_rpc_thread(
         if let Some(authorizer) = cfg.authorizer {
             service = service.with_authorizer(authorizer);
         }
+        let rev_service = service.clone();
         let router = build_router_for_service(service);
 
-        let mut shutdown_wait = shutdown_rx;
+        let metrics_listener = match cfg.metrics {
+            Some(m) => match TcpListener::bind(m.bind).await {
+                Ok(l) => Some((l, m.bind)),
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            },
+            None => None,
+        };
+
+        let mut shutdown_wait = shutdown_rx.clone();
         let shutdown_fut = async move {
             if !*shutdown_wait.borrow() {
                 let _ = shutdown_wait.changed().await;
@@ -628,17 +656,86 @@ fn run_rpc_thread(
             }
         });
 
+        let has_tls = matches!(cfg.bind_mode, Some(BindMode::TcpTls { .. }))
+            || cfg.reverse.as_ref().is_some_and(|r| r.tls.is_some());
+        let sighup_task = if has_tls {
+            #[cfg(unix)]
+            {
+                let notify = Arc::clone(&tls_reload_notify);
+                let mut sd = shutdown_rx.clone();
+                Some(tokio::spawn(async move {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    let Ok(mut hup) = signal(SignalKind::hangup()) else {
+                        return;
+                    };
+                    loop {
+                        tokio::select! {
+                            _ = sd.changed() => break,
+                            _ = hup.recv() => notify.notify_waiters(),
+                        }
+                    }
+                }))
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        } else {
+            None
+        };
+
+        let metrics_task = metrics_listener.map(|(listener, _bind)| {
+            let m_state = Arc::clone(&state);
+            let mut m_sd = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let sd_fut = async move {
+                    if !*m_sd.borrow() {
+                        let _ = m_sd.changed().await;
+                    }
+                };
+                if let Err(err) = serve_metrics_listener(listener, m_state, sd_fut).await {
+                    eprintln!("tw-core0-rpc metrics server error: {err}");
+                }
+            })
+        });
+
+        let reverse_task = cfg.reverse.map(|rev_cfg| {
+            let rev_router = build_router_for_service(rev_service);
+            let rev_state = Arc::clone(&state);
+            let rev_notify = Arc::clone(&tls_reload_notify);
+            let rev_sd = shutdown_rx.clone();
+            tokio::spawn(run_reverse_agent(
+                rev_cfg, rev_router, rev_state, rev_notify, rev_sd,
+            ))
+        });
+
         match cfg.bind_mode {
-            BindMode::Uds { socket_path } => {
+            None => {
+                let _ = ready_tx.send(Ok(()));
+                shutdown_fut.await;
+            }
+            Some(BindMode::Uds { socket_path }) => {
                 let _ = ready_tx.send(Ok(()));
                 if let Err(err) = serve_uds(&socket_path, router, shutdown_fut).await {
                     eprintln!("tw-core0-rpc UDS server error: {err}");
                 }
             }
-            BindMode::TcpPlaintext { bind, .. } => {
+            Some(BindMode::TcpPlaintext { bind, .. }) => {
                 let bound = match connectrpc::Server::bind(bind).await {
                     Ok(bound) => bound,
                     Err(err) => {
+                        if let Some(t) = reverse_task {
+                            t.abort();
+                            let _ = t.await;
+                        }
+                        if let Some(t) = metrics_task {
+                            t.abort();
+                            let _ = t.await;
+                        }
+                        if let Some(t) = sighup_task {
+                            t.abort();
+                            let _ = t.await;
+                        }
                         pump_task.abort();
                         let _ = pump_task.await;
                         let io_err = err
@@ -656,54 +753,145 @@ fn run_rpc_thread(
                     eprintln!("tw-core0-rpc TCP server error: {err}");
                 }
             }
+            Some(BindMode::TcpTls { bind, tls }) => {
+                let hot_tls = match HotReloadServerTls::load(&tls) {
+                    Ok(loaded) => Arc::new(loaded),
+                    Err(err) => {
+                        if let Some(t) = reverse_task {
+                            t.abort();
+                            let _ = t.await;
+                        }
+                        if let Some(t) = metrics_task {
+                            t.abort();
+                            let _ = t.await;
+                        }
+                        if let Some(t) = sighup_task {
+                            t.abort();
+                            let _ = t.await;
+                        }
+                        pump_task.abort();
+                        let _ = pump_task.await;
+                        let _ =
+                            ready_tx.send(Err(io::Error::new(io::ErrorKind::InvalidInput, err)));
+                        return;
+                    }
+                };
+                let listener = match TcpListener::bind(bind).await {
+                    Ok(l) => l,
+                    Err(err) => {
+                        if let Some(t) = reverse_task {
+                            t.abort();
+                            let _ = t.await;
+                        }
+                        if let Some(t) = metrics_task {
+                            t.abort();
+                            let _ = t.await;
+                        }
+                        if let Some(t) = sighup_task {
+                            t.abort();
+                            let _ = t.await;
+                        }
+                        pump_task.abort();
+                        let _ = pump_task.await;
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                state.record_tls_cert_loaded(hot_tls.generation(), false);
+                let _ = ready_tx.send(Ok(()));
+                if let Err(err) = serve_tls_listener(
+                    listener,
+                    router,
+                    hot_tls,
+                    Arc::clone(&tls_reload_notify),
+                    Some(Arc::clone(&state)),
+                    shutdown_fut,
+                )
+                .await
+                {
+                    eprintln!("tw-core0-rpc TLS server error: {err}");
+                }
+            }
         }
 
+        if let Some(t) = reverse_task {
+            let _ = t.await;
+        }
+        if let Some(t) = metrics_task {
+            let _ = t.await;
+        }
+        if let Some(t) = sighup_task {
+            t.abort();
+            let _ = t.await;
+        }
         pump_task.abort();
         let _ = pump_task.await;
     });
 }
 
-/// Validates bind safety and spawns the dedicated `"tw-core0-rpc"` thread serving `ConnectRPC`
-/// and pumping telemetry batches from `ring` into `state`.
+/// Validates bind/TLS/metrics/reverse safety and spawns the dedicated `"tw-core0-rpc"` thread
+/// serving `ConnectRPC`, Prometheus `/metrics`, outbound reverse management, and telemetry pumping.
 ///
 /// # Errors
-/// Returns [`io::ErrorKind::InvalidInput`] if `cfg.bind_mode` refuses an unsafe non-loopback
-/// plaintext bind, or any I/O error encountered while clearing a stale UDS file, building the
-/// Tokio runtime, spawning the thread, or binding a TCP listener.
+/// Returns [`io::ErrorKind::InvalidInput`] for refused non-loopback plaintext binds, invalid
+/// reverse-agent configs, or unreadable/invalid TLS PEM bundles, plus any I/O errors during
+/// listener creation or thread startup.
 pub fn spawn_rpc_runtime(
     cfg: RpcRuntimeConfig,
     state: Arc<EngineState>,
     ring: Arc<DualTelemetryRing>,
 ) -> io::Result<RpcRuntimeHandle> {
-    cfg.bind_mode
-        .validate_bind()
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-
-    if let BindMode::Uds { socket_path } = &cfg.bind_mode {
-        if let Some(parent) = socket_path.parent()
-            && !parent.as_os_str().is_empty()
-            && !parent.is_dir()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("UDS parent directory does not exist: {}", parent.display()),
-            ));
+    if let Some(bind_mode) = &cfg.bind_mode {
+        bind_mode
+            .validate_bind()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        if let BindMode::TcpTls { tls, .. } = bind_mode {
+            let _ = HotReloadServerTls::load(tls)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         }
-        if socket_path.exists() {
-            std::fs::remove_file(socket_path)?;
+        if let BindMode::Uds { socket_path } = bind_mode {
+            if let Some(parent) = socket_path.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.is_dir()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("UDS parent directory does not exist: {}", parent.display()),
+                ));
+            }
+            if socket_path.exists() {
+                std::fs::remove_file(socket_path)?;
+            }
+        }
+    }
+    if let Some(metrics) = &cfg.metrics {
+        metrics
+            .validate()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    }
+    if let Some(reverse) = &cfg.reverse {
+        reverse
+            .validate()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        if let Some(tls) = &reverse.tls {
+            let _ = HotReloadClientTls::load(tls)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         }
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let tls_reload_notify = Arc::new(Notify::new());
+    let thread_notify = Arc::clone(&tls_reload_notify);
     let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
 
     let thread = std::thread::Builder::new()
         .name("tw-core0-rpc".to_owned())
-        .spawn(move || run_rpc_thread(cfg, state, ring, shutdown_rx, &ready_tx))?;
+        .spawn(move || run_rpc_thread(cfg, state, ring, shutdown_rx, thread_notify, &ready_tx))?;
 
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(RpcRuntimeHandle {
             shutdown_tx: Some(shutdown_tx),
+            tls_reload_notify,
             thread: Some(thread),
         }),
         Ok(Err(err)) => {

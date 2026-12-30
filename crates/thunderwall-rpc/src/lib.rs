@@ -31,6 +31,10 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
+pub mod metrics;
+pub mod reverse;
+pub mod tls;
+
 #[allow(
     clippy::all,
     clippy::pedantic,
@@ -62,7 +66,7 @@ pub const MAX_OVERRIDE_TTL_SEC: u32 = 86_400;
 /// Default bounded capacity of the telemetry broadcast channel.
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
 
-/// Selectable plaintext RPC listener mode.
+/// Selectable RPC listener mode.
 ///
 /// Mirrors the loopback safety policy in `thunderwall-api::TransportAuthMode`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +77,11 @@ pub enum BindMode {
     TcpPlaintext {
         bind: SocketAddr,
         unsafe_allow_plaintext_bind: bool,
+    },
+    /// TLS / optional mTLS TCP HTTP/2 + HTTP/1.1 with hot certificate rotation.
+    TcpTls {
+        bind: SocketAddr,
+        tls: tls::TlsServerConfig,
     },
 }
 
@@ -227,6 +236,10 @@ pub struct EngineState {
     hook: Option<Arc<dyn ControlPlaneHook>>,
     event_tx: broadcast::Sender<FlowEventBatch>,
     next_batch_sequence: AtomicU64,
+    tls_cert_generation: AtomicU64,
+    tls_cert_reload_total: AtomicU64,
+    reverse_tunnel_connected: AtomicU64,
+    reverse_tunnel_reconnects: AtomicU64,
 }
 
 impl Default for EngineState {
@@ -271,6 +284,10 @@ impl EngineState {
             hook: None,
             event_tx,
             next_batch_sequence: AtomicU64::new(1),
+            tls_cert_generation: AtomicU64::new(0),
+            tls_cert_reload_total: AtomicU64::new(0),
+            reverse_tunnel_connected: AtomicU64::new(0),
+            reverse_tunnel_reconnects: AtomicU64::new(0),
         }
     }
 
@@ -356,6 +373,52 @@ impl EngineState {
     /// Updates the resident set size (in bytes) reported by `GetEngineStatus`.
     pub fn set_rss_bytes(&self, rss_bytes: u64) {
         self.lock().rss_bytes = rss_bytes;
+    }
+
+    /// Records the active server TLS certificate generation and optionally increments reloads.
+    pub fn record_tls_cert_loaded(&self, generation: u64, is_reload: bool) {
+        self.tls_cert_generation
+            .store(generation, Ordering::Release);
+        if is_reload {
+            self.tls_cert_reload_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the active server TLS certificate generation (`0` when TLS is inactive).
+    pub fn tls_cert_generation(&self) -> u64 {
+        self.tls_cert_generation.load(Ordering::Acquire)
+    }
+
+    /// Returns cumulative successful hot reloads of server TLS credentials.
+    pub fn tls_cert_reload_total(&self) -> u64 {
+        self.tls_cert_reload_total.load(Ordering::Acquire)
+    }
+
+    /// Updates outbound reverse management tunnel connectivity state (`0` or `1`).
+    pub fn set_reverse_tunnel_connected(&self, connected: bool) {
+        self.reverse_tunnel_connected
+            .store(u64::from(connected), Ordering::Release);
+    }
+
+    /// Returns `1` when the outbound reverse tunnel is connected, else `0`.
+    pub fn reverse_tunnel_connected(&self) -> u64 {
+        self.reverse_tunnel_connected.load(Ordering::Acquire)
+    }
+
+    /// Increments the outbound reverse tunnel reconnect counter.
+    pub fn inc_reverse_tunnel_reconnects(&self) {
+        self.reverse_tunnel_reconnects
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns cumulative outbound reverse tunnel reconnect count.
+    pub fn reverse_tunnel_reconnects(&self) -> u64 {
+        self.reverse_tunnel_reconnects.load(Ordering::Acquire)
+    }
+
+    /// Returns a read-only snapshot matching `GetEngineStatus`.
+    pub fn status_snapshot(&self) -> EngineStatus {
+        self.engine_status()
     }
 
     fn apply_rule_set_nack(&self, error_code: &str, error_detail: String) -> ApplyReceipt {
