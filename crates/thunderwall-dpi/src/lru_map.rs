@@ -363,6 +363,16 @@ impl<K: FixedHashKey, V: Default> FixedLruMap<K, V> {
     }
 }
 
+impl<'a, K: FixedHashKey, V: Default> IntoIterator for &'a FixedLruMap<K, V> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = FixedLruIter<'a, K, V>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// Iterator visiting [`FixedLruMap`] entries from MRU head to LRU tail.
 #[derive(Clone, Debug)]
 pub struct FixedLruIter<'a, K, V> {

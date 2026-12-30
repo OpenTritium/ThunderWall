@@ -150,6 +150,7 @@ impl MonotonicSec {
 
     /// Adds `secs` using saturating arithmetic.
     #[inline]
+    #[must_use]
     pub const fn saturating_add(self, secs: u32) -> Self {
         Self(self.0.saturating_add(secs))
     }

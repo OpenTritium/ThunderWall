@@ -295,10 +295,16 @@ mod tests {
         assert!(cache.insert(entry, MonotonicSec::new(100), 60));
         // Same value with >50% TTL left skips write to prevent MESI bouncing.
         assert!(!cache.insert(entry, MonotonicSec::new(110), 60));
-        let got = cache.lookup(ip4(1), ip4(2), MonotonicSec::new(120)).unwrap();
+        let got = cache
+            .lookup(ip4(1), ip4(2), MonotonicSec::new(120))
+            .unwrap();
         assert_eq!(got.domain_hash, DomainHash::new(0xaaa));
         assert_eq!(got.etld1_hash, Etld1Hash::new(0xbbb));
-        assert!(cache.lookup(ip4(1), ip4(2), MonotonicSec::new(160)).is_none());
+        assert!(
+            cache
+                .lookup(ip4(1), ip4(2), MonotonicSec::new(160))
+                .is_none()
+        );
     }
 
     #[test]
@@ -329,7 +335,8 @@ mod tests {
             let c = Arc::clone(&cache);
             handles.push(thread::spawn(move || {
                 for i in 0u8..255 {
-                    if let Some(got) = c.lookup(ip4(i), ip4(i.wrapping_add(1)), MonotonicSec::new(10))
+                    if let Some(got) =
+                        c.lookup(ip4(i), ip4(i.wrapping_add(1)), MonotonicSec::new(10))
                     {
                         let expected = u64::from(i).wrapping_mul(0x1111_2222_3333_4445);
                         assert_eq!(got.domain_hash, DomainHash::new(expected));

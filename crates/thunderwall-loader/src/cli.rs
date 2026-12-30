@@ -513,8 +513,7 @@ impl RawCoreArgs {
                 };
             }
             "--default-action" => {
-                self.default_action =
-                    parse_default_action(&next_value(it, "--default-action")?)?;
+                self.default_action = parse_default_action(&next_value(it, "--default-action")?)?;
             }
             "--span" => self.deploy_mode = 1,
             "--queues" => {

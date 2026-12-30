@@ -90,7 +90,10 @@ impl LifecycleTracker {
         let is_syn_ack = has_syn && has_ack;
         let _ = is_syn_ack;
 
-        if let Some(prev) = self.entries.as_ref().and_then(|m| m.get(&flow_key).copied())
+        if let Some(prev) = self
+            .entries
+            .as_ref()
+            .and_then(|m| m.get(&flow_key).copied())
             && prev.expire_sec >= now_sec
             && prev.is_forward != is_forward
             && prev.kind == kind

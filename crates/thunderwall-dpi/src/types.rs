@@ -59,9 +59,18 @@ macro_rules! define_slot_idx {
     };
 }
 
-define_slot_idx!(FlowIdx, "Slot index inside [`crate::FlowSlab`] (`u32::MAX` = absent).");
-define_slot_idx!(Stage2Idx, "Slot index inside [`crate::Stage2Slab`] (`u32::MAX` = absent).");
-define_slot_idx!(MetaIdx, "Slot index inside [`crate::FlowMetaSlab`] (`u32::MAX` = absent).");
+define_slot_idx!(
+    FlowIdx,
+    "Slot index inside [`crate::FlowSlab`] (`u32::MAX` = absent)."
+);
+define_slot_idx!(
+    Stage2Idx,
+    "Slot index inside [`crate::Stage2Slab`] (`u32::MAX` = absent)."
+);
+define_slot_idx!(
+    MetaIdx,
+    "Slot index inside [`crate::FlowMetaSlab`] (`u32::MAX` = absent)."
+);
 
 const _: () = assert!(size_of::<FlowIdx>() == 4 && align_of::<FlowIdx>() == 4);
 const _: () = assert!(size_of::<Stage2Idx>() == 4 && align_of::<Stage2Idx>() == 4);

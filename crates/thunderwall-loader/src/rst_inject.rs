@@ -166,7 +166,7 @@ impl RstMetaCache {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for (key, meta) in map.iter() {
+        for (key, meta) in map {
             if out.len() >= max_matches {
                 break;
             }

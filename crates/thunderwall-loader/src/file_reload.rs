@@ -366,7 +366,9 @@ fn parse_directive(
     match name {
         "@evict_existing" => {
             if evict_existing.is_some() {
-                return Err(format!("line {line_no}: duplicate @evict_existing directive"));
+                return Err(format!(
+                    "line {line_no}: duplicate @evict_existing directive"
+                ));
             }
             let parsed = match val {
                 "true" => true,
@@ -382,7 +384,9 @@ fn parse_directive(
         }
         "@default_action" => {
             if default_action.is_some() {
-                return Err(format!("line {line_no}: duplicate @default_action directive"));
+                return Err(format!(
+                    "line {line_no}: duplicate @default_action directive"
+                ));
             }
             *default_action = Some(parse_action(val, line_no)?);
             Ok(())

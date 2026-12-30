@@ -1852,6 +1852,7 @@ fn icmpv4_echo_frame(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_contracts() {
     let allow_sni = RuleSpec {
         priority: 10,
@@ -1892,9 +1893,11 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
         max_packets: 16,
         max_bytes: 16_384,
     };
-    let drop_pol =
-        PolicyCompiler::compile(&[allow_sni.clone(), allow_src_80, allow_dns.clone()], RuleAction::Drop)
-            .expect("compile default-deny");
+    let drop_pol = PolicyCompiler::compile(
+        &[allow_sni.clone(), allow_src_80, allow_dns.clone()],
+        RuleAction::Drop,
+    )
+    .expect("compile default-deny");
     let mut p_drop = InspectionPipeline::new(drop_pol, &PipelineConfig::default());
     let mut rep = PipelineReport::default();
 
@@ -1963,7 +1966,11 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
     let dns_q = build_dns_query(0x1234, "example.com");
     assert_eq!(
         p_drop
-            .inspect_frame(&udp_frame(CLIENT, [8, 8, 8, 8], 50006, 53, &dns_q), 10, &mut rep)
+            .inspect_frame(
+                &udp_frame(CLIENT, [8, 8, 8, 8], 50006, 53, &dns_q),
+                10,
+                &mut rep
+            )
             .verdict,
         PacketVerdict::Forward
     );
@@ -1990,7 +1997,8 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
     assert_eq!(d_sh.matched_rule_id, None);
 
     rep.decisions.clear();
-    let o_sh_udp = p_shadow.inspect_frame(&udp_frame(CLIENT, SERVER, 51002, 9999, b"hi"), 10, &mut rep);
+    let o_sh_udp =
+        p_shadow.inspect_frame(&udp_frame(CLIENT, SERVER, 51002, 9999, b"hi"), 10, &mut rep);
     assert_eq!(o_sh_udp.verdict, PacketVerdict::Forward);
     assert!(o_sh_udp.offload.is_none());
     let d_sh_u = rep.decisions.last().expect("shadow udp decision");

@@ -656,7 +656,8 @@ fn parse_rules_file_supports_and_validates_default_action_and_duplicate_directiv
         ("drop", RuleAction::Drop),
         ("shadow", RuleAction::ShadowLog),
     ] {
-        let parsed = parse_rules_file(&format!("@default_action {raw}\n")).expect("valid directive");
+        let parsed =
+            parse_rules_file(&format!("@default_action {raw}\n")).expect("valid directive");
         assert_eq!(parsed.default_action, expected);
         assert_eq!(parsed.snapshot.default_action(), expected);
     }
@@ -701,8 +702,18 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
     assert_eq!(enforce.default_action, RuleAction::Drop);
     assert_eq!(shadow.snapshot.rule_count(), 15);
     assert_eq!(enforce.snapshot.rule_count(), 15);
-    let shadow_ids: Vec<&str> = shadow.snapshot.rules().iter().map(|r| r.id.as_str()).collect();
-    let enforce_ids: Vec<&str> = enforce.snapshot.rules().iter().map(|r| r.id.as_str()).collect();
+    let shadow_ids: Vec<&str> = shadow
+        .snapshot
+        .rules()
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect();
+    let enforce_ids: Vec<&str> = enforce
+        .snapshot
+        .rules()
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect();
     assert_eq!(shadow_ids, enforce_ids);
 
     let client = [10, 1, 0, 10];
@@ -722,7 +733,7 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
         443,
         b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00",
     );
-    let benign_ntp = build_udp_eth(client, [129, 6, 15, 28], 50004, 123, &[0x1b; 48]);
+    let benign_time_sync = build_udp_eth(client, [129, 6, 15, 28], 50004, 123, &[0x1b; 48]);
     let benign_icmp = build_icmp_eth(client, server);
     let benign_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
     let mut benign_ra = vec![
@@ -739,7 +750,7 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
     for benign in [
         &benign_dns,
         &benign_tls,
-        &benign_ntp,
+        &benign_time_sync,
         &benign_icmp,
         &benign_ndp,
     ] {

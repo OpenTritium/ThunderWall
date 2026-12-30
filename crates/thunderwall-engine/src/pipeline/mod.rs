@@ -166,6 +166,33 @@ impl InspectionPipeline {
         true
     }
 
+    /// Incrementally reaps up to `max_steps` idle flows from the `FlowSlab` LRU tail whose
+    /// `last_seen_tick` is strictly older than `idle_ttl_sec`, releasing attached `Stage2Slab`,
+    /// `ReasmSlab`, QUIC reassembly, pending-allow, `JA4T`, tunnel-hash, and plugin state.
+    ///
+    /// Also opportunistically reaps up to `max_steps` expired tail entries from
+    /// `PendingDnsTable` and `QuicCidTable`. Returns the number of expired flows removed from
+    /// `FlowSlab`.
+    pub fn reap_expired_flows(
+        &mut self,
+        now_sec: u32,
+        idle_ttl_sec: u32,
+        max_steps: usize,
+    ) -> usize {
+        let now = MonotonicSec::new(now_sec);
+        let mut reaped = 0usize;
+        while reaped < max_steps {
+            let Some((flow_idx, evicted)) = self.flows.pop_expired_tail(now, idle_ttl_sec) else {
+                break;
+            };
+            self.cleanup_evicted_flow(flow_idx, evicted);
+            reaped += 1;
+        }
+        let _ = self.pending_dns.reap_expired(now, max_steps);
+        let _ = self.quic_cids.reap_expired(now, max_steps);
+        reaped
+    }
+
     /// Returns a reference to the currently active [`PolicySnapshot`].
     #[inline]
     pub const fn policy(&self) -> &PolicySnapshot {
@@ -479,6 +506,7 @@ impl InspectionPipeline {
         }
 
         if let Some(flow_idx) = self.flows.index_of(&pkt.flow_key) {
+            self.flows.touch(flow_idx, now_sec);
             let flags = self
                 .flows
                 .get_by_idx(flow_idx)

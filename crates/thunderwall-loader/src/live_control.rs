@@ -30,9 +30,9 @@ use thunderwall_common::{BlockFlowVal, CanonicalFlowKey};
 use thunderwall_engine::run_eviction_scan;
 #[cfg(feature = "rpc")]
 use thunderwall_engine::{FlowDecision, FlowOffload};
-use thunderwall_policy::{PolicySnapshot, RuleAction};
 #[cfg(feature = "rpc")]
 use thunderwall_policy::{LiveDataSetKind, LiveDataSetStore, RuleMode};
+use thunderwall_policy::{PolicySnapshot, RuleAction};
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::HookError;
 

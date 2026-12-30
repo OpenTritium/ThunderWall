@@ -468,3 +468,109 @@ fn decided_benign_tls_flow_releases_stage2_and_reasm_with_zero_leak() {
     assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity);
     assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages);
 }
+
+fn build_eth_ipv4_udp(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+    let udp_len = (8 + payload.len()) as u16;
+    let mut udp = vec![0u8; 8 + payload.len()];
+    udp[0..2].copy_from_slice(&sp.to_be_bytes());
+    udp[2..4].copy_from_slice(&dp.to_be_bytes());
+    udp[4..6].copy_from_slice(&udp_len.to_be_bytes());
+    udp[8..].copy_from_slice(payload);
+
+    let mut pseudo = Vec::with_capacity(12 + udp.len());
+    pseudo.extend_from_slice(&src);
+    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&[0, 17]);
+    pseudo.extend_from_slice(&udp_len.to_be_bytes());
+    pseudo.extend_from_slice(&udp);
+    let csum = internet_checksum(&pseudo);
+    udp[6..8].copy_from_slice(&csum.to_be_bytes());
+
+    let ip_len = (20 + udp.len()) as u16;
+    let mut ip = [0u8; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&ip_len.to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 17;
+    ip[12..16].copy_from_slice(&src);
+    ip[16..20].copy_from_slice(&dst);
+    let ip_sum = internet_checksum(&ip);
+    ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+
+    let mut frame = Vec::with_capacity(14 + ip_len as usize);
+    frame.extend_from_slice(&[0xaa; 6]);
+    frame.extend_from_slice(&[0xbb; 6]);
+    frame.extend_from_slice(&0x0800u16.to_be_bytes());
+    frame.extend_from_slice(&ip);
+    frame.extend_from_slice(&udp);
+    frame
+}
+
+#[test]
+fn reap_expired_flows_releases_stage2_reasm_pending_dns_and_bounds_steps() {
+    let rules = vec![rule(10, "inspect-tls", "tls.has_sni", RuleAction::Allow)];
+    let snapshot = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
+    let config = PipelineConfig {
+        flow_capacity: 16,
+        stage2_capacity: 8,
+        reasm_pages: 16,
+        ..PipelineConfig::default()
+    };
+    let mut pipeline = InspectionPipeline::new(snapshot, &config);
+    let ch = build_tls_client_hello("idle-reap.example.com");
+    let split = 20;
+    let mut report = thunderwall_engine::PipelineReport::default();
+
+    // Open 5 half-open undecided TCP flows at t=10..14 (each pinning Stage2 + Reasm page).
+    for i in 0u8..5 {
+        let pkt = build_eth_ipv4_tcp(
+            [10, 0, 5, 1 + i],
+            [1, 1, 1, 1],
+            54_000 + u16::from(i),
+            443,
+            1,
+            0x10,
+            &ch[..split],
+        );
+        let _ = pipeline.inspect_frame(&pkt, 10 + u32::from(i), &mut report);
+    }
+    // Insert 1 fresh half-open TCP flow at t=80 that must survive reaping at t=100 with ttl=30.
+    let fresh_pkt = build_eth_ipv4_tcp(
+        [10, 0, 5, 99],
+        [1, 1, 1, 1],
+        54_099,
+        443,
+        1,
+        0x10,
+        &ch[..split],
+    );
+    let _ = pipeline.inspect_frame(&fresh_pkt, 80, &mut report);
+
+    // Record 1 DNS query at t=10 (pending_dns expires at t=20).
+    let dns_query =
+        b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+    let dns_frame = build_eth_ipv4_udp([10, 0, 5, 1], [8, 8, 8, 8], 55_001, 53, dns_query);
+    let _ = pipeline.inspect_frame(&dns_frame, 10, &mut report);
+
+    assert_eq!(pipeline.active_flows(), 6);
+    assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity - 6);
+    assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages - 6);
+    assert_eq!(pipeline.pending_dns_len(), 1);
+
+    // Backwards clock must reap nothing.
+    assert_eq!(pipeline.reap_expired_flows(5, 30, 8), 0);
+    assert_eq!(pipeline.active_flows(), 6);
+
+    // Bounded max_steps=2 reaps 2, then 2, then 1, leaving only the fresh flow and freeing DNS.
+    assert_eq!(pipeline.reap_expired_flows(100, 30, 2), 2);
+    assert_eq!(pipeline.active_flows(), 4);
+    assert_eq!(pipeline.pending_dns_len(), 0);
+    assert_eq!(pipeline.reap_expired_flows(100, 30, 2), 2);
+    assert_eq!(pipeline.active_flows(), 2);
+    assert_eq!(pipeline.reap_expired_flows(100, 30, 2), 1);
+    assert_eq!(pipeline.active_flows(), 1);
+    assert_eq!(pipeline.reap_expired_flows(100, 30, 2), 0);
+
+    assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity - 1);
+    assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages - 1);
+}

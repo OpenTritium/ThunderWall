@@ -240,6 +240,44 @@ impl FlowSlab {
         Some(removed)
     }
 
+    /// Pops and frees the LRU tail entry when `now_sec.elapsed_since(last_seen_tick) > idle_ttl_sec`.
+    ///
+    /// Returns `None` in `O(1)` when the slab is empty, the tail is still fresh, or the clock
+    /// moved backwards.
+    ///
+    /// # Panics
+    /// Panics only if the internal open-addressing index invariant is violated.
+    pub fn pop_expired_tail(
+        &mut self,
+        now_sec: MonotonicSec,
+        idle_ttl_sec: u32,
+    ) -> Option<(FlowIdx, EvictedFlow)> {
+        if self.lru_tail.is_none() {
+            return None;
+        }
+        let victim_idx = self.lru_tail;
+        let victim = &self.entries[victim_idx.as_usize()];
+        if now_sec.elapsed_since(victim.hot.last_seen_tick) <= idle_ttl_sec {
+            return None;
+        }
+        let evicted = EvictedFlow {
+            key: victim.hot.key,
+            stage2_idx: victim.hot.stage2_idx,
+            meta_idx: victim.meta.meta_idx,
+        };
+        let victim_pos = self
+            .find_index_pos(&evicted.key)
+            .expect("expired LRU tail slot missing from FlowSlab index");
+        self.remove_from_index(victim_pos);
+        self.lru_unlink(victim_idx);
+        self.entries[victim_idx.as_usize()] = FlowEntry::default();
+        self.in_use[victim_idx.as_usize()] = false;
+        self.free_list[self.free_top] = victim_idx;
+        self.free_top += 1;
+        self.len -= 1;
+        Some((victim_idx, evicted))
+    }
+
     #[inline]
     fn is_slot_live(&self, idx: FlowIdx) -> bool {
         if idx.is_none() {
@@ -630,13 +668,19 @@ mod tests {
 
         // Touch k1 so LRU order becomes [MRU: k1, k3, LRU: k2].
         slab.touch(i1, MonotonicSec::new(20));
-        assert_eq!(slab.get(&k1).unwrap().hot.last_seen_tick, MonotonicSec::new(20));
+        assert_eq!(
+            slab.get(&k1).unwrap().hot.last_seen_tick,
+            MonotonicSec::new(20)
+        );
 
         // Re-inserting existing k3 promotes it to MRU without evicting anyone.
         let (i3_again, ev_dup) = slab.insert_or_evict(k3, MonotonicSec::new(25));
         assert_eq!(i3_again, i3);
         assert!(ev_dup.is_none());
-        assert_eq!(slab.get(&k3).unwrap().hot.last_seen_tick, MonotonicSec::new(25));
+        assert_eq!(
+            slab.get(&k3).unwrap().hot.last_seen_tick,
+            MonotonicSec::new(25)
+        );
 
         // Inserting k4 at exact capacity must evict k2 (the oldest untouched slot).
         let (i4, evicted) = slab.insert_or_evict(k4, MonotonicSec::new(30));
@@ -868,5 +912,65 @@ mod tests {
         assert!(meta.release(m1));
         assert!(meta.release(m0_again));
         assert_eq!(meta.free_count(), 2);
+    }
+
+    #[test]
+    fn pop_expired_tail_reaps_idle_flows_in_lru_order_and_ignores_backwards_clock() {
+        let mut slab = FlowSlab::new(4);
+        assert_eq!(slab.pop_expired_tail(MonotonicSec::new(500), 30), None);
+
+        let k1 = key(1);
+        let k2 = key(2);
+        let k3 = key(3);
+        let (i1, _) = slab.insert_or_evict(k1, MonotonicSec::new(100));
+        let (i2, _) = slab.insert_or_evict(k2, MonotonicSec::new(110));
+        let (_i3, _) = slab.insert_or_evict(k3, MonotonicSec::new(150));
+        slab.get_by_idx_mut(i1).unwrap().hot.stage2_idx = Stage2Idx::new(7);
+        slab.get_by_idx_mut(i2).unwrap().meta.meta_idx = MetaIdx::new(9);
+
+        // Touch k1 at t=155 so LRU order becomes [MRU: k1(155), k3(150), LRU: k2(110)].
+        slab.touch(i1, MonotonicSec::new(155));
+
+        // Backwards clock must never reap.
+        assert_eq!(slab.pop_expired_tail(MonotonicSec::new(50), 30), None);
+        // Boundary: elapsed == idle_ttl_sec (140 - 110 == 30) is NOT expired.
+        assert_eq!(slab.pop_expired_tail(MonotonicSec::new(140), 30), None);
+
+        // At t=160 with ttl=30: only k2 (elapsed 50) is expired; k3 (10) and k1 (5) survive.
+        let (popped_idx, evicted) = slab
+            .pop_expired_tail(MonotonicSec::new(160), 30)
+            .expect("k2 must expire");
+        assert_eq!(popped_idx, i2);
+        assert_eq!(
+            evicted,
+            EvictedFlow {
+                key: k2,
+                stage2_idx: Stage2Idx::NONE,
+                meta_idx: MetaIdx::new(9),
+            }
+        );
+        assert_eq!(slab.pop_expired_tail(MonotonicSec::new(160), 30), None);
+        assert_eq!(slab.len(), 2);
+        assert_slab_invariants(&slab);
+
+        // At t=200 with ttl=30: k3 expires before touched k1, returning k1's stage2_idx next.
+        assert_eq!(
+            slab.pop_expired_tail(MonotonicSec::new(200), 30)
+                .map(|(_, e)| e.key),
+            Some(k3)
+        );
+        assert_eq!(
+            slab.pop_expired_tail(MonotonicSec::new(200), 30),
+            Some((
+                i1,
+                EvictedFlow {
+                    key: k1,
+                    stage2_idx: Stage2Idx::new(7),
+                    meta_idx: MetaIdx::NONE,
+                }
+            ))
+        );
+        assert!(slab.is_empty());
+        assert_slab_invariants(&slab);
     }
 }

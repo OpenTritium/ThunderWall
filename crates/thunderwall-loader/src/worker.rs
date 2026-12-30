@@ -47,6 +47,8 @@ const FILL_TARGET: usize = 128;
 const BURST: usize = 32;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(25);
 const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
+const FLOW_REAP_INTERVAL: Duration = Duration::from_secs(1);
+const FLOW_REAP_MAX_STEPS: usize = 32;
 const LIFECYCLE_CAPACITY: usize = 4_096;
 const RST_CACHE_CAPACITY: usize = 4_096;
 const MAX_OVERRIDE_RST_MATCHES: usize = 64;
@@ -639,6 +641,7 @@ fn run_l1_worker(
     refill_fill_queue(&mut params.sock_b, &mut params.pool, &mut inflight_b);
     update_heartbeat(&mut ws_map, params.worker_id, false, counters)?;
     let mut last_hb = Instant::now();
+    let mut last_reap = Instant::now();
     let mut rx_buf = [XdpDesc::default(); BURST];
 
     let mut rx_total = 0u64;
@@ -723,6 +726,11 @@ fn run_l1_worker(
 
         let tick_ns = clock_monotonic_ns().map_err(|e| format!("clock_monotonic_ns: {e}"))?;
         let now_sec = (tick_ns / 1_000_000_000) as u32;
+        if last_reap.elapsed() >= FLOW_REAP_INTERVAL {
+            let _ =
+                pipeline.reap_expired_flows(now_sec, FLOW_IDLE_TIMEOUT_SEC, FLOW_REAP_MAX_STEPS);
+            last_reap = Instant::now();
+        }
         if params.frag_tx.is_none() {
             let reaped = frag_bridge.reap_expired(tick_ns / 1_000_000);
             if reaped > 0 {
@@ -1082,6 +1090,7 @@ fn run_frag_worker(
 
     update_heartbeat(&mut ws_map, params.worker_id, false, counters)?;
     let mut last_hb = Instant::now();
+    let mut last_reap = Instant::now();
     println!("FRAG_WORKER worker={} status=ready", params.worker_id);
     let _ = std::io::stdout().flush();
 
@@ -1146,6 +1155,11 @@ fn run_frag_worker(
 
         let tick_ns = clock_monotonic_ns().map_err(|e| format!("clock_monotonic_ns: {e}"))?;
         let now_sec = (tick_ns / 1_000_000_000) as u32;
+        if last_reap.elapsed() >= FLOW_REAP_INTERVAL {
+            let _ =
+                pipeline.reap_expired_flows(now_sec, FLOW_IDLE_TIMEOUT_SEC, FLOW_REAP_MAX_STEPS);
+            last_reap = Instant::now();
+        }
         let reaped = frag_bridge.reap_expired(tick_ns / 1_000_000);
         if reaped > 0 {
             println!("L1_FRAG status=drop reason=timeout reaped={reaped}");
