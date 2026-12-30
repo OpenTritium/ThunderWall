@@ -612,6 +612,58 @@ impl Phase0Pipeline {
         true
     }
 
+    /// Returns a reference to the currently active [`PolicySnapshot`].
+    #[inline]
+    pub const fn policy(&self) -> &PolicySnapshot {
+        &self.policy
+    }
+
+    /// Atomically replaces the active [`PolicySnapshot`] and invalidates all in-flight pre-ACK
+    /// `ALLOW` decisions computed under the previous snapshot.
+    ///
+    /// Returns the superseded [`PolicySnapshot`]. Clearing both `pending_allows` and the matching
+    /// `FlowSlab` decision flags guarantees a stale pre-ACK `ALLOW` can never be promoted to
+    /// `FlowOffload::Allow` after a stricter policy is installed, and ensures subsequent packets
+    /// on those flows are re-evaluated against the new snapshot. Already-confirmed flows are left
+    /// untouched so Core 0 eviction handles them without a thundering herd.
+    pub fn replace_policy(&mut self, policy: PolicySnapshot) -> PolicySnapshot {
+        let old = std::mem::replace(&mut self.policy, policy);
+        for slot in &mut *self.pending_allows {
+            let Some(pending) = slot.take() else {
+                continue;
+            };
+            let stage2_to_release = self.flows.get_mut(&pending.decision.flow_key).map(|entry| {
+                if (entry.hot.flags & FLOW_ALLOW_PENDING) == 0 {
+                    return NONE_IDX;
+                }
+                // Clear FLOW_DECIDED and decision metadata alongside FLOW_ALLOW_PENDING so
+                // subsequent packets re-evaluate under the new snapshot instead of inheriting
+                // the superseded ALLOW decision.
+                entry.hot.flags &= !(FLOW_ALLOW_PENDING
+                    | FLOW_DECIDED
+                    | FLOW_ACTION_ALLOW
+                    | FLOW_ACTION_DROP
+                    | FLOW_MODE_SHADOW);
+                entry.hot.eval_cursor = 0;
+                entry.meta.sni_hash = 0;
+                entry.meta.etld1_hash = 0;
+                entry.meta.ja4_hash = 0;
+                std::mem::replace(&mut entry.hot.stage2_idx, NONE_IDX)
+            });
+            if let Some(stage2_idx) = stage2_to_release {
+                release_stage2_slot_parts(
+                    stage2_idx,
+                    &mut self.stage2,
+                    &mut self.reasm,
+                    &mut self.reasm_streams,
+                    &mut self.quic_reasms,
+                    &mut self.quic_active,
+                );
+            }
+        }
+        old
+    }
+
     /// Returns the number of live flows currently stored in `FlowSlab`.
     #[inline]
     pub const fn active_flows(&self) -> usize {
