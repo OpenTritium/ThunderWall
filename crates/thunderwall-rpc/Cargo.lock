@@ -727,6 +727,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "thunderwall-api"
+version = "0.1.0"
+
+[[package]]
+name = "thunderwall-common"
+version = "0.1.0"
+
+[[package]]
+name = "thunderwall-policy"
+version = "0.1.0"
+dependencies = [
+ "thunderwall-common",
+]
+
+[[package]]
 name = "thunderwall-rpc"
 version = "0.1.0"
 dependencies = [
@@ -734,6 +749,8 @@ dependencies = [
  "connectrpc",
  "connectrpc-build",
  "serde",
+ "thunderwall-api",
+ "thunderwall-policy",
  "tokio",
  "tokio-stream",
 ]

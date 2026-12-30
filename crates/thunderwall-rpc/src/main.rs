@@ -6,19 +6,34 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use connectrpc::Server;
-use thunderwall_rpc::{BindMode, EngineState, build_router, serve_uds};
+use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
+use thunderwall_rpc::{
+    BindMode, EngineState, ThunderwallRpcService, build_router_for_service, serve_uds,
+};
 
 const DEFAULT_BIND: &str = "127.0.0.1:9443";
 
 #[derive(Debug)]
 struct CliConfig {
     bind_mode: BindMode,
+    authorizer: Option<TokenAuthorizer>,
+}
+
+fn parse_token_flag(flag: &str, value: Option<String>, scope: Scope) -> Result<TokenEntry, String> {
+    let token = value.ok_or_else(|| format!("{flag} requires a secret token"))?;
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "{flag} value must be non-empty printable ASCII without whitespace"
+        ));
+    }
+    Ok(TokenEntry { token, scope })
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliConfig>, String> {
     let mut bind: Option<SocketAddr> = None;
     let mut uds: Option<PathBuf> = None;
     let mut unsafe_allow_plaintext_bind = false;
+    let mut tokens: Vec<TokenEntry> = Vec::new();
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -42,6 +57,27 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliConfig
             "--unsafe-allow-plaintext-bind" => {
                 unsafe_allow_plaintext_bind = true;
             }
+            "--token-admin" => {
+                tokens.push(parse_token_flag(
+                    "--token-admin",
+                    iter.next(),
+                    Scope::Admin,
+                )?);
+            }
+            "--token-intel" => {
+                tokens.push(parse_token_flag(
+                    "--token-intel",
+                    iter.next(),
+                    Scope::Intel,
+                )?);
+            }
+            "--token-readonly" => {
+                tokens.push(parse_token_flag(
+                    "--token-readonly",
+                    iter.next(),
+                    Scope::ReadOnly,
+                )?);
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -64,12 +100,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliConfig
     };
 
     bind_mode.validate_bind().map_err(|err| err.to_string())?;
-    Ok(Some(CliConfig { bind_mode }))
+    let authorizer = (!tokens.is_empty()).then(|| TokenAuthorizer::new(tokens));
+    Ok(Some(CliConfig {
+        bind_mode,
+        authorizer,
+    }))
 }
 
 fn print_usage() {
     eprintln!(
-        "Usage: thunderwall-rpc [--bind <ip:port> | --uds <path>] [--unsafe-allow-plaintext-bind]"
+        "Usage: thunderwall-rpc [--bind <ip:port> | --uds <path>] \
+         [--unsafe-allow-plaintext-bind] [--token-admin <secret>] \
+         [--token-intel <secret>] [--token-readonly <secret>]"
     );
 }
 
@@ -93,7 +135,11 @@ async fn main() -> ExitCode {
     };
 
     let state = Arc::new(EngineState::default());
-    let router = build_router(state);
+    let mut service = ThunderwallRpcService::new(state);
+    if let Some(authorizer) = config.authorizer {
+        service = service.with_authorizer(authorizer);
+    }
+    let router = build_router_for_service(service);
 
     let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = match config.bind_mode {
         BindMode::Uds { socket_path } => {
