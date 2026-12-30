@@ -1,7 +1,7 @@
 # ThunderWall 部署与运维手册
 
 > [!NOTE]
-> **版本与验证边界**：当前 `main`（`eaa4800`）已通过 **Waves 1–11** 验证（含 Debian 13 Linux `6.12.122+deb13-amd64` KVM 端到端测试：Wave 10 9/9 套件、Wave 11 生命周期三项实测 `--xdp-mode drv|skb`、`SIGTERM` 优雅停止打印 `STOP reason=signal`、`bpf_link_update` 原子热替换 `action=replaced`；其中 Test 2 复用已开启混杂模式的 link，按 `already=true` 设计保留 `PROMISC`，`--unpin-on-exit` 删 pin 与恢复 `PROMISC off` 由 Test 3 验证）。`deploy/docker/Dockerfile --target runtime-prebuilt` 亦已通过本地 rootless Docker 冒烟构建（镜像 `103591799` 字节，约 `98.8 MiB`，并验证二进制拒收非法 `--xdp-mode`）。
+> **版本与验证边界**：当前 `main` 已通过 **Waves 1–12** 验证（含 Debian 13 Linux `6.12.122+deb13-amd64` KVM 端到端测试：Wave 10 9/9 套件、Wave 11 生命周期三项实测 `--xdp-mode drv|skb` / `SIGTERM` `STOP reason=signal` / `bpf_link_update` `action=replaced`，以及 Wave 12 6/6 套件：23 张 map `bpffs` pinning、`--watch-dir` `stage0_deny.list`、`PatchDataSet replace_all=true`、零丢失热重启 `reused=23` + `OverrideTracker` 重建与 TTL 回收、`>1522B` IPv4 出口重分片、`--unpin-on-exit` 清理 links+maps 与冷启动恢复 `PROMISC off`）。`deploy/docker/Dockerfile --target runtime-prebuilt` 亦在 Wave 11（`eaa4800`）通过本地 rootless Docker 冒烟构建（镜像 `103591799` 字节，约 `98.8 MiB`，并验证二进制拒收非法 `--xdp-mode`）。
 
 ---
 
@@ -60,7 +60,7 @@ echo 'bpffs /sys/fs/bpf bpf defaults 0 0' | sudo tee -a /etc/fstab
 | `/usr/lib/thunderwall/thunderwall-ebpf` | `thunderwall-ebpf`（`bpfel-unknown-none`，`--features bpf`）ELF |
 | `/etc/thunderwall/` | `--watch-dir` 目录，包含 `rules.conf`、`ip_tag_v4.list`、`stage0_deny.list` |
 | `/run/thunderwall/` | 运行时目录，存放权限为 `0o600` 的 ConnectRPC Unix Domain Socket `control.sock` |
-| `/sys/fs/bpf/thunderwall/` | Pinned `bpf_link`s（`links/xdp_<ifname>`）；eBPF Maps 目前尚未单独 pin（由内核中已挂载的 link/prog 引用保活） |
+| `/sys/fs/bpf/thunderwall/` | Pinned `bpf_link`s（`links/xdp_<ifname>`）与全部 23 张 eBPF Maps（`maps/<MAP_NAME>`，热重启原地校验复用） |
 
 文件格式（源自 `crates/thunderwall-loader/src/file_reload.rs`）：
 - `rules.conf`：支持注释 `#`、`@evict_existing true|false`，规则行格式为 `<priority:u32> <id> <allow|drop|shadow> <enforce|shadow> <protos> <ports> [cel_expr...]`。
@@ -178,7 +178,7 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 | `CAP_NET_ADMIN` | 挂载 XDP、`IFF_PROMISC` 开关与 `AF_XDP` 配置 |
 | `CAP_NET_RAW` | 绑定 `AF_XDP` 套接字 |
 | `ulimits.memlock: -1` | 锁定 `UMEM` 与 eBPF Maps 内存页 |
-| `/sys/fs/bpf:rshared` | 持久化 pinned `bpf_link`s（当前仅 pin `links/xdp_<ifname>`；map pinning 尚未启用） |
+| `/sys/fs/bpf:rshared` | 持久化 pinned `bpf_link`s（`links/xdp_<ifname>`）与全部 23 张 eBPF Maps（`maps/<MAP_NAME>`） |
 
 外部控制面 / 遥测 sidecar 应与数据面**权限分离**：`cap_drop: [ALL]`、`read_only: true`、`security_opt: [no-new-privileges:true]`，仅挂载 `/run/thunderwall` 与 `/etc/thunderwall`（完整注释模板见 `deploy/docker/docker-compose.yml`）。
 
@@ -188,7 +188,7 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 2. **向旧容器发送 `SIGTERM` 优雅停止**（Compose `stop_grace_period: 5s` 匹配 `STOPSIGNAL SIGTERM`）：
    - 进程关闭 RPC、打印退出摘要并保留 pinned `bpf_link` 与 Maps（未传 `--unpin-on-exit` 时）。
    - 空窗期间 L0 `WORKER_STATE_MAP` 心跳超时（>200ms），内核自动按 `default_fail_mode` 走 `DEVMAP`（`open`）或 `XDP_DROP`（`closed`），**Tier 1B 绝不返回 `XDP_PASS`**，且 `BLOCK_FLOW_MAP` / `OVERRIDE_*` / `STAGE0_DENY_*` 持续生效。
-3. **启动新容器**：新进程通过 `bpf_link_update` 原地原子替换已 pin 的 `xdp_<ifname>` link（打印 `XDP_LINK iface=<if> action=replaced pin=<path>`），不出现 `EBUSY` 或摘挂瞬断。
+3. **启动新容器**：新进程通过 `EbpfLoader::map_pin_path` 校验并原地复用 23 张 pinned maps（打印 `BPF_MAPS dir=/sys/fs/bpf/thunderwall/maps pinned=23 reused=23 created=0`），从内核 map 重建 `OverrideTracker` 与 `GLOBAL_CFG`（保留 `ALLOW_FLOW_MAP`、`BLOCK_FLOW_MAP`、`OVERRIDE_*`、`STAGE0_DENY_*`、`IP_TAG_V4_MAP` 及 `CFG_FLAG_RATE_LIMIT_ACTIVE`），再通过 `bpf_link_update` 原地原子替换已 pin 的 `xdp_<ifname>` link（打印 `XDP_LINK iface=<if> action=replaced pin=<path>`），无 `EBUSY`、无摘挂瞬断、存量流零回踢。
 4. **模式切换例外**：在 `drv` 与 `skb` 之间切换 `--xdp-mode` 时，**必须先删除旧的 `/sys/fs/bpf/thunderwall/links/xdp_<ifname>`**，再启动新模式进程。
 
 > [!WARNING]
@@ -202,14 +202,17 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 
 | 日志标记 | 含义 | 状态 |
 | :--- | :--- | :--- |
+| `BPF_MAPS dir=<path> pinned=23 reused=<n> created=<m>` | 23 张 `thunderwall-ebpf` maps 的 `bpffs` pinning 创建/复用统计（热重启应为 `reused=23 created=0`） | 已在 Wave 12 实现并 KVM 验证 |
 | `XDP_LINK iface=<if> action=attached mode=<Driver\|Skb> pin=<path>` / `XDP_LINK iface=<if> action=replaced pin=<path>` | XDP `bpf_link` 首次挂载或 `bpf_link_update` 原地原子替换 | 已在 `eaa4800` 实现并 KVM 验证 |
 | `PROMISC iface=<if> enabled=<bool> already=<bool>` | `PromiscGuard` 自动开启网卡混杂模式 | 已在 `9da568d` 实现 |
 | `CPU_PIN cpu=<n>` | L1 worker 线程绑定核（在 Core 0 `tw-core0-rpc` 启动后执行） | 已在 `9da568d` 实现 |
 | `RPC_READY addr=unix:///run/thunderwall/control.sock` | ConnectRPC UDS（`0o600`）监听就绪 | 已在 `9da568d` 实现 |
 | `WATCH_POLICY rules=<n> evict=<bool> evicted=<m>` | `--watch-dir` 原子热加载 `rules.conf` 成功 | 已在 `9da568d` 实现 |
-| `WATCH_DATASET kind=<IpTagV4\|Stage0DenyCidr> upserts=... deletes=...` | `--watch-dir` 增量更新 Stage 0 map 成功 | 已在 `9da568d` 实现 |
+| `WATCH_DATASET kind=<IpTagV4\|Stage0DenyCidr> upserts=... deletes=...` | `--watch-dir` 增量更新 Stage 0 map 成功 | 已在 `9da568d` 实现（`stage0_deny.list` 已在 Wave 12 KVM 实测） |
+| `RPC_DATASET kind=<...> replace_all=<bool> upserts=... deletes=...` | ConnectRPC `PatchDataSet` 增量或零盲区全量替换成功 | 已在 Wave 12 支持 `replace_all=true` 并 KVM 验证 |
+| `L1_FRAG status=reassembled_forward len=<n> frags=<k> dir=<dir> verdict=<v>` | 重组分片按出口 MTU 重分片并原子批量入队 TX（`>1522B` 亦支持） | 已在 Wave 12 实现并 KVM 验证 |
 | `WARN WATCH_RELOAD ... keeping LKG policy` | 非法配置被拒绝，已保留 LKG 策略/集合 | 已在 `9da568d` 实现 |
-| `RPC_OVERRIDE_REAP count=<n> mask=0x<hex>` | `OverrideTracker` 回收过期急刹并更新/清零 `override_active_mask` | 已在 `9da568d` 实现 |
+| `RPC_OVERRIDE_REAP count=<n> mask=0x<hex>` | `OverrideTracker` 回收过期急刹并更新/清零 `override_active_mask`（热重启后可回收重建条目） | 已在 `9da568d` 实现（跨重启回收已在 Wave 12 KVM 验证） |
 | `STOP reason=<signal\|timeout> rx=<n> tx=<n> drop=<n> arp=<n>` | 正常退出统计摘要；`reason=signal` 为 `SIGTERM`/`SIGINT` 优雅停止标记 | 已在 `eaa4800` 实现并 KVM 验证 |
 
 ### 4.2 内核与 Map 状态检查
@@ -219,13 +222,11 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 sudo bpftool prog show | grep -A3 thunderwall
 sudo bpftool link show
 
-# 列出当前内核中的 maps（当前仅 pin links/xdp_<ifname>，尚未启用 maps/* pinning）
-sudo bpftool map show
+# 查看 worker 心跳与过载状态（heartbeat_ns 对齐 CLOCK_MONOTONIC）
+sudo bpftool map dump pinned /sys/fs/bpf/thunderwall/maps/WORKER_STATE_MAP
 
-# 注意：bpftool 会将 `WORKER_STATE_MAP` 名称截断显示为 `WORKER_STATE_MA`，
-# 且 `bpftool map dump name ...` 会报 `can't parse name`，请按数字 ID 查询：
-sudo bpftool map dump id <WORKER_STATE_MA_id>   # 心跳与过载状态（CLOCK_MONOTONIC）
-sudo bpftool map dump id <GLOBAL_CFG_id>        # override_active_mask / default_fail_mode / ifindex / l2_flags
+# 查看全局配置（override_active_mask / default_fail_mode / ifindex_a / ifindex_b / l2_flags）
+sudo bpftool map dump pinned /sys/fs/bpf/thunderwall/maps/GLOBAL_CFG
 ```
 
 > [!WARNING]
@@ -233,9 +234,11 @@ sudo bpftool map dump id <GLOBAL_CFG_id>        # override_active_mask / default
 
 ### 4.3 紧急清理 Pin 与 LKG 回滚
 
-- **紧急清理 pinned link（仅在确认需要彻底摘除 XDP、或切换 `drv <-> skb` 时执行）**：
+- **紧急清理 pinned link 与 maps（仅在确认需要彻底摘除 XDP、切换 `drv <-> skb`，或重置不兼容 pinned map 时执行；启动参数 `--unpin-on-exit` 退出时会自动清理全部 2 个 links 与 23 张 maps）**：
   ```bash
   sudo rm -f /sys/fs/bpf/thunderwall/links/xdp_eth1 /sys/fs/bpf/thunderwall/links/xdp_eth2
+  # 如需同时清除全部 23 张 pinned maps（会丢弃存量 flow/override/stage0 状态）：
+  sudo rm -f /sys/fs/bpf/thunderwall/maps/*
   ```
   > 删除最后一个引用该 `bpf_link` 的 pin 文件后，内核会立即卸载对应网卡上的 XDP 程序并终止 L0 过滤/保底；若仅需恢复异常的 `IFF_PROMISC`，可执行 `sudo ip link set eth1 promisc off && sudo ip link set eth2 promisc off`。
 - **LKG 回滚行为**：
