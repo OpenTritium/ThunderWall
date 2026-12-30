@@ -10,19 +10,20 @@
 #         cargo +nightly build --manifest-path crates/thunderwall-ebpf/Cargo.toml \
 #           --features bpf --target bpfel-unknown-none -Z build-std=core --release
 #         cargo +nightly build --manifest-path crates/thunderwall-loader/Cargo.toml \
-#           --features rpc --release
+#           --features rpc,wasm-aot --release
 #       Then package:
 #         docker build -f deploy/docker/Dockerfile -t thunderwall:latest .
 #         # (explicit: --target runtime-prebuilt)
 #
 #   - runtime (full in-Docker build):
-#       Compiles both `thunderwall-ebpf` and `thunderwall-loader --features rpc`
+#       Compiles `thunderwall-ebpf` and `thunderwall-loader` (default features: `rpc,wasm-aot`)
 #       inside a `debian:trixie` builder stage (matching `debian:trixie-slim` glibc).
 #       Build:
 #         docker build -f deploy/docker/Dockerfile --target runtime -t thunderwall:latest .
 #       Optional pinning:
 #         --build-arg RUST_NIGHTLY=nightly-YYYY-MM-DD \
-#         --build-arg BPF_LINKER_VERSION=<version>
+#         --build-arg BPF_LINKER_VERSION=<version> \
+#         --build-arg LOADER_FEATURES=rpc,wasm-aot
 #
 # Note: Build context is the repository root (`../..` from `deploy/docker/`).
 # For smaller build contexts during frequent `runtime-prebuilt` packaging, operators
@@ -34,6 +35,7 @@ FROM debian:trixie AS builder
 # requires nightly `-Z build-std=core` for `bpfel-unknown-none`.
 ARG RUST_NIGHTLY=nightly
 ARG BPF_LINKER_VERSION=""
+ARG LOADER_FEATURES="rpc,wasm-aot"
 
 ENV CARGO_HOME=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup \
@@ -64,7 +66,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 WORKDIR /src
 
 # Copy workspace manifests, protobuf contract, and crates.
-# Note: `thunderwall-ebpf`, `thunderwall-loader`, and `thunderwall-rpc` are excluded
+# Note: the 5 standalone crates (`ebpf`, `loader`, `rpc`, `wasm`, `l2`) are excluded
 # from the root workspace and each carries its own `Cargo.lock`.
 COPY Cargo.toml Cargo.lock ./
 COPY proto ./proto
@@ -78,7 +80,7 @@ RUN cargo "+${RUST_NIGHTLY}" build \
         --release \
     && cargo "+${RUST_NIGHTLY}" build \
         --manifest-path crates/thunderwall-loader/Cargo.toml \
-        --features rpc \
+        --features "${LOADER_FEATURES}" \
         --release
 
 FROM debian:trixie-slim AS runtime

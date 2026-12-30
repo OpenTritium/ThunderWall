@@ -69,21 +69,43 @@ services:
       - --token-readonly
       - ${TW_RO_TOKEN:?set TW_RO_TOKEN}
       # Optional flags:
+      # - --queues
+      # - "2"
+      # - --cpus
+      # - "1,2"
+      # - --frag-worker
+      # - --send-rst
       # - --token-intel
       # - ${TW_INTEL_TOKEN:?set TW_INTEL_TOKEN}
+      # - --metrics-bind
+      # - 127.0.0.1:9100
+      # - --rpc-tls-cert
+      # - /etc/thunderwall/tls/server.crt
+      # - --rpc-tls-key
+      # - /etc/thunderwall/tls/server.key
+      # - --rpc-tls-client-ca
+      # - /etc/thunderwall/tls/client-ca.crt
+      # - --reverse-connect
+      # - controller.example:9443
+      # - --reverse-agent-id
+      # - edge-01
+      # - --reverse-tls-ca
+      # - /etc/thunderwall/tls/controller-ca.crt
+      # - --wasm-plugin
+      # - /etc/thunderwall/plugins/socks5.cwasm
       # - --deny-sni
       # - example.invalid
       # - --fail-mode
       # - closed
       # - --span
 
-  # Example unprivileged external control-plane / telemetry sidecar illustrating
-  # privilege separation: no Linux capabilities, read-only rootfs, and access only
-  # to the shared 0o600 UDS directory and policy/dataset directory.
+  # Example unprivileged Tier C sidecar (`thunderwall-l2`) illustrating privilege
+  # separation: no Linux capabilities, read-only rootfs, and access only to the shared
+  # 0o600 UDS directory for StreamFlowEvents / UpsertFlowOverride.
   #
-  # control-sidecar:
-  #   image: your-registry/thunderwall-control-agent:latest
-  #   container_name: thunderwall-control-sidecar
+  # thunderwall-l2:
+  #   image: your-registry/thunderwall-l2:latest
+  #   container_name: thunderwall-l2
   #   cap_drop:
   #     - ALL
   #   read_only: true
@@ -91,8 +113,12 @@ services:
   #     - no-new-privileges:true
   #   volumes:
   #     - /run/thunderwall:/run/thunderwall
-  #     - /etc/thunderwall:/etc/thunderwall
-  #   environment:
-  #     - TW_RPC_UDS=/run/thunderwall/control.sock
-  #     - TW_ADMIN_TOKEN=${TW_ADMIN_TOKEN:?set TW_ADMIN_TOKEN}
+  #   command:
+  #     - --rpc-uds
+  #     - /run/thunderwall/control.sock
+  #     - --rpc-token
+  #     - ${TW_INTEL_TOKEN:?set TW_INTEL_TOKEN}
+  #     - --heuristics-shadow
+  #     - --webhook-bind
+  #     - 127.0.0.1:9080
   #   restart: unless-stopped
