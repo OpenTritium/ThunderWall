@@ -226,6 +226,7 @@ pub trait OverrideOps {
 }
 
 /// Computes `GLOBAL_CFG.override_active_mask` from per-map occupancy flags.
+#[allow(dead_code)]
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "matches four independent OVERRIDE_MASK_* map flags"

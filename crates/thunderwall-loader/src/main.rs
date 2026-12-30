@@ -11,10 +11,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "rpc"), allow(dead_code))]
 mod control_bridge;
 mod frag_bridge;
 mod lifecycle;
+#[cfg(feature = "rpc")]
+mod live_control;
+#[cfg(feature = "rpc")]
+mod rpc_runtime;
 
 use aya::Ebpf;
 use aya::Pod;
@@ -25,6 +29,13 @@ use aya::programs::{Xdp, XdpMode};
 use control_bridge::{PodAllow, PodBlock, PodGlobalCfg, PodKey};
 use frag_bridge::{FragBridge, FragBridgeResult};
 use lifecycle::{LifecycleAction, LifecycleTracker, TCP_FIN, TCP_RST, TCP_SYN};
+#[cfg(feature = "rpc")]
+use rpc_runtime::{
+    ChannelControlHook, DEFAULT_CMD_QUEUE_CAPACITY, DEFAULT_CMD_TIMEOUT, RpcRuntimeConfig,
+    spawn_rpc_runtime,
+};
+#[cfg(feature = "rpc")]
+use thunderwall_api::{DualTelemetryRing, Scope, StatsDeltaTracker, TokenAuthorizer, TokenEntry};
 use thunderwall_common::{
     AllowFlowVal, BlockFlowVal, CFG_FLAG_IP_TAG_ACTIVE, FLOW_STATE_ALLOW, FLOW_STATE_CLOSING,
     FRAG_SLOT_INGRESS, FailMode, L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B, L2_FLAG_ALLOW_STP_A,
@@ -42,6 +53,8 @@ use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, parse_frame
 use thunderwall_io::poller::{AdaptivePoller, POLLIN_BIT, PollAction};
 use thunderwall_io::umem::FramePool;
 use thunderwall_policy::{PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec};
+#[cfg(feature = "rpc")]
+use thunderwall_rpc::{BindMode, EngineState, WorkerStatus};
 
 const MAX_QUEUES_PER_PORT: u32 = 32;
 const RING_DEPTH: u32 = 256;
@@ -49,6 +62,12 @@ const UMEM_FRAMES: u32 = 2048; // 4 * 2 * 256
 const FILL_TARGET: usize = 128;
 const BURST: usize = 32;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(25);
+#[cfg(feature = "rpc")]
+const TELEMETRY_STATUS_INTERVAL: Duration = Duration::from_millis(250);
+#[cfg(feature = "rpc")]
+const TELEMETRY_RING_CAPACITY: usize = 1024;
+#[cfg(feature = "rpc")]
+const STATS_TRACKER_CAPACITY: usize = 16_384;
 const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
 const LIFECYCLE_CAPACITY: usize = 4_096;
 
@@ -75,8 +94,22 @@ struct Config {
     max_seconds: Option<u64>,
     unpin_on_exit: bool,
     no_promisc: bool,
+    #[cfg(feature = "rpc")]
+    rpc: Option<RpcRuntimeConfig>,
 }
 
+#[cfg(feature = "rpc")]
+fn parse_token_arg(flag: &str, value: Option<String>, scope: Scope) -> Result<TokenEntry, String> {
+    let token = value.ok_or_else(|| format!("missing {flag}"))?;
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "{flag} must be non-empty printable ASCII without whitespace"
+        ));
+    }
+    Ok(TokenEntry { token, scope })
+}
+
+#[allow(clippy::too_many_lines)]
 fn parse_args() -> Result<Config, String> {
     let mut bpf_obj = None;
     let mut iface_a = None;
@@ -93,6 +126,14 @@ fn parse_args() -> Result<Config, String> {
     let mut max_seconds = None;
     let mut unpin_on_exit = false;
     let mut no_promisc = false;
+    #[cfg(feature = "rpc")]
+    let mut rpc_bind: Option<std::net::SocketAddr> = None;
+    #[cfg(feature = "rpc")]
+    let mut rpc_uds: Option<PathBuf> = None;
+    #[cfg(feature = "rpc")]
+    let mut unsafe_allow_plaintext_bind = false;
+    #[cfg(feature = "rpc")]
+    let mut rpc_tokens: Vec<TokenEntry> = Vec::new();
 
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -127,9 +168,65 @@ fn parse_args() -> Result<Config, String> {
             }
             "--unpin-on-exit" => unpin_on_exit = true,
             "--no-promisc" => no_promisc = true,
+            #[cfg(feature = "rpc")]
+            "--rpc-bind" => {
+                let s = it.next().ok_or("missing --rpc-bind")?;
+                rpc_bind = Some(s.parse().map_err(|e| format!("bad --rpc-bind: {e}"))?);
+            }
+            #[cfg(feature = "rpc")]
+            "--rpc-uds" => rpc_uds = Some(PathBuf::from(it.next().ok_or("missing --rpc-uds")?)),
+            #[cfg(feature = "rpc")]
+            "--unsafe-allow-plaintext-bind" => unsafe_allow_plaintext_bind = true,
+            #[cfg(feature = "rpc")]
+            "--token-admin" => {
+                rpc_tokens.push(parse_token_arg("--token-admin", it.next(), Scope::Admin)?);
+            }
+            #[cfg(feature = "rpc")]
+            "--token-intel" => {
+                rpc_tokens.push(parse_token_arg("--token-intel", it.next(), Scope::Intel)?);
+            }
+            #[cfg(feature = "rpc")]
+            "--token-readonly" => {
+                rpc_tokens.push(parse_token_arg(
+                    "--token-readonly",
+                    it.next(),
+                    Scope::ReadOnly,
+                )?);
+            }
             other => return Err(format!("unknown flag: {other}")),
         }
     }
+
+    #[cfg(feature = "rpc")]
+    let rpc = match (rpc_bind, rpc_uds) {
+        (Some(_), Some(_)) => {
+            return Err("--rpc-bind and --rpc-uds are mutually exclusive".to_owned());
+        }
+        (Some(bind), None) => {
+            let bind_mode = BindMode::TcpPlaintext {
+                bind,
+                unsafe_allow_plaintext_bind,
+            };
+            bind_mode.validate_bind().map_err(|e| e.to_string())?;
+            Some(RpcRuntimeConfig {
+                bind_mode,
+                authorizer: (!rpc_tokens.is_empty()).then(|| TokenAuthorizer::new(rpc_tokens)),
+            })
+        }
+        (None, Some(socket_path)) => Some(RpcRuntimeConfig {
+            bind_mode: BindMode::Uds { socket_path },
+            authorizer: (!rpc_tokens.is_empty()).then(|| TokenAuthorizer::new(rpc_tokens)),
+        }),
+        (None, None) => {
+            if !rpc_tokens.is_empty() || unsafe_allow_plaintext_bind {
+                return Err(
+                    "--token-* and --unsafe-allow-plaintext-bind require --rpc-bind or --rpc-uds"
+                        .to_owned(),
+                );
+            }
+            None
+        }
+    };
 
     Ok(Config {
         bpf_obj: bpf_obj.ok_or("required: --bpf-obj <path>")?,
@@ -147,6 +244,8 @@ fn parse_args() -> Result<Config, String> {
         max_seconds,
         unpin_on_exit,
         no_promisc,
+        #[cfg(feature = "rpc")]
+        rpc,
     })
 }
 
@@ -374,6 +473,33 @@ struct RxContext<'a> {
     pool: &'a mut FramePool,
     tx_total: &'a mut u64,
     drop_total: &'a mut u64,
+    #[cfg(feature = "rpc")]
+    telemetry_ring: Option<&'a DualTelemetryRing>,
+}
+
+fn emit_drop_verdict_if_enabled(outcome: Option<PacketOutcome>, ctx: &RxContext<'_>) {
+    #[cfg(feature = "rpc")]
+    if let (
+        Some(ring),
+        Some(PacketOutcome {
+            offload: Some(off), ..
+        }),
+    ) = (ctx.telemetry_ring, outcome)
+        && off.action == RuleAction::Drop
+    {
+        live_control::emit_offload_verdict(ring, &off);
+    }
+    #[cfg(not(feature = "rpc"))]
+    let _ = (outcome, ctx);
+}
+
+fn emit_allow_verdict_if_enabled(off: &FlowOffload, ctx: &RxContext<'_>) {
+    #[cfg(feature = "rpc")]
+    if let Some(ring) = ctx.telemetry_ring {
+        live_control::emit_offload_verdict(ring, off);
+    }
+    #[cfg(not(feature = "rpc"))]
+    let _ = (off, ctx);
 }
 
 fn handle_reassembled_frag(
@@ -388,6 +514,7 @@ fn handle_reassembled_frag(
     let outcome = Some(ctx.pipeline.inspect_frame(reasm_frame, now_sec, ctx.report));
     let (should_forward, mut label, deferred_allow) =
         resolve_outcome(outcome, now_sec, ctx.allow_map, ctx.block_map);
+    emit_drop_verdict_if_enabled(outcome, ctx);
     let already_allowed = matches!(
         outcome,
         Some(PacketOutcome {
@@ -426,6 +553,7 @@ fn handle_reassembled_frag(
                 sock_tx.wakeup_tx_if_needed();
                 if let Some(off) = &deferred_allow {
                     apply_offload(off, now_sec, ctx.allow_map, ctx.block_map);
+                    emit_allow_verdict_if_enabled(off, ctx);
                 }
             } else {
                 let _ = ctx.pool.release_cq_addr(base_addr);
@@ -473,6 +601,7 @@ fn process_rx_desc(
             let outcome = Some(ctx.pipeline.inspect_frame(frame, now_sec, ctx.report));
             let (should_forward, mut label, deferred_allow) =
                 resolve_outcome(outcome, now_sec, ctx.allow_map, ctx.block_map);
+            emit_drop_verdict_if_enabled(outcome, ctx);
             let already_allowed = matches!(
                 outcome,
                 Some(PacketOutcome {
@@ -493,6 +622,7 @@ fn process_rx_desc(
                 sock_tx.wakeup_tx_if_needed();
                 if let Some(off) = deferred_allow {
                     apply_offload(&off, now_sec, ctx.allow_map, ctx.block_map);
+                    emit_allow_verdict_if_enabled(&off, ctx);
                 }
             } else {
                 if deferred_allow.is_some() {
@@ -697,6 +827,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         HashMap::try_from(bpf.take_map("BLOCK_FLOW_MAP").unwrap())?;
     let mut arp_rb = RingBuf::try_from(bpf.take_map("ARP_RINGBUF").unwrap())?;
 
+    #[cfg(feature = "rpc")]
+    let mut rpc_session = if let Some(rpc_cfg) = cfg.rpc {
+        let maps = live_control::LiveControlMaps::take_from(&mut bpf, &cfg.deny_tag_ips)?;
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(DEFAULT_CMD_QUEUE_CAPACITY);
+        let hook = Arc::new(ChannelControlHook::new(cmd_tx, DEFAULT_CMD_TIMEOUT));
+        let ring = Arc::new(DualTelemetryRing::new(
+            TELEMETRY_RING_CAPACITY,
+            TELEMETRY_RING_CAPACITY,
+        ));
+        let state = Arc::new(EngineState::default().with_hook(hook));
+        let bind_label = match &rpc_cfg.bind_mode {
+            BindMode::Uds { socket_path } => format!("unix://{}", socket_path.display()),
+            BindMode::TcpPlaintext { bind, .. } => format!("http://{bind}"),
+        };
+        let handle = spawn_rpc_runtime(rpc_cfg, Arc::clone(&state), Arc::clone(&ring))?;
+        println!("RPC_READY addr={bind_label}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        Some((
+            handle,
+            state,
+            ring,
+            cmd_rx,
+            maps,
+            StatsDeltaTracker::new(STATS_TRACKER_CAPACITY),
+            Instant::now(),
+        ))
+    } else {
+        None
+    };
+
     let mut inflight_a = 0usize;
     let mut inflight_b = 0usize;
     refill_fill_queue(&mut sock_a, &mut pool, &mut inflight_a);
@@ -789,6 +949,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let tick_ns = clock_monotonic_ns()?;
         let now_sec = (tick_ns / 1_000_000_000) as u32;
+        #[cfg(feature = "rpc")]
+        if let Some((_, state, ring, cmd_rx, maps, stats_tracker, last_stats)) =
+            rpc_session.as_mut()
+        {
+            work += live_control::drain_control_cmds(
+                cmd_rx,
+                maps,
+                &mut pipeline,
+                &mut allow_map,
+                &mut block_map,
+                now_sec,
+                FLOW_IDLE_TIMEOUT_SEC,
+            );
+            if last_stats.elapsed() >= TELEMETRY_STATUS_INTERVAL {
+                let _ = maps.poll_stats(stats_tracker, ring, now_sec);
+                state.set_rss_bytes(live_control::read_rss_bytes());
+                state.set_workers(vec![WorkerStatus {
+                    worker_id: 0,
+                    last_heartbeat_age_ms: u64::try_from(last_hb.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                    overloaded: bp_monitor.is_overloaded(),
+                    rx_packets: rx_total,
+                    active_flows: pipeline.active_flows() as u64,
+                    stage2_flows: 0,
+                    dropped_low_prio_events: ring.dropped_low_total(),
+                    dropped_high_prio_events: ring.dropped_high_total(),
+                    ..WorkerStatus::default()
+                }]);
+                *last_stats = Instant::now();
+            }
+        }
         let reaped = frag_bridge.reap_expired(tick_ns / 1_000_000);
         if reaped > 0 {
             println!("L1_FRAG status=drop reason=timeout reaped={reaped}");
@@ -812,6 +1003,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pool: &mut pool,
                 tx_total: &mut tx_total,
                 drop_total: &mut drop_total,
+                #[cfg(feature = "rpc")]
+                telemetry_ring: rpc_session.as_ref().map(|s| s.2.as_ref()),
             };
             process_rx_desc(
                 "A->B",
@@ -841,6 +1034,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pool: &mut pool,
                 tx_total: &mut tx_total,
                 drop_total: &mut drop_total,
+                #[cfg(feature = "rpc")]
+                telemetry_ring: rpc_session.as_ref().map(|s| s.2.as_ref()),
             };
             process_rx_desc(
                 "B->A",
@@ -872,6 +1067,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 timeout_ms,
             )?;
         }
+    }
+
+    #[cfg(feature = "rpc")]
+    if let Some((handle, _, _, _, _, _, _)) = rpc_session {
+        handle.shutdown();
     }
 
     println!("STOP rx={rx_total} tx={tx_total} drop={drop_total} arp={arp_total}");
