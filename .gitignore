@@ -1,5 +1,6 @@
 /target
 /crates/thunderwall-ebpf/target
+/crates/thunderwall-loader/target
 *.pcap
 *.pcapng
 *.log
