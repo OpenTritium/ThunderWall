@@ -17,9 +17,10 @@ mod control_bridge;
 
 use control_bridge::{
     DataSetMapOps, DeltaSummary, OVERRIDE_REASON_CONTROL, OverrideOps, OverrideTargetSpec,
-    OverrideTracker, PodFlowStats, apply_ip_tag_v4_delta, apply_override,
-    apply_stage0_bypass_cidr_delta, apply_stage0_deny_cidr_delta, parse_cidr_v4, parse_cidr_v6,
-    recompute_override_mask, record_stats_sample, sum_per_cpu_stats,
+    OverrideTracker, PodFlowStats, apply_ip_tag_v4_delta, apply_ip_tag_v4_replace, apply_override,
+    apply_stage0_bypass_cidr_delta, apply_stage0_bypass_cidr_replace, apply_stage0_deny_cidr_delta,
+    apply_stage0_deny_cidr_replace, parse_cidr_v4, parse_cidr_v6, recompute_override_mask,
+    record_stats_sample, sum_per_cpu_stats,
 };
 
 #[derive(Default)]
@@ -141,22 +142,51 @@ struct FakeDataSetOps {
     bypass_v6: BTreeMap<(u8, [u8; 16]), u32>,
     l2_flags: u32,
     mutations: usize,
+    ops_log: Vec<String>,
 }
 
 impl DataSetMapOps for FakeDataSetOps {
     fn upsert_ip_tag_v4(&mut self, ip: &[u8; 4], tag: u32) -> Result<(), String> {
         self.mutations += 1;
+        self.ops_log.push(format!(
+            "upsert_tag:{}.{}.{}.{}",
+            ip[0], ip[1], ip[2], ip[3]
+        ));
         self.ip_tags.insert(*ip, tag);
         Ok(())
     }
 
     fn delete_ip_tag_v4(&mut self, ip: &[u8; 4]) -> Result<bool, String> {
         self.mutations += 1;
+        self.ops_log.push(format!(
+            "delete_tag:{}.{}.{}.{}",
+            ip[0], ip[1], ip[2], ip[3]
+        ));
         Ok(self.ip_tags.remove(ip).is_some())
     }
 
     fn ip_tag_v4_len(&self) -> usize {
         self.ip_tags.len()
+    }
+
+    fn ip_tag_v4_keys(&self) -> Vec<[u8; 4]> {
+        self.ip_tags.keys().copied().collect()
+    }
+
+    fn deny_v4_keys(&self) -> Vec<(u8, [u8; 4])> {
+        self.deny_v4.iter().copied().collect()
+    }
+
+    fn deny_v6_keys(&self) -> Vec<(u8, [u8; 16])> {
+        self.deny_v6.iter().copied().collect()
+    }
+
+    fn bypass_v4_keys(&self) -> Vec<(u8, [u8; 4])> {
+        self.bypass_v4.keys().copied().collect()
+    }
+
+    fn bypass_v6_keys(&self) -> Vec<(u8, [u8; 16])> {
+        self.bypass_v6.keys().copied().collect()
     }
 
     fn upsert_deny_v4(&mut self, prefix_len: u8, addr: &[u8; 4]) -> Result<(), String> {
@@ -1014,6 +1044,195 @@ fn override_tracker_keeps_failing_key_tracked_and_clears_missing_enoent_entries(
     assert_eq!(
         tracker.reap_expired(&mut ops, 15).expect("enoent reap"),
         (1, 0)
+    );
+    assert!(tracker.is_empty());
+    assert_eq!(ops.mask, 0);
+}
+
+#[test]
+fn apply_ip_tag_v4_replace_prunes_stale_after_upserts_and_rejects_bad_input_atomically() {
+    let mut ops = FakeDataSetOps {
+        l2_flags: L2_FLAG_ALLOW_STP_A | CFG_FLAG_IP_TAG_ACTIVE,
+        ..FakeDataSetOps::default()
+    };
+    ops.ip_tags.insert([10, 0, 0, 1], 1);
+    ops.ip_tags.insert([10, 0, 0, 2], 2);
+
+    // Invalid zero tag rejects without mutating existing map entries or flags.
+    assert!(
+        apply_ip_tag_v4_replace(&mut ops, &[([10, 0, 0, 3], 3), ([10, 0, 0, 4], 0)], &[]).is_err()
+    );
+    assert_eq!(ops.mutations, 0);
+    assert_eq!(ops.ip_tags.len(), 2);
+    assert_eq!(ops.l2_flags, L2_FLAG_ALLOW_STP_A | CFG_FLAG_IP_TAG_ACTIVE);
+
+    // Replace keeps 10.0.0.2 (updated), adds 10.0.0.3, prunes 10.0.0.1, and deletes 10.0.0.4
+    // (explicit delete wins even if also in upserts). Upserts must precede deletes.
+    let summary = apply_ip_tag_v4_replace(
+        &mut ops,
+        &[
+            ([10, 0, 0, 2], 22),
+            ([10, 0, 0, 3], 33),
+            ([10, 0, 0, 4], 44),
+        ],
+        &[[10, 0, 0, 4], [10, 0, 0, 1]],
+    )
+    .expect("replace");
+    assert_eq!(
+        summary,
+        DeltaSummary {
+            applied_upserts: 3,
+            applied_deletes: 2,
+        }
+    );
+    assert_eq!(
+        ops.ops_log,
+        vec![
+            "upsert_tag:10.0.0.2",
+            "upsert_tag:10.0.0.3",
+            "upsert_tag:10.0.0.4",
+            "delete_tag:10.0.0.1",
+            "delete_tag:10.0.0.4",
+        ]
+    );
+    assert_eq!(ops.ip_tags.get(&[10, 0, 0, 2]), Some(&22));
+    assert_eq!(ops.ip_tags.get(&[10, 0, 0, 3]), Some(&33));
+    assert!(!ops.ip_tags.contains_key(&[10, 0, 0, 1]));
+    assert!(!ops.ip_tags.contains_key(&[10, 0, 0, 4]));
+    assert_eq!(ops.l2_flags, L2_FLAG_ALLOW_STP_A | CFG_FLAG_IP_TAG_ACTIVE);
+
+    // Empty upsert clears all entries and clears CFG_FLAG_IP_TAG_ACTIVE.
+    let cleared = apply_ip_tag_v4_replace(&mut ops, &[], &[]).expect("clear");
+    assert_eq!(
+        cleared,
+        DeltaSummary {
+            applied_upserts: 0,
+            applied_deletes: 2,
+        }
+    );
+    assert!(ops.ip_tags.is_empty());
+    assert_eq!(ops.l2_flags, L2_FLAG_ALLOW_STP_A);
+}
+
+#[test]
+fn apply_stage0_deny_and_bypass_replace_prune_stale_and_validate_atomically() {
+    let mut ops = FakeDataSetOps::default();
+    apply_stage0_deny_cidr_delta(&mut ops, &["10.1.0.0/16", "2001:db8:1::/48"], &[])
+        .expect("seed deny");
+    ops.mutations = 0;
+
+    assert!(apply_stage0_deny_cidr_replace(&mut ops, &["10.2.0.0/16", "bad-cidr"], &[]).is_err());
+    assert_eq!(ops.mutations, 0);
+    assert_eq!(ops.deny_v4.len(), 1);
+    assert_eq!(ops.deny_v6.len(), 1);
+
+    let sum = apply_stage0_deny_cidr_replace(
+        &mut ops,
+        &["10.2.0.5/16", "2001:db8:2::1/48"],
+        &["10.2.0.99/16"],
+    )
+    .expect("replace deny");
+    assert_eq!(
+        sum,
+        DeltaSummary {
+            applied_upserts: 2,
+            applied_deletes: 3, // old v4, old v6, and explicit delete of 10.2.0.0/16
+        }
+    );
+    assert!(ops.deny_v4.is_empty());
+    assert_eq!(ops.deny_v6.len(), 1);
+
+    let mut bops = FakeDataSetOps::default();
+    apply_stage0_bypass_cidr_delta(
+        &mut bops,
+        &[("10.10.0.0/16", 1), ("2001:db8:a::/48", 2)],
+        &[],
+    )
+    .expect("seed bypass");
+    assert_eq!(bops.l2_flags, CFG_FLAG_STAGE0_BYPASS_ACTIVE);
+    bops.mutations = 0;
+
+    assert!(apply_stage0_bypass_cidr_replace(&mut bops, &[("10.20.0.0/16", 0)], &[]).is_err());
+    assert_eq!(bops.mutations, 0);
+    assert_eq!(bops.bypass_len(), 2);
+
+    let bsum = apply_stage0_bypass_cidr_replace(&mut bops, &[("10.20.0.1/16", 4)], &[])
+        .expect("replace bypass");
+    assert_eq!(
+        bsum,
+        DeltaSummary {
+            applied_upserts: 1,
+            applied_deletes: 2,
+        }
+    );
+    assert_eq!(bops.bypass_len(), 1);
+    assert_eq!(bops.l2_flags, CFG_FLAG_STAGE0_BYPASS_ACTIVE);
+
+    let bclear = apply_stage0_bypass_cidr_replace(&mut bops, &[], &[]).expect("clear bypass");
+    assert_eq!(
+        bclear,
+        DeltaSummary {
+            applied_upserts: 0,
+            applied_deletes: 1,
+        }
+    );
+    assert_eq!(bops.bypass_len(), 0);
+    assert_eq!(bops.l2_flags, 0);
+}
+
+#[test]
+fn override_tracker_seed_existing_rehydrates_and_reaps_expired_only() {
+    let mut ops = FakeOverrideOps::default();
+    let mut tracker = OverrideTracker::new();
+    let ip_expired = [192, 0, 2, 10];
+    let ip_live = [192, 0, 2, 11];
+    let cidr_v4 = (24u8, [198, 51, 100, 0]);
+    let val_expired = thunderwall_common::BlockFlowVal {
+        expire_sec: 100,
+        reason: OVERRIDE_REASON_CONTROL,
+        rule_id: 1,
+        flags: 0,
+        ..thunderwall_common::BlockFlowVal::default()
+    };
+    let val_live = thunderwall_common::BlockFlowVal {
+        expire_sec: 120,
+        reason: OVERRIDE_REASON_CONTROL,
+        rule_id: 2,
+        flags: 0,
+        ..thunderwall_common::BlockFlowVal::default()
+    };
+
+    ops.ipv4.insert(ip_expired, val_expired);
+    ops.ipv4.insert(ip_live, val_live);
+    ops.cidr_v4.insert(cidr_v4, val_live);
+    ops.mask = OVERRIDE_MASK_IPV4 | OVERRIDE_MASK_CIDR;
+
+    tracker.seed_existing(OverrideTargetSpec::Ipv4(ip_expired), 100);
+    tracker.seed_existing(OverrideTargetSpec::Ipv4(ip_live), 120);
+    tracker.seed_existing(
+        OverrideTargetSpec::CidrV4 {
+            prefix_len: 24,
+            addr: [198, 51, 100, 77],
+        },
+        120,
+    );
+    assert_eq!(tracker.len(), 3);
+    assert_eq!(
+        tracker.active_mask(),
+        OVERRIDE_MASK_IPV4 | OVERRIDE_MASK_CIDR
+    );
+
+    assert_eq!(
+        tracker.reap_expired(&mut ops, 100).expect("reap expired"),
+        (1, OVERRIDE_MASK_IPV4 | OVERRIDE_MASK_CIDR)
+    );
+    assert!(!ops.ipv4.contains_key(&ip_expired));
+    assert!(ops.ipv4.contains_key(&ip_live));
+    assert!(ops.cidr_v4.contains_key(&cidr_v4));
+
+    assert_eq!(
+        tracker.reap_expired(&mut ops, 120).expect("reap all"),
+        (2, 0)
     );
     assert!(tracker.is_empty());
     assert_eq!(ops.mask, 0);

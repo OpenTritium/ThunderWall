@@ -80,7 +80,7 @@ fn flow_target(
 }
 
 type RecordedOverride = (u64, OverrideTargetSpec, bool, u32, u32);
-type RecordedPatch = (DataSetPatchKind, Vec<(String, u32)>, Vec<String>);
+type RecordedPatch = (DataSetPatchKind, Vec<(String, u32)>, Vec<String>, bool);
 
 fn spawn_override_consumer(
     rx: mpsc::Receiver<ControlCmd>,
@@ -116,6 +116,7 @@ fn spawn_dataset_consumer(
                 kind,
                 upserts,
                 deletes,
+                replace_all,
                 reply,
             } = cmd
             else {
@@ -126,7 +127,7 @@ fn spawn_dataset_consumer(
                 u32::try_from(deletes.len()).unwrap(),
             );
             let _ = reply.send(Ok(counts));
-            cmds.push((kind, upserts, deletes));
+            cmds.push((kind, upserts, deletes, replace_all));
         }
         cmds
     })
@@ -362,10 +363,22 @@ fn dataset_patch_conversions_accept_supported_targets() {
         vec![entry("10.20.0.0/16", u64::from(u32::MAX))],
         vec![],
     );
+    let mut p4 = delta(
+        "ip_tag_v4",
+        DataSetKind::DATA_SET_KIND_ENTITY_TAG,
+        vec![entry("198.51.100.9", 0x09)],
+        vec![],
+    );
+    p4.replace_all = true;
     assert_eq!(hook.on_patch_dataset(&p1, 1).expect("ip_tag_v4"), (1, 1));
     assert_eq!(hook.on_patch_dataset(&p2, 2).expect("stage0_deny"), (1, 0));
     assert_eq!(
         hook.on_patch_dataset(&p3, 3).expect("stage0_bypass"),
+        (1, 0)
+    );
+    assert_eq!(
+        hook.on_patch_dataset(&p4, 4)
+            .expect("ip_tag_v4 replace_all"),
         (1, 0)
     );
 
@@ -376,17 +389,26 @@ fn dataset_patch_conversions_accept_supported_targets() {
             (
                 DataSetPatchKind::IpTagV4,
                 vec![("198.51.100.1".to_owned(), 0x05)],
-                vec!["198.51.100.2".to_owned()]
+                vec!["198.51.100.2".to_owned()],
+                false,
             ),
             (
                 DataSetPatchKind::Stage0DenyCidr,
                 vec![("203.0.113.0/24".to_owned(), 0)],
-                Vec::new()
+                Vec::new(),
+                false,
             ),
             (
                 DataSetPatchKind::Stage0BypassCidr,
                 vec![("10.20.0.0/16".to_owned(), u32::MAX)],
-                Vec::new()
+                Vec::new(),
+                false,
+            ),
+            (
+                DataSetPatchKind::IpTagV4,
+                vec![("198.51.100.9".to_owned(), 0x09)],
+                Vec::new(),
+                true,
             ),
         ]
     );
@@ -410,12 +432,6 @@ fn dataset_patch_conversions_reject_unsupported_and_bad_tags() {
         DataSetDelta {
             set_id: "domains".to_owned(),
             kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_DOMAIN),
-            ..DataSetDelta::default()
-        },
-        DataSetDelta {
-            set_id: "ip_tag_v4".to_owned(),
-            kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_ENTITY_TAG),
-            replace_all: true,
             ..DataSetDelta::default()
         },
     ] {
@@ -444,6 +460,7 @@ fn dataset_patch_conversions_reject_unsupported_and_bad_tags() {
                 &DataSetDelta {
                     set_id: set_id.to_owned(),
                     kind: EnumValue::Known(kind),
+                    replace_all: true,
                     upserts: vec![
                         DataSetEntry {
                             key: "10.0.0.1".to_owned(),

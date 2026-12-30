@@ -68,6 +68,7 @@ pub enum ControlCmd {
         kind: DataSetPatchKind,
         upserts: Vec<(String, u32)>,
         deletes: Vec<String>,
+        replace_all: bool,
         reply: mpsc::SyncSender<Result<(u32, u32), HookError>>,
     },
 }
@@ -166,12 +167,13 @@ impl ControlPlaneHook for ChannelControlHook {
         req: &DataSetDelta,
         _next_revision: u64,
     ) -> Result<(u32, u32), HookError> {
-        let (kind, upserts, deletes) = convert_dataset_delta(req)?;
+        let (kind, upserts, deletes, replace_all) = convert_dataset_delta(req)?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let cmd = ControlCmd::PatchDataSet {
             kind,
             upserts,
             deletes,
+            replace_all,
             reply: reply_tx,
         };
         self.send_and_wait(cmd, &reply_rx)
@@ -314,16 +316,9 @@ fn convert_flow_target(flow: &FlowKey) -> Result<OverrideTargetSpec, HookError> 
     Ok(OverrideTargetSpec::Flow(key))
 }
 
-type ConvertedDataSetDelta = (DataSetPatchKind, Vec<(String, u32)>, Vec<String>);
+type ConvertedDataSetDelta = (DataSetPatchKind, Vec<(String, u32)>, Vec<String>, bool);
 
 fn convert_dataset_delta(req: &DataSetDelta) -> Result<ConvertedDataSetDelta, HookError> {
-    if req.replace_all {
-        return Err(HookError::new(
-            "UNIMPLEMENTED",
-            "replace_all is not supported for Stage 0 delta maps",
-        ));
-    }
-
     let kind = match (req.kind, req.set_id.as_str()) {
         (EnumValue::Known(DataSetKind::DATA_SET_KIND_ENTITY_TAG), "ip_tag_v4") => {
             DataSetPatchKind::IpTagV4
@@ -379,7 +374,7 @@ fn convert_dataset_delta(req: &DataSetDelta) -> Result<ConvertedDataSetDelta, Ho
         upserts.push((entry.key.clone(), tag));
     }
 
-    Ok((kind, upserts, req.deletes.clone()))
+    Ok((kind, upserts, req.deletes.clone(), req.replace_all))
 }
 
 const fn convert_action(action: thunderwall_api::Action) -> RpcAction {

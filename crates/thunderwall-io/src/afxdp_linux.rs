@@ -617,6 +617,27 @@ impl AfXdpSocket {
         true
     }
 
+    /// Atomically reserves and enqueues all descriptors in `descs` onto the TX ring.
+    ///
+    /// Returns `false` without enqueuing any descriptor if fewer than `descs.len()` slots are
+    /// currently available.
+    pub fn tx_enqueue_batch(&mut self, descs: &[XdpDesc]) -> bool {
+        if descs.is_empty() {
+            return true;
+        }
+        let Ok(count) = u32::try_from(descs.len()) else {
+            return false;
+        };
+        let Some(start) = self.tx.prod_reserve(count) else {
+            return false;
+        };
+        for (i, &desc) in descs.iter().enumerate() {
+            self.tx.prod_write(start.wrapping_add(i as u32), desc);
+        }
+        self.tx.prod_submit(count);
+        true
+    }
+
     /// Returns `true` when the TX ring cannot currently accept another descriptor.
     pub fn tx_is_full(&mut self) -> bool {
         let avail = self.tx.size.wrapping_sub(self.tx.prod_pending());

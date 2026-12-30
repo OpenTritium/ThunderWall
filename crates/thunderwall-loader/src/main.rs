@@ -18,10 +18,10 @@ mod file_reload;
 mod frag_bridge;
 mod lifecycle;
 mod live_control;
+mod map_pin;
 #[cfg(feature = "rpc")]
 mod rpc_runtime;
 
-use aya::Ebpf;
 use aya::Pod;
 use aya::maps::lpm_trie::Key as LpmKey;
 use aya::maps::{Array, DevMap, HashMap, LpmTrie, RingBuf, XskMap};
@@ -30,7 +30,7 @@ use aya::programs::xdp::XdpLink;
 use aya::programs::{Xdp, XdpMode};
 use control_bridge::{OverrideTracker, PodAllow, PodBlock, PodGlobalCfg, PodKey};
 use file_reload::DirReloader;
-use frag_bridge::{FragBridge, FragBridgeResult};
+use frag_bridge::{DEFAULT_EGRESS_L3_MTU, FragBridge, FragBridgeResult, MAX_EGRESS_FRAGS};
 use lifecycle::{LifecycleAction, LifecycleTracker, TCP_FIN, TCP_RST, TCP_SYN};
 #[cfg(feature = "rpc")]
 use rpc_runtime::{
@@ -40,9 +40,9 @@ use rpc_runtime::{
 #[cfg(feature = "rpc")]
 use thunderwall_api::{DualTelemetryRing, Scope, StatsDeltaTracker, TokenAuthorizer, TokenEntry};
 use thunderwall_common::{
-    AllowFlowVal, BlockFlowVal, CFG_FLAG_IP_TAG_ACTIVE, FLOW_STATE_ALLOW, FLOW_STATE_CLOSING,
-    FRAG_SLOT_INGRESS, FailMode, L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B, L2_FLAG_ALLOW_STP_A,
-    L2_FLAG_ALLOW_STP_B, WorkerState,
+    AllowFlowVal, BlockFlowVal, FLOW_STATE_ALLOW, FLOW_STATE_CLOSING, FRAG_SLOT_INGRESS, FailMode,
+    L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B, L2_FLAG_ALLOW_STP_A, L2_FLAG_ALLOW_STP_B,
+    WorkerState,
 };
 use thunderwall_engine::{
     BackpressureMonitor, FlowOffload, Occupancy, PacketOutcome, PacketVerdict, Phase0Pipeline,
@@ -587,38 +587,67 @@ fn handle_reassembled_frag(
         ctx.allow_map,
         now_sec,
     );
-    // Release the raw ingress fragment descriptor immediately; if allowed in inline mode
-    // and within standard Ethernet+VLAN MTU (1522B), copy into an exclusive fresh chunk
-    // and transmit before installing any deferred `ALLOW_FLOW_MAP` entry (iron rule #1).
+    // Release the raw ingress fragment descriptor immediately; if allowed in inline mode,
+    // re-fragment oversized datagrams into `DEFAULT_EGRESS_L3_MTU`, allocate exclusive fresh
+    // chunks, and enqueue the entire fragment batch atomically before installing any deferred
+    // `ALLOW_FLOW_MAP` entry (iron rule #1).
     let _ = ctx.pool.release_cq_addr(desc.addr);
+    let ipv6_frag_id = ctx.frag_bridge.last_ipv6_frag_id();
     let frame_bytes = &ctx.frag_bridge.out_frame()[..len];
-    if should_forward
-        && ctx.deploy_mode == 0
-        && len <= 1522
-        && len <= sock_tx.umem().max_frame_len()
-    {
-        let mut sent = false;
-        if let Some(base_addr) = ctx.pool.alloc() {
-            // SAFETY: `base_addr` was freshly allocated from the single shared `FramePool`
-            // and is not referenced by any ring or active `UmemRegion::slice` borrow.
-            let written = unsafe { sock_tx.umem().write_chunk(base_addr, frame_bytes) };
-            if let Some(tx_desc) = written
-                && sock_tx.tx_enqueue(tx_desc)
-            {
-                sent = true;
-                *ctx.tx_total += 1;
-                sock_tx.wakeup_tx_if_needed();
-                if let Some(off) = &deferred_allow {
-                    apply_offload(off, now_sec, ctx.allow_map, ctx.block_map);
-                    emit_allow_verdict_if_enabled(off, ctx);
+    if should_forward && ctx.deploy_mode == 0 {
+        let mut alloc_addrs = [0u64; MAX_EGRESS_FRAGS];
+        let mut tx_descs = [XdpDesc::default(); MAX_EGRESS_FRAGS];
+        let mut frag_count = 0usize;
+        let mut write_failed = false;
+
+        let frag_res = frag_bridge::fragment_egress_frame(
+            frame_bytes,
+            DEFAULT_EGRESS_L3_MTU,
+            ipv6_frag_id,
+            |frag| {
+                if write_failed || frag_count >= MAX_EGRESS_FRAGS {
+                    write_failed = true;
+                    return;
                 }
-            } else {
-                let _ = ctx.pool.release_cq_addr(base_addr);
-            }
-        }
+                if frag.len() > sock_tx.umem().max_frame_len() {
+                    write_failed = true;
+                    return;
+                }
+                let Some(base_addr) = ctx.pool.alloc() else {
+                    write_failed = true;
+                    return;
+                };
+                // SAFETY: `base_addr` was freshly allocated from the single shared `FramePool`
+                // and is not referenced by any ring or active `UmemRegion::slice` borrow.
+                let Some(tx_desc) = (unsafe { sock_tx.umem().write_chunk(base_addr, frag) }) else {
+                    let _ = ctx.pool.release_cq_addr(base_addr);
+                    write_failed = true;
+                    return;
+                };
+                alloc_addrs[frag_count] = base_addr;
+                tx_descs[frag_count] = tx_desc;
+                frag_count += 1;
+            },
+        );
+
+        let sent = frag_res.is_ok()
+            && !write_failed
+            && frag_count > 0
+            && sock_tx.tx_enqueue_batch(&tx_descs[..frag_count]);
         if sent {
-            println!("L1_FRAG status=reassembled_forward len={len} dir={dir} verdict={label}");
+            *ctx.tx_total += frag_count as u64;
+            sock_tx.wakeup_tx_if_needed();
+            if let Some(off) = &deferred_allow {
+                apply_offload(off, now_sec, ctx.allow_map, ctx.block_map);
+                emit_allow_verdict_if_enabled(off, ctx);
+            }
+            println!(
+                "L1_FRAG status=reassembled_forward len={len} frags={frag_count} dir={dir} verdict={label}"
+            );
         } else {
+            for &addr in &alloc_addrs[..frag_count] {
+                let _ = ctx.pool.release_cq_addr(addr);
+            }
             *ctx.drop_total += 1;
             if deferred_allow.is_some() {
                 label = "drop";
@@ -785,7 +814,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ifindex_a = if_nametoindex(&cfg.iface_a)?;
     let ifindex_b = if_nametoindex(&cfg.iface_b)?;
     let obj_bytes = std::fs::read(&cfg.bpf_obj)?;
-    let mut bpf = Ebpf::load(&obj_bytes)?;
+    let (mut bpf, pin_stats) = map_pin::load_ebpf_with_pinned_maps(&obj_bytes, &cfg.pin_dir)?;
+    println!(
+        "BPF_MAPS dir={} pinned={} reused={} created={}",
+        map_pin::maps_pin_dir(&cfg.pin_dir).display(),
+        pin_stats.pinned,
+        pin_stats.reused,
+        pin_stats.created
+    );
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+
+    let existing_global_cfg = if pin_stats.reused > 0 {
+        let gcfg: Array<_, PodGlobalCfg> = Array::try_from(bpf.map("GLOBAL_CFG").unwrap())?;
+        Some(gcfg.get(&0, 0)?)
+    } else {
+        None
+    };
+    let has_bypass_flow = {
+        let bypass_flow: HashMap<_, PodKey, u32> =
+            HashMap::try_from(bpf.map("STAGE0_BYPASS_FLOW").unwrap())?;
+        bypass_flow.keys().next().transpose()?.is_some()
+    };
 
     let mut l2_flags = 0u32;
     if cfg.allow_stp {
@@ -794,26 +843,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cfg.allow_lldp {
         l2_flags |= L2_FLAG_ALLOW_LLDP_A | L2_FLAG_ALLOW_LLDP_B;
     }
-    if !cfg.deny_tag_ips.is_empty() {
-        l2_flags |= CFG_FLAG_IP_TAG_ACTIVE;
-    }
-    {
-        let mut gcfg: Array<_, PodGlobalCfg> = Array::try_from(bpf.map_mut("GLOBAL_CFG").unwrap())?;
-        gcfg.set(
-            0,
-            &PodGlobalCfg {
-                override_active_mask: 0,
-                default_fail_mode: cfg.fail_mode as u32,
-                ifindex_a,
-                ifindex_b,
-                deploy_mode: cfg.deploy_mode,
-                l2_flags,
-                frag_xsk_slot: FRAG_SLOT_INGRESS,
-                reserved: 0,
-            },
-            0,
-        )?;
-    }
+    let cli_global_cfg = PodGlobalCfg {
+        override_active_mask: 0,
+        default_fail_mode: cfg.fail_mode as u32,
+        ifindex_a,
+        ifindex_b,
+        deploy_mode: cfg.deploy_mode,
+        l2_flags,
+        frag_xsk_slot: FRAG_SLOT_INGRESS,
+        reserved: 0,
+    };
 
     {
         let mut devmap: DevMap<_> = DevMap::try_from(bpf.map_mut("DEVMAP").unwrap())?;
@@ -889,6 +928,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         xskmap.set(MAX_QUEUES_PER_PORT, sock_b.raw_fd(), 0)?;
     }
 
+    // Take separate owned handles to maps needed in the hot loop and rehydrate control state
+    // BEFORE attaching/replacing XDP so reused pinned maps stay consistent with `GLOBAL_CFG`.
+    let mut ws_map: Array<_, PodWorkerState> =
+        Array::try_from(bpf.take_map("WORKER_STATE_MAP").unwrap())?;
+    let mut allow_map: HashMap<_, PodKey, PodAllow> =
+        HashMap::try_from(bpf.take_map("ALLOW_FLOW_MAP").unwrap())?;
+    let mut block_map: HashMap<_, PodKey, PodBlock> =
+        HashMap::try_from(bpf.take_map("BLOCK_FLOW_MAP").unwrap())?;
+    let mut arp_rb = RingBuf::try_from(bpf.take_map("ARP_RINGBUF").unwrap())?;
+    let mut control_maps = live_control::LiveControlMaps::take_from(&mut bpf)?;
+
+    let mut override_tracker = OverrideTracker::new();
+    let _rehydrated = control_maps.rehydrate_overrides(&mut override_tracker)?;
+    let init_ns = clock_monotonic_ns()?;
+    let init_sec = (init_ns / 1_000_000_000) as u32;
+    let (init_reaped, init_override_mask) =
+        override_tracker.reap_expired(&mut control_maps, init_sec)?;
+    if init_reaped > 0 {
+        println!("RPC_OVERRIDE_REAP count={init_reaped} mask=0x{init_override_mask:x}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+    let merged_cfg = map_pin::merge_global_cfg(
+        existing_global_cfg,
+        cli_global_cfg,
+        override_tracker.active_mask(),
+        control_maps.has_ip_tag_v4(),
+        control_maps.has_bypass_cidrs(),
+        has_bypass_flow,
+    );
+    control_maps.write_merged_global_cfg(&merged_cfg)?;
+
     let prog: &mut Xdp = bpf.program_mut("thunderwall_xdp").unwrap().try_into()?;
     prog.load()?;
     let pin_a = attach_and_pin(prog, &cfg.iface_a, cfg.xdp_mode, &cfg.pin_dir)?;
@@ -903,28 +973,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             guard.disarm();
         }
     }
-
-    // Take separate owned handles to maps needed in the hot loop.
-    let mut ws_map: Array<_, PodWorkerState> =
-        Array::try_from(bpf.take_map("WORKER_STATE_MAP").unwrap())?;
-    let mut allow_map: HashMap<_, PodKey, PodAllow> =
-        HashMap::try_from(bpf.take_map("ALLOW_FLOW_MAP").unwrap())?;
-    let mut block_map: HashMap<_, PodKey, PodBlock> =
-        HashMap::try_from(bpf.take_map("BLOCK_FLOW_MAP").unwrap())?;
-    let mut arp_rb = RingBuf::try_from(bpf.take_map("ARP_RINGBUF").unwrap())?;
-
-    #[cfg(feature = "rpc")]
-    let need_control_maps = cfg.watch_dir.is_some() || cfg.rpc.is_some();
-    #[cfg(not(feature = "rpc"))]
-    let need_control_maps = cfg.watch_dir.is_some();
-    let mut control_maps = if need_control_maps {
-        Some(live_control::LiveControlMaps::take_from(
-            &mut bpf,
-            &cfg.deny_tag_ips,
-        )?)
-    } else {
-        None
-    };
 
     #[cfg(feature = "rpc")]
     let mut rpc_session = if let Some(rpc_cfg) = cfg.rpc {
@@ -998,21 +1046,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut poller = AdaptivePoller::new(256, 10);
     let mut frag_bridge = FragBridge::new();
     let mut pipeline = Phase0Pipeline::new(policy, &pipeline_cfg);
-    let mut override_tracker = OverrideTracker::new();
     let mut dir_reloader = match cfg.watch_dir {
         Some(dir) => {
             let mut reloader = DirReloader::new(dir, WATCH_POLL_INTERVAL)?;
-            if let Some(maps) = control_maps.as_mut()
-                && let Some(event) = reloader.poll()?
-            {
-                let init_sec = (now_ns / 1_000_000_000) as u32;
+            if let Some(event) = reloader.poll()? {
+                let watch_sec = (now_ns / 1_000_000_000) as u32;
                 live_control::apply_file_reload_event(
                     event,
-                    maps,
+                    &mut control_maps,
                     &mut pipeline,
                     &mut allow_map,
                     &mut block_map,
-                    init_sec,
+                    watch_sec,
                     FLOW_IDLE_TIMEOUT_SEC,
                 );
             }
@@ -1081,12 +1126,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tick_ns = clock_monotonic_ns()?;
         let now_sec = (tick_ns / 1_000_000_000) as u32;
         #[cfg(feature = "rpc")]
-        if let (Some((_, _, _, cmd_rx, _)), Some(maps)) =
-            (rpc_session.as_mut(), control_maps.as_mut())
-        {
+        if let Some((_, _, _, cmd_rx, _)) = rpc_session.as_mut() {
             work += live_control::drain_control_cmds(
                 cmd_rx,
-                maps,
+                &mut control_maps,
                 &mut override_tracker,
                 &mut pipeline,
                 &mut allow_map,
@@ -1100,17 +1143,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             match reloader.poll() {
                 Ok(Some(event)) => {
-                    if let Some(maps) = control_maps.as_mut() {
-                        live_control::apply_file_reload_event(
-                            event,
-                            maps,
-                            &mut pipeline,
-                            &mut allow_map,
-                            &mut block_map,
-                            now_sec,
-                            FLOW_IDLE_TIMEOUT_SEC,
-                        );
-                    }
+                    live_control::apply_file_reload_event(
+                        event,
+                        &mut control_maps,
+                        &mut pipeline,
+                        &mut allow_map,
+                        &mut block_map,
+                        now_sec,
+                        FLOW_IDLE_TIMEOUT_SEC,
+                    );
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -1120,34 +1161,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             last_watch_poll = Instant::now();
         }
         if last_ctrl_tick.elapsed() >= CONTROL_TICK_INTERVAL {
-            if let Some(maps) = control_maps.as_mut() {
-                match override_tracker.reap_expired(maps, now_sec) {
-                    Ok((reaped, mask)) if reaped > 0 => {
-                        println!("RPC_OVERRIDE_REAP count={reaped} mask=0x{mask:x}");
-                        let _ = std::io::Write::flush(&mut std::io::stdout());
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        eprintln!("WARN RPC_OVERRIDE_REAP err={err}");
-                    }
+            match override_tracker.reap_expired(&mut control_maps, now_sec) {
+                Ok((reaped, mask)) if reaped > 0 => {
+                    println!("RPC_OVERRIDE_REAP count={reaped} mask=0x{mask:x}");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
-                #[cfg(feature = "rpc")]
-                if let Some((_, state, ring, _, stats_tracker)) = rpc_session.as_mut() {
-                    let _ = maps.poll_stats(stats_tracker, ring, now_sec);
-                    state.set_rss_bytes(live_control::read_rss_bytes());
-                    state.set_workers(vec![WorkerStatus {
-                        worker_id: 0,
-                        last_heartbeat_age_ms: u64::try_from(last_hb.elapsed().as_millis())
-                            .unwrap_or(u64::MAX),
-                        overloaded: bp_monitor.is_overloaded(),
-                        rx_packets: rx_total,
-                        active_flows: pipeline.active_flows() as u64,
-                        stage2_flows: 0,
-                        dropped_low_prio_events: ring.dropped_low_total(),
-                        dropped_high_prio_events: ring.dropped_high_total(),
-                        ..WorkerStatus::default()
-                    }]);
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("WARN RPC_OVERRIDE_REAP err={err}");
                 }
+            }
+            #[cfg(feature = "rpc")]
+            if let Some((_, state, ring, _, stats_tracker)) = rpc_session.as_mut() {
+                let _ = control_maps.poll_stats(stats_tracker, ring, now_sec);
+                state.set_rss_bytes(live_control::read_rss_bytes());
+                state.set_workers(vec![WorkerStatus {
+                    worker_id: 0,
+                    last_heartbeat_age_ms: u64::try_from(last_hb.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                    overloaded: bp_monitor.is_overloaded(),
+                    rx_packets: rx_total,
+                    active_flows: pipeline.active_flows() as u64,
+                    stage2_flows: 0,
+                    dropped_low_prio_events: ring.dropped_low_total(),
+                    dropped_high_prio_events: ring.dropped_high_total(),
+                    ..WorkerStatus::default()
+                }]);
             }
             last_ctrl_tick = Instant::now();
         }
@@ -1251,6 +1290,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cfg.unpin_on_exit {
         let _ = std::fs::remove_file(&pin_a);
         let _ = std::fs::remove_file(&pin_b);
+        let _ = map_pin::unpin_all_maps(&cfg.pin_dir);
         restore_promisc_guard(&cfg.iface_b, promisc_b);
         restore_promisc_guard(&cfg.iface_a, promisc_a);
     }
