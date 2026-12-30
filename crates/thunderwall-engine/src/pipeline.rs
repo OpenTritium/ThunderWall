@@ -6,6 +6,8 @@ use thunderwall_common::{
     CanonicalFlowKey, FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED,
     FACT_FET, FACT_HTTP, FACT_L3_L4, FACT_TCP_OVERLAP, FACT_TLS,
 };
+use thunderwall_dpi::flow::FlowEntry;
+use thunderwall_dpi::flow_slab::{FlowSlab, Stage2Slab};
 use thunderwall_dpi::hash::{extract_etld1, fnv1a_64_ascii_lower};
 use thunderwall_dpi::parsers::dns::{DnsFacts, parse_dns, parse_dns_tcp};
 use thunderwall_dpi::parsers::http::{HttpFacts, HttpParseStatus, parse_http1_request};
@@ -14,13 +16,21 @@ use thunderwall_dpi::reasm::{DEFAULT_MAX_FLOW_BYTES, ReasmError, ReasmSlab, Reas
 use thunderwall_dpi::{DnsCache, DnsEntry, classify_fet};
 use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, ParsedIp, parse_frame};
 use thunderwall_io::{IoError, PacketIo};
-use thunderwall_policy::{
-    EvalOutcome, FactView, FieldId, PacketMeta, PolicySnapshot, RuleAction, RuleMode,
-};
+use thunderwall_policy::{FactView, FieldId, PacketMeta, PolicySnapshot, RuleAction, RuleMode};
+
+const NONE_IDX: u32 = u32::MAX;
+const NO_MATCHED_RULE: u32 = u32::MAX;
+const FLOW_DECIDED: u32 = 1 << 0;
+const FLOW_ACTION_ALLOW: u32 = 1 << 1;
+const FLOW_ACTION_DROP: u32 = 1 << 2;
 
 /// Configuration for [`Phase0Pipeline`].
 #[derive(Clone, Debug)]
 pub struct PipelineConfig {
+    /// Fixed capacity of `FlowSlab` (128B `FlowEntry` records).
+    pub flow_capacity: usize,
+    /// Fixed capacity of `Stage2Slab` (192B `Stage2State` records) and paired `ReasmStream` slots.
+    pub stage2_capacity: usize,
     /// Total 1 KiB pages allocated in `ReasmSlab`.
     pub reasm_pages: usize,
     /// Optional per-source page quota inside `ReasmSlab`.
@@ -36,6 +46,8 @@ pub struct PipelineConfig {
 impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
+            flow_capacity: 4_096,
+            stage2_capacity: 1_024,
             reasm_pages: 4_096,
             max_pages_per_source: Some(64),
             dns_cache_sets: 1_024,
@@ -74,6 +86,7 @@ pub struct PipelineReport {
     pub ip_fragments: u64,
     pub pending_segments: u64,
     pub reasm_pool_exhausted: u64,
+    pub flow_evictions: u64,
     pub dns_cache_inserts: u64,
     pub decisions: Vec<FlowDecision>,
 }
@@ -82,11 +95,6 @@ pub struct PipelineReport {
 struct PendingDnsQuery {
     qname_hash: u64,
     expire_sec: u32,
-}
-
-struct StreamSlot {
-    stream: ReasmStream,
-    decided: Option<EvalOutcome>,
 }
 
 /// Zero-allocation, 100% safe fact view bridging `thunderwall-dpi` into `thunderwall-policy`.
@@ -195,19 +203,23 @@ impl FactView for LiveFactView<'_> {
 /// Offline single-worker Phase 0 replay engine.
 pub struct Phase0Pipeline {
     policy: PolicySnapshot,
+    flows: FlowSlab,
+    stage2: Stage2Slab,
     reasm: ReasmSlab,
+    reasm_streams: Box<[ReasmStream]>,
     dns_cache: DnsCache,
     trusted_dns_servers: HashSet<[u8; 16]>,
     pending_dns: HashMap<([u8; 16], u16, u16), PendingDnsQuery>,
-    streams: HashMap<CanonicalFlowKey, StreamSlot>,
     scratch: Box<[u8]>,
+    tls_scratch: TlsScratch,
 }
 
 impl std::fmt::Debug for Phase0Pipeline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Phase0Pipeline")
             .field("rules", &self.policy.rule_count())
-            .field("active_streams", &self.streams.len())
+            .field("active_flows", &self.flows.len())
+            .field("free_stage2_slots", &self.stage2.free_count())
             .field("free_reasm_pages", &self.reasm.free_pages())
             .field("dns_cache", &self.dns_cache)
             .finish_non_exhaustive()
@@ -217,21 +229,45 @@ impl std::fmt::Debug for Phase0Pipeline {
 impl Phase0Pipeline {
     /// Creates a new offline pipeline backed by `policy` and `config`.
     pub fn new(policy: PolicySnapshot, config: &PipelineConfig) -> Self {
+        let flows = FlowSlab::new(config.flow_capacity);
+        let stage2 = Stage2Slab::new(config.stage2_capacity);
         let reasm = ReasmSlab::with_limits(
             config.reasm_pages,
             DEFAULT_MAX_FLOW_BYTES,
             config.max_pages_per_source,
         );
+        let reasm_streams = vec![ReasmStream::new(); config.stage2_capacity].into_boxed_slice();
         let dns_cache = DnsCache::new(config.dns_cache_sets, config.dns_cache_seed);
         Self {
             policy,
+            flows,
+            stage2,
             reasm,
+            reasm_streams,
             dns_cache,
             trusted_dns_servers: config.trusted_dns_servers.clone(),
             pending_dns: HashMap::new(),
-            streams: HashMap::new(),
             scratch: vec![0u8; DEFAULT_MAX_FLOW_BYTES].into_boxed_slice(),
+            tls_scratch: TlsScratch::new(),
         }
+    }
+
+    /// Returns the number of live flows currently stored in `FlowSlab`.
+    #[inline]
+    pub const fn active_flows(&self) -> usize {
+        self.flows.len()
+    }
+
+    /// Returns the number of free `Stage2Slab` slots available for pending TCP flows.
+    #[inline]
+    pub const fn free_stage2_slots(&self) -> usize {
+        self.stage2.free_count()
+    }
+
+    /// Returns the number of free 1 KiB pages available in `ReasmSlab`.
+    #[inline]
+    pub const fn free_reasm_pages(&self) -> usize {
+        self.reasm.free_pages()
     }
 
     /// Replays all packets from `io` until EOF and returns the deterministic report.
@@ -281,6 +317,7 @@ impl Phase0Pipeline {
             let _ = evaluate_packet(
                 &self.policy,
                 &self.dns_cache,
+                &mut self.tls_scratch,
                 &pkt,
                 &meta,
                 pkt.l4_payload,
@@ -320,6 +357,7 @@ impl Phase0Pipeline {
             let _ = evaluate_packet(
                 &self.policy,
                 &self.dns_cache,
+                &mut self.tls_scratch,
                 pkt,
                 meta,
                 pkt.l4_payload,
@@ -336,6 +374,7 @@ impl Phase0Pipeline {
         let _ = evaluate_packet(
             &self.policy,
             &self.dns_cache,
+            &mut self.tls_scratch,
             pkt,
             meta,
             pkt.l4_payload,
@@ -388,6 +427,15 @@ impl Phase0Pipeline {
         }
     }
 
+    fn release_stage2_slot(&mut self, stage2_idx: u32) {
+        if stage2_idx != NONE_IDX {
+            if let Some(stream) = self.reasm_streams.get_mut(stage2_idx as usize) {
+                self.reasm.release(stream);
+            }
+            let _ = self.stage2.release(stage2_idx);
+        }
+    }
+
     fn process_tcp(
         &mut self,
         pkt: &ParsedIp<'_>,
@@ -398,40 +446,90 @@ impl Phase0Pipeline {
         if pkt.l4_payload.is_empty() {
             return;
         }
-        if let Some(slot) = self.streams.get(&pkt.flow_key)
-            && slot.decided.is_some()
-        {
+
+        let (flow_idx, evicted) = self.flows.insert_or_evict(pkt.flow_key, now_sec);
+        if let Some(evicted) = evicted {
+            report.flow_evictions += 1;
+            self.release_stage2_slot(evicted.stage2_idx);
+        }
+
+        let existing = self
+            .flows
+            .get_by_idx(flow_idx)
+            .expect("inserted flow slot must be live");
+        if (existing.hot.flags & FLOW_DECIDED) != 0 {
             return;
         }
 
         let src_id = fnv1a_64_ascii_lower(&meta.src_ip);
-        let slot = self
-            .streams
-            .entry(pkt.flow_key)
-            .or_insert_with(|| StreamSlot {
-                stream: ReasmStream::for_source(src_id),
-                decided: None,
-            });
+        let stage2_idx = if existing.hot.stage2_idx == NONE_IDX {
+            let Some(new_idx) = self.stage2.alloc() else {
+                // Stage2Slab exhausted: fail-closed immediately without buffering.
+                report.reasm_pool_exhausted += 1;
+                let decision = evaluate_packet(
+                    &self.policy,
+                    &self.dns_cache,
+                    &mut self.tls_scratch,
+                    pkt,
+                    meta,
+                    pkt.l4_payload,
+                    true,
+                    false,
+                    true,
+                    None,
+                    now_sec,
+                    report,
+                )
+                .expect("truncated evaluation must always emit a decision");
+                let entry = self
+                    .flows
+                    .get_by_idx_mut(flow_idx)
+                    .expect("flow slot must remain live");
+                record_flow_decision(entry, &decision);
+                return;
+            };
+            self.reasm_streams[new_idx as usize] = ReasmStream::for_source(src_id);
+            let entry = self
+                .flows
+                .get_by_idx_mut(flow_idx)
+                .expect("flow slot must remain live");
+            entry.hot.stage2_idx = new_idx;
+            new_idx
+        } else {
+            existing.hot.stage2_idx
+        };
 
         let mut overlap = false;
         let mut truncated = false;
-        match self.reasm.push(&mut slot.stream, pkt.seq, pkt.l4_payload) {
-            Ok(_) => {}
-            Err(ReasmError::OverlapDetected) => overlap = true,
-            Err(ReasmError::Truncated) => truncated = true,
-            Err(ReasmError::PoolExhausted | ReasmError::SourceQuotaExceeded) => {
-                report.reasm_pool_exhausted += 1;
-                truncated = true;
+        let mut pool_failed = false;
+        let copied = {
+            let stream = &mut self.reasm_streams[stage2_idx as usize];
+            match self.reasm.push(stream, pkt.seq, pkt.l4_payload) {
+                Ok(_) => {}
+                Err(ReasmError::OverlapDetected) => overlap = true,
+                Err(ReasmError::Truncated) => truncated = true,
+                Err(ReasmError::PoolExhausted | ReasmError::SourceQuotaExceeded) => {
+                    report.reasm_pool_exhausted += 1;
+                    truncated = true;
+                    pool_failed = true;
+                }
             }
-        }
+            self.reasm.copy_contiguous(stream, &mut self.scratch)
+        };
 
-        let copied = self.reasm.copy_contiguous(&slot.stream, &mut self.scratch);
+        let eval_payload = if pool_failed && copied == 0 {
+            pkt.l4_payload
+        } else {
+            &self.scratch[..copied]
+        };
+
         let outcome = evaluate_packet(
             &self.policy,
             &self.dns_cache,
+            &mut self.tls_scratch,
             pkt,
             meta,
-            &self.scratch[..copied],
+            eval_payload,
             true,
             overlap,
             truncated,
@@ -440,19 +538,42 @@ impl Phase0Pipeline {
             report,
         );
 
-        if let Some(decided) = outcome {
-            slot.decided = Some(decided);
-            self.reasm.release(&mut slot.stream);
+        if let Some(decision) = outcome {
+            self.release_stage2_slot(stage2_idx);
+            let entry = self
+                .flows
+                .get_by_idx_mut(flow_idx)
+                .expect("flow slot must remain live");
+            record_flow_decision(entry, &decision);
         } else {
             report.pending_segments += 1;
         }
     }
 }
 
+fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecision) {
+    let mut flags = FLOW_DECIDED;
+    match decision.action {
+        RuleAction::Allow => flags |= FLOW_ACTION_ALLOW,
+        RuleAction::Drop => flags |= FLOW_ACTION_DROP,
+        RuleAction::ShadowLog => {}
+    }
+    entry.hot.stage2_idx = NONE_IDX;
+    entry.hot.flags = flags;
+    entry.hot.eval_cursor = decision
+        .matched_rule_id
+        .and_then(|id| u32::try_from(id).ok())
+        .unwrap_or(NO_MATCHED_RULE);
+    entry.meta.sni_hash = decision.sni_hash;
+    entry.meta.etld1_hash = decision.etld1_hash;
+    entry.meta.ja4_hash = decision.ja4_hash;
+}
+
 #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 fn evaluate_packet<'a>(
     policy: &PolicySnapshot,
     dns_cache: &DnsCache,
+    tls_scratch: &mut TlsScratch,
     pkt: &ParsedIp<'_>,
     meta: &PacketMeta,
     payload: &'a [u8],
@@ -462,7 +583,7 @@ fn evaluate_packet<'a>(
     pre_dns: Option<&DnsFacts<'a>>,
     now_sec: u32,
     report: &mut PipelineReport,
-) -> Option<EvalOutcome> {
+) -> Option<FlowDecision> {
     let mut view = LiveFactView {
         tcp_overlap: overlap,
         dpi_truncated: truncated,
@@ -502,8 +623,7 @@ fn evaluate_packet<'a>(
 
         if (missing & FACT_TLS) != 0 {
             let mut ja4 = [0u8; 36];
-            let mut scratch = TlsScratch::new();
-            match parse_tls_client_hello_buffered(payload, &mut ja4, &mut scratch) {
+            match parse_tls_client_hello_buffered(payload, &mut ja4, tls_scratch) {
                 TlsParseStatus::Complete(tls) => {
                     v.tls_has_sni = tls.has_sni;
                     v.tls_has_ech = tls.has_ech;
@@ -583,6 +703,7 @@ fn evaluate_packet<'a>(
         return evaluate_packet(
             policy,
             dns_cache,
+            tls_scratch,
             pkt,
             meta,
             payload,
@@ -611,7 +732,7 @@ fn evaluate_packet<'a>(
         0
     };
 
-    report.decisions.push(FlowDecision {
+    let decision = FlowDecision {
         flow_key: pkt.flow_key,
         action: outcome.action,
         mode: outcome.mode,
@@ -625,8 +746,9 @@ fn evaluate_packet<'a>(
         sni_hash,
         etld1_hash,
         ja4_hash,
-    });
-    Some(outcome)
+    };
+    report.decisions.push(decision);
+    Some(decision)
 }
 
 fn packet_meta_from_parsed(pkt: &ParsedIp<'_>) -> PacketMeta {
@@ -653,5 +775,75 @@ fn packet_meta_from_parsed(pkt: &ParsedIp<'_>) -> PacketMeta {
         src_port,
         dst_port,
         vlan_id: pkt.vlan_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use thunderwall_policy::{PolicyCompiler, RuleSpec};
+
+    use super::*;
+
+    #[test]
+    fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
+        let key = CanonicalFlowKey::from_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 50000, 443, 6, 0).0;
+        let policy = PolicyCompiler::compile(
+            &[RuleSpec {
+                priority: 10,
+                id: "drop-sni".to_string(),
+                src_cidrs: Vec::new(),
+                dst_cidrs: Vec::new(),
+                ip_protos: vec![6],
+                dst_ports: vec![(443, 443)],
+                cel_expr: "tls.sni == 'blocked.example'".to_string(),
+                action: RuleAction::Drop,
+                mode: RuleMode::Enforce,
+                max_packets: 16,
+                max_bytes: 16_384,
+            }],
+            RuleAction::Allow,
+        )
+        .expect("policy compiles");
+        let mut pipeline = Phase0Pipeline::new(policy, &PipelineConfig::default());
+        let (idx, _) = pipeline.flows.insert_or_evict(key, 1);
+        let s2 = pipeline.stage2.alloc().expect("stage2 slot");
+        pipeline.flows.get_by_idx_mut(idx).unwrap().hot.stage2_idx = s2;
+
+        let decision = FlowDecision {
+            flow_key: key,
+            action: RuleAction::Drop,
+            mode: RuleMode::Enforce,
+            matched_rule_id: Some(0),
+            facts_requested: FACT_TLS,
+            tls_has_ech: false,
+            dns_valid_proto: false,
+            fet_yes: false,
+            tcp_overlap: false,
+            dpi_truncated: false,
+            sni_hash: 0x11,
+            etld1_hash: 0x22,
+            ja4_hash: 0x33,
+        };
+        pipeline.release_stage2_slot(s2);
+        record_flow_decision(pipeline.flows.get_by_idx_mut(idx).unwrap(), &decision);
+
+        let entry = pipeline.flows.get(&key).expect("flow remains in slab");
+        assert_eq!(entry.hot.stage2_idx, u32::MAX);
+        assert_eq!(entry.hot.flags, FLOW_DECIDED | FLOW_ACTION_DROP);
+        assert_eq!(entry.hot.eval_cursor, 0);
+        assert_eq!(entry.meta.sni_hash, 0x11);
+        assert_eq!(entry.meta.etld1_hash, 0x22);
+        assert_eq!(entry.meta.ja4_hash, 0x33);
+        assert_eq!(pipeline.free_stage2_slots(), 1_024);
+
+        let allow_decision = FlowDecision {
+            action: RuleAction::Allow,
+            matched_rule_id: None,
+            ..decision
+        };
+        record_flow_decision(pipeline.flows.get_by_idx_mut(idx).unwrap(), &allow_decision);
+        let entry = pipeline.flows.get(&key).expect("flow remains in slab");
+        assert_eq!(entry.hot.flags, FLOW_DECIDED | FLOW_ACTION_ALLOW);
+        assert_eq!(entry.hot.eval_cursor, NO_MATCHED_RULE);
     }
 }
