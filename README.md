@@ -28,7 +28,10 @@ thunderwall/
 │   ├── thunderwall-ebpf/       # Standalone excluded crate: Aya 0.3 XDP fast path (bpfel-unknown-none)
 │   ├── thunderwall-loader/     # Standalone excluded crate: Aya 0.16 loader, AF_XDP loop, FragBridge, optional --features rpc
 │   └── thunderwall-rpc/        # Standalone excluded crate: ConnectRPC 0.10 + buffa 0.9 server for engine.proto
-├── docs/architecture.md        # Finalized architecture design, honest boundaries & Waves 1-9 status
+├── deploy/docker/              # Multi-stage Dockerfile & minimal-cap docker-compose.yml
+├── docs/
+│   ├── architecture.md         # Finalized architecture design, honest boundaries & Waves 1–10 status
+│   └── deployment-runbook.md   # PVE VM (preferred), Docker/Compose rolling upgrade & ops runbook
 └── tests/pcap-corpus/          # Offline regression corpus directory
 ```
 
@@ -36,14 +39,15 @@ thunderwall/
 
 ## Status
 
-Verified milestones across Waves 1–9:
+Verified milestones across Waves 1–10 (`main @ 9da568d`):
 - **L0 eBPF XDP (`thunderwall-ebpf`)**: 23-map `aya-ebpf 0.3` XDP program verified on Linux `6.12.122+deb13-amd64` (verifier PASS: `xlated 27664B`, `jited 16777B`, max stack `248B`, zero `UND` symbols), **42/42 `bpftool prog run`** tests, pinned links/maps surviving `SIGABRT`/`SIGKILL`, bidirectional `FIN`/`FIN-ACK` closing TTL, and `SYN`/`SYN-ACK` 5-tuple reuse reset.
-- **`AF_XDP` I/O (`thunderwall-io`, `thunderwall-loader`)**: `XDP_COPY`, `XDP_SHARED_UMEM`, `PromiscGuard` (`IFF_PROMISC` auto-management), and checked `UmemRegion::write_chunk` TX (≤1522B).
+- **`AF_XDP` I/O (`thunderwall-io`, `thunderwall-loader`)**: `XDP_COPY`, `XDP_SHARED_UMEM`, `PromiscGuard` (`IFF_PROMISC` auto-management), checked `UmemRegion::write_chunk` TX (≤1522B), and `--cpu` L1 thread pinning (`taskset -cp` verified `cpu=1`, applied after spawning Core 0 `tw-core0-rpc`).
 - **IP fragment reassembly**: IPv4/IPv6 `IpFragReasm` + `FragBridge` + `UmemRegion::write_chunk` TX for reassembled frames ≤1522B.
 - **L1 safety guards (`thunderwall-engine`)**: P0.1 peer `ACK` confirmation before TCP `ALLOW` offload; P0.2 HTTP/1.x Keep-Alive no-offload guard (keeps HTTP/1.x Keep-Alive flows on L1 for per-request inspection).
-- **QUIC v1/v2 Initial decryption (`thunderwall-dpi`)**: RFC 9001/9369 Initial header-protection removal, AES-128-GCM decryption, `CRYPTO` reassembly, and `JA4` (`q...`) extraction; offline verified in `wave4_quic_tunnels`.
-- **Core 0 control plane (`thunderwall-rpc`, `thunderwall-loader --features rpc`)**: `ConnectRPC 0.10` + `buffa 0.9` server with Bearer RBAC, lock-safe `ControlPlaneHook`, `Phase0Pipeline::replace_policy`, selective `ALLOW_FLOW_MAP` eviction (`EbpfEvictOps`), `OVERRIDE_*` maps, `IP_TAG_V4_MAP`, `STAGE0_DENY`/`STAGE0_BYPASS`, and `DualTelemetryRing` streaming via `StreamFlowEvents`.
-- **Live KVM verification**: **8/8 Wave 9 E2E checks** passed on Debian 13 (`6.12.122+deb13-amd64`) KVM VM (RBAC 401/403/200, established L0 flows, invalid-CEL NACK, hot `ApplyRuleSet` with `evictExisting=true` selective eviction, IPv4 & CIDR overrides, `ip_tag_v4` patch on/off, live `StreamFlowEvents` `ACTION_DROP` verdict, `GetEngineStatus`, and clean exit restoring `IFF_PROMISC` off).
+- **QUIC v1/v2 Initial decryption (`thunderwall-dpi`)**: RFC 9001/9369 Initial header-protection removal, AES-128-GCM decryption, `CRYPTO` reassembly, and `JA4` (`q...`) extraction; offline verified in `wave4_quic_tunnels`, plus `crates/thunderwall-dpi/examples/quic_frame_gen.rs` driving live encrypted QUIC v1/v2 Initial (1242B) block/allow and short-header L0 offload (0 extra `L1_PKT`).
+- **Core 0 control plane & standalone reload (`thunderwall-rpc`, `thunderwall-loader`)**: `ConnectRPC 0.10` + `buffa 0.9` server (opt-in `--features rpc`) with Bearer RBAC, lock-safe `ControlPlaneHook`, `Phase0Pipeline::replace_policy`, selective `ALLOW_FLOW_MAP` eviction (`EbpfEvictOps`), `OVERRIDE_*` maps with `OverrideTracker` TTL reaping (`>=`, `CLOCK_MONOTONIC` seconds) and `GLOBAL_CFG.override_active_mask` auto-clear, `IP_TAG_V4_MAP`, `STAGE0_DENY`/`STAGE0_BYPASS`, `DualTelemetryRing` streaming via `StreamFlowEvents`, and default-build `--watch-dir` atomic hot-reload (`rules.conf`, `ip_tag_v4.list`, `stage0_deny.list`, preserving LKG on invalid CEL). Default `thunderwall-loader` stays free of `tokio`/`connectrpc`/`buffa`/`thunderwall-rpc`.
+- **Live KVM verification**: **8/8 Wave 9 E2E checks** and **9/9 Wave 10 KVM suite** passed on Debian 13 (`6.12.122+deb13-amd64`) KVM VM (Wave 10 covered `CPU_PIN cpu=1`, encrypted QUIC v1/v2 Initial 1242B + short-header L0 offload, `UpsertFlowOverride` `TTL=2` reap with `count=1 mask=0x0` and `bpftool` confirming `override_active_mask` zeroed, `--watch-dir` atomic `rules.conf` / `ip_tag_v4.list` add+remove / invalid-CEL LKG preservation, and clean exit restoring `IFF_PROMISC` off).
+- **Deployment assets**: See [docs/deployment-runbook.md](docs/deployment-runbook.md) (PVE dedicated Debian 13 VM preferred) and [deploy/docker/](deploy/docker/) (Dockerfile + minimal-capability Compose). Wave 11 loader lifecycle targets (`--xdp-mode`, `SIGTERM` graceful stop, atomic `bpf_link_update`) are not yet KVM-verified.
 
 ## Build & Test
 
@@ -69,6 +73,8 @@ cargo test --manifest-path crates/thunderwall-loader/Cargo.toml --features rpc
 - **Tier 1A (SPAN/TAP)** is observation/Shadow only; active `send_rst` disruption is not implemented.
 - **Lazy-DPI `sni_hash=0` on empty policy**: when the initial policy has no TLS rule, TLS parsing is skipped and established flows record `sni_hash=0`, so they cannot be retroactively evicted by SNI later.
 - **Fragment TX limit (≤1522B)**: reassembled IP fragments larger than 1522B are dropped because egress IP fragmentation is not implemented.
-- **Live VM NIC topology**: live KVM verification ran on single-queue `virtio-net-pci` (`Combined: 1`), not multi-queue RSS hardware NICs.
+- **Live VM NIC topology**: live KVM verification ran on single-queue `virtio-net-pci` (`Combined: 1`), not multi-queue RSS hardware NICs or multiple TPC workers.
+- **Dedicated fragment `AF_XDP` socket**: `thunderwall-loader` currently sets `frag_xsk_slot = FRAG_SLOT_INGRESS` rather than binding a dedicated fragment-reassembly worker socket.
 - **Best-effort eviction**: `EbpfEvictOps` performs non-`BPF_PROG_TYPE_SYSCALL` userspace eviction (best-effort `flow_gen` check rather than atomic kernel helper delete).
 - **Live `PatchDataSet` coverage**: `replace_all`, `DOMAIN`, and `JA4` live dataset sync are not yet wired into Stage 0 maps.
+- **`stage0_deny.list` live KVM test**: unit-tested in `file_reload`, not yet exercised live in the Debian 13 KVM suite.

@@ -1,0 +1,98 @@
+# ThunderWall Tier 1B data-plane Compose definition.
+#
+# Production topology note:
+#   Prefer running ThunderWall inside a dedicated Proxmox VE (PVE) Debian 13 Linux VM
+#   (PCIe NIC passthrough or isolated IP-less vmbr bridges) rather than co-locating it
+#   with business containers on a shared Docker host. See docs/deployment-runbook.md.
+#
+# Host prerequisites (Linux kernel 6.6+, BTF enabled):
+#   sudo mount -t bpf bpffs /sys/fs/bpf
+#   sudo ethtool -K "${TW_IFACE_A:-eth1}" gro off lro off tso off gso off rxvlan off txvlan off
+#   sudo ethtool -K "${TW_IFACE_B:-eth2}" gro off lro off tso off gso off rxvlan off txvlan off
+#   sudo mkdir -p /etc/thunderwall /run/thunderwall
+#
+# Docker Desktop (macOS/Windows) is NOT supported for host physical NIC inline filtering.
+#
+# Usage:
+#   TW_ADMIN_TOKEN=... TW_RO_TOKEN=... \
+#     docker compose -f deploy/docker/docker-compose.yml up -d
+#
+# For full in-Docker builds instead of pre-built host artifacts, override `target: runtime`.
+
+services:
+  thunderwall:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+      target: runtime-prebuilt
+    image: thunderwall:latest
+    container_name: thunderwall
+    network_mode: host
+    # Minimal capabilities only (never use `privileged: true`).
+    cap_add:
+      - BPF
+      - PERFMON
+      - NET_ADMIN
+      - NET_RAW
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    # Optional CPU pinning hint (Docker Compose equivalent of `docker run --cpuset-cpus`).
+    # Ensure the CPU passed to `--cpu` is included in this set.
+    # cpuset: "0-1"
+    volumes:
+      - /sys/fs/bpf:/sys/fs/bpf:rshared
+      - /run/thunderwall:/run/thunderwall
+      - /etc/thunderwall:/etc/thunderwall:ro
+    stop_grace_period: 5s
+    restart: unless-stopped
+    command:
+      - --bpf-obj
+      - /usr/lib/thunderwall/thunderwall-ebpf
+      - --iface-a
+      - ${TW_IFACE_A:-eth1}
+      - --iface-b
+      - ${TW_IFACE_B:-eth2}
+      - --cpu
+      - ${TW_CPU:-1}
+      # Wave 11 loader flag: `drv` (default XDP_DRV) or `skb` (generic fallback).
+      # Switching between `drv` and `skb` requires unpinning /sys/fs/bpf/thunderwall/links/xdp_* first.
+      - --xdp-mode
+      - ${TW_XDP_MODE:-drv}
+      - --watch-dir
+      - /etc/thunderwall
+      - --rpc-uds
+      - /run/thunderwall/control.sock
+      - --token-admin
+      - ${TW_ADMIN_TOKEN:?set TW_ADMIN_TOKEN}
+      - --token-readonly
+      - ${TW_RO_TOKEN:?set TW_RO_TOKEN}
+      # Optional flags:
+      # - --token-intel
+      # - ${TW_INTEL_TOKEN:?set TW_INTEL_TOKEN}
+      # - --deny-sni
+      # - example.invalid
+      # - --fail-mode
+      # - closed
+      # - --span
+
+  # Example unprivileged external control-plane / telemetry sidecar illustrating
+  # privilege separation: no Linux capabilities, read-only rootfs, and access only
+  # to the shared 0o600 UDS directory and policy/dataset directory.
+  #
+  # control-sidecar:
+  #   image: your-registry/thunderwall-control-agent:latest
+  #   container_name: thunderwall-control-sidecar
+  #   cap_drop:
+  #     - ALL
+  #   read_only: true
+  #   security_opt:
+  #     - no-new-privileges:true
+  #   volumes:
+  #     - /run/thunderwall:/run/thunderwall
+  #     - /etc/thunderwall:/etc/thunderwall
+  #   environment:
+  #     - TW_RPC_UDS=/run/thunderwall/control.sock
+  #     - TW_ADMIN_TOKEN=${TW_ADMIN_TOKEN:?set TW_ADMIN_TOKEN}
+  #   restart: unless-stopped
