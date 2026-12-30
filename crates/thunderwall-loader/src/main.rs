@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod frag_bridge;
 mod lifecycle;
 
 use aya::Ebpf;
@@ -19,6 +20,7 @@ use aya::maps::lpm_trie::Key as LpmKey;
 use aya::maps::{Array, DevMap, HashMap, LpmTrie, RingBuf, XskMap};
 use aya::programs::links::FdLink;
 use aya::programs::{Xdp, XdpMode};
+use frag_bridge::{FragBridge, FragBridgeResult};
 use lifecycle::{LifecycleAction, LifecycleTracker, TCP_FIN, TCP_RST, TCP_SYN};
 use thunderwall_common::{
     AllowFlowVal, BlockFlowVal, CFG_FLAG_IP_TAG_ACTIVE, CanonicalFlowKey, FLOW_STATE_ALLOW,
@@ -387,6 +389,133 @@ fn handle_lifecycle_ctrl(
     }
 }
 
+struct RxContext<'a> {
+    deploy_mode: u32,
+    frag_bridge: &'a mut FragBridge,
+    pipeline: &'a mut Phase0Pipeline,
+    lifecycle: &'a mut LifecycleTracker,
+    report: &'a mut PipelineReport,
+    allow_map: &'a mut HashMap<aya::maps::MapData, PodKey, PodAllow>,
+    block_map: &'a mut HashMap<aya::maps::MapData, PodKey, PodBlock>,
+    pool: &'a mut FramePool,
+    tx_total: &'a mut u64,
+    drop_total: &'a mut u64,
+}
+
+fn process_rx_desc(
+    dir: &str,
+    desc: XdpDesc,
+    sock_rx: &AfXdpSocket,
+    sock_tx: &mut AfXdpSocket,
+    now_ns: u64,
+    now_sec: u32,
+    ctx: &mut RxContext<'_>,
+) {
+    ctx.report.decisions.clear();
+    let Some(frame) = sock_rx.umem().slice(desc.addr, desc.len) else {
+        let (_, label, _) = resolve_outcome(None, now_sec, ctx.allow_map, ctx.block_map);
+        *ctx.drop_total += 1;
+        let _ = ctx.pool.release_cq_addr(desc.addr);
+        println!("L1_PKT dir={dir} len={} verdict={label}", desc.len);
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        return;
+    };
+
+    match ctx.frag_bridge.process_frame(frame, now_ns) {
+        FragBridgeResult::NotFragment => {
+            let outcome = Some(ctx.pipeline.inspect_frame(frame, now_sec, ctx.report));
+            let (should_forward, mut label, deferred_allow) =
+                resolve_outcome(outcome, now_sec, ctx.allow_map, ctx.block_map);
+            let already_allowed = matches!(
+                outcome,
+                Some(PacketOutcome {
+                    verdict: PacketVerdict::Forward,
+                    offload: None,
+                })
+            );
+            handle_lifecycle_ctrl(
+                frame,
+                already_allowed,
+                ctx.lifecycle,
+                ctx.pipeline,
+                ctx.allow_map,
+                now_sec,
+            );
+            if should_forward && ctx.deploy_mode == 0 && sock_tx.tx_enqueue(desc) {
+                *ctx.tx_total += 1;
+                sock_tx.wakeup_tx_if_needed();
+                if let Some(off) = deferred_allow {
+                    apply_offload(&off, now_sec, ctx.allow_map, ctx.block_map);
+                }
+            } else {
+                if deferred_allow.is_some() {
+                    label = "drop";
+                }
+                *ctx.drop_total += 1;
+                let _ = ctx.pool.release_cq_addr(desc.addr);
+            }
+            println!("L1_PKT dir={dir} len={} verdict={label}", desc.len);
+        }
+        FragBridgeResult::Pending => {
+            *ctx.drop_total += 1;
+            let _ = ctx.pool.release_cq_addr(desc.addr);
+            println!("L1_FRAG status=pending dir={dir} len={}", desc.len);
+        }
+        FragBridgeResult::Dropped(reason) => {
+            *ctx.drop_total += 1;
+            let _ = ctx.pool.release_cq_addr(desc.addr);
+            println!(
+                "L1_FRAG status=drop reason={reason} dir={dir} len={}",
+                desc.len
+            );
+        }
+        FragBridgeResult::Reassembled { len } => {
+            let reasm_frame = &ctx.frag_bridge.out_frame()[..len];
+            let outcome = Some(ctx.pipeline.inspect_frame(reasm_frame, now_sec, ctx.report));
+            let (should_forward, mut label, deferred_allow) =
+                resolve_outcome(outcome, now_sec, ctx.allow_map, ctx.block_map);
+            let already_allowed = matches!(
+                outcome,
+                Some(PacketOutcome {
+                    verdict: PacketVerdict::Forward,
+                    offload: None,
+                })
+            );
+            handle_lifecycle_ctrl(
+                reasm_frame,
+                already_allowed,
+                ctx.lifecycle,
+                ctx.pipeline,
+                ctx.allow_map,
+                now_sec,
+            );
+            // Release the ingress fragment UMEM descriptor immediately. Safe TX of reassembled
+            // frames requires per-chunk mutable UMEM access in a follow-up `thunderwall-io` slice
+            // (both sockets share `Arc<UmemRegion>`, so `Arc::get_mut` is unavailable here).
+            // Because no packet is queued on TX, `deferred_allow` is intentionally NOT installed
+            // into `ALLOW_FLOW_MAP` (iron rule #1); `Drop` offloads are already written above.
+            *ctx.drop_total += 1;
+            let _ = ctx.pool.release_cq_addr(desc.addr);
+            if should_forward {
+                let status_label = if deferred_allow.is_some() {
+                    "allow_tx_deferred"
+                } else {
+                    label
+                };
+                println!(
+                    "L1_FRAG status=reassembled_allow_tx_deferred len={len} dir={dir} verdict={status_label}"
+                );
+            } else {
+                if deferred_allow.is_some() {
+                    label = "drop";
+                }
+                println!("L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}");
+            }
+        }
+    }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+}
+
 fn attach_and_pin(
     prog: &mut Xdp,
     iface: &str,
@@ -560,6 +689,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
     let mut poller = AdaptivePoller::new(256, 10);
+    let mut frag_bridge = FragBridge::new();
     let mut pipeline = Phase0Pipeline::new(policy, &PipelineConfig::default());
     let mut lifecycle = LifecycleTracker::new(LIFECYCLE_CAPACITY);
     let mut report = PipelineReport::default();
@@ -602,98 +732,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         work += drain_tx_cq(&mut sock_a, &mut pool);
         work += drain_tx_cq(&mut sock_b, &mut pool);
 
-        let now_sec = (clock_monotonic_ns()? / 1_000_000_000) as u32;
+        let tick_ns = clock_monotonic_ns()?;
+        let now_sec = (tick_ns / 1_000_000_000) as u32;
+        let reaped = frag_bridge.reap_expired(tick_ns / 1_000_000);
+        if reaped > 0 {
+            println!("L1_FRAG status=drop reason=timeout reaped={reaped}");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
 
         // Direction A -> B
         let n_a = sock_a.rx_burst(&mut rx_buf);
         inflight_a = inflight_a.saturating_sub(n_a);
-        for desc in &rx_buf[..n_a] {
+        for &desc in &rx_buf[..n_a] {
             rx_total += 1;
             work += 1;
-            report.decisions.clear();
-            let frame_opt = sock_a.umem().slice(desc.addr, desc.len);
-            let outcome =
-                frame_opt.map(|frame| pipeline.inspect_frame(frame, now_sec, &mut report));
-            let (should_forward, mut label, deferred_allow) =
-                resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
-            if let Some(frame) = frame_opt {
-                let already_allowed = matches!(
-                    outcome,
-                    Some(PacketOutcome {
-                        verdict: PacketVerdict::Forward,
-                        offload: None,
-                    })
-                );
-                handle_lifecycle_ctrl(
-                    frame,
-                    already_allowed,
-                    &mut lifecycle,
-                    &mut pipeline,
-                    &mut allow_map,
-                    now_sec,
-                );
-            }
-            if should_forward && cfg.deploy_mode == 0 && sock_b.tx_enqueue(*desc) {
-                tx_total += 1;
-                sock_b.wakeup_tx_if_needed();
-                if let Some(off) = deferred_allow {
-                    apply_offload(&off, now_sec, &mut allow_map, &mut block_map);
-                }
-            } else {
-                if deferred_allow.is_some() {
-                    label = "drop";
-                }
-                drop_total += 1;
-                let _ = pool.release_cq_addr(desc.addr);
-            }
-            println!("L1_PKT dir=A->B len={} verdict={label}", desc.len);
-            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let mut ctx = RxContext {
+                deploy_mode: cfg.deploy_mode,
+                frag_bridge: &mut frag_bridge,
+                pipeline: &mut pipeline,
+                lifecycle: &mut lifecycle,
+                report: &mut report,
+                allow_map: &mut allow_map,
+                block_map: &mut block_map,
+                pool: &mut pool,
+                tx_total: &mut tx_total,
+                drop_total: &mut drop_total,
+            };
+            process_rx_desc(
+                "A->B",
+                desc,
+                &sock_a,
+                &mut sock_b,
+                tick_ns,
+                now_sec,
+                &mut ctx,
+            );
         }
 
         // Direction B -> A
         let n_b = sock_b.rx_burst(&mut rx_buf);
         inflight_b = inflight_b.saturating_sub(n_b);
-        for desc in &rx_buf[..n_b] {
+        for &desc in &rx_buf[..n_b] {
             rx_total += 1;
             work += 1;
-            report.decisions.clear();
-            let frame_opt = sock_b.umem().slice(desc.addr, desc.len);
-            let outcome =
-                frame_opt.map(|frame| pipeline.inspect_frame(frame, now_sec, &mut report));
-            let (should_forward, mut label, deferred_allow) =
-                resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
-            if let Some(frame) = frame_opt {
-                let already_allowed = matches!(
-                    outcome,
-                    Some(PacketOutcome {
-                        verdict: PacketVerdict::Forward,
-                        offload: None,
-                    })
-                );
-                handle_lifecycle_ctrl(
-                    frame,
-                    already_allowed,
-                    &mut lifecycle,
-                    &mut pipeline,
-                    &mut allow_map,
-                    now_sec,
-                );
-            }
-            if should_forward && cfg.deploy_mode == 0 && sock_a.tx_enqueue(*desc) {
-                tx_total += 1;
-                sock_a.wakeup_tx_if_needed();
-                if let Some(off) = deferred_allow {
-                    apply_offload(&off, now_sec, &mut allow_map, &mut block_map);
-                }
-            } else {
-                if deferred_allow.is_some() {
-                    label = "drop";
-                }
-                drop_total += 1;
-                let _ = pool.release_cq_addr(desc.addr);
-            }
-            println!("L1_PKT dir=B->A len={} verdict={label}", desc.len);
-            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let mut ctx = RxContext {
+                deploy_mode: cfg.deploy_mode,
+                frag_bridge: &mut frag_bridge,
+                pipeline: &mut pipeline,
+                lifecycle: &mut lifecycle,
+                report: &mut report,
+                allow_map: &mut allow_map,
+                block_map: &mut block_map,
+                pool: &mut pool,
+                tx_total: &mut tx_total,
+                drop_total: &mut drop_total,
+            };
+            process_rx_desc(
+                "B->A",
+                desc,
+                &sock_b,
+                &mut sock_a,
+                tick_ns,
+                now_sec,
+                &mut ctx,
+            );
         }
 
         refill_fill_queue(&mut sock_a, &mut pool, &mut inflight_a);
