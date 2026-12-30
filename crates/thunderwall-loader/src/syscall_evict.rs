@@ -94,6 +94,9 @@ const fn ld_imm64_map_fd(dst: u8, fd: i32) -> [BpfInsn; 2] {
 /// lookup `ALLOW_FLOW_MAP`, compare `flow_gen`, insert `BLOCK_FLOW_MAP`, delete `ALLOW_FLOW_MAP`.
 ///
 /// Returns `1` on successful eviction and `0` on miss, `flow_gen` mismatch, or map error.
+///
+/// # Panics
+/// Panics if a generated internal jump offset does not fit in `i16`.
 pub fn build_evict_program(allow_map_fd: i32, block_map_fd: i32) -> Vec<BpfInsn> {
     let mut prog = Vec::with_capacity(48);
 
@@ -305,6 +308,9 @@ impl SyscallEvictProg {
 
     /// Runs `BPF_PROG_TYPE_SYSCALL` via `BPF_PROG_TEST_RUN` to check `flow_gen`, insert `block`
     /// into `BLOCK_FLOW_MAP`, and delete `key` from `ALLOW_FLOW_MAP` inside one kernel call.
+    ///
+    /// # Panics
+    /// Panics if the fixed-size `EvictArgs` struct size does not fit in `u32`.
     pub fn evict_if_gen_matches(
         &self,
         key: &CanonicalFlowKey,

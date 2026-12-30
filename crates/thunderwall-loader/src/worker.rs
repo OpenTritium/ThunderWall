@@ -108,7 +108,7 @@ pub struct WorkerHandle {
 
 /// `Pod` wrapper for `WorkerState` (16 bytes).
 #[repr(transparent)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct PodWorkerState(pub WorkerState);
 // SAFETY: `WorkerState` is `#[repr(C)]` 16 bytes with fixed integer fields and no padding.
 unsafe impl Pod for PodWorkerState {}
@@ -222,6 +222,19 @@ pub struct L1WorkerParams {
     pub wasm_plugins: Option<Arc<crate::wasm_bridge::WasmPluginBundle>>,
 }
 
+impl std::fmt::Debug for L1WorkerParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("L1WorkerParams")
+            .field("worker_id", &self.worker_id)
+            .field("cpu_id", &self.cpu_id)
+            .field("maps_dir", &self.maps_dir)
+            .field("deploy_mode", &self.deploy_mode)
+            .field("send_rst", &self.send_rst)
+            .field("eager_tls_fingerprints", &self.eager_tls_fingerprints)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Parameters for spawning the dedicated cross-queue fragment-reassembly worker.
 pub struct FragWorkerParams {
     pub worker_id: u32,
@@ -239,6 +252,19 @@ pub struct FragWorkerParams {
     pub telemetry_ring: Option<Arc<DualTelemetryRing>>,
     #[cfg(feature = "wasm-aot")]
     pub wasm_plugins: Option<Arc<crate::wasm_bridge::WasmPluginBundle>>,
+}
+
+impl std::fmt::Debug for FragWorkerParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FragWorkerParams")
+            .field("worker_id", &self.worker_id)
+            .field("cpu_id", &self.cpu_id)
+            .field("maps_dir", &self.maps_dir)
+            .field("deploy_mode", &self.deploy_mode)
+            .field("send_rst", &self.send_rst)
+            .field("eager_tls_fingerprints", &self.eager_tls_fingerprints)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Spawns one lock-free L1 `AF_XDP` worker thread owning its sockets, UMEM pool, and pipeline.

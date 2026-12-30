@@ -189,6 +189,11 @@ impl RstMetaCache {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 fn matches_target(key: &CanonicalFlowKey, meta: &RstFlowMeta, target: &OverrideTargetSpec) -> bool {

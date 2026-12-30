@@ -549,7 +549,6 @@ pub struct RpcRuntimeConfig {
 #[derive(Debug)]
 pub struct RpcRuntimeHandle {
     shutdown_tx: Option<watch::Sender<bool>>,
-    #[allow(dead_code)]
     tls_reload_notify: Arc<Notify>,
     thread: Option<JoinHandle<()>>,
 }
@@ -561,7 +560,6 @@ impl RpcRuntimeHandle {
     }
 
     /// Wakes background TLS reload watchers (also triggered automatically by `SIGHUP`).
-    #[allow(dead_code)]
     pub fn trigger_tls_reload(&self) {
         self.tls_reload_notify.notify_waiters();
     }

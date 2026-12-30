@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use thunderwall_api::{
@@ -11,13 +9,7 @@ use thunderwall_common::{
     L2_FLAG_ALLOW_STP_A, OVERRIDE_FLAG_BYPASS, OVERRIDE_MASK_CIDR, OVERRIDE_MASK_FLOW,
     OVERRIDE_MASK_IPV4, OVERRIDE_MASK_IPV6,
 };
-
-#[path = "../src/control_bridge.rs"]
-mod control_bridge;
-#[path = "../src/syscall_evict.rs"]
-mod syscall_evict;
-
-use control_bridge::{
+use thunderwall_loader::control_bridge::{
     DataSetMapOps, DeltaSummary, OVERRIDE_REASON_CONTROL, OverrideOps, OverrideTargetSpec,
     OverrideTracker, PodFlowStats, apply_ip_tag_v4_delta, apply_ip_tag_v4_replace, apply_override,
     apply_stage0_bypass_cidr_delta, apply_stage0_bypass_cidr_replace, apply_stage0_deny_cidr_delta,

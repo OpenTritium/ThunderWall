@@ -192,20 +192,36 @@ pub struct LiveControlMaps {
     bypass_v6_keys: HashSet<(u8, [u8; 16])>,
 }
 
+impl std::fmt::Debug for LiveControlMaps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveControlMaps")
+            .field("ip_tag_v4_keys", &self.ip_tag_v4_keys.len())
+            .field("deny_v4_keys", &self.deny_v4_keys.len())
+            .field("deny_v6_keys", &self.deny_v6_keys.len())
+            .field("bypass_v4_keys", &self.bypass_v4_keys.len())
+            .field("bypass_v6_keys", &self.bypass_v6_keys.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl LiveControlMaps {
     /// Takes ownership of all control-plane and stats maps from `bpf` after CLI pre-population
     /// and rehydrates key sets from any reused pinned kernel maps.
+    ///
+    /// # Errors
+    /// Returns an error if any required map is missing, has an unexpected map type, or cannot be
+    /// iterated for rehydration.
     pub fn take_from(bpf: &mut Ebpf) -> Result<Self, Box<dyn std::error::Error>> {
         let ip_tag_v4: HashMap<MapData, [u8; 4], u32> =
-            HashMap::try_from(bpf.take_map("IP_TAG_V4_MAP").unwrap())?;
+            HashMap::try_from(crate::map_pin::take_required_map(bpf, "IP_TAG_V4_MAP")?)?;
         let deny_v4: LpmTrie<MapData, [u8; 4], u32> =
-            LpmTrie::try_from(bpf.take_map("STAGE0_DENY_V4").unwrap())?;
+            LpmTrie::try_from(crate::map_pin::take_required_map(bpf, "STAGE0_DENY_V4")?)?;
         let deny_v6: LpmTrie<MapData, [u8; 16], u32> =
-            LpmTrie::try_from(bpf.take_map("STAGE0_DENY_V6").unwrap())?;
+            LpmTrie::try_from(crate::map_pin::take_required_map(bpf, "STAGE0_DENY_V6")?)?;
         let bypass_v4: LpmTrie<MapData, [u8; 4], u32> =
-            LpmTrie::try_from(bpf.take_map("STAGE0_BYPASS_V4").unwrap())?;
+            LpmTrie::try_from(crate::map_pin::take_required_map(bpf, "STAGE0_BYPASS_V4")?)?;
         let bypass_v6: LpmTrie<MapData, [u8; 16], u32> =
-            LpmTrie::try_from(bpf.take_map("STAGE0_BYPASS_V6").unwrap())?;
+            LpmTrie::try_from(crate::map_pin::take_required_map(bpf, "STAGE0_BYPASS_V6")?)?;
 
         let mut ip_tag_v4_keys = HashSet::new();
         for key in ip_tag_v4.keys() {
@@ -233,19 +249,37 @@ impl LiveControlMaps {
         }
 
         Ok(Self {
-            global_cfg: Array::try_from(bpf.take_map("GLOBAL_CFG").unwrap())?,
-            override_flow: HashMap::try_from(bpf.take_map("OVERRIDE_FLOW_MAP").unwrap())?,
-            override_ipv4: HashMap::try_from(bpf.take_map("OVERRIDE_IPV4_MAP").unwrap())?,
-            override_ipv6: HashMap::try_from(bpf.take_map("OVERRIDE_IPV6_MAP").unwrap())?,
-            override_cidr_v4: LpmTrie::try_from(bpf.take_map("OVERRIDE_CIDR_V4").unwrap())?,
-            override_cidr_v6: LpmTrie::try_from(bpf.take_map("OVERRIDE_CIDR_V6").unwrap())?,
+            global_cfg: Array::try_from(crate::map_pin::take_required_map(bpf, "GLOBAL_CFG")?)?,
+            override_flow: HashMap::try_from(crate::map_pin::take_required_map(
+                bpf,
+                "OVERRIDE_FLOW_MAP",
+            )?)?,
+            override_ipv4: HashMap::try_from(crate::map_pin::take_required_map(
+                bpf,
+                "OVERRIDE_IPV4_MAP",
+            )?)?,
+            override_ipv6: HashMap::try_from(crate::map_pin::take_required_map(
+                bpf,
+                "OVERRIDE_IPV6_MAP",
+            )?)?,
+            override_cidr_v4: LpmTrie::try_from(crate::map_pin::take_required_map(
+                bpf,
+                "OVERRIDE_CIDR_V4",
+            )?)?,
+            override_cidr_v6: LpmTrie::try_from(crate::map_pin::take_required_map(
+                bpf,
+                "OVERRIDE_CIDR_V6",
+            )?)?,
             ip_tag_v4,
             deny_v4,
             deny_v6,
             bypass_v4,
             bypass_v6,
             #[cfg(feature = "rpc")]
-            flow_stats: PerCpuHashMap::try_from(bpf.take_map("FLOW_STATS_MAP").unwrap())?,
+            flow_stats: PerCpuHashMap::try_from(crate::map_pin::take_required_map(
+                bpf,
+                "FLOW_STATS_MAP",
+            )?)?,
             ip_tag_v4_keys,
             deny_v4_keys,
             deny_v6_keys,

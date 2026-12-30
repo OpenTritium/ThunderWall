@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -7,14 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use thunderwall_policy::{FactView, FieldId, PacketMeta, RuleAction, RuleMode};
-
-#[path = "../src/file_reload.rs"]
-mod file_reload;
-
-use file_reload::{
+use thunderwall_loader::file_reload::{
     DirReloader, FileReloadEvent, parse_cidr_list_file, parse_ip_tag_v4_file, parse_rules_file,
 };
+use thunderwall_policy::{FactView, FieldId, PacketMeta, RuleAction, RuleMode};
 
 struct TempDir {
     path: PathBuf,

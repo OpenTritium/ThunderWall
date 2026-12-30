@@ -92,7 +92,9 @@ pub enum OverrideTargetSpec {
     CidrV6 { prefix_len: u8, addr: [u8; 16] },
 }
 
-enum ParsedCidr {
+/// Parsed IPv4 or IPv6 CIDR prefix with masked host bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParsedCidr {
     V4(u8, [u8; 4]),
     V6(u8, [u8; 16]),
 }
@@ -149,7 +151,11 @@ pub fn parse_cidr_v6(s: &str) -> Result<(u8, [u8; 16]), String> {
     Ok((prefix_len, masked))
 }
 
-fn parse_cidr_any(s: &str) -> Result<ParsedCidr, String> {
+/// Parses an IPv4 or IPv6 CIDR string, validates prefix bounds, and masks host bits.
+///
+/// # Errors
+/// Returns an error if `s` is empty, malformed, or has an out-of-range prefix length.
+pub fn parse_cidr(s: &str) -> Result<ParsedCidr, String> {
     let (ip, prefix_len) = thunderwall_api::parse_cidr(s).map_err(|e| e.to_string())?;
     match ip {
         IpAddr::V4(v4) => Ok(ParsedCidr::V4(
@@ -175,10 +181,6 @@ pub trait OverrideOps {
     ///
     /// # Errors
     /// Returns an error if the underlying map write fails.
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "matches cross-slice OverrideOps contract and aya key references"
-    )]
     fn put_ipv4(&mut self, ip: &[u8; 4], val: &BlockFlowVal) -> Result<(), String>;
 
     /// Writes an IPv6 override entry into `OVERRIDE_IPV6_MAP`.
@@ -191,10 +193,6 @@ pub trait OverrideOps {
     ///
     /// # Errors
     /// Returns an error if the underlying map write fails.
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "matches cross-slice OverrideOps contract and aya key references"
-    )]
     fn put_cidr_v4(
         &mut self,
         prefix_len: u8,
@@ -223,10 +221,6 @@ pub trait OverrideOps {
     ///
     /// # Errors
     /// Returns an error if the underlying map delete fails unexpectedly.
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "matches cross-slice OverrideOps contract and aya key references"
-    )]
     fn delete_ipv4(&mut self, ip: &[u8; 4]) -> Result<bool, String>;
 
     /// Deletes an IPv6 override entry from `OVERRIDE_IPV6_MAP`, returning `true` if it existed.
@@ -239,10 +233,6 @@ pub trait OverrideOps {
     ///
     /// # Errors
     /// Returns an error if the underlying map delete fails unexpectedly.
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "matches cross-slice OverrideOps contract and aya key references"
-    )]
     fn delete_cidr_v4(&mut self, prefix_len: u8, addr: &[u8; 4]) -> Result<bool, String>;
 
     /// Deletes a canonical IPv6 CIDR override entry from `OVERRIDE_CIDR_V6`, returning `true` if it existed.
@@ -369,7 +359,6 @@ impl OverrideTracker {
     }
 
     /// Returns the total number of tracked override entries across all target maps.
-    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.flows.len()
             + self.ipv4.len()
@@ -379,7 +368,6 @@ impl OverrideTracker {
     }
 
     /// Returns `true` when no override entries are tracked.
-    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.flows.is_empty()
             && self.ipv4.is_empty()
@@ -554,20 +542,12 @@ pub trait DataSetMapOps {
     ///
     /// # Errors
     /// Returns an error if the map update fails.
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "matches cross-slice DataSetMapOps contract and aya key references"
-    )]
     fn upsert_ip_tag_v4(&mut self, ip: &[u8; 4], tag: u32) -> Result<(), String>;
 
     /// Deletes an IPv4 entry from `IP_TAG_V4_MAP`, returning `true` if it existed.
     ///
     /// # Errors
     /// Returns an error if the map delete fails unexpectedly.
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "matches cross-slice DataSetMapOps contract and aya key references"
-    )]
     fn delete_ip_tag_v4(&mut self, ip: &[u8; 4]) -> Result<bool, String>;
 
     /// Returns the current number of entries in `IP_TAG_V4_MAP`.
@@ -592,20 +572,12 @@ pub trait DataSetMapOps {
     ///
     /// # Errors
     /// Returns an error if the map update fails.
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "matches cross-slice DataSetMapOps contract and aya key references"
-    )]
     fn upsert_deny_v4(&mut self, prefix_len: u8, addr: &[u8; 4]) -> Result<(), String>;
 
     /// Deletes a canonical IPv4 CIDR entry from `STAGE0_DENY_V4`, returning `true` if it existed.
     ///
     /// # Errors
     /// Returns an error if the map delete fails unexpectedly.
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "matches cross-slice DataSetMapOps contract and aya key references"
-    )]
     fn delete_deny_v4(&mut self, prefix_len: u8, addr: &[u8; 4]) -> Result<bool, String>;
 
     /// Upserts a canonical IPv6 CIDR entry into `STAGE0_DENY_V6`.
@@ -624,10 +596,6 @@ pub trait DataSetMapOps {
     ///
     /// # Errors
     /// Returns an error if the map update fails.
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "matches cross-slice DataSetMapOps contract and aya key references"
-    )]
     fn upsert_bypass_v4(
         &mut self,
         prefix_len: u8,
@@ -639,10 +607,6 @@ pub trait DataSetMapOps {
     ///
     /// # Errors
     /// Returns an error if the map delete fails unexpectedly.
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "matches cross-slice DataSetMapOps contract and aya key references"
-    )]
     fn delete_bypass_v4(&mut self, prefix_len: u8, addr: &[u8; 4]) -> Result<bool, String>;
 
     /// Upserts a canonical IPv6 CIDR bypass group mask into `STAGE0_BYPASS_V6`.
@@ -742,11 +706,11 @@ pub fn apply_stage0_deny_cidr_delta(
 ) -> Result<DeltaSummary, String> {
     let parsed_upserts = upserts
         .iter()
-        .map(|s| parse_cidr_any(s))
+        .map(|s| parse_cidr(s))
         .collect::<Result<Vec<_>, _>>()?;
     let parsed_deletes = deletes
         .iter()
-        .map(|s| parse_cidr_any(s))
+        .map(|s| parse_cidr(s))
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut applied_upserts = 0u32;
@@ -793,11 +757,11 @@ pub fn apply_stage0_bypass_cidr_delta(
                 "stage0 bypass group_mask must be non-zero for '{s}'"
             ));
         }
-        parsed_upserts.push((parse_cidr_any(s)?, group_mask));
+        parsed_upserts.push((parse_cidr(s)?, group_mask));
     }
     let parsed_deletes = deletes
         .iter()
-        .map(|s| parse_cidr_any(s))
+        .map(|s| parse_cidr(s))
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut applied_upserts = 0u32;
@@ -889,11 +853,11 @@ pub fn apply_stage0_deny_cidr_replace(
 ) -> Result<DeltaSummary, String> {
     let parsed_upserts = upserts
         .iter()
-        .map(|s| parse_cidr_any(s))
+        .map(|s| parse_cidr(s))
         .collect::<Result<Vec<_>, _>>()?;
     let parsed_deletes = deletes
         .iter()
-        .map(|s| parse_cidr_any(s))
+        .map(|s| parse_cidr(s))
         .collect::<Result<Vec<_>, _>>()?;
 
     let existing_v4 = ops.deny_v4_keys();
@@ -972,11 +936,11 @@ pub fn apply_stage0_bypass_cidr_replace(
                 "stage0 bypass group_mask must be non-zero for '{s}'"
             ));
         }
-        parsed_upserts.push((parse_cidr_any(s)?, group_mask));
+        parsed_upserts.push((parse_cidr(s)?, group_mask));
     }
     let parsed_deletes = deletes
         .iter()
-        .map(|s| parse_cidr_any(s))
+        .map(|s| parse_cidr(s))
         .collect::<Result<Vec<_>, _>>()?;
 
     let existing_v4 = ops.bypass_v4_keys();

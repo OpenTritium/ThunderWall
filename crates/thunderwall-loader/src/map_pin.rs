@@ -91,6 +91,36 @@ pub fn load_ebpf_with_pinned_maps(
     ))
 }
 
+/// Looks up a required read-only eBPF map by ELF name or returns an actionable error.
+///
+/// # Errors
+/// Returns an error if `name` is absent from the loaded eBPF object.
+pub fn required_map<'a>(bpf: &'a Ebpf, name: &str) -> Result<&'a aya::maps::Map, String> {
+    bpf.map(name)
+        .ok_or_else(|| format!("missing required eBPF map '{name}'"))
+}
+
+/// Looks up a required mutable eBPF map by ELF name or returns an actionable error.
+///
+/// # Errors
+/// Returns an error if `name` is absent from the loaded eBPF object.
+pub fn required_map_mut<'a>(
+    bpf: &'a mut Ebpf,
+    name: &str,
+) -> Result<&'a mut aya::maps::Map, String> {
+    bpf.map_mut(name)
+        .ok_or_else(|| format!("missing required eBPF map '{name}'"))
+}
+
+/// Takes ownership of a required eBPF map by ELF name or returns an actionable error.
+///
+/// # Errors
+/// Returns an error if `name` is absent from the loaded eBPF object.
+pub fn take_required_map(bpf: &mut Ebpf, name: &str) -> Result<aya::maps::Map, String> {
+    bpf.take_map(name)
+        .ok_or_else(|| format!("missing required eBPF map '{name}'"))
+}
+
 /// Removes all 23 pinned map files under `<pin_dir>/maps`, ignoring missing files/directory.
 ///
 /// Returns the number of pin files actually unlinked.

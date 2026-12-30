@@ -1,5 +1,4 @@
 #![cfg(feature = "rpc")]
-#![allow(dead_code)]
 
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -20,15 +19,8 @@ use thunderwall_rpc::{
     EngineState, FlowKey, FlowOverrideRequest, HookError,
 };
 
-#[path = "../src/control_bridge.rs"]
-mod control_bridge;
-#[path = "../src/rpc_runtime.rs"]
-mod rpc_runtime;
-#[path = "../src/syscall_evict.rs"]
-mod syscall_evict;
-
-use control_bridge::OverrideTargetSpec;
-use rpc_runtime::{
+use thunderwall_loader::control_bridge::OverrideTargetSpec;
+use thunderwall_loader::rpc_runtime::{
     ChannelControlHook, ControlCmd, DEFAULT_CMD_QUEUE_CAPACITY, DataSetPatchKind, RpcRuntimeConfig,
     convert_event_batch, spawn_rpc_runtime,
 };

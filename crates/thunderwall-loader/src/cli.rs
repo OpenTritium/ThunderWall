@@ -1,0 +1,647 @@
+//! Command-line argument parsing and validation for `thunderwall-loader`.
+
+use std::env;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+#[cfg(feature = "rpc")]
+use std::time::Duration;
+
+use aya::programs::XdpMode;
+#[cfg(feature = "rpc")]
+use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
+use thunderwall_common::FailMode;
+use thunderwall_io::afxdp_linux::parse_cpu_list;
+#[cfg(feature = "rpc")]
+use thunderwall_rpc::BindMode;
+#[cfg(feature = "rpc")]
+use thunderwall_rpc::metrics::MetricsConfig;
+#[cfg(feature = "rpc")]
+use thunderwall_rpc::reverse::ReverseAgentConfig;
+#[cfg(feature = "rpc")]
+use thunderwall_rpc::tls::{TlsClientConfig, TlsServerConfig};
+
+#[cfg(feature = "rpc")]
+use crate::rpc_runtime::RpcRuntimeConfig;
+#[cfg(feature = "wasm-aot")]
+use crate::wasm_bridge;
+
+/// Maximum queues per data-plane port supported by `QUEUE_TO_WORKER_MAP` / `XSKMAP`.
+pub const MAX_QUEUES_PER_PORT: u32 = 32;
+
+/// Parsed and validated CLI configuration for `thunderwall-loader`.
+#[derive(Debug)]
+#[expect(clippy::struct_excessive_bools)]
+pub struct Config {
+    pub bpf_obj: PathBuf,
+    pub iface_a: String,
+    pub iface_b: String,
+    pub pin_dir: PathBuf,
+    pub xdp_mode: XdpMode,
+    pub fail_mode: FailMode,
+    pub deploy_mode: u32,
+    pub queues: u32,
+    pub cpus: Option<Vec<usize>>,
+    pub frag_worker: bool,
+    pub send_rst: bool,
+    pub eager_tls_fingerprints: bool,
+    pub deny_snis: Vec<String>,
+    pub deny_cidrs: Vec<String>,
+    pub deny_tag_ips: Vec<Ipv4Addr>,
+    pub deny_ssh: bool,
+    pub allow_stp: bool,
+    pub allow_lldp: bool,
+    pub max_seconds: Option<u64>,
+    pub unpin_on_exit: bool,
+    pub no_promisc: bool,
+    pub watch_dir: Option<PathBuf>,
+    #[cfg(feature = "rpc")]
+    pub rpc: Option<RpcRuntimeConfig>,
+    #[cfg(feature = "wasm-aot")]
+    pub wasm_plugins: Vec<wasm_bridge::WasmPluginSpec>,
+    #[cfg(feature = "wasm-aot")]
+    pub wasm_fuel: u64,
+    #[cfg(feature = "wasm-aot")]
+    pub wasm_max_mem_bytes: usize,
+}
+
+#[cfg(feature = "rpc")]
+#[derive(Default)]
+struct RawRpcArgs {
+    bind: Option<std::net::SocketAddr>,
+    uds: Option<PathBuf>,
+    unsafe_allow_plaintext_bind: bool,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tls_client_ca: Option<PathBuf>,
+    tls_reload_ms: u64,
+    metrics_bind: Option<std::net::SocketAddr>,
+    unsafe_allow_metrics_non_loopback: bool,
+    reverse_connect: Option<String>,
+    reverse_agent_id: String,
+    reverse_tls_ca: Option<PathBuf>,
+    reverse_tls_sni: Option<String>,
+    reverse_tls_cert: Option<PathBuf>,
+    reverse_tls_key: Option<PathBuf>,
+    unsafe_allow_plaintext_reverse: bool,
+    tokens: Vec<TokenEntry>,
+}
+
+#[cfg(feature = "rpc")]
+impl RawRpcArgs {
+    fn new() -> Self {
+        Self {
+            tls_reload_ms: 1_000,
+            reverse_agent_id: "thunderwall-edge".to_owned(),
+            ..Self::default()
+        }
+    }
+
+    fn consume_flag(
+        &mut self,
+        flag: &str,
+        it: &mut impl Iterator<Item = String>,
+    ) -> Result<bool, String> {
+        match flag {
+            "--rpc-bind" => {
+                let s = next_value(it, "--rpc-bind")?;
+                self.bind = Some(s.parse().map_err(|e| format!("bad --rpc-bind: {e}"))?);
+            }
+            "--rpc-uds" => self.uds = Some(PathBuf::from(next_value(it, "--rpc-uds")?)),
+            "--unsafe-allow-plaintext-bind" => self.unsafe_allow_plaintext_bind = true,
+            "--rpc-tls-cert" => {
+                self.tls_cert = Some(PathBuf::from(next_value(it, "--rpc-tls-cert")?));
+            }
+            "--rpc-tls-key" => {
+                self.tls_key = Some(PathBuf::from(next_value(it, "--rpc-tls-key")?));
+            }
+            "--rpc-tls-client-ca" => {
+                self.tls_client_ca = Some(PathBuf::from(next_value(it, "--rpc-tls-client-ca")?));
+            }
+            "--rpc-tls-reload-ms" => {
+                let s = next_value(it, "--rpc-tls-reload-ms")?;
+                self.tls_reload_ms = s
+                    .parse::<u64>()
+                    .map_err(|e| format!("bad --rpc-tls-reload-ms: {e}"))?;
+                if self.tls_reload_ms == 0 {
+                    return Err("--rpc-tls-reload-ms must be > 0".to_owned());
+                }
+            }
+            "--metrics-bind" => {
+                let s = next_value(it, "--metrics-bind")?;
+                self.metrics_bind =
+                    Some(s.parse().map_err(|e| format!("bad --metrics-bind: {e}"))?);
+            }
+            "--unsafe-allow-metrics-non-loopback" => {
+                self.unsafe_allow_metrics_non_loopback = true;
+            }
+            "--reverse-connect" => {
+                self.reverse_connect = Some(next_value(it, "--reverse-connect")?);
+            }
+            "--reverse-agent-id" => {
+                self.reverse_agent_id = next_value(it, "--reverse-agent-id")?;
+            }
+            "--reverse-tls-ca" => {
+                self.reverse_tls_ca = Some(PathBuf::from(next_value(it, "--reverse-tls-ca")?));
+            }
+            "--reverse-tls-sni" => {
+                self.reverse_tls_sni = Some(next_value(it, "--reverse-tls-sni")?);
+            }
+            "--reverse-tls-cert" => {
+                self.reverse_tls_cert = Some(PathBuf::from(next_value(it, "--reverse-tls-cert")?));
+            }
+            "--reverse-tls-key" => {
+                self.reverse_tls_key = Some(PathBuf::from(next_value(it, "--reverse-tls-key")?));
+            }
+            "--unsafe-allow-plaintext-reverse" => self.unsafe_allow_plaintext_reverse = true,
+            "--token-admin" => {
+                self.tokens
+                    .push(parse_token_arg("--token-admin", it.next(), Scope::Admin)?);
+            }
+            "--token-intel" => {
+                self.tokens
+                    .push(parse_token_arg("--token-intel", it.next(), Scope::Intel)?);
+            }
+            "--token-readonly" => {
+                self.tokens.push(parse_token_arg(
+                    "--token-readonly",
+                    it.next(),
+                    Scope::ReadOnly,
+                )?);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn build(self) -> Result<Option<RpcRuntimeConfig>, String> {
+        let bind_mode = build_bind_mode(
+            self.bind,
+            self.uds,
+            self.unsafe_allow_plaintext_bind,
+            self.tls_cert,
+            self.tls_key,
+            self.tls_client_ca,
+            self.tls_reload_ms,
+        )?;
+        let metrics =
+            build_metrics_config(self.metrics_bind, self.unsafe_allow_metrics_non_loopback)?;
+        let reverse = build_reverse_config(
+            self.reverse_connect,
+            self.reverse_agent_id,
+            self.reverse_tls_ca,
+            self.reverse_tls_sni,
+            self.reverse_tls_cert,
+            self.reverse_tls_key,
+            self.unsafe_allow_plaintext_reverse,
+        )?;
+
+        if !self.tokens.is_empty() && bind_mode.is_none() && reverse.is_none() {
+            return Err(
+                "--token-* requires --rpc-bind, --rpc-uds, or --reverse-connect".to_owned(),
+            );
+        }
+
+        if bind_mode.is_some() || metrics.is_some() || reverse.is_some() {
+            Ok(Some(RpcRuntimeConfig {
+                bind_mode,
+                authorizer: (!self.tokens.is_empty()).then(|| TokenAuthorizer::new(self.tokens)),
+                metrics,
+                reverse,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(feature = "rpc")]
+fn build_bind_mode(
+    rpc_bind: Option<std::net::SocketAddr>,
+    rpc_uds: Option<PathBuf>,
+    unsafe_allow_plaintext_bind: bool,
+    rpc_tls_cert: Option<PathBuf>,
+    rpc_tls_key: Option<PathBuf>,
+    rpc_tls_client_ca: Option<PathBuf>,
+    rpc_tls_reload_ms: u64,
+) -> Result<Option<BindMode>, String> {
+    if rpc_tls_client_ca.is_some() && rpc_tls_cert.is_none() {
+        return Err("--rpc-tls-client-ca requires --rpc-tls-cert and --rpc-tls-key".to_owned());
+    }
+    let server_tls = match (rpc_tls_cert, rpc_tls_key) {
+        (Some(cert_path), Some(key_path)) => {
+            if rpc_bind.is_none() {
+                return Err("--rpc-tls-cert/--rpc-tls-key require --rpc-bind".to_owned());
+            }
+            Some(TlsServerConfig {
+                cert_path,
+                key_path,
+                client_ca_path: rpc_tls_client_ca,
+                reload_interval: Duration::from_millis(rpc_tls_reload_ms),
+            })
+        }
+        (None, None) => None,
+        _ => return Err("--rpc-tls-cert and --rpc-tls-key must be passed together".to_owned()),
+    };
+
+    match (rpc_bind, rpc_uds) {
+        (Some(_), Some(_)) => Err("--rpc-bind and --rpc-uds are mutually exclusive".to_owned()),
+        (Some(bind), None) => {
+            let bm = if let Some(tls) = server_tls {
+                BindMode::TcpTls { bind, tls }
+            } else {
+                BindMode::TcpPlaintext {
+                    bind,
+                    unsafe_allow_plaintext_bind,
+                }
+            };
+            bm.validate_bind().map_err(|e| e.to_string())?;
+            Ok(Some(bm))
+        }
+        (None, Some(socket_path)) => Ok(Some(BindMode::Uds { socket_path })),
+        (None, None) => {
+            if unsafe_allow_plaintext_bind {
+                return Err("--unsafe-allow-plaintext-bind requires --rpc-bind".to_owned());
+            }
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(feature = "rpc")]
+fn build_metrics_config(
+    metrics_bind: Option<std::net::SocketAddr>,
+    unsafe_allow_non_loopback: bool,
+) -> Result<Option<MetricsConfig>, String> {
+    if let Some(bind) = metrics_bind {
+        let cfg = MetricsConfig {
+            bind,
+            unsafe_allow_non_loopback,
+        };
+        cfg.validate()?;
+        Ok(Some(cfg))
+    } else {
+        if unsafe_allow_non_loopback {
+            return Err("--unsafe-allow-metrics-non-loopback requires --metrics-bind".to_owned());
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "rpc")]
+fn build_reverse_config(
+    reverse_connect: Option<String>,
+    agent_id: String,
+    tls_ca: Option<PathBuf>,
+    tls_sni: Option<String>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    unsafe_allow_plaintext_remote: bool,
+) -> Result<Option<ReverseAgentConfig>, String> {
+    if let Some(controller_addr) = reverse_connect {
+        let tls = match (tls_ca, tls_cert, tls_key) {
+            (Some(ca_path), Some(c), Some(k)) => Some(TlsClientConfig {
+                ca_path,
+                server_name: tls_sni,
+                client_cert_path: Some(c),
+                client_key_path: Some(k),
+            }),
+            (Some(ca_path), None, None) => Some(TlsClientConfig {
+                ca_path,
+                server_name: tls_sni,
+                client_cert_path: None,
+                client_key_path: None,
+            }),
+            (None, None, None) => {
+                if tls_sni.is_some() {
+                    return Err("--reverse-tls-sni requires --reverse-tls-ca".to_owned());
+                }
+                None
+            }
+            _ => {
+                return Err(
+                    "--reverse-tls-cert and --reverse-tls-key must be passed together with --reverse-tls-ca"
+                        .to_owned(),
+                );
+            }
+        };
+        let rev = ReverseAgentConfig {
+            controller_addr,
+            agent_id,
+            tls,
+            unsafe_allow_plaintext_remote,
+            keepalive_interval: Duration::from_secs(15),
+            keepalive_timeout: Duration::from_secs(10),
+        };
+        rev.validate()?;
+        Ok(Some(rev))
+    } else {
+        if tls_ca.is_some()
+            || tls_cert.is_some()
+            || tls_key.is_some()
+            || tls_sni.is_some()
+            || unsafe_allow_plaintext_remote
+        {
+            return Err(
+                "--reverse-tls-* and --unsafe-allow-plaintext-reverse require --reverse-connect"
+                    .to_owned(),
+            );
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "rpc")]
+fn parse_token_arg(flag: &str, value: Option<String>, scope: Scope) -> Result<TokenEntry, String> {
+    let token = value.ok_or_else(|| format!("missing {flag}"))?;
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "{flag} must be non-empty printable ASCII without whitespace"
+        ));
+    }
+    Ok(TokenEntry { token, scope })
+}
+
+fn next_value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    it.next().ok_or_else(|| format!("missing {flag}"))
+}
+
+/// Parses an `--xdp-mode` CLI value (`drv` or `skb`).
+///
+/// # Errors
+/// Returns an error if `raw` is not `"drv"` or `"skb"`.
+pub fn parse_xdp_mode(raw: &str) -> Result<XdpMode, String> {
+    match raw {
+        "drv" => Ok(XdpMode::Driver),
+        "skb" => Ok(XdpMode::Skb),
+        other => Err(format!("invalid --xdp-mode: {other} (expected drv or skb)")),
+    }
+}
+
+fn parse_cpu_assignment(
+    single_cpu: Option<usize>,
+    cpus_list: Option<Vec<usize>>,
+    queues: u32,
+) -> Result<Option<Vec<usize>>, String> {
+    let cpus = match (single_cpu, cpus_list) {
+        (Some(_), Some(_)) => return Err("--cpu and --cpus are mutually exclusive".to_owned()),
+        (Some(c), None) => Some(vec![c]),
+        (None, Some(list)) => Some(list),
+        (None, None) => None,
+    };
+    if let Some(list) = &cpus
+        && list.len() < queues as usize
+    {
+        return Err(format!(
+            "--cpus supplies {} CPUs but --queues requires at least {queues}",
+            list.len()
+        ));
+    }
+    Ok(cpus)
+}
+
+/// Parses process command-line arguments from `std::env::args()`.
+///
+/// # Errors
+/// Returns an error if any flag is unknown, missing, malformed, or violates invariants.
+pub fn parse_args() -> Result<Config, String> {
+    parse_args_from(env::args().skip(1))
+}
+
+#[expect(clippy::struct_excessive_bools)]
+struct RawCoreArgs {
+    bpf_obj: Option<PathBuf>,
+    iface_a: Option<String>,
+    iface_b: Option<String>,
+    pin_dir: PathBuf,
+    xdp_mode: XdpMode,
+    fail_mode: FailMode,
+    deploy_mode: u32,
+    queues: u32,
+    single_cpu: Option<usize>,
+    cpus_list: Option<Vec<usize>>,
+    frag_worker: bool,
+    send_rst: bool,
+    eager_tls_fingerprints: bool,
+    deny_snis: Vec<String>,
+    deny_cidrs: Vec<String>,
+    deny_tag_ips: Vec<Ipv4Addr>,
+    deny_ssh: bool,
+    allow_stp: bool,
+    allow_lldp: bool,
+    max_seconds: Option<u64>,
+    unpin_on_exit: bool,
+    no_promisc: bool,
+    watch_dir: Option<PathBuf>,
+    #[cfg(feature = "wasm-aot")]
+    wasm_plugin_raws: Vec<String>,
+    #[cfg(feature = "wasm-aot")]
+    wasm_fuel: u64,
+    #[cfg(feature = "wasm-aot")]
+    wasm_max_mem_bytes: usize,
+}
+
+impl RawCoreArgs {
+    fn new() -> Self {
+        Self {
+            bpf_obj: None,
+            iface_a: None,
+            iface_b: None,
+            pin_dir: PathBuf::from("/sys/fs/bpf/thunderwall"),
+            xdp_mode: XdpMode::Driver,
+            fail_mode: FailMode::Open,
+            deploy_mode: 0,
+            queues: 1,
+            single_cpu: None,
+            cpus_list: None,
+            frag_worker: false,
+            send_rst: false,
+            eager_tls_fingerprints: true,
+            deny_snis: Vec::new(),
+            deny_cidrs: Vec::new(),
+            deny_tag_ips: Vec::new(),
+            deny_ssh: false,
+            allow_stp: false,
+            allow_lldp: false,
+            max_seconds: None,
+            unpin_on_exit: false,
+            no_promisc: false,
+            watch_dir: None,
+            #[cfg(feature = "wasm-aot")]
+            wasm_plugin_raws: Vec::new(),
+            #[cfg(feature = "wasm-aot")]
+            wasm_fuel: 50_000,
+            #[cfg(feature = "wasm-aot")]
+            wasm_max_mem_bytes: 256 * 1024,
+        }
+    }
+
+    fn consume_flag(
+        &mut self,
+        flag: &str,
+        it: &mut impl Iterator<Item = String>,
+    ) -> Result<(), String> {
+        match flag {
+            "--bpf-obj" => self.bpf_obj = Some(PathBuf::from(next_value(it, "--bpf-obj")?)),
+            "--iface-a" => self.iface_a = Some(next_value(it, "--iface-a")?),
+            "--iface-b" => self.iface_b = Some(next_value(it, "--iface-b")?),
+            "--pin-dir" => self.pin_dir = PathBuf::from(next_value(it, "--pin-dir")?),
+            "--xdp-mode" => self.xdp_mode = parse_xdp_mode(&next_value(it, "--xdp-mode")?)?,
+            "--fail-mode" => {
+                self.fail_mode = match next_value(it, "--fail-mode")?.as_str() {
+                    "open" => FailMode::Open,
+                    "closed" => FailMode::Closed,
+                    other => return Err(format!("invalid --fail-mode: {other}")),
+                };
+            }
+            "--span" => self.deploy_mode = 1,
+            "--queues" => {
+                let s = next_value(it, "--queues")?;
+                self.queues = s.parse::<u32>().map_err(|e| format!("bad --queues: {e}"))?;
+                if !(1..=MAX_QUEUES_PER_PORT).contains(&self.queues) {
+                    return Err(format!("--queues must be in 1..={MAX_QUEUES_PER_PORT}"));
+                }
+            }
+            "--cpu" => {
+                let s = next_value(it, "--cpu")?;
+                self.single_cpu = Some(s.parse::<usize>().map_err(|e| format!("bad --cpu: {e}"))?);
+            }
+            "--cpus" => {
+                let s = next_value(it, "--cpus")?;
+                self.cpus_list = Some(parse_cpu_list(&s).map_err(|e| format!("bad --cpus: {e}"))?);
+            }
+            "--frag-worker" => self.frag_worker = true,
+            "--send-rst" => self.send_rst = true,
+            "--no-eager-tls" => self.eager_tls_fingerprints = false,
+            "--deny-sni" => self.deny_snis.push(next_value(it, "--deny-sni")?),
+            "--deny-cidr" => self.deny_cidrs.push(next_value(it, "--deny-cidr")?),
+            "--deny-tag-ip" => {
+                let s = next_value(it, "--deny-tag-ip")?;
+                self.deny_tag_ips
+                    .push(s.parse().map_err(|e| format!("bad --deny-tag-ip: {e}"))?);
+            }
+            "--deny-ssh" => self.deny_ssh = true,
+            "--allow-stp" => self.allow_stp = true,
+            "--allow-lldp" => self.allow_lldp = true,
+            "--max-seconds" => {
+                let s = next_value(it, "--max-seconds")?;
+                self.max_seconds = Some(
+                    s.parse::<u64>()
+                        .map_err(|e| format!("bad --max-seconds: {e}"))?,
+                );
+            }
+            "--unpin-on-exit" => self.unpin_on_exit = true,
+            "--no-promisc" => self.no_promisc = true,
+            "--watch-dir" => {
+                self.watch_dir = Some(PathBuf::from(next_value(it, "--watch-dir")?));
+            }
+            #[cfg(feature = "wasm-aot")]
+            "--wasm-plugin" => self.wasm_plugin_raws.push(next_value(it, "--wasm-plugin")?),
+            #[cfg(feature = "wasm-aot")]
+            "--wasm-fuel" => {
+                let s = next_value(it, "--wasm-fuel")?;
+                self.wasm_fuel = s
+                    .parse::<u64>()
+                    .map_err(|e| format!("bad --wasm-fuel: {e}"))?;
+                if self.wasm_fuel == 0 {
+                    return Err("--wasm-fuel must be > 0".to_owned());
+                }
+            }
+            #[cfg(feature = "wasm-aot")]
+            "--wasm-max-mem-kib" => {
+                let s = next_value(it, "--wasm-max-mem-kib")?;
+                let kib = s
+                    .parse::<usize>()
+                    .map_err(|e| format!("bad --wasm-max-mem-kib: {e}"))?;
+                if kib < 64 {
+                    return Err("--wasm-max-mem-kib must be >= 64".to_owned());
+                }
+                self.wasm_max_mem_bytes =
+                    kib.checked_mul(1024).ok_or("--wasm-max-mem-kib overflow")?;
+            }
+            other => return Err(format!("unknown flag: {other}")),
+        }
+        Ok(())
+    }
+}
+
+/// Parses command-line arguments from an arbitrary iterator.
+///
+/// # Errors
+/// Returns an error if any flag is unknown, missing, malformed, or violates invariants.
+pub fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Config, String> {
+    let mut core = RawCoreArgs::new();
+    #[cfg(feature = "rpc")]
+    let mut rpc_args = RawRpcArgs::new();
+
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        #[cfg(feature = "rpc")]
+        if rpc_args.consume_flag(&arg, &mut it)? {
+            continue;
+        }
+        core.consume_flag(&arg, &mut it)?;
+    }
+
+    let cpus = parse_cpu_assignment(core.single_cpu, core.cpus_list, core.queues)?;
+    #[cfg(feature = "rpc")]
+    let rpc = rpc_args.build()?;
+    #[cfg(feature = "wasm-aot")]
+    let wasm_plugins = core
+        .wasm_plugin_raws
+        .iter()
+        .map(|raw| wasm_bridge::parse_wasm_plugin_arg(raw, core.wasm_fuel, core.wasm_max_mem_bytes))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(Config {
+        bpf_obj: core.bpf_obj.ok_or("required: --bpf-obj <path>")?,
+        iface_a: core.iface_a.ok_or("required: --iface-a <name>")?,
+        iface_b: core.iface_b.ok_or("required: --iface-b <name>")?,
+        pin_dir: core.pin_dir,
+        xdp_mode: core.xdp_mode,
+        fail_mode: core.fail_mode,
+        deploy_mode: core.deploy_mode,
+        queues: core.queues,
+        cpus,
+        frag_worker: core.frag_worker,
+        send_rst: core.send_rst,
+        eager_tls_fingerprints: core.eager_tls_fingerprints,
+        deny_snis: core.deny_snis,
+        deny_cidrs: core.deny_cidrs,
+        deny_tag_ips: core.deny_tag_ips,
+        deny_ssh: core.deny_ssh,
+        allow_stp: core.allow_stp,
+        allow_lldp: core.allow_lldp,
+        max_seconds: core.max_seconds,
+        unpin_on_exit: core.unpin_on_exit,
+        no_promisc: core.no_promisc,
+        watch_dir: core.watch_dir,
+        #[cfg(feature = "rpc")]
+        rpc,
+        #[cfg(feature = "wasm-aot")]
+        wasm_plugins,
+        #[cfg(feature = "wasm-aot")]
+        wasm_fuel: core.wasm_fuel,
+        #[cfg(feature = "wasm-aot")]
+        wasm_max_mem_bytes: core.wasm_max_mem_bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_xdp_mode_accepts_drv_and_skb_and_rejects_unknown() {
+        assert_eq!(parse_xdp_mode("drv"), Ok(XdpMode::Driver));
+        assert_eq!(parse_xdp_mode("skb"), Ok(XdpMode::Skb));
+        assert!(parse_xdp_mode("offload").is_err());
+        assert!(parse_xdp_mode("").is_err());
+    }
+
+    #[test]
+    fn parse_cpu_assignment_validates_conflicts_and_queue_count() {
+        assert!(parse_cpu_assignment(Some(1), Some(vec![1, 2]), 1).is_err());
+        assert!(parse_cpu_assignment(None, Some(vec![1]), 2).is_err());
+        assert_eq!(parse_cpu_assignment(Some(1), None, 1), Ok(Some(vec![1])));
+    }
+}
