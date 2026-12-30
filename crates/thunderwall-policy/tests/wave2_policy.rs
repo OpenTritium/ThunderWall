@@ -104,6 +104,12 @@ fn dns_symbolic_qtype_and_rcode_match_numeric_ir_and_eval() {
         ("TXT", 16),
         ("AAAA", 28),
         ("SRV", 33),
+        ("DS", 43),
+        ("RRSIG", 46),
+        ("NSEC", 47),
+        ("DNSKEY", 48),
+        ("NSEC3", 50),
+        ("NSEC3PARAM", 51),
         ("HTTPS", 65),
         ("ANY", 255),
     ];
@@ -211,7 +217,12 @@ fn dns_unknown_symbols_and_invalid_uses_are_rejected() {
         ("dns.qtype == \" TXT \"", ParseErrorKind::InvalidLiteral),
         // Ordering operators on symbolic names make no sense.
         ("dns.qtype < \"TXT\"", ParseErrorKind::TypeMismatch),
+        ("dns.qtype < \"DNSKEY\"", ParseErrorKind::TypeMismatch),
         ("dns.rcode >= \"NXDOMAIN\"", ParseErrorKind::TypeMismatch),
+        (
+            "dns.qtype == \"DNSKEY_BAD\"",
+            ParseErrorKind::InvalidLiteral,
+        ),
         // Non-DNS u64 fields must continue rejecting strings.
         ("dst.port == \"HTTPS\"", ParseErrorKind::TypeMismatch),
     ];

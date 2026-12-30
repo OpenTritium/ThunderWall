@@ -12,6 +12,10 @@ use thunderwall_policy::{
 #[derive(Clone, Debug, Default)]
 struct MockFacts {
     dns_valid_proto: bool,
+    dns_ad: bool,
+    dns_cd: bool,
+    dns_do: bool,
+    dns_has_rrsig: bool,
     dns_qname: &'static str,
     dns_etld1: &'static str,
     dns_qtype: u64,
@@ -38,6 +42,10 @@ impl FactView for MockFacts {
     fn get_bool(&self, field: FieldId) -> bool {
         match field {
             FieldId::DnsValidProto => self.dns_valid_proto,
+            FieldId::DnsAd => self.dns_ad,
+            FieldId::DnsCd => self.dns_cd,
+            FieldId::DnsDo => self.dns_do,
+            FieldId::DnsHasRrsig => self.dns_has_rrsig,
             FieldId::TlsHasSni => self.tls_has_sni,
             FieldId::TlsHasEch => self.tls_has_ech,
             FieldId::FetYes => self.fet_yes,
@@ -139,6 +147,15 @@ fn field_ids_map_cleanly_to_types_and_fact_bits() {
         (
             "dns.valid_proto",
             FieldId::DnsValidProto,
+            FieldType::Bool,
+            FACT_DNS,
+        ),
+        ("dns.ad", FieldId::DnsAd, FieldType::Bool, FACT_DNS),
+        ("dns.cd", FieldId::DnsCd, FieldType::Bool, FACT_DNS),
+        ("dns.do", FieldId::DnsDo, FieldType::Bool, FACT_DNS),
+        (
+            "dns.has_rrsig",
+            FieldId::DnsHasRrsig,
             FieldType::Bool,
             FACT_DNS,
         ),
@@ -979,4 +996,64 @@ fn edge_cases_flipped_literals_ip_equality_empty_in_rollback_and_long_chains() {
     let o_last = max_snap.eval_lazy(&last_meta, &mut view, FACT_L3_L4, |_, _| 0);
     assert_eq!(o_last.matched_rule_id, Some(2047));
     assert_eq!(o_last.candidates_checked, 1);
+}
+
+#[test]
+fn dnssec_bool_fields_parse_typecheck_and_eval() {
+    let policy = PolicyCompiler::compile(
+        &[
+            rule("drop-cd", 10, "dns.cd", RuleAction::Drop),
+            rule(
+                "allow-validated",
+                20,
+                "dns.ad && dns.do && dns.has_rrsig && !dns.cd",
+                RuleAction::Allow,
+            ),
+            rule("drop-unvalidated", 30, "!dns.ad", RuleAction::Drop),
+        ],
+        RuleAction::ShadowLog,
+    )
+    .expect("dnssec bool policy compiles");
+
+    let meta = PacketMeta::from_ipv4([10, 0, 0, 1], [8, 8, 8, 8], 17, 50_000, 53, 0);
+
+    let mut cd_view = MockFacts {
+        dns_cd: true,
+        dns_ad: true,
+        dns_do: true,
+        dns_has_rrsig: true,
+        ..MockFacts::default()
+    };
+    let o_cd = policy.eval_lazy(&meta, &mut cd_view, FACT_L3_L4, |m, _| m);
+    assert_eq!(o_cd.matched_rule_id, Some(0));
+    assert_eq!(o_cd.action, RuleAction::Drop);
+    assert_eq!(o_cd.facts_requested, FACT_DNS);
+
+    let mut val_view = MockFacts {
+        dns_ad: true,
+        dns_do: true,
+        dns_has_rrsig: true,
+        ..MockFacts::default()
+    };
+    let o_val = policy.eval_lazy(&meta, &mut val_view, FACT_L3_L4, |m, _| m);
+    assert_eq!(o_val.matched_rule_id, Some(1));
+    assert_eq!(o_val.action, RuleAction::Allow);
+
+    let mut unval_view = MockFacts {
+        dns_do: true,
+        ..MockFacts::default()
+    };
+    let o_unval = policy.eval_lazy(&meta, &mut unval_view, FACT_L3_L4, |m, _| m);
+    assert_eq!(o_unval.matched_rule_id, Some(2));
+    assert_eq!(o_unval.action, RuleAction::Drop);
+
+    for bad in [
+        "dns.ad == 1",
+        "dns.cd == 'true'",
+        "dns.do > 0",
+        "dns.has_rrsig in ['true']",
+    ] {
+        let err = parse_expr(bad).expect_err(&format!("expected type error for {bad}"));
+        assert_eq!(err.kind, ParseErrorKind::TypeMismatch, "expr={bad}: {err}");
+    }
 }

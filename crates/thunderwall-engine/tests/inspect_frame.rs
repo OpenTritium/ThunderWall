@@ -729,3 +729,189 @@ fn standalone_dns_mismatch_rule_extracts_tls_and_http_domains() {
     );
     assert_eq!(out_ssh.verdict, PacketVerdict::Forward);
 }
+
+fn push_dnssec_opt(buf: &mut Vec<u8>, do_bit: bool) {
+    buf.push(0); // root owner
+    buf.extend_from_slice(&41u16.to_be_bytes()); // OPT
+    buf.extend_from_slice(&1232u16.to_be_bytes()); // UDP payload size
+    let ttl: u32 = if do_bit { 0x0000_8000 } else { 0 };
+    buf.extend_from_slice(&ttl.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes());
+}
+
+fn build_dnssec_query(txid: u16, qname: &str, qtype: u16, cd: bool, do_bit: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let flags: u16 = 0x0100 | if cd { 0x0010 } else { 0 };
+    out.extend_from_slice(&txid.to_be_bytes());
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // ARCOUNT = 1
+    for label in qname.split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    push_dnssec_opt(&mut out, do_bit);
+    out
+}
+
+fn build_dnssec_a_response(
+    txid: u16,
+    qname: &str,
+    ip: [u8; 4],
+    ad: bool,
+    with_rrsig: bool,
+    do_bit: bool,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let flags: u16 = 0x8180 | if ad { 0x0020 } else { 0 };
+    let ancount: u16 = if with_rrsig { 2 } else { 1 };
+    out.extend_from_slice(&txid.to_be_bytes());
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&ancount.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    for label in qname.split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    // A record
+    out.extend_from_slice(&[0xc0, 0x0c]);
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&120u32.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&ip);
+    if with_rrsig {
+        out.extend_from_slice(&[0xc0, 0x0c]);
+        out.extend_from_slice(&46u16.to_be_bytes()); // RRSIG
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&120u32.to_be_bytes());
+        out.extend_from_slice(&18u16.to_be_bytes());
+        out.extend_from_slice(&[0xaa; 18]);
+    }
+    push_dnssec_opt(&mut out, do_bit);
+    out
+}
+
+#[test]
+fn dnssec_metadata_and_symbolic_qtypes_work_end_to_end_on_udp_and_tcp() {
+    let rules = vec![
+        spec(
+            "drop-cd",
+            53,
+            17,
+            "dst.port == 53 && dns.cd",
+            RuleMode::Enforce,
+        ),
+        spec(
+            "drop-dnssec-qtypes",
+            53,
+            17,
+            "dst.port == 53 && dns.qtype in ['DNSKEY', 'RRSIG', 'NSEC', 'NSEC3']",
+            RuleMode::Enforce,
+        ),
+        RuleSpec {
+            priority: 20,
+            id: "match-validated-response".to_string(),
+            src_cidrs: Vec::new(),
+            dst_cidrs: Vec::new(),
+            ip_protos: vec![6, 17],
+            dst_ports: Vec::new(),
+            cel_expr: "src.port == 53 && dns.ad && dns.do && dns.has_rrsig".to_string(),
+            action: RuleAction::Drop,
+            mode: RuleMode::Enforce,
+            max_packets: 16,
+            max_bytes: 16_384,
+        },
+    ];
+    let mut p = pipeline(&rules);
+    let mut rep = PipelineReport::default();
+
+    // 1. CD=1 query is dropped; DO=1 CD=0 query is forwarded (and seeds pending_dns).
+    let q_cd = build_dnssec_query(0x1001, "sec.corp.test", 1, true, true);
+    assert_eq!(
+        p.inspect_frame(&udp_frame(CLIENT, SERVER, 53101, 53, &q_cd), 100, &mut rep)
+            .verdict,
+        PacketVerdict::Drop
+    );
+    let q_ok = build_dnssec_query(0x1002, "sec.corp.test", 1, false, true);
+    assert_eq!(
+        p.inspect_frame(&udp_frame(CLIENT, SERVER, 53102, 53, &q_ok), 100, &mut rep)
+            .verdict,
+        PacketVerdict::Forward
+    );
+
+    // 2. Explicit DNSKEY query (48) matches symbolic list and drops; A+DO=1 already forwarded above.
+    let q_dnskey = build_dnssec_query(0x1003, "sec.corp.test", 48, false, true);
+    assert_eq!(
+        p.inspect_frame(
+            &udp_frame(CLIENT, SERVER, 53103, 53, &q_dnskey),
+            100,
+            &mut rep
+        )
+        .verdict,
+        PacketVerdict::Drop
+    );
+
+    // 3. Signed UDP/53 response (AD=1, DO=1, RRSIG) matches rule and still inserts A into DnsCache.
+    let r_signed = build_dnssec_a_response(0x1002, "sec.corp.test", SERVER, true, true, true);
+    assert_eq!(
+        p.inspect_frame(
+            &udp_frame(SERVER, CLIENT, 53, 53102, &r_signed),
+            100,
+            &mut rep
+        )
+        .verdict,
+        PacketVerdict::Drop
+    );
+    assert_eq!(rep.dns_cache_inserts, 1);
+
+    // Unsigned UDP/53 response (AD=0) does NOT match.
+    let r_unsigned = build_dnssec_a_response(0x1002, "sec.corp.test", SERVER, false, false, true);
+    assert_eq!(
+        p.inspect_frame(
+            &udp_frame(SERVER, CLIENT, 53, 53104, &r_unsigned),
+            100,
+            &mut rep
+        )
+        .verdict,
+        PacketVerdict::Forward
+    );
+
+    // Signed TCP/53 response matches via parse_dns_tcp.
+    let mut tcp_signed = Vec::with_capacity(2 + r_signed.len());
+    tcp_signed.extend_from_slice(&(r_signed.len() as u16).to_be_bytes());
+    tcp_signed.extend_from_slice(&r_signed);
+    assert_eq!(
+        p.inspect_frame(
+            &tcp_frame(SERVER, CLIENT, 53, 53105, 1, &tcp_signed, false),
+            101,
+            &mut rep
+        )
+        .verdict,
+        PacketVerdict::Drop
+    );
+
+    // Unsigned TCP/53 response does NOT match.
+    let mut tcp_unsigned = Vec::with_capacity(2 + r_unsigned.len());
+    tcp_unsigned.extend_from_slice(&(r_unsigned.len() as u16).to_be_bytes());
+    tcp_unsigned.extend_from_slice(&r_unsigned);
+    assert_eq!(
+        p.inspect_frame(
+            &tcp_frame(SERVER, CLIENT, 53, 53106, 1, &tcp_unsigned, false),
+            101,
+            &mut rep
+        )
+        .verdict,
+        PacketVerdict::Forward
+    );
+}

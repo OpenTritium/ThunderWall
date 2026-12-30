@@ -475,6 +475,10 @@ impl FactView for LiveFactView<'_, '_> {
     fn get_bool(&self, field: FieldId) -> bool {
         match field {
             FieldId::DnsValidProto => self.dns.is_some_and(|d| d.valid_proto),
+            FieldId::DnsAd => self.dns.is_some_and(|d| d.ad),
+            FieldId::DnsCd => self.dns.is_some_and(|d| d.cd),
+            FieldId::DnsDo => self.dns.is_some_and(|d| d.edns_do),
+            FieldId::DnsHasRrsig => self.dns.is_some_and(|d| d.has_rrsig),
             FieldId::TlsHasSni => self.tls_has_sni,
             FieldId::TlsHasEch => self.tls_has_ech,
             FieldId::FetYes => self.fet_yes,

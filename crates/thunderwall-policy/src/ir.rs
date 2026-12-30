@@ -31,6 +31,10 @@ pub enum FieldId {
     SrcPort,
     VlanId,
     DnsValidProto,
+    DnsAd,
+    DnsCd,
+    DnsDo,
+    DnsHasRrsig,
     DnsQname,
     DnsEtld1,
     DnsQtype,
@@ -75,6 +79,10 @@ impl FieldId {
             "src.port" => Some(Self::SrcPort),
             "vlan.id" => Some(Self::VlanId),
             "dns.valid_proto" => Some(Self::DnsValidProto),
+            "dns.ad" => Some(Self::DnsAd),
+            "dns.cd" => Some(Self::DnsCd),
+            "dns.do" => Some(Self::DnsDo),
+            "dns.has_rrsig" => Some(Self::DnsHasRrsig),
             "dns.qname" => Some(Self::DnsQname),
             "dns.etld1" => Some(Self::DnsEtld1),
             "dns.qtype" => Some(Self::DnsQtype),
@@ -121,6 +129,10 @@ impl FieldId {
             Self::SrcPort => "src.port",
             Self::VlanId => "vlan.id",
             Self::DnsValidProto => "dns.valid_proto",
+            Self::DnsAd => "dns.ad",
+            Self::DnsCd => "dns.cd",
+            Self::DnsDo => "dns.do",
+            Self::DnsHasRrsig => "dns.has_rrsig",
             Self::DnsQname => "dns.qname",
             Self::DnsEtld1 => "dns.etld1",
             Self::DnsQtype => "dns.qtype",
@@ -186,6 +198,10 @@ impl FieldId {
             | Self::SshVersion
             | Self::SshSoftware => FieldType::Str,
             Self::DnsValidProto
+            | Self::DnsAd
+            | Self::DnsCd
+            | Self::DnsDo
+            | Self::DnsHasRrsig
             | Self::TlsHasSni
             | Self::TlsHasEch
             | Self::FetYes
@@ -213,6 +229,10 @@ impl FieldId {
             | Self::SrcPort
             | Self::VlanId => FACT_L3_L4,
             Self::DnsValidProto
+            | Self::DnsAd
+            | Self::DnsCd
+            | Self::DnsDo
+            | Self::DnsHasRrsig
             | Self::DnsQname
             | Self::DnsEtld1
             | Self::DnsQtype

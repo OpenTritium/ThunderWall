@@ -12,6 +12,10 @@ pub use thunderwall_common::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlowFacts<'a> {
     pub dns_valid_proto: bool,
+    pub dns_ad: bool,
+    pub dns_cd: bool,
+    pub dns_do: bool,
+    pub dns_has_rrsig: bool,
     pub dns_qname: Option<&'a str>,
     pub dns_etld1: Option<&'a str>,
     pub dns_qtype: u16,
