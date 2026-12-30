@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::cidr::Cidr;
+use crate::evict::EvictionIndex;
 use crate::index::BitVectorIndex;
 use crate::ir::{CompiledRule, ExprArena};
 use crate::parser::{ParseErrorKind, parse_into_arena};
@@ -79,6 +80,7 @@ pub struct PolicySnapshot {
     pub(crate) rules: Vec<CompiledRule>,
     pub(crate) index: BitVectorIndex,
     pub(crate) arena: ExprArena,
+    pub(crate) eviction: EvictionIndex,
     pub(crate) default_action: RuleAction,
     pub(crate) all_needed_facts: u32,
 }
@@ -209,11 +211,13 @@ impl PolicyCompiler {
         }
 
         index.finalize();
+        let eviction = EvictionIndex::build(&compiled_rules, &arena);
 
         Ok(PolicySnapshot {
             rules: compiled_rules,
             index,
             arena,
+            eviction,
             default_action,
             all_needed_facts,
         })

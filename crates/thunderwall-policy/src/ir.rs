@@ -124,7 +124,8 @@ impl FieldId {
 
     /// Returns the static type of this field.
     ///
-    /// Note that `dns.qtype` and `dns.rcode` are numeric wire codes (`FieldType::U64`).
+    /// Note that `dns.qtype` and `dns.rcode` are stored as numeric wire codes (`FieldType::U64`);
+    /// standard symbolic names are mapped to wire codes at compile time by the parser.
     #[allow(clippy::trivially_copy_pass_by_ref)]
     pub const fn field_type(&self) -> FieldType {
         match self {
