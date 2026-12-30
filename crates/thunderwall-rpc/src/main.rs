@@ -1,0 +1,130 @@
+//! `thunderwall-rpc` standalone server binary.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use connectrpc::Server;
+use thunderwall_rpc::{BindMode, EngineState, build_router, serve_uds};
+
+const DEFAULT_BIND: &str = "127.0.0.1:9443";
+
+#[derive(Debug)]
+struct CliConfig {
+    bind_mode: BindMode,
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliConfig>, String> {
+    let mut bind: Option<SocketAddr> = None;
+    let mut uds: Option<PathBuf> = None;
+    let mut unsafe_allow_plaintext_bind = false;
+
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--bind" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--bind requires a socket address".to_owned())?;
+                let addr = value
+                    .parse::<SocketAddr>()
+                    .map_err(|err| format!("invalid --bind address {value:?}: {err}"))?;
+                bind = Some(addr);
+            }
+            "--uds" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--uds requires a filesystem path".to_owned())?;
+                uds = Some(PathBuf::from(value));
+            }
+            "--unsafe-allow-plaintext-bind" => {
+                unsafe_allow_plaintext_bind = true;
+            }
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+    }
+
+    let bind_mode = match (bind, uds) {
+        (Some(_), Some(_)) => {
+            return Err("--bind and --uds are mutually exclusive".to_owned());
+        }
+        (None, Some(socket_path)) => BindMode::Uds { socket_path },
+        (Some(addr), None) => BindMode::TcpPlaintext {
+            bind: addr,
+            unsafe_allow_plaintext_bind,
+        },
+        (None, None) => BindMode::TcpPlaintext {
+            bind: DEFAULT_BIND
+                .parse()
+                .map_err(|err| format!("invalid default bind {DEFAULT_BIND}: {err}"))?,
+            unsafe_allow_plaintext_bind,
+        },
+    };
+
+    bind_mode.validate_bind().map_err(|err| err.to_string())?;
+    Ok(Some(CliConfig { bind_mode }))
+}
+
+fn print_usage() {
+    eprintln!(
+        "Usage: thunderwall-rpc [--bind <ip:port> | --uds <path>] [--unsafe-allow-plaintext-bind]"
+    );
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let config = match parse_args(std::env::args().skip(1)) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => {
+            print_usage();
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            print_usage();
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let state = Arc::new(EngineState::default());
+    let router = build_router(state);
+
+    let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = match config.bind_mode {
+        BindMode::Uds { socket_path } => {
+            eprintln!(
+                "thunderwall-rpc listening on unix://{}",
+                socket_path.display()
+            );
+            serve_uds(&socket_path, router, shutdown_signal())
+                .await
+                .map_err(Into::into)
+        }
+        BindMode::TcpPlaintext { bind, .. } => {
+            let bound = match Server::bind(bind).await {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("error: failed to bind {bind}: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let local = bound.local_addr().unwrap_or(bind);
+            eprintln!("thunderwall-rpc listening on http://{local}");
+            bound
+                .serve_with_graceful_shutdown(router, shutdown_signal())
+                .await
+        }
+    };
+
+    if let Err(err) = result {
+        eprintln!("error: server terminated with error: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    ExitCode::SUCCESS
+}
