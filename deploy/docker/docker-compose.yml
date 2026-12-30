@@ -56,7 +56,7 @@ services:
       - ${TW_IFACE_B:-eth2}
       - --cpu
       - ${TW_CPU:-1}
-      # Wave 11 loader flag: `drv` (default XDP_DRV) or `skb` (generic fallback).
+      # XDP attach mode: `drv` (default XDP_DRV) or `skb` (generic fallback).
       # Switching between `drv` and `skb` requires unpinning /sys/fs/bpf/thunderwall/links/xdp_* first.
       - --xdp-mode
       - ${TW_XDP_MODE:-drv}
