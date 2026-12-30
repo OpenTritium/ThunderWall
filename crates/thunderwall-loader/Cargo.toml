@@ -13,6 +13,7 @@ path = "src/main.rs"
 aya = "0.16"
 libc = "0.2"
 thunderwall-common = { path = "../thunderwall-common" }
+thunderwall-dpi = { path = "../thunderwall-dpi" }
 thunderwall-engine = { path = "../thunderwall-engine" }
 thunderwall-io = { path = "../thunderwall-io", features = ["afxdp"] }
 thunderwall-policy = { path = "../thunderwall-policy" }

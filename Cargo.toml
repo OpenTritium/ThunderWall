@@ -10,7 +10,8 @@ members = [
 ]
 # thunderwall-ebpf targets bpfel-unknown-none and is built separately with bpf-linker.
 # thunderwall-loader depends on aya/libc and is built separately for live Linux deployments.
-exclude = ["crates/thunderwall-ebpf", "crates/thunderwall-loader"]
+# thunderwall-rpc depends on connectrpc/buffa and is built separately from the zero-dep core workspace.
+exclude = ["crates/thunderwall-ebpf", "crates/thunderwall-loader", "crates/thunderwall-rpc"]
 
 [workspace.package]
 version = "0.1.0"
