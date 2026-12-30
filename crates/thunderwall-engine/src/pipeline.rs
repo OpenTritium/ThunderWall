@@ -22,7 +22,10 @@ use thunderwall_dpi::parsers::tunnels::{
 };
 use thunderwall_dpi::reasm::{DEFAULT_MAX_FLOW_BYTES, ReasmError, ReasmSlab, ReasmStream};
 use thunderwall_dpi::{DnsCache, DnsEntry, classify_fet};
-use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, ParsedIp, parse_frame};
+use thunderwall_io::parse::{
+    IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, ParsedIp, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN,
+    parse_frame,
+};
 use thunderwall_io::{IoError, PacketIo};
 use thunderwall_policy::{FactView, FieldId, PacketMeta, PolicySnapshot, RuleAction, RuleMode};
 
@@ -32,6 +35,9 @@ const FLOW_DECIDED: u32 = 1 << 0;
 const FLOW_ACTION_ALLOW: u32 = 1 << 1;
 const FLOW_ACTION_DROP: u32 = 1 << 2;
 const FLOW_MODE_SHADOW: u32 = 1 << 3;
+const FLOW_ALLOW_PENDING: u32 = 1 << 4;
+const FLOW_KEEPALIVE_HTTP: u32 = 1 << 5;
+const FLOW_HTTP_INIT_FWD: u32 = 1 << 6;
 
 /// Configuration for [`Phase0Pipeline`].
 #[derive(Clone, Debug)]
@@ -114,7 +120,9 @@ pub struct FlowOffload {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketOutcome {
     pub verdict: PacketVerdict,
-    /// `Some` only on the single frame that first decides a tracked (non-DNS TCP/UDP) flow.
+    /// `Some` only once per tracked flow: immediately on enforced `Drop` or QUIC `Allow`,
+    /// on the peer-confirming frame for non-HTTP TCP `Allow`, and never on `Shadow` or
+    /// HTTP/1.x keep-alive `Allow` flows.
     pub offload: Option<FlowOffload>,
 }
 
@@ -513,10 +521,18 @@ impl FactView for LiveFactView<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PendingAllow {
+    decision: FlowDecision,
+    expected_ack: u32,
+    initiator_is_forward: bool,
+}
+
 /// Offline single-worker Phase 0 replay engine.
 pub struct Phase0Pipeline {
     policy: PolicySnapshot,
     flows: FlowSlab,
+    pending_allows: Box<[Option<PendingAllow>]>,
     stage2: Stage2Slab,
     reasm: ReasmSlab,
     reasm_streams: Box<[ReasmStream]>,
@@ -546,6 +562,7 @@ impl Phase0Pipeline {
     /// Creates a new offline pipeline backed by `policy` and `config`.
     pub fn new(policy: PolicySnapshot, config: &PipelineConfig) -> Self {
         let flows = FlowSlab::new(config.flow_capacity);
+        let pending_allows = vec![None; config.flow_capacity].into_boxed_slice();
         let stage2 = Stage2Slab::new(config.stage2_capacity);
         let reasm = ReasmSlab::with_limits(
             config.reasm_pages,
@@ -560,6 +577,7 @@ impl Phase0Pipeline {
         Self {
             policy,
             flows,
+            pending_allows,
             stage2,
             reasm,
             reasm_streams,
@@ -580,6 +598,17 @@ impl Phase0Pipeline {
             return false;
         };
         self.release_stage2_slot(removed.hot.stage2_idx);
+        if (removed.hot.flags & FLOW_ALLOW_PENDING) != 0 {
+            for slot in &mut *self.pending_allows {
+                if slot
+                    .as_ref()
+                    .is_some_and(|pending| pending.decision.flow_key == *key)
+                {
+                    *slot = None;
+                    break;
+                }
+            }
+        }
         true
     }
 
@@ -686,10 +715,11 @@ impl Phase0Pipeline {
         let decisions_before = report.decisions.len();
         let zero_rtt_before = report.quic_0rtt_held;
 
-        if pkt.ip_proto == IP_PROTO_UDP {
+        let confirmed_allow = if pkt.ip_proto == IP_PROTO_UDP {
             self.process_udp(&pkt, &meta, now_sec, report);
+            None
         } else if pkt.ip_proto == IP_PROTO_TCP {
-            self.process_tcp(&pkt, &meta, now_sec, report);
+            self.process_tcp(&pkt, &meta, now_sec, report)
         } else {
             let _ = evaluate_packet(
                 &self.policy,
@@ -706,13 +736,15 @@ impl Phase0Pipeline {
                 now_sec,
                 report,
             );
-        }
+            None
+        };
 
         if tracked {
             let flags_after = self.flow_flags(&pkt.flow_key);
             tracked_outcome(
                 flags_before,
                 flags_after,
+                confirmed_allow,
                 decisions_before,
                 zero_rtt_before,
                 report,
@@ -751,6 +783,7 @@ impl Phase0Pipeline {
 
         let mut quic_ctx = UdpQuicCtx {
             flows: &mut self.flows,
+            pending_allows: &mut self.pending_allows,
             stage2: &mut self.stage2,
             reasm: &mut self.reasm,
             reasm_streams: &mut self.reasm_streams,
@@ -866,70 +899,176 @@ impl Phase0Pipeline {
         );
     }
 
+    fn apply_tcp_decision(&mut self, flow_idx: u32, pkt: &ParsedIp<'_>, decision: &FlowDecision) {
+        let keepalive_http = decision.mode == RuleMode::Enforce
+            && decision.action == RuleAction::Allow
+            && (decision.facts_requested & FACT_HTTP) != 0;
+        if keepalive_http {
+            // Keep plaintext HTTP/1.x flows in L1 with FLOW_DECIDED cleared and stage2 released
+            // so Request #2 begins a fresh head parse instead of smuggling past ALLOW_FLOW_MAP.
+            // Limitation: Content-Length / Transfer-Encoding body framing and pipelined requests
+            // sharing one TCP segment are not parsed; non-HTTP body segments yield NotHttp and
+            // pass without dropping or offloading.
+            self.pending_allows[flow_idx as usize] = None;
+            let entry = self
+                .flows
+                .get_by_idx_mut(flow_idx)
+                .expect("flow slot must remain live");
+            entry.hot.stage2_idx = NONE_IDX;
+            entry.hot.flags = FLOW_KEEPALIVE_HTTP
+                | if pkt.is_forward {
+                    FLOW_HTTP_INIT_FWD
+                } else {
+                    0
+                };
+            entry.hot.eval_cursor = decision
+                .matched_rule_id
+                .and_then(|id| u32::try_from(id).ok())
+                .unwrap_or(NO_MATCHED_RULE);
+            return;
+        }
+
+        let entry = self
+            .flows
+            .get_by_idx_mut(flow_idx)
+            .expect("flow slot must remain live");
+        record_flow_decision(entry, decision);
+
+        if decision.mode == RuleMode::Enforce && decision.action == RuleAction::Allow {
+            // Iron rule #1: defer TCP ALLOW offload until a valid opposite-direction segment
+            // acknowledges this deciding packet (or sends reverse payload) without RST.
+            entry.hot.flags |= FLOW_ALLOW_PENDING;
+            self.pending_allows[flow_idx as usize] = Some(PendingAllow {
+                decision: *decision,
+                expected_ack: expected_ack_for(pkt),
+                initiator_is_forward: pkt.is_forward,
+            });
+        } else {
+            self.pending_allows[flow_idx as usize] = None;
+        }
+    }
+
+    fn try_confirm_pending_allow(
+        &mut self,
+        flow_idx: u32,
+        pkt: &ParsedIp<'_>,
+    ) -> Option<FlowOffload> {
+        let pending = self.pending_allows[flow_idx as usize]?;
+        debug_assert_eq!(pending.decision.flow_key, pkt.flow_key);
+        if pending.decision.flow_key != pkt.flow_key || !peer_confirms_allow(pkt, &pending) {
+            return None;
+        }
+        self.pending_allows[flow_idx as usize] = None;
+        let entry = self
+            .flows
+            .get_by_idx_mut(flow_idx)
+            .expect("pending allow flow slot must remain live");
+        entry.hot.flags &= !FLOW_ALLOW_PENDING;
+        Some(FlowOffload {
+            flow_key: pending.decision.flow_key,
+            action: RuleAction::Allow,
+            decision: pending.decision,
+        })
+    }
+
+    fn ensure_tcp_stage2_slot(
+        &mut self,
+        flow_idx: u32,
+        existing_stage2_idx: u32,
+        pkt: &ParsedIp<'_>,
+        meta: &PacketMeta,
+        now_sec: u32,
+        report: &mut PipelineReport,
+    ) -> Option<u32> {
+        if existing_stage2_idx != NONE_IDX {
+            return Some(existing_stage2_idx);
+        }
+        let Some(new_idx) = self.stage2.alloc() else {
+            // Stage2Slab exhausted: fail-closed immediately without buffering.
+            report.reasm_pool_exhausted += 1;
+            let EvalResult::Decided { decision, .. } = evaluate_packet(
+                &self.policy,
+                &self.dns_cache,
+                &mut self.tls_scratch,
+                None,
+                pkt,
+                meta,
+                pkt.l4_payload,
+                true,
+                false,
+                true,
+                None,
+                now_sec,
+                report,
+            ) else {
+                panic!("truncated evaluation must always emit a decision");
+            };
+            self.apply_tcp_decision(flow_idx, pkt, &decision);
+            return None;
+        };
+        let src_id = fnv1a_64_ascii_lower(&meta.src_ip);
+        self.reasm_streams[new_idx as usize] = ReasmStream::for_source(src_id);
+        let entry = self
+            .flows
+            .get_by_idx_mut(flow_idx)
+            .expect("flow slot must remain live");
+        entry.hot.stage2_idx = new_idx;
+        Some(new_idx)
+    }
+
     fn process_tcp(
         &mut self,
         pkt: &ParsedIp<'_>,
         meta: &PacketMeta,
         now_sec: u32,
         report: &mut PipelineReport,
-    ) {
+    ) -> Option<FlowOffload> {
         if pkt.l4_payload.is_empty() {
-            return;
+            // Empty ACKs may confirm an already-tracked pending ALLOW flow, but unknown empty
+            // segments (e.g., bare SYNs) must not allocate or evict FlowSlab entries.
+            let is_pending_allow = self
+                .flows
+                .get(&pkt.flow_key)
+                .is_some_and(|e| (e.hot.flags & FLOW_ALLOW_PENDING) != 0);
+            if !is_pending_allow {
+                return None;
+            }
         }
 
         let (flow_idx, evicted) = self.flows.insert_or_evict(pkt.flow_key, now_sec);
         if let Some(evicted) = evicted {
             report.flow_evictions += 1;
             self.release_stage2_slot(evicted.stage2_idx);
+            self.pending_allows[flow_idx as usize] = None;
         }
 
         let existing = self
             .flows
             .get_by_idx(flow_idx)
             .expect("inserted flow slot must be live");
+        if (existing.hot.flags & FLOW_ALLOW_PENDING) != 0 {
+            return self.try_confirm_pending_allow(flow_idx, pkt);
+        }
         if (existing.hot.flags & FLOW_DECIDED) != 0 {
-            return;
+            return None;
+        }
+        if (existing.hot.flags & FLOW_KEEPALIVE_HTTP) != 0 {
+            let init_fwd = (existing.hot.flags & FLOW_HTTP_INIT_FWD) != 0;
+            if pkt.is_forward != init_fwd {
+                // Skip reverse-direction server responses on HTTP keep-alive flows so they do
+                // not corrupt the client reassembly stream or trigger a non-HTTP ALLOW offload.
+                return None;
+            }
         }
 
-        let src_id = fnv1a_64_ascii_lower(&meta.src_ip);
-        let stage2_idx = if existing.hot.stage2_idx == NONE_IDX {
-            let Some(new_idx) = self.stage2.alloc() else {
-                // Stage2Slab exhausted: fail-closed immediately without buffering.
-                report.reasm_pool_exhausted += 1;
-                let EvalResult::Decided { decision, .. } = evaluate_packet(
-                    &self.policy,
-                    &self.dns_cache,
-                    &mut self.tls_scratch,
-                    None,
-                    pkt,
-                    meta,
-                    pkt.l4_payload,
-                    true,
-                    false,
-                    true,
-                    None,
-                    now_sec,
-                    report,
-                ) else {
-                    panic!("truncated evaluation must always emit a decision");
-                };
-                let entry = self
-                    .flows
-                    .get_by_idx_mut(flow_idx)
-                    .expect("flow slot must remain live");
-                record_flow_decision(entry, &decision);
-                return;
-            };
-            self.reasm_streams[new_idx as usize] = ReasmStream::for_source(src_id);
-            let entry = self
-                .flows
-                .get_by_idx_mut(flow_idx)
-                .expect("flow slot must remain live");
-            entry.hot.stage2_idx = new_idx;
-            new_idx
-        } else {
-            existing.hot.stage2_idx
-        };
+        let stage2_idx = self.ensure_tcp_stage2_slot(
+            flow_idx,
+            existing.hot.stage2_idx,
+            pkt,
+            meta,
+            now_sec,
+            report,
+        )?;
 
         let mut overlap = false;
         let mut truncated = false;
@@ -973,14 +1112,11 @@ impl Phase0Pipeline {
 
         if let EvalResult::Decided { decision, .. } = outcome {
             self.release_stage2_slot(stage2_idx);
-            let entry = self
-                .flows
-                .get_by_idx_mut(flow_idx)
-                .expect("flow slot must remain live");
-            record_flow_decision(entry, &decision);
+            self.apply_tcp_decision(flow_idx, pkt, &decision);
         } else {
             report.pending_segments += 1;
         }
+        None
     }
 }
 
@@ -1011,6 +1147,7 @@ fn release_stage2_slot_parts(
 
 struct UdpQuicCtx<'a> {
     flows: &'a mut FlowSlab,
+    pending_allows: &'a mut [Option<PendingAllow>],
     stage2: &'a mut Stage2Slab,
     reasm: &'a mut ReasmSlab,
     reasm_streams: &'a mut [ReasmStream],
@@ -1040,6 +1177,7 @@ impl UdpQuicCtx<'_> {
         if let Some(evicted) = evicted {
             report.flow_evictions += 1;
             self.release_stage2_slot(evicted.stage2_idx);
+            self.pending_allows[flow_idx as usize] = None;
         }
         let existing_s2 = self
             .flows
@@ -1101,6 +1239,7 @@ impl UdpQuicCtx<'_> {
                     if let Some(evicted) = evicted {
                         report.flow_evictions += 1;
                         self.release_stage2_slot(evicted.stage2_idx);
+                        self.pending_allows[flow_idx as usize] = None;
                     }
                     let existing_s2 = self
                         .flows
@@ -1173,9 +1312,33 @@ fn copy_tls_fields_to_view(
     view.has_ja4 = true;
 }
 
+#[inline]
+fn expected_ack_for(pkt: &ParsedIp<'_>) -> u32 {
+    if pkt.l4_payload.is_empty() {
+        pkt.seq
+            .wrapping_add(u32::from((pkt.tcp_flags & (TCP_SYN | TCP_FIN)) != 0))
+    } else {
+        pkt.seq.wrapping_add(pkt.l4_payload.len() as u32)
+    }
+}
+
+#[inline]
+const fn peer_confirms_allow(pkt: &ParsedIp<'_>, pending: &PendingAllow) -> bool {
+    if !pkt.csum_valid || pkt.is_forward == pending.initiator_is_forward {
+        return false;
+    }
+    if (pkt.tcp_flags & TCP_RST) != 0 {
+        return false;
+    }
+    let ack_covers = (pkt.tcp_flags & TCP_ACK) != 0
+        && pkt.ack.wrapping_sub(pending.expected_ack).cast_signed() >= 0;
+    ack_covers || !pkt.l4_payload.is_empty()
+}
+
 fn tracked_outcome(
     before: u32,
     after: u32,
+    confirmed_allow: Option<FlowOffload>,
     decisions_before: usize,
     zero_rtt_before: u64,
     report: &PipelineReport,
@@ -1193,7 +1356,11 @@ fn tracked_outcome(
     }
     let enforce = after & FLOW_MODE_SHADOW == 0;
     let drop = enforce && after & FLOW_ACTION_DROP != 0;
-    let offload = if enforce && before & FLOW_DECIDED == 0 {
+    // Non-HTTP UDP/QUIC ALLOW decisions never set FLOW_ALLOW_PENDING because QUIC Initial is
+    // AEAD-authenticated with dcid and UDP lacks TCP SEQ/ACK for peer confirmation.
+    let offload = if let Some(off) = confirmed_allow {
+        Some(off)
+    } else if enforce && before & FLOW_DECIDED == 0 && after & FLOW_ALLOW_PENDING == 0 {
         report
             .decisions
             .get(decisions_before..)

@@ -14,12 +14,14 @@ pub const OVERRIDE_MASK_CIDR: u32 = 1 << 3;
 /// `BlockFlowVal::flags` bit turning an override map hit into transparent bypass instead of drop.
 pub const OVERRIDE_FLAG_BYPASS: u16 = 1 << 0;
 
-/// `GlobalCfg::l2_flags` bits for per-port link-local L2 passthrough and optional `IP_TAG_V4_MAP`.
+/// `GlobalCfg::l2_flags` bits for per-port link-local L2 passthrough and optional Stage 0 maps.
 pub const L2_FLAG_ALLOW_STP_A: u32 = 1 << 0;
 pub const L2_FLAG_ALLOW_LLDP_A: u32 = 1 << 1;
 pub const L2_FLAG_ALLOW_STP_B: u32 = 1 << 2;
 pub const L2_FLAG_ALLOW_LLDP_B: u32 = 1 << 3;
 pub const CFG_FLAG_IP_TAG_ACTIVE: u32 = 1 << 4;
+pub const CFG_FLAG_STAGE0_BYPASS_ACTIVE: u32 = 1 << 5;
+pub const CFG_FLAG_RATE_LIMIT_ACTIVE: u32 = 1 << 6;
 
 /// Sentinel value for `GlobalCfg::frag_xsk_slot` routing fragments via the ingress queue slot.
 pub const FRAG_SLOT_INGRESS: u32 = u32::MAX;
@@ -210,6 +212,28 @@ pub struct CtrlNotifyKey {
     pub reserved: [u8; 7],
 }
 
+/// Global Stage 0 new-flow IPv4 token-bucket parameters stored in `RATE_CFG_MAP` (exact 16 bytes).
+///
+/// Setting `tokens_per_sec == 0` or `burst == 0` disables throttling even when
+/// `CFG_FLAG_RATE_LIMIT_ACTIVE` is set.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RateLimitCfg {
+    pub tokens_per_sec: u64,
+    pub burst: u64,
+}
+
+/// Per-source IPv4 token-bucket state stored in `STAGE0_RATE_V4` (exact 16 bytes).
+///
+/// `last_ns` uses `CLOCK_MONOTONIC` (`bpf_ktime_get_ns()`). Updates across CPUs are
+/// lock-free best-effort (single-packet precision is not guaranteed under multi-CPU softirq).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RateBucket {
+    pub tokens: u64,
+    pub last_ns: u64,
+}
+
 const _: () = assert!(size_of::<CanonicalFlowKey>() == 40);
 const _: () = assert!(align_of::<CanonicalFlowKey>() == 2);
 const _: () = assert!(size_of::<CtrlNotifyKey>() == 48);
@@ -219,6 +243,8 @@ const _: () = assert!(size_of::<BlockFlowVal>() == 24);
 const _: () = assert!(size_of::<FlowStats>() == 16);
 const _: () = assert!(size_of::<WorkerState>() == 16);
 const _: () = assert!(size_of::<ArpSummaryEvent>() == 20);
+const _: () = assert!(size_of::<RateLimitCfg>() == 16);
+const _: () = assert!(size_of::<RateBucket>() == 16);
 
 #[cfg(test)]
 mod tests {

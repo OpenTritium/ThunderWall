@@ -40,7 +40,6 @@ pub struct PacketView<'a> {
 /// I/O backend error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoError {
-    NotImplemented,
     /// Underlying reader or file failed with the given [`io::ErrorKind`].
     Io(io::ErrorKind),
     /// Global header, record header, or packet body ended before the expected byte count.
@@ -48,10 +47,7 @@ pub enum IoError {
     /// Unrecognized libpcap magic number (stored in big-endian byte order for stable diagnostics).
     InvalidMagic(u32),
     /// Unsupported libpcap format version (only classic v2.4 is supported).
-    UnsupportedVersion {
-        major: u16,
-        minor: u16,
-    },
+    UnsupportedVersion { major: u16, minor: u16 },
     /// Unsupported libpcap link-layer header type (only Ethernet `1` is supported).
     UnsupportedLinkType(u32),
     /// Record `incl_len` exceeds [`pcap::MAX_PACKET_LEN`].
@@ -61,7 +57,6 @@ pub enum IoError {
 impl fmt::Display for IoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotImplemented => f.write_str("packet I/O backend not yet implemented"),
             Self::Io(kind) => write!(f, "packet I/O error: {kind:?}"),
             Self::Truncated => f.write_str("truncated pcap stream"),
             Self::InvalidMagic(magic) => write!(f, "invalid pcap magic: 0x{magic:08x}"),

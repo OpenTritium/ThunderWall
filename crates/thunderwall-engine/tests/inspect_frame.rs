@@ -179,6 +179,55 @@ fn denied_sni_drops_and_offloads_block_then_later_packets_drop_without_reoffload
     assert!(out2.offload.is_none());
 }
 
+#[expect(clippy::too_many_arguments)]
+fn tcp_ack_frame(
+    src: [u8; 4],
+    dst: [u8; 4],
+    sp: u16,
+    dp: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let ip_len = 20 + 20 + payload.len();
+    let mut f = Vec::new();
+    f.extend_from_slice(&[0xaa; 6]);
+    f.extend_from_slice(&[0xbb; 6]);
+    f.extend_from_slice(&0x0800u16.to_be_bytes());
+    let mut ip = [0u8; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 6;
+    ip[12..16].copy_from_slice(&src);
+    ip[16..20].copy_from_slice(&dst);
+    let c = internet_checksum(&ip);
+    ip[10..12].copy_from_slice(&c.to_be_bytes());
+    f.extend_from_slice(&ip);
+    let tcp_len = 20 + payload.len();
+    let mut tcp = vec![0u8; tcp_len];
+    tcp[0..2].copy_from_slice(&sp.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dp.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+    tcp[12] = 0x50;
+    tcp[13] = flags;
+    tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+    tcp[20..].copy_from_slice(payload);
+    let mut pseudo = Vec::new();
+    pseudo.extend_from_slice(&src);
+    pseudo.extend_from_slice(&dst);
+    pseudo.push(0);
+    pseudo.push(6);
+    pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
+    pseudo.extend_from_slice(&tcp);
+    let csum = internet_checksum(&pseudo);
+    tcp[16..18].copy_from_slice(&csum.to_be_bytes());
+    f.extend_from_slice(&tcp);
+    f
+}
+
 #[test]
 fn allowed_flow_forwards_and_offloads_allow_once() {
     let mut p = pipeline(&[spec(
@@ -190,30 +239,78 @@ fn allowed_flow_forwards_and_offloads_allow_once() {
     )]);
     let mut rep = PipelineReport::default();
     let hello = client_hello_record("allowed.example");
+    // Initiating packet must forward WITHOUT offloading until the peer confirms.
     let out = p.inspect_frame(
         &tcp_frame(CLIENT, SERVER, 50001, 443, 1, &hello, false),
         100,
         &mut rep,
     );
     assert_eq!(out.verdict, PacketVerdict::Forward);
-    assert_eq!(out.offload.expect("offload").action, RuleAction::Allow);
+    assert!(out.offload.is_none());
 
-    // Port 80 never matches the 443-only rule: allowed at the first payload packet.
-    let out80 = p.inspect_frame(
+    let confirm = p.inspect_frame(
+        &tcp_ack_frame(
+            SERVER,
+            CLIENT,
+            443,
+            50001,
+            10,
+            1 + hello.len() as u32,
+            0x10,
+            b"",
+        ),
+        100,
+        &mut rep,
+    );
+    assert_eq!(confirm.verdict, PacketVerdict::Forward);
+    assert_eq!(confirm.offload.expect("offload").action, RuleAction::Allow);
+
+    // Subsequent packet after confirmation must not emit a second offload.
+    let after = p.inspect_frame(
         &tcp_frame(
             CLIENT,
             SERVER,
-            50002,
-            80,
-            1,
-            b"GET / HTTP/1.1\r\n\r\n",
+            50001,
+            443,
+            1 + hello.len() as u32,
+            b"data",
             false,
         ),
         100,
         &mut rep,
     );
+    assert_eq!(after.verdict, PacketVerdict::Forward);
+    assert!(after.offload.is_none());
+
+    // Port 80 never matches the 443-only rule: allowed after peer ACK confirms.
+    let req = b"GET / HTTP/1.1\r\n\r\n";
+    let out80 = p.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 50002, 80, 1, req, false),
+        100,
+        &mut rep,
+    );
     assert_eq!(out80.verdict, PacketVerdict::Forward);
-    assert_eq!(out80.offload.expect("offload").action, RuleAction::Allow);
+    assert!(out80.offload.is_none());
+
+    let confirm80 = p.inspect_frame(
+        &tcp_ack_frame(
+            SERVER,
+            CLIENT,
+            80,
+            50002,
+            10,
+            1 + req.len() as u32,
+            0x10,
+            b"",
+        ),
+        100,
+        &mut rep,
+    );
+    assert_eq!(confirm80.verdict, PacketVerdict::Forward);
+    assert_eq!(
+        confirm80.offload.expect("offload").action,
+        RuleAction::Allow
+    );
 }
 
 #[test]

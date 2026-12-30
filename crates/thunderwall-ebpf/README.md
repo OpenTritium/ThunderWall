@@ -2,7 +2,7 @@
 
 Phase 1 Aya eBPF XDP fast-path crate (`bpfel-unknown-none`).
 
-> **Status**: `src/main.rs` implements the `#![no_std]`/`#![no_main]` Aya 0.3 `thunderwall_xdp` program behind the opt-in `--features bpf` flag (`aya-ebpf = "0.3"`). Verified on a Linux `6.12.122+deb13-amd64` KVM VM via `aya 0.16` loader: verifier PASS (`xlated 24968B`, `jited 15146B`, `memlock 28672B`, 18 maps), `XDP_DRV` attach + bpffs pin survival across `SIGABRT`/`SIGKILL`, **33/33 `bpftool prog run` tests**, and live dual-NIC wire tests (including `IP_TAG_V4_MAP`, bidirectional `FIN`/`FIN-ACK` closing TTL, and `SYN`/`SYN-ACK` 5-tuple reuse reset). Default host builds remain clean without `bpf-linker`.
+> **Status**: `src/main.rs` implements the `#![no_std]`/`#![no_main]` Aya 0.3 `thunderwall_xdp` program behind the opt-in `--features bpf` flag (`aya-ebpf = "0.3"`). Prior 18-map build was verified on a Linux `6.12.122+deb13-amd64` KVM VM via `aya 0.16` loader: verifier PASS (`xlated 24968B`, `jited 15146B`, `memlock 28672B`, 18 maps), `XDP_DRV` attach + bpffs pin survival across `SIGABRT`/`SIGKILL`, **33/33 `bpftool prog run` tests**, and live dual-NIC wire tests (including `IP_TAG_V4_MAP`, bidirectional `FIN`/`FIN-ACK` closing TTL, and `SYN`/`SYN-ACK` 5-tuple reuse reset). The current 23-map build (adding Stage 0 static bidirectional bypass and new-flow IPv4 rate-limit token buckets) is awaiting a fresh KVM verifier run. Default host builds remain clean without `bpf-linker`.
 
 Shared `#[repr(C)]` ABI types and compile-time size/alignment assertions live in [`../thunderwall-common/src/lib.rs`](../thunderwall-common/src/lib.rs). The full design is in [`../../docs/architecture.md`](../../docs/architecture.md) (§3.1, §4, §5.3, §9.2).
 
@@ -16,8 +16,12 @@ Actual ELF map names emitted by `src/main.rs` are shown in backticks:
 - [x] `ALLOW_FLOW_MAP` (`LruHashMap<CanonicalFlowKey, AllowFlowVal>`, max 131,072 — key `CanonicalFlowKey` 40B, value `AllowFlowVal` 64B, `align(64)`; fast-paths `FLOW_STATE_ALLOW` and draining `FLOW_STATE_CLOSING`)
 - [x] `CTRL_NOTIFY_MAP` (`LruHashMap<CtrlNotifyKey, u64>`, max 65,536 — key `CtrlNotifyKey` 48B `(flow_key, is_forward)`, value last `CLOCK_MONOTONIC` ns when a `SYN`/`SYN-ACK`/`FIN`/`FIN-ACK`/`RST` on an established flow was sent to L1; enforces independent 1/5s per-direction rate limiting)
 - [x] `FLOW_STATS_MAP` (`PerCpuHashMap<CanonicalFlowKey, FlowStats>`, max 131,072 — referred to as `PerCpuStats` in `docs/architecture.md`, key `CanonicalFlowKey` 40B, value `thunderwall_common::FlowStats` 16B: `packets`, `bytes`; avoids cross-CPU cache-line bouncing)
-- [x] `STAGE0_DENY_V4` (`LpmTrie<[u8; 4], u32>`, max 65,536, `BPF_F_NO_PREALLOC = 1`) and `STAGE0_DENY_V6` (`LpmTrie<[u8; 16], u32>`, max 65,536, `BPF_F_NO_PREALLOC = 1`) — stateless IPv4/IPv6 CIDR denylists for new/unclassified flows only; static bidirectional bypass and rate-limit token buckets remain pending
+- [x] `STAGE0_DENY_V4` (`LpmTrie<[u8; 4], u32>`, max 65,536, `BPF_F_NO_PREALLOC = 1`) and `STAGE0_DENY_V6` (`LpmTrie<[u8; 16], u32>`, max 65,536, `BPF_F_NO_PREALLOC = 1`) — stateless IPv4/IPv6 CIDR denylists for new/unclassified flows only
 - [x] `IP_TAG_V4_MAP` (`HashMap<[u8; 4], u32>`, max 65,536 — static entity-tag blocks updated in place, gated by `CFG_FLAG_IP_TAG_ACTIVE` in `GLOBAL_CFG.l2_flags`)
+- [x] `STAGE0_BYPASS_FLOW` (`HashMap<CanonicalFlowKey, u32>`, max 16,384 — symmetric bidirectional static bypass keyed by canonical 5-tuple; non-zero value triggers `DEVMAP` in Tier 1B / `XDP_DROP` in Tier 1A and skips L1; gated by `CFG_FLAG_STAGE0_BYPASS_ACTIVE`)
+- [x] `STAGE0_BYPASS_V4` (`LpmTrie<[u8; 4], u32>`, max 16,384, `BPF_F_NO_PREALLOC = 1`) and `STAGE0_BYPASS_V6` (`LpmTrie<[u8; 16], u32>`, max 16,384, `BPF_F_NO_PREALLOC = 1`) — group-bitmask CIDR bypass; bypasses only when both endpoints match and `(src_mask & dst_mask) != 0` (gated by `CFG_FLAG_STAGE0_BYPASS_ACTIVE`)
+- [x] `RATE_CFG_MAP` (`Array<RateLimitCfg>`, max 1 — value 16B: `tokens_per_sec`, `burst`; missing entry or zero field disables throttling even when `CFG_FLAG_RATE_LIMIT_ACTIVE` is set)
+- [x] `STAGE0_RATE_V4` (`LruHashMap<[u8; 4], RateBucket>`, max 65,536 — value 16B: `tokens`, `last_ns` on `CLOCK_MONOTONIC`; per-source IPv4 token bucket for new/unclassified flows only, gated by `CFG_FLAG_RATE_LIMIT_ACTIVE`; lock-free updates are best-effort without single-packet precision under multi-CPU softirq)
 - [x] `QUEUE_TO_WORKER_MAP` (`Array<u32>`, max 128 — maps `port_id * MAX_QUEUES_PER_PORT + ctx->rx_queue_index` → `worker_id`, where `MAX_QUEUES_PER_PORT = 32`)
 - [x] `WORKER_STATE_MAP` (`Array<WorkerState>`, max 64 — value `thunderwall_common::WorkerState` 16B: `heartbeat_ns: u64`, `overloaded: u32`, `reserved: u32`)
 - [x] `XSKMAP` (`XskMap`, max 128 — indexed by `port_id * MAX_QUEUES_PER_PORT + ctx->rx_queue_index`, redirecting undecided flows and IP fragments to bound L1 AF_XDP sockets)
@@ -46,8 +50,10 @@ Every packet entering L0 XDP (`XDP_DRV`) MUST follow this exact 5-step sequence 
     - TCP `SYN`/`SYN-ACK`/`FIN`/`FIN-ACK`/`RST`: rate-limited via `CTRL_NOTIFY_MAP` keyed by `CtrlNotifyKey` `(flow_key, is_forward)` to **1 notification per 5 seconds per direction** via `send_to_l1` so peer confirmations reach L1 independently while single-side floods stay on the `FLOW_STATS_MAP` + `DEVMAP` fast path.
 - [x] **4. Stage 0 hard defense (new / undecided flows only)**
   - Evaluates stateless `STAGE0_DENY_V4` (`LpmTrie<[u8; 4], u32>`) and `STAGE0_DENY_V6` (`LpmTrie<[u8; 16], u32>`), both with `BPF_F_NO_PREALLOC = 1`, on `src` and `dst`, plus `IP_TAG_V4_MAP` when `CFG_FLAG_IP_TAG_ACTIVE` is set.
+  - Explicit deny always beats static bypass. When `CFG_FLAG_STAGE0_BYPASS_ACTIVE` is set (0 lookups when clear), checks `STAGE0_BYPASS_FLOW` (non-zero value) and `STAGE0_BYPASS_{V4,V6}` group bitmasks (bypass only when both endpoints match and `(src_mask & dst_mask) != 0`), returning `DEVMAP` in Tier 1B or `XDP_DROP` in Tier 1A and skipping L1.
+  - When `CFG_FLAG_RATE_LIMIT_ACTIVE` is set (0 lookups when clear), evaluates `STAGE0_RATE_V4` against `RATE_CFG_MAP` only for new/unclassified IPv4 flows reaching Step 4 after deny and bypass checks (never throttles established `ALLOW_FLOW_MAP` flows). Refill uses overflow-safe 64-bit integer math (`sat_mul_u64(elapsed_ns / 1_000, tokens_per_sec) / 1_000_000`, avoiding `__multi3`), advancing `last_ns` only when `added > 0` so sub-millisecond elapsed time accumulates; returns `XDP_DROP` when `tokens == 0`. Multi-CPU updates are lock-free best-effort (single-packet precision is not guaranteed under multi-CPU softirq).
   - No complex multi-dimensional stateful `ALLOW` rules in L0.
-  - [ ] Pending: explicit static bidirectional bypass and rate-limit token buckets.
+  - [x] Explicit static bidirectional bypass (`CFG_FLAG_STAGE0_BYPASS_ACTIVE`) and new-flow per-source IPv4 rate-limit token buckets (`CFG_FLAG_RATE_LIMIT_ACTIVE`).
 - [x] **5. Backpressure & heartbeat check → L1 (`XSKMAP`)**
   - Looks up `worker_id = QUEUE_TO_WORKER_MAP[port_id * MAX_QUEUES_PER_PORT + ctx->rx_queue_index]` (defaults to `0` if missing), then reads `WORKER_STATE_MAP[worker_id]`.
   - If `heartbeat_ns == 0`, `overloaded != 0`, or `now_ns.saturating_sub(heartbeat_ns) > 200_000_000` (200 ms), enforces `default_fail_mode`: `DEVMAP` for `FailMode::Open`, `XDP_DROP` for `FailMode::Closed` (in Tier 1A always `XDP_DROP`). **Tier 1B NEVER returns `XDP_PASS`.**
@@ -64,7 +70,7 @@ All links and maps are pinned on bpffs (`mount -t bpf bpffs /sys/fs/bpf`) under 
 
 - **XDP `bpf_link`s** (one pinned link per data-plane interface in the Tier 1B port pair):
   - `/sys/fs/bpf/thunderwall/links/xdp_<ifname>` (e.g., `xdp_eth1`, `xdp_eth2`)
-- **Implemented ELF Maps**:
+- **Implemented ELF Maps (23 total)**:
   - `/sys/fs/bpf/thunderwall/maps/GLOBAL_CFG`
   - `/sys/fs/bpf/thunderwall/maps/OVERRIDE_FLOW_MAP`
   - `/sys/fs/bpf/thunderwall/maps/OVERRIDE_IPV4_MAP`
@@ -78,6 +84,11 @@ All links and maps are pinned on bpffs (`mount -t bpf bpffs /sys/fs/bpf`) under 
   - `/sys/fs/bpf/thunderwall/maps/STAGE0_DENY_V4`
   - `/sys/fs/bpf/thunderwall/maps/STAGE0_DENY_V6`
   - `/sys/fs/bpf/thunderwall/maps/IP_TAG_V4_MAP`
+  - `/sys/fs/bpf/thunderwall/maps/STAGE0_BYPASS_FLOW`
+  - `/sys/fs/bpf/thunderwall/maps/STAGE0_BYPASS_V4`
+  - `/sys/fs/bpf/thunderwall/maps/STAGE0_BYPASS_V6`
+  - `/sys/fs/bpf/thunderwall/maps/RATE_CFG_MAP`
+  - `/sys/fs/bpf/thunderwall/maps/STAGE0_RATE_V4`
   - `/sys/fs/bpf/thunderwall/maps/QUEUE_TO_WORKER_MAP`
   - `/sys/fs/bpf/thunderwall/maps/WORKER_STATE_MAP`
   - `/sys/fs/bpf/thunderwall/maps/XSKMAP`
@@ -86,7 +97,7 @@ All links and maps are pinned on bpffs (`mount -t bpf bpffs /sys/fs/bpf`) under 
 
 ## Timebase Contract: `bpf_ktime_get_ns()` == `CLOCK_MONOTONIC`
 
-- L1 MUST populate `WorkerState.heartbeat_ns` from **`CLOCK_MONOTONIC`** (not `CLOCK_REALTIME` and not `CLOCK_BOOTTIME` / `bpf_ktime_get_boot_ns()`), matching kernel `bpf_ktime_get_ns()`. Both pause identically during system suspend and are immune to NTP wall-clock jumps.
+- L1 MUST populate `WorkerState.heartbeat_ns` from **`CLOCK_MONOTONIC`** (not `CLOCK_REALTIME` and not `CLOCK_BOOTTIME` / `bpf_ktime_get_boot_ns()`), matching kernel `bpf_ktime_get_ns()`. Both pause identically during system suspend and are immune to NTP wall-clock jumps. `RateBucket.last_ns` uses the same `CLOCK_MONOTONIC` base.
 - L0 treats a worker as timed out when `now_ns.saturating_sub(state.heartbeat_ns) > 200_000_000` (200 ms).
 - Second-granularity fields (`AllowFlowVal::{first_seen_sec, last_seen_sec}`, `BlockFlowVal::expire_sec`, and override `expire_sec`) MUST share the same monotonic seconds base (`bpf_ktime_get_ns() / 1_000_000_000`).
 

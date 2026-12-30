@@ -14,11 +14,12 @@ use aya_ebpf::{
     programs::XdpContext,
 };
 use thunderwall_common::{
-    AllowFlowVal, ArpSummaryEvent, BlockFlowVal, CFG_FLAG_IP_TAG_ACTIVE, CanonicalFlowKey,
-    CtrlNotifyKey, FLOW_STATE_ALLOW, FLOW_STATE_CLOSING, FRAG_SLOT_INGRESS, FailMode, FlowStats,
+    AllowFlowVal, ArpSummaryEvent, BlockFlowVal, CFG_FLAG_IP_TAG_ACTIVE,
+    CFG_FLAG_RATE_LIMIT_ACTIVE, CFG_FLAG_STAGE0_BYPASS_ACTIVE, CanonicalFlowKey, CtrlNotifyKey,
+    FLOW_STATE_ALLOW, FLOW_STATE_CLOSING, FRAG_SLOT_INGRESS, FailMode, FlowStats,
     L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B, L2_FLAG_ALLOW_STP_A, L2_FLAG_ALLOW_STP_B,
     OVERRIDE_FLAG_BYPASS, OVERRIDE_MASK_CIDR, OVERRIDE_MASK_FLOW, OVERRIDE_MASK_IPV4,
-    OVERRIDE_MASK_IPV6, WorkerState,
+    OVERRIDE_MASK_IPV6, RateBucket, RateLimitCfg, WorkerState,
 };
 
 const ETH_HLEN: usize = 14;
@@ -116,6 +117,32 @@ static STAGE0_DENY_V6: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(65_536
 /// Static IPv4 entity-tag block map updated in place (gated by `CFG_FLAG_IP_TAG_ACTIVE`).
 #[map]
 static IP_TAG_V4_MAP: HashMap<[u8; 4], u32> = HashMap::with_max_entries(65_536, 0);
+
+/// Stage 0 explicit bidirectional static bypass map (gated by `CFG_FLAG_STAGE0_BYPASS_ACTIVE`).
+///
+/// Keyed by symmetric `CanonicalFlowKey`; any non-zero value bypasses L1 after deny checks.
+#[map]
+static STAGE0_BYPASS_FLOW: HashMap<CanonicalFlowKey, u32> = HashMap::with_max_entries(16_384, 0);
+
+/// Stage 0 IPv4 CIDR bypass group bitmasks (`BPF_F_NO_PREALLOC = 1`).
+///
+/// Bypasses only when both endpoints match and `(src_mask & dst_mask) != 0`.
+#[map]
+static STAGE0_BYPASS_V4: LpmTrie<[u8; 4], u32> = LpmTrie::with_max_entries(16_384, 1);
+
+/// Stage 0 IPv6 CIDR bypass group bitmasks (`BPF_F_NO_PREALLOC = 1`).
+///
+/// Bypasses only when both endpoints match and `(src_mask & dst_mask) != 0`.
+#[map]
+static STAGE0_BYPASS_V6: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(16_384, 1);
+
+/// Stage 0 global new-flow IPv4 rate-limit parameters (gated by `CFG_FLAG_RATE_LIMIT_ACTIVE`).
+#[map]
+static RATE_CFG_MAP: Array<RateLimitCfg> = Array::with_max_entries(1, 0);
+
+/// Per-source IPv4 token buckets for new/unclassified flows (gated by `CFG_FLAG_RATE_LIMIT_ACTIVE`).
+#[map]
+static STAGE0_RATE_V4: LruHashMap<[u8; 4], RateBucket> = LruHashMap::with_max_entries(65_536, 0);
 
 #[map]
 static QUEUE_TO_WORKER_MAP: Array<u32> = Array::with_max_entries(128, 0);
@@ -316,6 +343,74 @@ fn record_allow_stats(flow_key: &CanonicalFlowKey, pkt_len: u64) {
             },
             0,
         );
+    }
+}
+
+#[inline(always)]
+fn bypass_action(ctx: &XdpContext, cfg: &GlobalCfg) -> u32 {
+    if cfg.deploy_mode == 1 {
+        xdp_action::XDP_DROP
+    } else {
+        peer_port_redirect(ctx, cfg)
+    }
+}
+
+/// Exact 64-bit saturating multiply via 32-bit limbs so LLVM does not emit `__multi3`
+/// (128-bit multiply helper is unavailable in eBPF).
+#[inline(always)]
+fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    let a_hi = a >> 32;
+    let a_lo = a & 0xffff_ffff;
+    let b_hi = b >> 32;
+    let b_lo = b & 0xffff_ffff;
+    if a_hi != 0 && b_hi != 0 {
+        return u64::MAX;
+    }
+    let lo = a_lo.wrapping_mul(b_lo);
+    let mid = a_hi
+        .wrapping_mul(b_lo)
+        .wrapping_add(a_lo.wrapping_mul(b_hi));
+    if (mid >> 32) != 0 {
+        return u64::MAX;
+    }
+    lo.saturating_add(mid << 32)
+}
+
+#[inline(always)]
+fn allow_new_ipv4_rate(src: &[u8; 4], now_ns: u64) -> bool {
+    let Some(rate) = RATE_CFG_MAP.get(0) else {
+        return true;
+    };
+    if rate.tokens_per_sec == 0 || rate.burst == 0 {
+        return true;
+    }
+    // Best-effort lock-free token bucket: single-packet precision under multi-CPU softirq is traded for zero contention.
+    if let Some(bucket) = STAGE0_RATE_V4.get_ptr_mut(src) {
+        let last_ns = unsafe { (*bucket).last_ns };
+        let cur_tokens = unsafe { (*bucket).tokens };
+        let elapsed_ns = now_ns.saturating_sub(last_ns);
+        let added = sat_mul_u64(elapsed_ns / 1_000, rate.tokens_per_sec) / 1_000_000;
+        let tokens = cur_tokens.saturating_add(added).min(rate.burst);
+        if tokens == 0 {
+            return false;
+        }
+        unsafe {
+            (*bucket).tokens = tokens - 1;
+            if added > 0 {
+                (*bucket).last_ns = now_ns;
+            }
+        }
+        true
+    } else {
+        let _ = STAGE0_RATE_V4.insert(
+            src,
+            &RateBucket {
+                tokens: rate.burst - 1,
+                last_ns: now_ns,
+            },
+            0,
+        );
+        true
     }
 }
 
@@ -553,7 +648,7 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
         }
     }
 
-    // Step 4: Stage 0 highest-priority CIDR denylist & optional IP tag map (new flows only).
+    // Step 4a: Stage 0 highest-priority CIDR denylist & optional IP tag map (new flows only).
     if let (Some(src), Some(dst)) = (ipv4_src, ipv4_dst) {
         let src_key = LpmKey::new(32, src);
         if STAGE0_DENY_V4.get(&src_key).is_some() {
@@ -583,6 +678,49 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
         let dst_key = LpmKey::new(128, dst);
         if STAGE0_DENY_V6.get(&dst_key).is_some() {
             return Ok(xdp_action::XDP_DROP);
+        }
+    }
+
+    // Step 4b: Explicit bidirectional static bypass after deny checks (zero lookups when flag is 0).
+    if (cfg.l2_flags & CFG_FLAG_STAGE0_BYPASS_ACTIVE) != 0 {
+        if let Some(val) = unsafe { STAGE0_BYPASS_FLOW.get(&flow_key) } {
+            if *val != 0 {
+                return Ok(bypass_action(ctx, &cfg));
+            }
+        }
+        if let (Some(src), Some(dst)) = (ipv4_src, ipv4_dst) {
+            let src_key = LpmKey::new(32, src);
+            if let Some(src_mask) = STAGE0_BYPASS_V4.get(&src_key) {
+                if *src_mask != 0 {
+                    let dst_key = LpmKey::new(32, dst);
+                    if let Some(dst_mask) = STAGE0_BYPASS_V4.get(&dst_key) {
+                        if (*src_mask & *dst_mask) != 0 {
+                            return Ok(bypass_action(ctx, &cfg));
+                        }
+                    }
+                }
+            }
+        } else if let (Some(src), Some(dst)) = (ipv6_src, ipv6_dst) {
+            let src_key = LpmKey::new(128, src);
+            if let Some(src_mask) = STAGE0_BYPASS_V6.get(&src_key) {
+                if *src_mask != 0 {
+                    let dst_key = LpmKey::new(128, dst);
+                    if let Some(dst_mask) = STAGE0_BYPASS_V6.get(&dst_key) {
+                        if (*src_mask & *dst_mask) != 0 {
+                            return Ok(bypass_action(ctx, &cfg));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 4c: New-flow per-source IPv4 token bucket (zero lookups when flag is 0).
+    if (cfg.l2_flags & CFG_FLAG_RATE_LIMIT_ACTIVE) != 0 {
+        if let Some(src) = ipv4_src {
+            if !allow_new_ipv4_rate(&src, now_ns) {
+                return Ok(xdp_action::XDP_DROP);
+            }
         }
     }
 

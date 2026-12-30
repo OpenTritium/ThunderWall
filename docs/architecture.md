@@ -333,7 +333,7 @@ Retina/Iris 适用于无序监测订阅，而防火墙是严格 **First-Match**�
 
 ```protobuf
 syntax = "proto3";
-package fw.engine.v1;
+package thunderwall.engine.v1;
 
 service FirewallControl {
   // 1. 低频规则逻辑：全量原子快照 + 编译校验回执 (ACK/NACK)
@@ -370,16 +370,16 @@ service FirewallTelemetry {
 ### 8.3 极简 Cargo Workspace（7 个核心 Crate）
 
 ```text
-fw-engine/
-├── proto/                 # 唯一契约真源: fw/engine/v1/*.proto (buf lint / breaking)
+thunderwall/
+├── proto/                 # 唯一契约真源: thunderwall/v1/*.proto (buf lint / breaking)
 ├── crates/
-│   ├── fw-common/         # 内核与用户态共享 #[repr(C)] 类型 + const_assert! 字节/对齐门禁
-│   ├── fw-ebpf/           # Aya 内核 XDP 程序 (bpfel-unknown-none)
-│   ├── fw-io/             # PacketIO Trait + 自持原生 AfXdpIo(SHARED_UMEM + 40行 poll) + PcapIo
-│   ├── fw-dpi/            # 冷热拆池 Slab + 无UB 4-Way DnsCache + Bumpalo + 核心DPI + CustomDissector Trait
-│   ├── fw-policy/         # cel-parser前端 + Bit-Vector预索引 + 零分配Typed IR + 双代快照 + LKG
-│   ├── fw-api/            # ConnectRPC (0.10+/buffa) + 可选鉴权 + FileWatch (+ Phase 3 反向出站穿NAT)
-│   └── fw-engine/         # 主二进制: Core 0 Tokio 与 Core 1..N TPC 编排、分级SPSC遥测、BPF Pinning
+│   ├── thunderwall-common/ # 内核与用户态共享 #[repr(C)] 类型 + const_assert! 字节/对齐门禁
+│   ├── thunderwall-ebpf/   # Aya 内核 XDP 程序 (bpfel-unknown-none)
+│   ├── thunderwall-io/     # PacketIO Trait + 自持原生 AfXdpIo(SHARED_UMEM + 40行 poll) + PcapIo
+│   ├── thunderwall-dpi/    # 冷热拆池 Slab + 无UB 4-Way DnsCache + Bumpalo + 核心DPI + CustomDissector Trait
+│   ├── thunderwall-policy/ # cel-parser前端 + Bit-Vector预索引 + 零分配Typed IR + 双代快照 + LKG
+│   ├── thunderwall-api/    # ConnectRPC (0.10+/buffa) + 可选鉴权 + FileWatch (+ Phase 3 反向出站穿NAT)
+│   └── thunderwall-engine/ # 主二进制: Core 0 Tokio 与 Core 1..N TPC 编排、分级SPSC遥测、BPF Pinning
 └── tests/
     └── pcap-corpus/       # 真实混合流量 + 脱同步/重叠/分片/PQ QUIC 恶意回归集与 Fuzz 语料
 ```
