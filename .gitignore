@@ -2,6 +2,7 @@
 /crates/thunderwall-ebpf/target
 /crates/thunderwall-loader/target
 /crates/thunderwall-rpc/target
+/crates/thunderwall-wasm/target
 *.pcap
 *.pcapng
 *.log
