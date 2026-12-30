@@ -3,4 +3,7 @@
 
 pub mod pipeline;
 
-pub use pipeline::{FlowDecision, Phase0Pipeline, PipelineConfig, PipelineReport};
+pub use pipeline::{
+    FlowDecision, FlowOffload, PacketOutcome, PacketVerdict, Phase0Pipeline, PipelineConfig,
+    PipelineReport,
+};

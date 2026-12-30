@@ -18,21 +18,19 @@ use aya::maps::{Array, DevMap, HashMap, LpmTrie, RingBuf, XskMap};
 use aya::programs::links::FdLink;
 use aya::programs::{Xdp, XdpMode};
 use thunderwall_common::{
-    AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FACT_L3_L4, FACT_TLS, FLOW_STATE_ALLOW, FailMode,
-    WorkerState,
+    AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FLOW_STATE_ALLOW, FailMode, WorkerState,
 };
-use thunderwall_dpi::hash::{extract_etld1, fnv1a_64_ascii_lower};
-use thunderwall_dpi::parsers::tls::{TlsParseStatus, TlsScratch, parse_tls_client_hello_buffered};
+use thunderwall_engine::{
+    FlowOffload, PacketOutcome, PacketVerdict, Phase0Pipeline, PipelineConfig, PipelineReport,
+};
 use thunderwall_io::afxdp_abi::{AfXdpConfig, XdpBindMode, XdpDesc};
 use thunderwall_io::afxdp_linux::{
     AfXdpSocket, UmemRegion, clock_monotonic_ns, if_nametoindex, poll_fds,
 };
-use thunderwall_io::parse::{IP_PROTO_TCP, ParsedFrame, ParsedIp, parse_frame};
+use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP};
 use thunderwall_io::poller::{AdaptivePoller, POLLIN_BIT, PollAction};
 use thunderwall_io::umem::FramePool;
-use thunderwall_policy::{
-    FactView, FieldId, PacketMeta, PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec,
-};
+use thunderwall_policy::{PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec};
 
 const MAX_QUEUES_PER_PORT: u32 = 32;
 const RING_DEPTH: u32 = 256;
@@ -88,6 +86,7 @@ struct Config {
     deploy_mode: u32,
     deny_snis: Vec<String>,
     deny_cidrs: Vec<String>,
+    deny_ssh: bool,
     max_seconds: Option<u64>,
     unpin_on_exit: bool,
 }
@@ -101,6 +100,7 @@ fn parse_args() -> Result<Config, String> {
     let mut deploy_mode = 0u32;
     let mut deny_snis = Vec::new();
     let mut deny_cidrs = Vec::new();
+    let mut deny_ssh = false;
     let mut max_seconds = None;
     let mut unpin_on_exit = false;
 
@@ -121,6 +121,7 @@ fn parse_args() -> Result<Config, String> {
             "--span" => deploy_mode = 1,
             "--deny-sni" => deny_snis.push(it.next().ok_or("missing --deny-sni")?),
             "--deny-cidr" => deny_cidrs.push(it.next().ok_or("missing --deny-cidr")?),
+            "--deny-ssh" => deny_ssh = true,
             "--max-seconds" => {
                 let s = it.next().ok_or("missing --max-seconds")?;
                 max_seconds = Some(
@@ -142,27 +143,57 @@ fn parse_args() -> Result<Config, String> {
         deploy_mode,
         deny_snis,
         deny_cidrs,
+        deny_ssh,
         max_seconds,
         unpin_on_exit,
     })
 }
 
-fn compile_policy(deny_snis: &[String]) -> Result<PolicySnapshot, Box<dyn std::error::Error>> {
-    let mut rules = Vec::with_capacity(deny_snis.len());
+fn deny_rule(
+    priority: u32,
+    id: String,
+    ip_protos: Vec<u8>,
+    dst_ports: Vec<(u16, u16)>,
+    cel_expr: String,
+) -> RuleSpec {
+    RuleSpec {
+        priority,
+        id,
+        src_cidrs: Vec::new(),
+        dst_cidrs: Vec::new(),
+        ip_protos,
+        dst_ports,
+        cel_expr,
+        action: RuleAction::Drop,
+        mode: RuleMode::Enforce,
+        max_packets: 16,
+        max_bytes: 16_384,
+    }
+}
+
+fn compile_policy(
+    deny_snis: &[String],
+    deny_ssh: bool,
+) -> Result<PolicySnapshot, Box<dyn std::error::Error>> {
+    let mut rules = Vec::with_capacity(deny_snis.len() + 1);
     for (idx, sni) in deny_snis.iter().enumerate() {
-        rules.push(RuleSpec {
-            priority: (idx as u32) + 10,
-            id: format!("deny-sni-{idx}"),
-            src_cidrs: Vec::new(),
-            dst_cidrs: Vec::new(),
-            ip_protos: vec![IP_PROTO_TCP],
-            dst_ports: vec![(443, 443)],
-            cel_expr: format!("tls.sni == '{sni}'"),
-            action: RuleAction::Drop,
-            mode: RuleMode::Enforce,
-            max_packets: 0,
-            max_bytes: 0,
-        });
+        // `tls.*` facts are shared by TLS-over-TCP and QUIC-over-UDP Initial packets.
+        rules.push(deny_rule(
+            (idx as u32) + 10,
+            format!("deny-sni-{idx}"),
+            vec![IP_PROTO_TCP, IP_PROTO_UDP],
+            vec![(443, 443)],
+            format!("tls.sni == '{sni}'"),
+        ));
+    }
+    if deny_ssh {
+        rules.push(deny_rule(
+            1_000,
+            "deny-ssh".to_string(),
+            vec![IP_PROTO_TCP],
+            Vec::new(),
+            "ssh.present".to_string(),
+        ));
     }
     Ok(PolicyCompiler::compile(&rules, RuleAction::Allow)?)
 }
@@ -179,86 +210,6 @@ fn parse_ipv4_cidr(s: &str) -> Result<(u8, [u8; 4]), String> {
     }
     let ip: std::net::Ipv4Addr = ip_s.parse().map_err(|_| format!("invalid IPv4 {ip_s}"))?;
     Ok((plen as u8, ip.octets()))
-}
-
-struct SimpleFactView {
-    sni_buf: [u8; 255],
-    sni_len: usize,
-    alpn_buf: [u8; 255],
-    alpn_len: usize,
-    has_sni: bool,
-    has_ech: bool,
-    ja4: [u8; 36],
-    has_ja4: bool,
-}
-
-impl SimpleFactView {
-    fn sni(&self) -> Option<&str> {
-        if self.sni_len == 0 {
-            None
-        } else {
-            core::str::from_utf8(&self.sni_buf[..self.sni_len]).ok()
-        }
-    }
-
-    fn alpn(&self) -> Option<&str> {
-        if self.alpn_len == 0 {
-            None
-        } else {
-            core::str::from_utf8(&self.alpn_buf[..self.alpn_len]).ok()
-        }
-    }
-}
-
-impl FactView for SimpleFactView {
-    fn get_bool(&self, field: FieldId) -> bool {
-        match field {
-            FieldId::TlsHasSni => self.has_sni,
-            FieldId::TlsHasEch => self.has_ech,
-            _ => false,
-        }
-    }
-
-    fn get_u64(&self, _field: FieldId) -> u64 {
-        0
-    }
-
-    fn get_str(&self, field: FieldId) -> &str {
-        match field {
-            FieldId::TlsSni => self.sni().unwrap_or(""),
-            FieldId::TlsEtld1 => self.sni().map_or("", extract_etld1),
-            FieldId::TlsAlpn => self.alpn().unwrap_or(""),
-            FieldId::TlsJa4 if self.has_ja4 => core::str::from_utf8(&self.ja4).unwrap_or(""),
-            _ => "",
-        }
-    }
-}
-
-fn packet_meta(pkt: &ParsedIp<'_>) -> PacketMeta {
-    let (src_ip, dst_ip, src_port, dst_port) = if pkt.is_forward {
-        (
-            pkt.flow_key.ep0_ip,
-            pkt.flow_key.ep1_ip,
-            pkt.flow_key.ep0_port,
-            pkt.flow_key.ep1_port,
-        )
-    } else {
-        (
-            pkt.flow_key.ep1_ip,
-            pkt.flow_key.ep0_ip,
-            pkt.flow_key.ep1_port,
-            pkt.flow_key.ep0_port,
-        )
-    };
-    PacketMeta {
-        src_ip,
-        dst_ip,
-        ip_version: pkt.ip_version,
-        ip_proto: pkt.ip_proto,
-        src_port,
-        dst_port,
-        vlan_id: pkt.vlan_id,
-    }
 }
 
 fn refill_fill_queue(sock: &mut AfXdpSocket, pool: &mut FramePool, in_flight: &mut usize) {
@@ -288,132 +239,64 @@ fn drain_tx_cq(sock: &mut AfXdpSocket, pool: &mut FramePool) -> usize {
     n
 }
 
-#[expect(clippy::too_many_lines)]
-fn eval_and_offload(
-    frame: &[u8],
-    policy: &PolicySnapshot,
-    tls_scratch: &mut TlsScratch,
+/// Mirrors a final enforced flow decision into the L0 maps so later packets skip L1.
+fn apply_offload(
+    off: &FlowOffload,
+    now_sec: u32,
     allow_map: &mut HashMap<aya::maps::MapData, PodKey, PodAllow>,
     block_map: &mut HashMap<aya::maps::MapData, PodKey, PodBlock>,
-    now_sec: u32,
-) -> (bool, &'static str) {
-    let Ok(ParsedFrame::Ip(pkt)) = parse_frame(frame) else {
-        return (false, "malformed");
-    };
-    if !pkt.csum_valid {
-        return (false, "bad_csum");
-    }
-    if pkt.is_fragment {
-        return (false, "frag");
-    }
-
-    let meta = packet_meta(&pkt);
-    let mut view = SimpleFactView {
-        sni_buf: [0u8; 255],
-        sni_len: 0,
-        alpn_buf: [0u8; 255],
-        alpn_len: 0,
-        has_sni: false,
-        has_ech: false,
-        ja4: [0u8; 36],
-        has_ja4: false,
-    };
-    let mut need_more = false;
-    let outcome = policy.eval_lazy(&meta, &mut view, FACT_L3_L4, |missing, v| {
-        let mut provided = 0u32;
-        if (missing & FACT_TLS) != 0 && pkt.ip_proto == IP_PROTO_TCP && !pkt.l4_payload.is_empty() {
-            match parse_tls_client_hello_buffered(pkt.l4_payload, &mut v.ja4, tls_scratch) {
-                TlsParseStatus::Complete(tls) => {
-                    if let Some(sni) = tls.sni {
-                        let b = sni.as_bytes();
-                        let n = b.len().min(v.sni_buf.len());
-                        v.sni_buf[..n].copy_from_slice(&b[..n]);
-                        v.sni_len = n;
-                    }
-                    if let Some(alpn) = tls.alpn {
-                        let b = alpn.as_bytes();
-                        let n = b.len().min(v.alpn_buf.len());
-                        v.alpn_buf[..n].copy_from_slice(&b[..n]);
-                        v.alpn_len = n;
-                    }
-                    v.has_sni = tls.has_sni;
-                    v.has_ech = tls.has_ech;
-                    v.has_ja4 = true;
-                    provided |= FACT_TLS;
-                }
-                TlsParseStatus::NeedMore => {
-                    need_more = true;
-                }
-                TlsParseStatus::NotTls | TlsParseStatus::Truncated => {
-                    provided |= FACT_TLS;
-                }
-            }
-        }
-        provided
-    });
-
-    if need_more && outcome.matched_rule_id.is_none() {
-        // TCP handshake / split ClientHello: pass through L1 without offloading yet so later
-        // packets remain inspectable.
-        return (true, "pending_tls");
-    }
-
-    let (sni_hash, etld1_hash) = view.sni().map_or((0, 0), |sni| {
-        (
-            fnv1a_64_ascii_lower(sni.as_bytes()),
-            fnv1a_64_ascii_lower(extract_etld1(sni).as_bytes()),
-        )
-    });
-    let ja4_hash = if view.has_ja4 {
-        fnv1a_64_ascii_lower(&view.ja4)
+) {
+    let rule_id = off.decision.matched_rule_id.map_or(0, |id| id as u32);
+    let key = PodKey(off.flow_key);
+    if off.action == RuleAction::Drop {
+        let val = BlockFlowVal {
+            flow_id: off.decision.sni_hash,
+            expire_sec: now_sec.saturating_add(FLOW_IDLE_TIMEOUT_SEC),
+            rule_id,
+            flow_gen: 1,
+            reason: 1,
+            flags: 0,
+        };
+        let _ = block_map.insert(&key, &PodBlock(val), 0);
     } else {
-        0
-    };
+        let val = AllowFlowVal {
+            sni_hash: off.decision.sni_hash,
+            etld1_hash: off.decision.etld1_hash,
+            ja4_hash: off.decision.ja4_hash,
+            flow_gen: 1,
+            rule_id,
+            first_seen_sec: now_sec,
+            last_seen_sec: now_sec,
+            timeout_sec: FLOW_IDLE_TIMEOUT_SEC,
+            app_proto_id: 0,
+            state: FLOW_STATE_ALLOW,
+            flags: 0,
+            reserved: [0; 16],
+        };
+        let _ = allow_map.insert(&key, &PodAllow(val), 0);
+    }
+}
 
-    match outcome.action {
-        RuleAction::Drop => {
-            let val = BlockFlowVal {
-                flow_id: sni_hash,
-                expire_sec: now_sec.saturating_add(FLOW_IDLE_TIMEOUT_SEC),
-                rule_id: outcome.matched_rule_id.unwrap_or(0) as u32,
-                flow_gen: 1,
-                reason: 1,
-                flags: 0,
-            };
-            let _ = block_map.insert(&PodKey(pkt.flow_key), &PodBlock(val), 0);
-            (false, "drop_block_offload")
-        }
-        RuleAction::Allow | RuleAction::ShadowLog => {
-            // Only offload TCP once non-empty payload passed or when policy requested L3/L4 only.
-            let offload = pkt.ip_proto != IP_PROTO_TCP
-                || outcome.facts_requested == FACT_L3_L4
-                || !pkt.l4_payload.is_empty();
-            if offload {
-                let val = AllowFlowVal {
-                    sni_hash,
-                    etld1_hash,
-                    ja4_hash,
-                    flow_gen: 1,
-                    rule_id: outcome.matched_rule_id.unwrap_or(0) as u32,
-                    first_seen_sec: now_sec,
-                    last_seen_sec: now_sec,
-                    timeout_sec: FLOW_IDLE_TIMEOUT_SEC,
-                    app_proto_id: 0,
-                    state: FLOW_STATE_ALLOW,
-                    flags: 0,
-                    reserved: [0; 16],
-                };
-                let _ = allow_map.insert(&PodKey(pkt.flow_key), &PodAllow(val), 0);
-            }
-            (
-                true,
-                if offload {
-                    "allow_offload"
-                } else {
-                    "allow_handshake"
-                },
-            )
-        }
+/// Maps an engine outcome to `(forward?, log label)` and applies any L0 offload.
+fn resolve_outcome(
+    outcome: Option<PacketOutcome>,
+    now_sec: u32,
+    allow_map: &mut HashMap<aya::maps::MapData, PodKey, PodAllow>,
+    block_map: &mut HashMap<aya::maps::MapData, PodKey, PodBlock>,
+) -> (bool, &'static str) {
+    let Some(outcome) = outcome else {
+        return (false, "oob");
+    };
+    let offloaded = outcome.offload.is_some();
+    if let Some(off) = &outcome.offload {
+        apply_offload(off, now_sec, allow_map, block_map);
+    }
+    match (outcome.verdict, offloaded) {
+        (PacketVerdict::Forward, true) => (true, "allow_offload"),
+        (PacketVerdict::Forward, false) => (true, "forward"),
+        (PacketVerdict::Drop, true) => (false, "drop_block_offload"),
+        (PacketVerdict::Drop, false) => (false, "drop"),
+        (PacketVerdict::Hold, _) => (false, "hold"),
     }
 }
 
@@ -436,7 +319,7 @@ fn attach_and_pin(
 #[allow(clippy::too_many_lines)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = parse_args()?;
-    let policy = compile_policy(&cfg.deny_snis)?;
+    let policy = compile_policy(&cfg.deny_snis, cfg.deny_ssh)?;
 
     let ifindex_a = if_nametoindex(&cfg.iface_a)?;
     let ifindex_b = if_nametoindex(&cfg.iface_b)?;
@@ -554,7 +437,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
     let mut poller = AdaptivePoller::new(256, 10);
-    let mut tls_scratch = TlsScratch::new();
+    let mut pipeline = Phase0Pipeline::new(policy, &PipelineConfig::default());
+    let mut report = PipelineReport::default();
     let start = Instant::now();
     let mut last_hb = Instant::now();
     let mut rx_buf = [XdpDesc::default(); BURST];
@@ -602,19 +486,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for desc in &rx_buf[..n_a] {
             rx_total += 1;
             work += 1;
-            let action = sock_a
+            report.decisions.clear();
+            let outcome = sock_a
                 .umem()
                 .slice(desc.addr, desc.len)
-                .map_or((false, "oob"), |frame| {
-                    eval_and_offload(
-                        frame,
-                        &policy,
-                        &mut tls_scratch,
-                        &mut allow_map,
-                        &mut block_map,
-                        now_sec,
-                    )
-                });
+                .map(|frame| pipeline.inspect_frame(frame, now_sec, &mut report));
+            let action = resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
             if action.0 && cfg.deploy_mode == 0 && sock_b.tx_enqueue(*desc) {
                 tx_total += 1;
                 sock_b.wakeup_tx_if_needed();
@@ -632,19 +509,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for desc in &rx_buf[..n_b] {
             rx_total += 1;
             work += 1;
-            let action = sock_b
+            report.decisions.clear();
+            let outcome = sock_b
                 .umem()
                 .slice(desc.addr, desc.len)
-                .map_or((false, "oob"), |frame| {
-                    eval_and_offload(
-                        frame,
-                        &policy,
-                        &mut tls_scratch,
-                        &mut allow_map,
-                        &mut block_map,
-                        now_sec,
-                    )
-                });
+                .map(|frame| pipeline.inspect_frame(frame, now_sec, &mut report));
+            let action = resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
             if action.0 && cfg.deploy_mode == 0 && sock_a.tx_enqueue(*desc) {
                 tx_total += 1;
                 sock_a.wakeup_tx_if_needed();

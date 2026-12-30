@@ -31,6 +31,7 @@ const NO_MATCHED_RULE: u32 = u32::MAX;
 const FLOW_DECIDED: u32 = 1 << 0;
 const FLOW_ACTION_ALLOW: u32 = 1 << 1;
 const FLOW_ACTION_DROP: u32 = 1 << 2;
+const FLOW_MODE_SHADOW: u32 = 1 << 3;
 
 /// Configuration for [`Phase0Pipeline`].
 #[derive(Clone, Debug)]
@@ -85,6 +86,52 @@ pub struct FlowDecision {
     pub sni_hash: u64,
     pub etld1_hash: u64,
     pub ja4_hash: u64,
+}
+
+/// Forwarding verdict for one inspected frame on the live path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketVerdict {
+    /// Transmit the frame to the peer port (allowed, still undecided, or shadow-mode).
+    Forward,
+    /// Discard the frame (enforced drop, malformed, bad checksum, or unreassembled fragment).
+    Drop,
+    /// Discard without deciding the flow (QUIC `0-RTT` before the Initial is classified);
+    /// the sender retransmits once the handshake completes.
+    Hold,
+}
+
+/// Hint that a flow reached its final enforced decision on this frame and can be
+/// mirrored into the L0 `ALLOW_FLOW_MAP` / `BLOCK_FLOW_MAP`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowOffload {
+    pub flow_key: CanonicalFlowKey,
+    /// Only [`RuleAction::Allow`] or [`RuleAction::Drop`].
+    pub action: RuleAction,
+    pub decision: FlowDecision,
+}
+
+/// Result of [`Phase0Pipeline::inspect_frame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketOutcome {
+    pub verdict: PacketVerdict,
+    /// `Some` only on the single frame that first decides a tracked (non-DNS TCP/UDP) flow.
+    pub offload: Option<FlowOffload>,
+}
+
+impl PacketOutcome {
+    const fn forward() -> Self {
+        Self {
+            verdict: PacketVerdict::Forward,
+            offload: None,
+        }
+    }
+
+    const fn drop() -> Self {
+        Self {
+            verdict: PacketVerdict::Drop,
+            offload: None,
+        }
+    }
 }
 
 /// Summary counters produced by [`Phase0Pipeline::run_io`].
@@ -565,21 +612,45 @@ impl Phase0Pipeline {
         while let Some(view) = io.next_packet()? {
             report.total_packets += 1;
             let now_sec = (view.timestamp_ns / 1_000_000_000) as u32;
-            self.process_frame(view.frame, now_sec, &mut report);
+            let _ = self.process_frame(view.frame, now_sec, &mut report);
         }
         Ok(report)
     }
 
-    fn process_frame(&mut self, frame: &[u8], now_sec: u32, report: &mut PipelineReport) {
+    /// Inspects one live frame and returns its forwarding verdict plus an optional L0 offload hint.
+    ///
+    /// Callers should `report.decisions.clear()` between frames: every decided frame appends a
+    /// [`FlowDecision`] and the vector is otherwise unbounded.
+    pub fn inspect_frame(
+        &mut self,
+        frame: &[u8],
+        now_sec: u32,
+        report: &mut PipelineReport,
+    ) -> PacketOutcome {
+        report.total_packets += 1;
+        self.process_frame(frame, now_sec, report)
+    }
+
+    #[inline]
+    fn flow_flags(&self, key: &CanonicalFlowKey) -> u32 {
+        self.flows.get(key).map_or(0, |e| e.hot.flags)
+    }
+
+    fn process_frame(
+        &mut self,
+        frame: &[u8],
+        now_sec: u32,
+        report: &mut PipelineReport,
+    ) -> PacketOutcome {
         let Ok(parsed) = parse_frame(frame) else {
             report.dropped_malformed += 1;
-            return;
+            return PacketOutcome::drop();
         };
 
         let pkt = match parsed {
             ParsedFrame::Arp(_) => {
                 report.arp_frames += 1;
-                return;
+                return PacketOutcome::forward();
             }
             ParsedFrame::Ip(ip) => ip,
         };
@@ -587,14 +658,24 @@ impl Phase0Pipeline {
         // Drop desync / bad-checksum decoys before any DPI or AllowFlowMap insertion.
         if !pkt.csum_valid {
             report.dropped_bad_csum += 1;
-            return;
+            return PacketOutcome::drop();
         }
         if pkt.is_fragment {
             report.ip_fragments += 1;
-            return;
+            return PacketOutcome::drop();
         }
 
         let meta = packet_meta_from_parsed(&pkt);
+        let is_dns = pkt.ip_proto == IP_PROTO_UDP && (pkt.dst_port == 53 || pkt.src_port == 53);
+        let tracked = pkt.ip_proto == IP_PROTO_TCP || (pkt.ip_proto == IP_PROTO_UDP && !is_dns);
+        let flags_before = if tracked {
+            self.flow_flags(&pkt.flow_key)
+        } else {
+            0
+        };
+        let decisions_before = report.decisions.len();
+        let zero_rtt_before = report.quic_0rtt_held;
+
         if pkt.ip_proto == IP_PROTO_UDP {
             self.process_udp(&pkt, &meta, now_sec, report);
         } else if pkt.ip_proto == IP_PROTO_TCP {
@@ -615,6 +696,28 @@ impl Phase0Pipeline {
                 now_sec,
                 report,
             );
+        }
+
+        if tracked {
+            let flags_after = self.flow_flags(&pkt.flow_key);
+            tracked_outcome(
+                flags_before,
+                flags_after,
+                decisions_before,
+                zero_rtt_before,
+                report,
+            )
+        } else {
+            let enforced_drop = report
+                .decisions
+                .get(decisions_before..)
+                .and_then(<[FlowDecision]>::last)
+                .is_some_and(|d| d.action == RuleAction::Drop && d.mode == RuleMode::Enforce);
+            if enforced_drop {
+                PacketOutcome::drop()
+            } else {
+                PacketOutcome::forward()
+            }
         }
     }
 
@@ -1060,8 +1163,58 @@ fn copy_tls_fields_to_view(
     view.has_ja4 = true;
 }
 
+fn tracked_outcome(
+    before: u32,
+    after: u32,
+    decisions_before: usize,
+    zero_rtt_before: u64,
+    report: &PipelineReport,
+) -> PacketOutcome {
+    if after & FLOW_DECIDED == 0 {
+        let verdict = if report.quic_0rtt_held > zero_rtt_before {
+            PacketVerdict::Hold
+        } else {
+            PacketVerdict::Forward
+        };
+        return PacketOutcome {
+            verdict,
+            offload: None,
+        };
+    }
+    let enforce = after & FLOW_MODE_SHADOW == 0;
+    let drop = enforce && after & FLOW_ACTION_DROP != 0;
+    let offload = if enforce && before & FLOW_DECIDED == 0 {
+        report
+            .decisions
+            .get(decisions_before..)
+            .and_then(<[FlowDecision]>::last)
+            .map(|decision| FlowOffload {
+                flow_key: decision.flow_key,
+                action: if drop {
+                    RuleAction::Drop
+                } else {
+                    RuleAction::Allow
+                },
+                decision: *decision,
+            })
+    } else {
+        None
+    };
+    PacketOutcome {
+        verdict: if drop {
+            PacketVerdict::Drop
+        } else {
+            PacketVerdict::Forward
+        },
+        offload,
+    }
+}
+
 fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecision) {
     let mut flags = FLOW_DECIDED;
+    if decision.mode == RuleMode::Shadow {
+        flags |= FLOW_MODE_SHADOW;
+    }
     match decision.action {
         RuleAction::Allow => flags |= FLOW_ACTION_ALLOW,
         RuleAction::Drop => flags |= FLOW_ACTION_DROP,

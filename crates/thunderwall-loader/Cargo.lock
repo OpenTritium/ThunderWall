@@ -190,6 +190,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "thunderwall-api"
+version = "0.1.0"
+
+[[package]]
 name = "thunderwall-common"
 version = "0.1.0"
 
@@ -198,6 +202,17 @@ name = "thunderwall-dpi"
 version = "0.1.0"
 dependencies = [
  "thunderwall-common",
+]
+
+[[package]]
+name = "thunderwall-engine"
+version = "0.1.0"
+dependencies = [
+ "thunderwall-api",
+ "thunderwall-common",
+ "thunderwall-dpi",
+ "thunderwall-io",
+ "thunderwall-policy",
 ]
 
 [[package]]
@@ -215,7 +230,7 @@ dependencies = [
  "aya",
  "libc",
  "thunderwall-common",
- "thunderwall-dpi",
+ "thunderwall-engine",
  "thunderwall-io",
  "thunderwall-policy",
 ]
