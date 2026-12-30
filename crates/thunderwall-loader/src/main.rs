@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[allow(dead_code)]
+mod control_bridge;
 mod frag_bridge;
 mod lifecycle;
 
@@ -20,12 +22,13 @@ use aya::maps::lpm_trie::Key as LpmKey;
 use aya::maps::{Array, DevMap, HashMap, LpmTrie, RingBuf, XskMap};
 use aya::programs::links::FdLink;
 use aya::programs::{Xdp, XdpMode};
+use control_bridge::{PodAllow, PodBlock, PodGlobalCfg, PodKey};
 use frag_bridge::{FragBridge, FragBridgeResult};
 use lifecycle::{LifecycleAction, LifecycleTracker, TCP_FIN, TCP_RST, TCP_SYN};
 use thunderwall_common::{
-    AllowFlowVal, BlockFlowVal, CFG_FLAG_IP_TAG_ACTIVE, CanonicalFlowKey, FLOW_STATE_ALLOW,
-    FLOW_STATE_CLOSING, FRAG_SLOT_INGRESS, FailMode, L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B,
-    L2_FLAG_ALLOW_STP_A, L2_FLAG_ALLOW_STP_B, WorkerState,
+    AllowFlowVal, BlockFlowVal, CFG_FLAG_IP_TAG_ACTIVE, FLOW_STATE_ALLOW, FLOW_STATE_CLOSING,
+    FRAG_SLOT_INGRESS, FailMode, L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B, L2_FLAG_ALLOW_STP_A,
+    L2_FLAG_ALLOW_STP_B, WorkerState,
 };
 use thunderwall_engine::{
     BackpressureMonitor, FlowOffload, Occupancy, PacketOutcome, PacketVerdict, Phase0Pipeline,
@@ -48,40 +51,6 @@ const BURST: usize = 32;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(25);
 const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
 const LIFECYCLE_CAPACITY: usize = 4_096;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PodGlobalCfg {
-    override_active_mask: u32,
-    default_fail_mode: u32,
-    ifindex_a: u32,
-    ifindex_b: u32,
-    deploy_mode: u32,
-    l2_flags: u32,
-    frag_xsk_slot: u32,
-    reserved: u32,
-}
-const _: () = assert!(core::mem::size_of::<PodGlobalCfg>() == 32);
-// SAFETY: `PodGlobalCfg` is `#[repr(C)]` with only `u32` fields and no padding.
-unsafe impl Pod for PodGlobalCfg {}
-
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-struct PodKey(CanonicalFlowKey);
-// SAFETY: `CanonicalFlowKey` is `#[repr(C)]` 40 bytes with fixed integer/array fields and no padding.
-unsafe impl Pod for PodKey {}
-
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-struct PodAllow(AllowFlowVal);
-// SAFETY: `AllowFlowVal` is `#[repr(C, align(64))]` 64 bytes with explicit `reserved` bytes and no padding.
-unsafe impl Pod for PodAllow {}
-
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-struct PodBlock(BlockFlowVal);
-// SAFETY: `BlockFlowVal` is `#[repr(C)]` 24 bytes with fixed integer fields and no padding.
-unsafe impl Pod for PodBlock {}
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -675,8 +644,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let promisc_a = enable_promisc_guard(&cfg.iface_a, cfg.no_promisc)?;
-    let promisc_b = enable_promisc_guard(&cfg.iface_b, cfg.no_promisc)?;
+    let mut promisc_a = enable_promisc_guard(&cfg.iface_a, cfg.no_promisc)?;
+    let mut promisc_b = enable_promisc_guard(&cfg.iface_b, cfg.no_promisc)?;
 
     let xdp_cfg = AfXdpConfig {
         mtu_a: 1500,
@@ -708,6 +677,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     prog.load()?;
     let pin_a = attach_and_pin(prog, &cfg.iface_a, &cfg.pin_dir)?;
     let pin_b = attach_and_pin(prog, &cfg.iface_b, &cfg.pin_dir)?;
+    // Once pinned links stay live after process exit, disarm immediately so abnormal event-loop
+    // errors leave IFF_PROMISC intact alongside the pinned XDP programs.
+    if !cfg.unpin_on_exit {
+        if let Some(guard) = promisc_b.as_mut() {
+            guard.disarm();
+        }
+        if let Some(guard) = promisc_a.as_mut() {
+            guard.disarm();
+        }
+    }
 
     // Take separate owned handles to maps needed in the hot loop.
     let mut ws_map: Array<_, PodWorkerState> =
@@ -901,13 +880,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = std::fs::remove_file(&pin_b);
         restore_promisc_guard(&cfg.iface_b, promisc_b);
         restore_promisc_guard(&cfg.iface_a, promisc_a);
-    } else {
-        if let Some(mut guard) = promisc_b {
-            guard.disarm();
-        }
-        if let Some(mut guard) = promisc_a {
-            guard.disarm();
-        }
     }
     Ok(())
 }
