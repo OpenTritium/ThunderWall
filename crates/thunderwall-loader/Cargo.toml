@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 aya = "0.16"
 libc = "0.2"
+thunderwall-api = { path = "../thunderwall-api" }
 thunderwall-common = { path = "../thunderwall-common" }
 thunderwall-dpi = { path = "../thunderwall-dpi" }
 thunderwall-engine = { path = "../thunderwall-engine" }
