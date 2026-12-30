@@ -133,6 +133,58 @@ impl UmemRegion {
         // SAFETY: Bounds checked against `self.len`, and `&mut self` grants exclusive access.
         Some(unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(start), len as usize) })
     }
+
+    /// Maximum frame byte length that fits after `headroom` inside a single chunk.
+    #[inline]
+    pub const fn max_frame_len(&self) -> usize {
+        self.chunk_size.saturating_sub(self.headroom) as usize
+    }
+
+    /// Writes `frame` into the chunk starting at `base_addr` at offset `headroom`,
+    /// returning the ready-to-transmit [`XdpDesc`].
+    ///
+    /// Returns `None` without modifying UMEM if `base_addr` is not aligned to
+    /// `chunk_size`, `frame` is empty, `headroom + frame.len()` exceeds `chunk_size`,
+    /// `frame.len()` exceeds `u32::MAX`, or `[base_addr, base_addr + chunk_size)` lies
+    /// outside this UMEM mapping.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive access to `[base_addr, base_addr + chunk_size)` for
+    /// the duration of this call (the chunk must not currently be owned by any kernel
+    /// Fill/RX/TX/CQ ring or aliased by any live reference obtained from
+    /// [`Self::slice`] or [`Self::slice_mut`]).
+    pub unsafe fn write_chunk(&self, base_addr: u64, frame: &[u8]) -> Option<XdpDesc> {
+        let chunk_size = u64::from(self.chunk_size);
+        if chunk_size == 0 || !base_addr.is_multiple_of(chunk_size) || frame.is_empty() {
+            return None;
+        }
+        let len_u32 = u32::try_from(frame.len()).ok()?;
+        let headroom = usize::try_from(self.headroom).ok()?;
+        let chunk_end_rel = headroom.checked_add(frame.len())?;
+        if chunk_end_rel > usize::try_from(self.chunk_size).ok()? {
+            return None;
+        }
+        let base = usize::try_from(base_addr).ok()?;
+        let chunk_end = base.checked_add(self.chunk_size as usize)?;
+        if chunk_end > self.len {
+            return None;
+        }
+        let start = base.checked_add(headroom)?;
+        let addr = base_addr.checked_add(u64::from(self.headroom))?;
+        // SAFETY:
+        // - `base_addr` is aligned to `chunk_size` and `[base, base + chunk_size)` lies within
+        //   `self.len`, so `[start, start + frame.len())` stays inside the live `mmap` region.
+        // - `frame` is a valid readable slice of `frame.len()` bytes.
+        // - Caller guarantees exclusive access to this chunk (no aliasing refs or kernel ownership).
+        unsafe {
+            ptr::copy_nonoverlapping(frame.as_ptr(), self.ptr.as_ptr().add(start), frame.len());
+        }
+        Some(XdpDesc {
+            addr,
+            len: len_u32,
+            options: 0,
+        })
+    }
 }
 
 impl Drop for UmemRegion {
@@ -684,4 +736,92 @@ fn getsockopt_mmap_offsets(fd: RawFd) -> io::Result<XdpMmapOffsets> {
         return Err(io::Error::last_os_error());
     }
     Ok(offsets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::umem::FramePool;
+
+    fn test_config() -> AfXdpConfig {
+        AfXdpConfig {
+            ring_depth: 64,
+            total_rx_rings: 1,
+            umem_frames: 256,
+            ..AfXdpConfig::default()
+        }
+    }
+
+    #[test]
+    fn write_chunk_roundtrips_at_headroom_and_returns_valid_desc() {
+        let cfg = test_config();
+        let umem = UmemRegion::allocate(&cfg).expect("allocate anonymous UMEM");
+        let mut pool = FramePool::new(cfg.umem_frames as usize, u64::from(cfg.chunk_size))
+            .expect("valid frame pool");
+
+        let headroom = umem.headroom();
+        assert_eq!(umem.max_frame_len(), (cfg.chunk_size - headroom) as usize);
+
+        let base = pool.alloc().expect("first chunk");
+        let frame: Vec<u8> = (0u8..96).collect();
+        // SAFETY: `base` was freshly allocated from the sole `FramePool` and is not shared with any ring.
+        let desc = unsafe { umem.write_chunk(base, &frame) }.expect("valid write");
+
+        assert_eq!(desc.addr, base + u64::from(headroom));
+        assert_eq!(desc.len, 96);
+        assert_eq!(desc.options, 0);
+        assert_eq!(umem.slice(desc.addr, desc.len), Some(frame.as_slice()));
+        assert_eq!(
+            umem.slice(base, headroom),
+            Some(vec![0u8; headroom as usize].as_slice())
+        );
+
+        let base2 = pool.alloc().expect("second chunk");
+        let max_frame = vec![0x5Au8; umem.max_frame_len()];
+        // SAFETY: `base2` is freshly allocated and disjoint from `base`.
+        let desc2 = unsafe { umem.write_chunk(base2, &max_frame) }.expect("max-length write");
+        assert_eq!(desc2.addr, base2 + u64::from(headroom));
+        assert_eq!(desc2.len, cfg.chunk_size - headroom);
+        assert_eq!(desc2.options, 0);
+        assert_eq!(
+            umem.slice(desc2.addr, desc2.len),
+            Some(max_frame.as_slice())
+        );
+
+        assert_eq!(pool.release_cq_addr(desc.addr), Ok(()));
+        assert_eq!(pool.release_cq_addr(desc2.addr), Ok(()));
+        assert_eq!(pool.alloc(), Some(base2));
+        assert_eq!(pool.alloc(), Some(base));
+    }
+
+    #[test]
+    fn write_chunk_rejects_empty_oversize_unaligned_and_oob() {
+        let cfg = test_config();
+        let umem = UmemRegion::allocate(&cfg).expect("allocate anonymous UMEM");
+        let headroom = umem.headroom();
+        let sentinel = [0xA5u8; 32];
+
+        // SAFETY: `umem` is uniquely owned by this test with no kernel rings attached.
+        let seed = unsafe { umem.write_chunk(0, &sentinel) }.expect("seed chunk 0");
+        assert_eq!(umem.slice(seed.addr, seed.len), Some(sentinel.as_slice()));
+
+        let oversize = vec![0xCCu8; umem.max_frame_len() + 1];
+        let valid = [0x11u8; 64];
+
+        // SAFETY: `umem` is uniquely owned by this test with no kernel rings attached.
+        unsafe {
+            assert_eq!(umem.write_chunk(0, &[]), None);
+            assert_eq!(umem.write_chunk(0, &oversize), None);
+            assert_eq!(umem.write_chunk(u64::from(headroom), &valid), None);
+            assert_eq!(umem.write_chunk(umem.len() as u64, &valid), None);
+            assert_eq!(umem.write_chunk(u64::MAX, &valid), None);
+        }
+
+        // Rejected calls must leave existing data and headroom untouched.
+        assert_eq!(umem.slice(seed.addr, seed.len), Some(sentinel.as_slice()));
+        assert_eq!(
+            umem.slice(0, headroom),
+            Some(vec![0u8; headroom as usize].as_slice())
+        );
+    }
 }
