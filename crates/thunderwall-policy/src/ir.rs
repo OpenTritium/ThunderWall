@@ -258,6 +258,11 @@ pub trait FactView {
 
     /// Returns the borrowed slice of a string field.
     fn get_str(&self, field: FieldId) -> &str;
+
+    /// Returns `true` when `value` for `field` belongs to live Stage 1 dataset `set_id`.
+    fn in_dataset(&self, _set_id: &str, _field: FieldId, _value: &str) -> bool {
+        false
+    }
 }
 
 /// Integer comparison operator.
@@ -311,6 +316,10 @@ pub enum ExprNode {
         field: FieldId,
         range: Range<usize>,
         ignore_case: bool,
+    },
+    InDataSet {
+        field: FieldId,
+        set_range: Range<usize>,
     },
     CmpIp {
         field: FieldId,

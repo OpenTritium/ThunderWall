@@ -213,6 +213,10 @@ impl PolicySnapshot {
                         }
                     })
             }
+            ExprNode::InDataSet { field, set_range } => {
+                let set_id = &self.arena.str_pool[set_range.clone()];
+                view.in_dataset(set_id, *field, view.get_str(*field))
+            }
             ExprNode::CmpIp {
                 field,
                 eq,

@@ -38,12 +38,14 @@ pub const TELEMETRY_PUMP_INTERVAL: Duration = Duration::from_millis(25);
 /// Maximum number of telemetry events drained per pump tick.
 pub const TELEMETRY_MAX_BATCH: usize = 64;
 
-/// Stage 0 eBPF dataset target supported by incremental delta patches.
+/// Stage 0/1 eBPF or live in-memory dataset target supported by incremental and full patches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataSetPatchKind {
     IpTagV4,
     Stage0DenyCidr,
     Stage0BypassCidr,
+    Domain { set_id: String },
+    Ja4 { set_id: String },
 }
 
 /// Validated control-plane mutation sent from the RPC thread to the L1 data-plane loop.
@@ -62,6 +64,7 @@ pub enum ControlCmd {
         bypass: bool,
         ttl_sec: u32,
         rule_id: u32,
+        send_rst: bool,
         reply: mpsc::SyncSender<Result<(), HookError>>,
     },
     PatchDataSet {
@@ -157,6 +160,7 @@ impl ControlPlaneHook for ChannelControlHook {
             bypass,
             ttl_sec: req.ttl_sec,
             rule_id,
+            send_rst: req.send_rst,
             reply: reply_tx,
         };
         self.send_and_wait(cmd, &reply_rx)
@@ -213,6 +217,12 @@ fn convert_override_request(
         }
     };
 
+    if req.send_rst && bypass {
+        return Err(HookError::new(
+            "INVALID_ARGUMENT",
+            "send_rst cannot be combined with ACTION_ALLOW",
+        ));
+    }
     let target = convert_override_target(req.target.as_ref())?;
     Ok((target, bypass))
 }
@@ -328,6 +338,16 @@ fn convert_dataset_delta(req: &DataSetDelta) -> Result<ConvertedDataSetDelta, Ho
         }
         (EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR), "stage0_bypass") => {
             DataSetPatchKind::Stage0BypassCidr
+        }
+        (EnumValue::Known(DataSetKind::DATA_SET_KIND_DOMAIN), id) if !id.is_empty() => {
+            DataSetPatchKind::Domain {
+                set_id: id.to_owned(),
+            }
+        }
+        (EnumValue::Known(DataSetKind::DATA_SET_KIND_JA4), id) if !id.is_empty() => {
+            DataSetPatchKind::Ja4 {
+                set_id: id.to_owned(),
+            }
         }
         _ => {
             return Err(HookError::new(

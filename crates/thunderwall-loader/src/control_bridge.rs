@@ -1044,19 +1044,21 @@ pub fn apply_stage0_bypass_cidr_replace(
 ///
 /// # Concurrency Note
 ///
-/// [`EvictMapOps::block_and_delete_if_gen_matches`] performs a user-space re-read of
-/// `ALLOW_FLOW_MAP`, checks `flow_gen`, inserts into `BLOCK_FLOW_MAP`, and deletes from
-/// `ALLOW_FLOW_MAP`. This sequence is **best-effort** and not atomic against concurrent L1
-/// map updates; future hardening can swap in a `BPF_PROG_TYPE_SYSCALL` helper.
+/// [`EvictMapOps::block_and_delete_if_gen_matches`] uses an in-kernel `BPF_PROG_TYPE_SYSCALL`
+/// helper when supplied via [`Self::with_syscall_prog`]; otherwise it falls back to a
+/// best-effort user-space re-read of `ALLOW_FLOW_MAP`, `flow_gen` check, insert into
+/// `BLOCK_FLOW_MAP`, and delete from `ALLOW_FLOW_MAP`.
 pub struct EbpfEvictOps<'a> {
     allow_map: &'a mut HashMap<MapData, PodKey, PodAllow>,
     block_map: &'a mut HashMap<MapData, PodKey, PodBlock>,
+    syscall_prog: Option<&'a crate::syscall_evict::SyscallEvictProg>,
     snapshot: Vec<AllowEntry>,
 }
 
 impl fmt::Debug for EbpfEvictOps<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EbpfEvictOps")
+            .field("syscall_prog", &self.syscall_prog.is_some())
             .field("snapshot_len", &self.snapshot.len())
             .finish_non_exhaustive()
     }
@@ -1064,13 +1066,24 @@ impl fmt::Debug for EbpfEvictOps<'_> {
 
 impl<'a> EbpfEvictOps<'a> {
     /// Creates an eviction adapter borrowing live `ALLOW_FLOW_MAP` and `BLOCK_FLOW_MAP` handles.
+    #[allow(dead_code)]
     pub fn new(
         allow_map: &'a mut HashMap<MapData, PodKey, PodAllow>,
         block_map: &'a mut HashMap<MapData, PodKey, PodBlock>,
     ) -> Self {
+        Self::with_syscall_prog(allow_map, block_map, None)
+    }
+
+    /// Creates an eviction adapter backed optionally by a loaded `BPF_PROG_TYPE_SYSCALL` helper.
+    pub fn with_syscall_prog(
+        allow_map: &'a mut HashMap<MapData, PodKey, PodAllow>,
+        block_map: &'a mut HashMap<MapData, PodKey, PodBlock>,
+        syscall_prog: Option<&'a crate::syscall_evict::SyscallEvictProg>,
+    ) -> Self {
         Self {
             allow_map,
             block_map,
+            syscall_prog,
             snapshot: Vec::new(),
         }
     }
@@ -1107,6 +1120,9 @@ impl EvictMapOps for EbpfEvictOps<'_> {
         expected_flow_gen: u32,
         block: &BlockFlowVal,
     ) -> bool {
+        if let Some(prog) = self.syscall_prog {
+            return prog.evict_if_gen_matches(key, expected_flow_gen, block);
+        }
         let pod_key = PodKey(*key);
         let Ok(current) = self.allow_map.get(&pod_key, 0) else {
             return false;

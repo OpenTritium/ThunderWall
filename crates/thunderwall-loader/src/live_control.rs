@@ -9,8 +9,10 @@
 use std::collections::HashSet;
 #[cfg(feature = "rpc")]
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 #[cfg(feature = "rpc")]
 use std::sync::mpsc;
+use std::time::Duration;
 #[cfg(feature = "rpc")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,9 +28,10 @@ use thunderwall_api::{
 use thunderwall_common::{BlockFlowVal, CanonicalFlowKey};
 #[cfg(feature = "rpc")]
 use thunderwall_engine::FlowOffload;
-use thunderwall_engine::{Phase0Pipeline, run_eviction_scan};
+use thunderwall_engine::run_eviction_scan;
+use thunderwall_policy::PolicySnapshot;
 #[cfg(feature = "rpc")]
-use thunderwall_policy::RuleAction;
+use thunderwall_policy::{LiveDataSetKind, LiveDataSetStore, RuleAction};
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::HookError;
 
@@ -44,8 +47,11 @@ use crate::control_bridge::{
 use crate::file_reload::FileReloadEvent;
 #[cfg(feature = "rpc")]
 use crate::rpc_runtime::{ControlCmd, DataSetPatchKind};
+use crate::syscall_evict::SyscallEvictProg;
+use crate::worker::{self, WorkerHandle};
 
 const EVICT_BATCH_SIZE: usize = 64;
+const WORKER_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn is_enoent(err: &MapError) -> bool {
     matches!(
@@ -598,11 +604,17 @@ impl DataSetMapOps for LiveControlMaps {
     }
 }
 
-/// Applies a validated [`FileReloadEvent`] on the L1 thread while preserving LKG state on errors.
+/// Applies a validated [`FileReloadEvent`] on Core 0 and broadcasts policy updates to workers.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Core 0 coordinator borrows distinct map, policy, worker, and syscall handles directly"
+)]
 pub fn apply_file_reload_event(
     event: FileReloadEvent,
     maps: &mut LiveControlMaps,
-    pipeline: &mut Phase0Pipeline,
+    evict_policy: &mut PolicySnapshot,
+    workers: &[WorkerHandle],
+    syscall_prog: Option<&SyscallEvictProg>,
     allow_map: &mut HashMap<MapData, PodKey, PodAllow>,
     block_map: &mut HashMap<MapData, PodKey, PodBlock>,
     now_sec: u32,
@@ -613,11 +625,13 @@ pub fn apply_file_reload_event(
     }
     if let Some(parsed) = event.rules {
         let rule_count = parsed.snapshot.rule_count();
-        let _old = pipeline.replace_policy(parsed.snapshot);
+        let snap_arc = Arc::new(parsed.snapshot.clone());
+        *evict_policy = parsed.snapshot;
+        worker::broadcast_policy(workers, &snap_arc, WORKER_ACK_TIMEOUT);
         let evicted = if parsed.evict_existing {
-            let mut evict_ops = EbpfEvictOps::new(allow_map, block_map);
+            let mut evict_ops = EbpfEvictOps::with_syscall_prog(allow_map, block_map, syscall_prog);
             run_eviction_scan(
-                pipeline.policy(),
+                evict_policy,
                 &mut evict_ops,
                 EVICT_BATCH_SIZE,
                 now_sec,
@@ -699,6 +713,8 @@ fn parse_ip_tag_delta(
 #[cfg(feature = "rpc")]
 fn handle_patch_dataset(
     maps: &mut LiveControlMaps,
+    datasets: &mut LiveDataSetStore,
+    workers: &[WorkerHandle],
     kind: &DataSetPatchKind,
     upserts: &[(String, u32)],
     deletes: &[String],
@@ -737,6 +753,25 @@ fn handle_patch_dataset(
             }
             .map_err(|err| HookError::new("DATA_PLANE_ERROR", err))
         }
+        DataSetPatchKind::Domain { set_id } | DataSetPatchKind::Ja4 { set_id } => {
+            let live_kind = if matches!(kind, DataSetPatchKind::Domain { .. }) {
+                LiveDataSetKind::Domain
+            } else {
+                LiveDataSetKind::Ja4
+            };
+            let keys: Vec<String> = upserts.iter().map(|(s, _)| s.clone()).collect();
+            datasets
+                .apply_patch(set_id, live_kind, &keys, deletes, replace_all)
+                .map(|(applied_upserts, applied_deletes)| {
+                    let ds_arc = Arc::new(datasets.clone());
+                    worker::broadcast_datasets(workers, &ds_arc, WORKER_ACK_TIMEOUT);
+                    crate::control_bridge::DeltaSummary {
+                        applied_upserts,
+                        applied_deletes,
+                    }
+                })
+                .map_err(|err| HookError::new("INVALID_ARGUMENT", err))
+        }
     };
     match &result {
         Ok(summary) => {
@@ -753,17 +788,20 @@ fn handle_patch_dataset(
     result.map(|s| (s.applied_upserts, s.applied_deletes))
 }
 
-/// Drains all queued Core 0 control commands on the L1 thread and replies synchronously.
+/// Drains all queued Core 0 control commands, broadcasts updates to workers, and replies.
 #[cfg(feature = "rpc")]
 #[expect(
     clippy::too_many_arguments,
-    reason = "single-thread L1 borrows distinct map/pipeline/tracker handles directly"
+    reason = "Core 0 coordinator borrows distinct map, policy, dataset, worker, and syscall handles"
 )]
 pub fn drain_control_cmds(
     cmd_rx: &mpsc::Receiver<ControlCmd>,
     maps: &mut LiveControlMaps,
     override_tracker: &mut OverrideTracker,
-    pipeline: &mut Phase0Pipeline,
+    evict_policy: &mut PolicySnapshot,
+    datasets: &mut LiveDataSetStore,
+    workers: &[WorkerHandle],
+    syscall_prog: Option<&SyscallEvictProg>,
     allow_map: &mut HashMap<MapData, PodKey, PodAllow>,
     block_map: &mut HashMap<MapData, PodKey, PodBlock>,
     now_sec: u32,
@@ -780,11 +818,13 @@ pub fn drain_control_cmds(
                 evict_existing,
                 reply,
             } => {
-                let _old = pipeline.replace_policy((*snapshot).clone());
+                *evict_policy = (*snapshot).clone();
+                worker::broadcast_policy(workers, &snapshot, WORKER_ACK_TIMEOUT);
                 let evicted = if evict_existing {
-                    let mut evict_ops = EbpfEvictOps::new(allow_map, block_map);
+                    let mut evict_ops =
+                        EbpfEvictOps::with_syscall_prog(allow_map, block_map, syscall_prog);
                     run_eviction_scan(
-                        pipeline.policy(),
+                        evict_policy,
                         &mut evict_ops,
                         EVICT_BATCH_SIZE,
                         now_sec,
@@ -806,14 +846,19 @@ pub fn drain_control_cmds(
                 bypass,
                 ttl_sec,
                 rule_id,
+                send_rst,
                 reply,
             } => {
                 let result = override_tracker
                     .apply_and_track(maps, target, bypass, ttl_sec, now_sec, rule_id);
                 match &result {
                     Ok(mask) => {
+                        if send_rst {
+                            let _ =
+                                worker::broadcast_inject_rst(workers, target, WORKER_ACK_TIMEOUT);
+                        }
                         println!(
-                            "RPC_OVERRIDE id={override_id} bypass={bypass} ttl={ttl_sec} mask=0x{mask:x}"
+                            "RPC_OVERRIDE id={override_id} bypass={bypass} send_rst={send_rst} ttl={ttl_sec} mask=0x{mask:x}"
                         );
                         let _ = std::io::Write::flush(&mut std::io::stdout());
                     }
@@ -836,6 +881,8 @@ pub fn drain_control_cmds(
             } => {
                 let _ = reply.send(handle_patch_dataset(
                     maps,
+                    datasets,
+                    workers,
                     &kind,
                     &upserts,
                     &deletes,

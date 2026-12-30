@@ -432,10 +432,12 @@ impl Parser<'_> {
                 ));
             }
         };
+        let is_dataset = method == "inDataSet";
         let op = match method.as_str() {
-            "startsWith" => StrOp::StartsWith,
-            "endsWith" => StrOp::EndsWith,
-            "contains" => StrOp::Contains,
+            "startsWith" => Some(StrOp::StartsWith),
+            "endsWith" => Some(StrOp::EndsWith),
+            "contains" => Some(StrOp::Contains),
+            "inDataSet" => None,
             other => {
                 return Err(ParseError::new(
                     ParseErrorKind::SyntaxError,
@@ -476,11 +478,22 @@ impl Parser<'_> {
             }
         };
         self.expect(&Token::RParen)?;
+        if is_dataset {
+            if arg.is_empty() {
+                return Err(ParseError::new(
+                    ParseErrorKind::InvalidLiteral,
+                    "inDataSet dataset name must not be empty",
+                ));
+            }
+            self.needed_facts |= field.required_fact_bit();
+            let set_range = self.arena.push_str(&arg);
+            return self.push_node(ExprNode::InDataSet { field, set_range });
+        }
         self.needed_facts |= field.required_fact_bit();
         let range = self.arena.push_str(&arg);
         self.push_node(ExprNode::CmpStr {
             field,
-            op,
+            op: op.expect("non-dataset method has StrOp"),
             range,
             ignore_case: field.is_case_insensitive_str(),
         })

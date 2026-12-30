@@ -1,6 +1,7 @@
 //! Deterministic offline PCAP replay pipeline for Phase 0 verification.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use thunderwall_common::{
     CanonicalFlowKey, FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED,
@@ -27,7 +28,9 @@ use thunderwall_io::parse::{
     parse_frame,
 };
 use thunderwall_io::{IoError, PacketIo};
-use thunderwall_policy::{FactView, FieldId, PacketMeta, PolicySnapshot, RuleAction, RuleMode};
+use thunderwall_policy::{
+    FactView, FieldId, LiveDataSetStore, PacketMeta, PolicySnapshot, RuleAction, RuleMode,
+};
 
 const NONE_IDX: u32 = u32::MAX;
 const NO_MATCHED_RULE: u32 = u32::MAX;
@@ -58,6 +61,10 @@ pub struct PipelineConfig {
     pub pending_dns_capacity: usize,
     /// Trusted DNS resolver addresses (empty = accept only matching in-flight queries).
     pub trusted_dns_servers: HashSet<[u8; 16]>,
+    /// When `true`, extract TLS/QUIC `SNI`, `eTLD+1`, and `JA4` fingerprints on allowed flows even
+    /// when no policy rule requests `FACT_TLS`, enabling retroactive SNI/JA4 eviction after hot
+    /// policy swaps. Defaults to `false` to preserve strict lazy-DPI behavior.
+    pub eager_tls_fingerprints: bool,
 }
 
 impl Default for PipelineConfig {
@@ -71,6 +78,7 @@ impl Default for PipelineConfig {
             dns_cache_seed: 0x517c_c1b7_2722_0a95,
             pending_dns_capacity: 4_096,
             trusted_dns_servers: HashSet::new(),
+            eager_tls_fingerprints: false,
         }
     }
 }
@@ -391,7 +399,8 @@ fn hash_pending_dns_key(key: &PendingDnsKey) -> u64 {
 
 /// Zero-allocation, 100% safe fact view bridging `thunderwall-dpi` into `thunderwall-policy`.
 #[expect(clippy::struct_excessive_bools)]
-struct LiveFactView<'a> {
+struct LiveFactView<'a, 'd> {
+    datasets: Option<&'d LiveDataSetStore>,
     dns: Option<DnsFacts<'a>>,
     http: Option<HttpFacts<'a>>,
     tls_has_sni: bool,
@@ -415,9 +424,10 @@ struct LiveFactView<'a> {
     ovpn: Option<OpenVpnFacts>,
 }
 
-impl Default for LiveFactView<'_> {
+impl Default for LiveFactView<'_, '_> {
     fn default() -> Self {
         Self {
+            datasets: None,
             dns: None,
             http: None,
             tls_has_sni: false,
@@ -443,7 +453,7 @@ impl Default for LiveFactView<'_> {
     }
 }
 
-impl LiveFactView<'_> {
+impl LiveFactView<'_, '_> {
     fn tls_sni(&self) -> Option<&str> {
         if self.tls_sni_len == 0 {
             None
@@ -461,7 +471,7 @@ impl LiveFactView<'_> {
     }
 }
 
-impl FactView for LiveFactView<'_> {
+impl FactView for LiveFactView<'_, '_> {
     fn get_bool(&self, field: FieldId) -> bool {
         match field {
             FieldId::DnsValidProto => self.dns.is_some_and(|d| d.valid_proto),
@@ -519,6 +529,21 @@ impl FactView for LiveFactView<'_> {
             _ => "",
         }
     }
+
+    fn in_dataset(&self, set_id: &str, field: FieldId, value: &str) -> bool {
+        let Some(datasets) = self.datasets else {
+            return false;
+        };
+        match field {
+            FieldId::TlsSni
+            | FieldId::TlsEtld1
+            | FieldId::DnsQname
+            | FieldId::DnsEtld1
+            | FieldId::HttpHost => datasets.matches_domain(set_id, value),
+            FieldId::TlsJa4 => datasets.matches_ja4(set_id, value),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -531,6 +556,9 @@ struct PendingAllow {
 /// Offline single-worker Phase 0 replay engine.
 pub struct Phase0Pipeline {
     policy: PolicySnapshot,
+    datasets: Arc<LiveDataSetStore>,
+    eager_tls_fingerprints: bool,
+    eager_quic: QuicCryptoReasm,
     flows: FlowSlab,
     pending_allows: Box<[Option<PendingAllow>]>,
     stage2: Stage2Slab,
@@ -576,6 +604,9 @@ impl Phase0Pipeline {
         let pending_dns = PendingDnsTable::new(config.pending_dns_capacity);
         Self {
             policy,
+            datasets: Arc::new(LiveDataSetStore::default()),
+            eager_tls_fingerprints: config.eager_tls_fingerprints,
+            eager_quic: QuicCryptoReasm::new(),
             flows,
             pending_allows,
             stage2,
@@ -616,6 +647,17 @@ impl Phase0Pipeline {
     #[inline]
     pub const fn policy(&self) -> &PolicySnapshot {
         &self.policy
+    }
+
+    /// Returns a reference to the currently active [`LiveDataSetStore`].
+    #[inline]
+    pub const fn datasets(&self) -> &Arc<LiveDataSetStore> {
+        &self.datasets
+    }
+
+    /// Replaces the active Stage 1 live `DOMAIN`/`JA4` dataset snapshot without recompiling rules.
+    pub fn replace_datasets(&mut self, datasets: Arc<LiveDataSetStore>) {
+        self.datasets = datasets;
     }
 
     /// Atomically replaces the active [`PolicySnapshot`] and invalidates all in-flight pre-ACK
@@ -775,6 +817,9 @@ impl Phase0Pipeline {
         } else {
             let _ = evaluate_packet(
                 &self.policy,
+                &self.datasets,
+                self.eager_tls_fingerprints,
+                &mut self.eager_quic,
                 &self.dns_cache,
                 &mut self.tls_scratch,
                 None,
@@ -844,6 +889,9 @@ impl Phase0Pipeline {
         };
         let eval = evaluate_packet(
             &self.policy,
+            &self.datasets,
+            self.eager_tls_fingerprints,
+            &mut self.eager_quic,
             &self.dns_cache,
             &mut self.tls_scratch,
             Some(&mut quic_ctx),
@@ -885,6 +933,9 @@ impl Phase0Pipeline {
         }
         let _ = evaluate_packet(
             &self.policy,
+            &self.datasets,
+            self.eager_tls_fingerprints,
+            &mut self.eager_quic,
             &self.dns_cache,
             &mut self.tls_scratch,
             None,
@@ -1040,6 +1091,9 @@ impl Phase0Pipeline {
             report.reasm_pool_exhausted += 1;
             let EvalResult::Decided { decision, .. } = evaluate_packet(
                 &self.policy,
+                &self.datasets,
+                self.eager_tls_fingerprints,
+                &mut self.eager_quic,
                 &self.dns_cache,
                 &mut self.tls_scratch,
                 None,
@@ -1148,6 +1202,9 @@ impl Phase0Pipeline {
 
         let outcome = evaluate_packet(
             &self.policy,
+            &self.datasets,
+            self.eager_tls_fingerprints,
+            &mut self.eager_quic,
             &self.dns_cache,
             &mut self.tls_scratch,
             None,
@@ -1339,7 +1396,7 @@ fn read_quic_version(payload: &[u8]) -> u32 {
 }
 
 fn copy_tls_fields_to_view(
-    view: &mut LiveFactView<'_>,
+    view: &mut LiveFactView<'_, '_>,
     has_sni: bool,
     has_ech: bool,
     sni: Option<&str>,
@@ -1460,9 +1517,16 @@ fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecision) {
     entry.meta.ja4_hash = decision.ja4_hash;
 }
 
-#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools
+)]
 fn evaluate_packet<'a>(
     policy: &PolicySnapshot,
+    datasets: &LiveDataSetStore,
+    eager_tls_fingerprints: bool,
+    eager_quic: &mut QuicCryptoReasm,
     dns_cache: &DnsCache,
     tls_scratch: &mut TlsScratch,
     mut quic_ctx: Option<&mut UdpQuicCtx<'_>>,
@@ -1477,6 +1541,7 @@ fn evaluate_packet<'a>(
     report: &mut PipelineReport,
 ) -> EvalResult {
     let mut view = LiveFactView {
+        datasets: Some(datasets),
         tcp_overlap: overlap,
         dpi_truncated: truncated,
         ..LiveFactView::default()
@@ -1741,6 +1806,108 @@ fn evaluate_packet<'a>(
         }
         break (outcome, need_more);
     };
+
+    let mut outcome = outcome;
+    let has_domain_deny = datasets.has_entries("domain_deny");
+    let has_ja4_deny = datasets.has_entries("ja4_deny");
+    let need_dataset_tls = (has_domain_deny || has_ja4_deny) && !view.has_ja4 && pre_dns.is_none();
+    let want_eager_tls = eager_tls_fingerprints
+        && !need_more
+        && !quic_need_more
+        && !quic_zero_rtt
+        && !view.has_ja4
+        && outcome.action != RuleAction::Drop;
+
+    let mut need_more = need_more;
+    if (need_dataset_tls || want_eager_tls) && !view.has_ja4 {
+        if is_tcp && payload.len() >= 5 && payload[0] == 0x16 && payload[1] == 0x03 {
+            let mut ja4 = [0u8; 36];
+            match parse_tls_client_hello_buffered(payload, &mut ja4, tls_scratch) {
+                TlsParseStatus::Complete(tls) => {
+                    copy_tls_fields_to_view(
+                        &mut view,
+                        tls.has_sni,
+                        tls.has_ech,
+                        tls.sni,
+                        tls.alpn,
+                        tls.ja4,
+                    );
+                }
+                TlsParseStatus::NeedMore if need_dataset_tls => {
+                    need_more = true;
+                }
+                TlsParseStatus::NeedMore | TlsParseStatus::Truncated | TlsParseStatus::NotTls => {}
+            }
+        } else if !is_tcp
+            && !quic_attempted
+            && classify_quic_packet(payload) == QuicPacketKind::Initial
+        {
+            if need_dataset_tls
+                && let Some(ctx) = quic_ctx
+                && let Ok((flow_idx, stage2_idx)) =
+                    ctx.ensure_quic_slot(pkt.flow_key, now_sec, report)
+            {
+                quic_slot = Some((flow_idx, Some(stage2_idx)));
+                let mut ja4 = [0u8; 36];
+                let reasm = &mut ctx.quic_reasms[stage2_idx as usize];
+                match reasm.process_initial(payload, &mut ja4, tls_scratch) {
+                    QuicInitialOutcome::Complete(quic) => {
+                        view.quic_is_quic = true;
+                        view.quic_version = quic.version;
+                        copy_tls_fields_to_view(
+                            &mut view,
+                            quic.has_sni,
+                            quic.has_ech,
+                            quic.sni,
+                            quic.alpn,
+                            quic.ja4,
+                        );
+                    }
+                    QuicInitialOutcome::NeedMore => {
+                        need_more = true;
+                        quic_need_more = true;
+                    }
+                    _ => {}
+                }
+            } else if want_eager_tls {
+                let mut ja4 = [0u8; 36];
+                eager_quic.reset();
+                if let QuicInitialOutcome::Complete(quic) =
+                    eager_quic.process_initial(payload, &mut ja4, tls_scratch)
+                {
+                    view.quic_is_quic = true;
+                    view.quic_version = quic.version;
+                    copy_tls_fields_to_view(
+                        &mut view,
+                        quic.has_sni,
+                        quic.has_ech,
+                        quic.sni,
+                        quic.alpn,
+                        quic.ja4,
+                    );
+                }
+            }
+        }
+    }
+
+    let dataset_hit = (has_domain_deny
+        && (view
+            .tls_sni()
+            .is_some_and(|s| datasets.matches_domain("domain_deny", s))
+            || view
+                .dns
+                .as_ref()
+                .is_some_and(|d| datasets.matches_domain("domain_deny", d.qname()))))
+        || (has_ja4_deny
+            && view.has_ja4
+            && datasets.matches_ja4(
+                "ja4_deny",
+                core::str::from_utf8(&view.tls_ja4_buf).unwrap_or(""),
+            ));
+    if dataset_hit && outcome.action != RuleAction::Drop {
+        outcome.action = RuleAction::Drop;
+        outcome.mode = RuleMode::Enforce;
+    }
 
     let mut explicit_zero_rtt_drop = false;
     if quic_zero_rtt {

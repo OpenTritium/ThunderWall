@@ -24,6 +24,8 @@ use thunderwall_rpc::{
 mod control_bridge;
 #[path = "../src/rpc_runtime.rs"]
 mod rpc_runtime;
+#[path = "../src/syscall_evict.rs"]
+mod syscall_evict;
 
 use control_bridge::OverrideTargetSpec;
 use rpc_runtime::{
@@ -94,6 +96,7 @@ fn spawn_override_consumer(
                 bypass,
                 ttl_sec,
                 rule_id,
+                send_rst: _,
                 reply,
             } = cmd
             else {
@@ -245,6 +248,10 @@ fn override_conversions_reject_invalid_requests_before_enqueue() {
         override_req(ip_ok(), EnumValue::Known(RpcAction::ACTION_UNSPECIFIED), 30),
         override_req(ip_ok(), EnumValue::Unknown(99), 30),
         override_req(ip_ok(), drop_action, 0),
+        FlowOverrideRequest {
+            send_rst: true,
+            ..override_req(ip_ok(), EnumValue::Known(RpcAction::ACTION_ALLOW), 30)
+        },
         override_req(None, drop_action, 30),
         override_req(
             Some(OverrideTarget::Ip("not-an-ip".into())),
@@ -328,6 +335,7 @@ fn override_conversions_reject_invalid_requests_before_enqueue() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn dataset_patch_conversions_accept_supported_targets() {
     let (hook, rx) = make_hook(Duration::from_millis(200));
     let worker = spawn_dataset_consumer(rx);
@@ -370,6 +378,18 @@ fn dataset_patch_conversions_accept_supported_targets() {
         vec![],
     );
     p4.replace_all = true;
+    let p5 = delta(
+        "domain_deny",
+        DataSetKind::DATA_SET_KIND_DOMAIN,
+        vec![entry("evil.example", 0)],
+        vec![],
+    );
+    let p6 = delta(
+        "ja4_deny",
+        DataSetKind::DATA_SET_KIND_JA4,
+        vec![entry("t13d1516h2_8daaf6152771_e5627efa2ab1", 0)],
+        vec![],
+    );
     assert_eq!(hook.on_patch_dataset(&p1, 1).expect("ip_tag_v4"), (1, 1));
     assert_eq!(hook.on_patch_dataset(&p2, 2).expect("stage0_deny"), (1, 0));
     assert_eq!(
@@ -381,6 +401,8 @@ fn dataset_patch_conversions_accept_supported_targets() {
             .expect("ip_tag_v4 replace_all"),
         (1, 0)
     );
+    assert_eq!(hook.on_patch_dataset(&p5, 5).expect("domain_deny"), (1, 0));
+    assert_eq!(hook.on_patch_dataset(&p6, 6).expect("ja4_deny"), (1, 0));
 
     drop(hook);
     assert_eq!(
@@ -410,6 +432,22 @@ fn dataset_patch_conversions_accept_supported_targets() {
                 Vec::new(),
                 true,
             ),
+            (
+                DataSetPatchKind::Domain {
+                    set_id: "domain_deny".to_owned(),
+                },
+                vec![("evil.example".to_owned(), 0)],
+                Vec::new(),
+                false,
+            ),
+            (
+                DataSetPatchKind::Ja4 {
+                    set_id: "ja4_deny".to_owned(),
+                },
+                vec![("t13d1516h2_8daaf6152771_e5627efa2ab1".to_owned(), 0)],
+                Vec::new(),
+                false,
+            ),
         ]
     );
 }
@@ -430,7 +468,7 @@ fn dataset_patch_conversions_reject_unsupported_and_bad_tags() {
             ..DataSetDelta::default()
         },
         DataSetDelta {
-            set_id: "domains".to_owned(),
+            set_id: String::new(),
             kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_DOMAIN),
             ..DataSetDelta::default()
         },

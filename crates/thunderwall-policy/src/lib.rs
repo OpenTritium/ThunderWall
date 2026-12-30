@@ -6,6 +6,7 @@
 
 pub mod cidr;
 pub mod compiler;
+pub mod dataset;
 pub mod eval;
 pub mod evict;
 pub mod index;
@@ -15,6 +16,7 @@ pub mod parser;
 
 pub use cidr::{Cidr, CidrParseError};
 pub use compiler::{CompileError, CompileErrorCode, PolicyCompiler, PolicySnapshot, RuleSpec};
+pub use dataset::{LiveDataSetKind, LiveDataSetStore};
 pub use eval::EvalOutcome;
 pub use evict::{EstablishedFingerprint, EvictionIndex, fnv1a_64, fnv1a_64_ascii_lower};
 pub use index::{BitVectorIndex, PacketMeta};

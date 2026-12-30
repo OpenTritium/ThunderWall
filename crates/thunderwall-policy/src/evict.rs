@@ -433,6 +433,7 @@ impl EvictionIndex {
             ExprNode::CmpBool { .. }
             | ExprNode::CmpU64 { .. }
             | ExprNode::InU64List { .. }
+            | ExprNode::InDataSet { .. }
             | ExprNode::Not(_)
             | ExprNode::And(_, _)
             | ExprNode::Or(_, _) => EvictNode::Unknown,

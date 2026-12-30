@@ -14,6 +14,8 @@ use thunderwall_common::{
 
 #[path = "../src/control_bridge.rs"]
 mod control_bridge;
+#[path = "../src/syscall_evict.rs"]
+mod syscall_evict;
 
 use control_bridge::{
     DataSetMapOps, DeltaSummary, OVERRIDE_REASON_CONTROL, OverrideOps, OverrideTargetSpec,

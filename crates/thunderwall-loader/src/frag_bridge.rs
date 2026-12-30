@@ -43,6 +43,47 @@ pub enum FragBridgeResult {
     Dropped(&'static str),
 }
 
+/// Fast zero-allocation check returning `true` when `frame` is an `IPv4` or `IPv6` fragment.
+pub fn is_ip_fragment(frame: &[u8]) -> bool {
+    if frame.len() < ETH_HDR_LEN {
+        return false;
+    }
+    let mut ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    let mut l3_off = ETH_HDR_LEN;
+    let mut vlan_count = 0usize;
+    while ethertype == ETH_TYPE_VLAN || ethertype == ETH_TYPE_QINQ {
+        if vlan_count >= MAX_VLAN_TAGS || frame.len() < l3_off + VLAN_HDR_LEN {
+            return false;
+        }
+        ethertype = u16::from_be_bytes([frame[l3_off + 2], frame[l3_off + 3]]);
+        l3_off += VLAN_HDR_LEN;
+        vlan_count += 1;
+    }
+    match ethertype {
+        ETH_TYPE_IPV4 => {
+            let ip = &frame[l3_off..];
+            if ip.len() < IPV4_MIN_HDR_LEN || (ip[0] >> 4) != 4 {
+                return false;
+            }
+            let flags_frag = u16::from_be_bytes([ip[6], ip[7]]);
+            (flags_frag & 0x3FFF) != 0
+        }
+        ETH_TYPE_IPV6 => {
+            let ip = &frame[l3_off..];
+            if ip.len() < IPV6_HDR_LEN || (ip[0] >> 4) != 6 {
+                return false;
+            }
+            let payload_len = usize::from(u16::from_be_bytes([ip[4], ip[5]]));
+            let available = (ip.len() - IPV6_HDR_LEN).min(payload_len);
+            matches!(
+                find_ipv6_frag_header(ip[6], &ip[IPV6_HDR_LEN..IPV6_HDR_LEN + available]),
+                Ok(Some(_))
+            )
+        }
+        _ => false,
+    }
+}
+
 /// Zero-allocation-after-`new()` wrapper around [`IpFragReasm`] that rebuilds Ethernet frames.
 #[derive(Debug)]
 pub struct FragBridge {

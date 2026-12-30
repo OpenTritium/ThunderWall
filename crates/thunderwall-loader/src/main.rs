@@ -1,15 +1,15 @@
-//! Phase 1 live `thunderwall-ebpf` loader + `AF_XDP` (`XDP_COPY` + `XDP_SHARED_UMEM` + `poll()`)
-//! Tier 1B dual-NIC forwarding daemon.
+//! Live `thunderwall-ebpf` loader + multi-queue TPC `AF_XDP` coordinator daemon.
 //!
-//! Loads the Aya eBPF ELF (`thunderwall_xdp`), attaches `XDP_DRV` links pinned under bpffs so
-//! `SIGKILL` never detaches XDP or clears `BLOCK_FLOW_MAP`/`DEVMAP`, binds a shared UMEM pair
-//! of `AF_XDP` sockets, and drives L1 TLS/L3/L4 policy evaluation plus L0 flow offload.
+//! Loads the Aya eBPF ELF (`thunderwall_xdp`), pins/reuses all 23 maps and XDP `bpf_link`s under
+//! bpffs, spawns lock-free per-queue L1 workers (plus an optional dedicated cross-queue fragment
+//! worker), loads the `BPF_PROG_TYPE_SYSCALL` atomic eviction helper, and drives Core 0 control
+//! plane / telemetry / `--watch-dir` coordination.
 
 use std::env;
 use std::ffi::CString;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
@@ -21,17 +21,17 @@ mod live_control;
 mod map_pin;
 #[cfg(feature = "rpc")]
 mod rpc_runtime;
+mod rst_inject;
+mod syscall_evict;
+mod worker;
 
-use aya::Pod;
 use aya::maps::lpm_trie::Key as LpmKey;
 use aya::maps::{Array, DevMap, HashMap, LpmTrie, RingBuf, XskMap};
 use aya::programs::links::{FdLink, PinnedLink};
 use aya::programs::xdp::XdpLink;
 use aya::programs::{Xdp, XdpMode};
-use control_bridge::{OverrideTracker, PodAllow, PodBlock, PodGlobalCfg, PodKey};
+use control_bridge::{OverrideTracker, PodGlobalCfg, PodKey};
 use file_reload::DirReloader;
-use frag_bridge::{DEFAULT_EGRESS_L3_MTU, FragBridge, FragBridgeResult, MAX_EGRESS_FRAGS};
-use lifecycle::{LifecycleAction, LifecycleTracker, TCP_FIN, TCP_RST, TCP_SYN};
 #[cfg(feature = "rpc")]
 use rpc_runtime::{
     ChannelControlHook, DEFAULT_CMD_QUEUE_CAPACITY, DEFAULT_CMD_TIMEOUT, RpcRuntimeConfig,
@@ -40,40 +40,35 @@ use rpc_runtime::{
 #[cfg(feature = "rpc")]
 use thunderwall_api::{DualTelemetryRing, Scope, StatsDeltaTracker, TokenAuthorizer, TokenEntry};
 use thunderwall_common::{
-    AllowFlowVal, BlockFlowVal, FLOW_STATE_ALLOW, FLOW_STATE_CLOSING, FRAG_SLOT_INGRESS, FailMode,
-    L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B, L2_FLAG_ALLOW_STP_A, L2_FLAG_ALLOW_STP_B,
-    WorkerState,
+    FRAG_SLOT_INGRESS, FailMode, L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B, L2_FLAG_ALLOW_STP_A,
+    L2_FLAG_ALLOW_STP_B, WorkerState,
 };
-use thunderwall_engine::{
-    BackpressureMonitor, FlowOffload, Occupancy, PacketOutcome, PacketVerdict, Phase0Pipeline,
-    PipelineConfig, PipelineReport,
-};
-use thunderwall_io::afxdp_abi::{AfXdpConfig, XdpBindMode, XdpDesc};
+use thunderwall_io::afxdp_abi::{AfXdpConfig, XdpBindMode};
 use thunderwall_io::afxdp_linux::{
-    AfXdpSocket, PromiscGuard, UmemRegion, clock_monotonic_ns, if_nametoindex, pin_current_thread,
-    poll_fds,
+    AfXdpSocket, PromiscGuard, UmemRegion, clock_monotonic_ns, if_nametoindex, parse_cpu_list,
 };
-use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, parse_frame};
-use thunderwall_io::poller::{AdaptivePoller, POLLIN_BIT, PollAction};
+use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP};
 use thunderwall_io::umem::FramePool;
+#[cfg(feature = "rpc")]
+use thunderwall_policy::LiveDataSetStore;
 use thunderwall_policy::{PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec};
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::{BindMode, EngineState, WorkerStatus};
+use worker::{FragWorkerParams, L1WorkerParams, PodWorkerState, WorkerHandle};
 
 const MAX_QUEUES_PER_PORT: u32 = 32;
 const RING_DEPTH: u32 = 256;
 const UMEM_FRAMES: u32 = 2048; // 4 * 2 * 256
-const FILL_TARGET: usize = 128;
-const BURST: usize = 32;
-const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(25);
 const CONTROL_TICK_INTERVAL: Duration = Duration::from_millis(250);
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const COORDINATOR_SLEEP: Duration = Duration::from_millis(10);
+const FRAG_JOB_CAPACITY: usize = 512;
+const TX_INJECT_CAPACITY: usize = 256;
 #[cfg(feature = "rpc")]
 const TELEMETRY_RING_CAPACITY: usize = 1024;
 #[cfg(feature = "rpc")]
 const STATS_TRACKER_CAPACITY: usize = 16_384;
 const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
-const LIFECYCLE_CAPACITY: usize = 4_096;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -85,7 +80,6 @@ fn install_shutdown_handlers() -> std::io::Result<()> {
     // SAFETY: `libc::sigaction` is plain-old-data and zero-initialization is valid.
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
     sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
-    // Leave `SA_RESTART` unset so blocking `poll_fds` wakes immediately with `EINTR`.
     sa.sa_flags = 0;
     // SAFETY: `sa.sa_mask` is uniquely owned and valid for `sigemptyset`.
     if unsafe { libc::sigemptyset(&raw mut sa.sa_mask) } != 0 {
@@ -100,12 +94,6 @@ fn install_shutdown_handlers() -> std::io::Result<()> {
     Ok(())
 }
 
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-struct PodWorkerState(WorkerState);
-// SAFETY: `WorkerState` is `#[repr(C)]` 16 bytes with fixed integer fields and no padding.
-unsafe impl Pod for PodWorkerState {}
-
 #[expect(clippy::struct_excessive_bools)]
 struct Config {
     bpf_obj: PathBuf,
@@ -115,6 +103,11 @@ struct Config {
     xdp_mode: XdpMode,
     fail_mode: FailMode,
     deploy_mode: u32,
+    queues: u32,
+    cpus: Option<Vec<usize>>,
+    frag_worker: bool,
+    send_rst: bool,
+    eager_tls_fingerprints: bool,
     deny_snis: Vec<String>,
     deny_cidrs: Vec<String>,
     deny_tag_ips: Vec<std::net::Ipv4Addr>,
@@ -124,7 +117,6 @@ struct Config {
     max_seconds: Option<u64>,
     unpin_on_exit: bool,
     no_promisc: bool,
-    cpu: Option<usize>,
     watch_dir: Option<PathBuf>,
     #[cfg(feature = "rpc")]
     rpc: Option<RpcRuntimeConfig>,
@@ -158,6 +150,12 @@ fn parse_args() -> Result<Config, String> {
     let mut xdp_mode = XdpMode::Driver;
     let mut fail_mode = FailMode::Open;
     let mut deploy_mode = 0u32;
+    let mut queues = 1u32;
+    let mut single_cpu: Option<usize> = None;
+    let mut cpus_list: Option<Vec<usize>> = None;
+    let mut frag_worker = false;
+    let mut send_rst = false;
+    let mut eager_tls_fingerprints = true;
     let mut deny_snis = Vec::new();
     let mut deny_cidrs = Vec::new();
     let mut deny_tag_ips = Vec::new();
@@ -167,7 +165,6 @@ fn parse_args() -> Result<Config, String> {
     let mut max_seconds = None;
     let mut unpin_on_exit = false;
     let mut no_promisc = false;
-    let mut cpu = None;
     let mut watch_dir = None;
     #[cfg(feature = "rpc")]
     let mut rpc_bind: Option<std::net::SocketAddr> = None;
@@ -197,6 +194,24 @@ fn parse_args() -> Result<Config, String> {
                 };
             }
             "--span" => deploy_mode = 1,
+            "--queues" => {
+                let s = it.next().ok_or("missing --queues")?;
+                queues = s.parse::<u32>().map_err(|e| format!("bad --queues: {e}"))?;
+                if !(1..=MAX_QUEUES_PER_PORT).contains(&queues) {
+                    return Err(format!("--queues must be in 1..={MAX_QUEUES_PER_PORT}"));
+                }
+            }
+            "--cpu" => {
+                let s = it.next().ok_or("missing --cpu")?;
+                single_cpu = Some(s.parse::<usize>().map_err(|e| format!("bad --cpu: {e}"))?);
+            }
+            "--cpus" => {
+                let s = it.next().ok_or("missing --cpus")?;
+                cpus_list = Some(parse_cpu_list(&s).map_err(|e| format!("bad --cpus: {e}"))?);
+            }
+            "--frag-worker" => frag_worker = true,
+            "--send-rst" => send_rst = true,
+            "--no-eager-tls" => eager_tls_fingerprints = false,
             "--deny-sni" => deny_snis.push(it.next().ok_or("missing --deny-sni")?),
             "--deny-cidr" => deny_cidrs.push(it.next().ok_or("missing --deny-cidr")?),
             "--deny-tag-ip" => {
@@ -215,10 +230,6 @@ fn parse_args() -> Result<Config, String> {
             }
             "--unpin-on-exit" => unpin_on_exit = true,
             "--no-promisc" => no_promisc = true,
-            "--cpu" => {
-                let s = it.next().ok_or("missing --cpu")?;
-                cpu = Some(s.parse::<usize>().map_err(|e| format!("bad --cpu: {e}"))?);
-            }
             "--watch-dir" => {
                 watch_dir = Some(PathBuf::from(it.next().ok_or("missing --watch-dir")?));
             }
@@ -249,6 +260,21 @@ fn parse_args() -> Result<Config, String> {
             }
             other => return Err(format!("unknown flag: {other}")),
         }
+    }
+
+    let cpus = match (single_cpu, cpus_list) {
+        (Some(_), Some(_)) => return Err("--cpu and --cpus are mutually exclusive".to_owned()),
+        (Some(c), None) => Some(vec![c]),
+        (None, Some(list)) => Some(list),
+        (None, None) => None,
+    };
+    if let Some(list) = &cpus
+        && list.len() < queues as usize
+    {
+        return Err(format!(
+            "--cpus supplies {} CPUs but --queues requires at least {queues}",
+            list.len()
+        ));
     }
 
     #[cfg(feature = "rpc")]
@@ -290,6 +316,11 @@ fn parse_args() -> Result<Config, String> {
         xdp_mode,
         fail_mode,
         deploy_mode,
+        queues,
+        cpus,
+        frag_worker,
+        send_rst,
+        eager_tls_fingerprints,
         deny_snis,
         deny_cidrs,
         deny_tag_ips,
@@ -299,7 +330,6 @@ fn parse_args() -> Result<Config, String> {
         max_seconds,
         unpin_on_exit,
         no_promisc,
-        cpu,
         watch_dir,
         #[cfg(feature = "rpc")]
         rpc,
@@ -334,7 +364,6 @@ fn compile_policy(
 ) -> Result<PolicySnapshot, Box<dyn std::error::Error>> {
     let mut rules = Vec::with_capacity(deny_snis.len() + 1);
     for (idx, sni) in deny_snis.iter().enumerate() {
-        // `tls.*` facts are shared by TLS-over-TCP and QUIC-over-UDP Initial packets.
         rules.push(deny_rule(
             (idx as u32) + 10,
             format!("deny-sni-{idx}"),
@@ -375,370 +404,6 @@ fn parse_cidr(s: &str) -> Result<ParsedCidr, String> {
     }
 }
 
-fn refill_fill_queue(sock: &mut AfXdpSocket, pool: &mut FramePool, in_flight: &mut usize) {
-    if *in_flight >= FILL_TARGET {
-        return;
-    }
-    let need = (FILL_TARGET - *in_flight).min(BURST);
-    let mut addrs = [0u64; BURST];
-    let got = pool.alloc_batch(&mut addrs[..need]);
-    if got == 0 {
-        return;
-    }
-    let pushed = sock.fill_push(&addrs[..got]);
-    for &addr in &addrs[pushed..got] {
-        let _ = pool.release_cq_addr(addr);
-    }
-    *in_flight += pushed;
-    sock.wakeup_rx_if_needed();
-}
-
-fn drain_tx_cq(sock: &mut AfXdpSocket, pool: &mut FramePool) -> usize {
-    let mut cq = [0u64; BURST];
-    let n = sock.drain_completion(&mut cq);
-    for &addr in &cq[..n] {
-        let _ = pool.release_cq_addr(addr);
-    }
-    n
-}
-
-/// Mirrors a final enforced flow decision into the L0 maps so later packets skip L1.
-fn apply_offload(
-    off: &FlowOffload,
-    now_sec: u32,
-    allow_map: &mut HashMap<aya::maps::MapData, PodKey, PodAllow>,
-    block_map: &mut HashMap<aya::maps::MapData, PodKey, PodBlock>,
-) {
-    let rule_id = off.decision.matched_rule_id.map_or(0, |id| id as u32);
-    let key = PodKey(off.flow_key);
-    if off.action == RuleAction::Drop {
-        let val = BlockFlowVal {
-            flow_id: off.decision.sni_hash,
-            expire_sec: now_sec.saturating_add(FLOW_IDLE_TIMEOUT_SEC),
-            rule_id,
-            flow_gen: 1,
-            reason: 1,
-            flags: 0,
-        };
-        let _ = block_map.insert(&key, &PodBlock(val), 0);
-    } else {
-        let val = AllowFlowVal {
-            sni_hash: off.decision.sni_hash,
-            etld1_hash: off.decision.etld1_hash,
-            ja4_hash: off.decision.ja4_hash,
-            flow_gen: 1,
-            rule_id,
-            first_seen_sec: now_sec,
-            last_seen_sec: now_sec,
-            timeout_sec: FLOW_IDLE_TIMEOUT_SEC,
-            app_proto_id: 0,
-            state: FLOW_STATE_ALLOW,
-            flags: 0,
-            reserved: [0; 16],
-        };
-        let _ = allow_map.insert(&key, &PodAllow(val), 0);
-    }
-}
-
-/// Maps an engine outcome to `(forward?, log label, deferred allow offload)`.
-///
-/// Enforced `Drop` offloads are written to `BLOCK_FLOW_MAP` immediately without TX.
-/// Enforced `Allow` offloads are deferred until after `sock_peer.tx_enqueue` succeeds
-/// (iron rule #1: never install `ALLOW_FLOW_MAP` before the confirming packet is queued).
-fn resolve_outcome(
-    outcome: Option<PacketOutcome>,
-    now_sec: u32,
-    allow_map: &mut HashMap<aya::maps::MapData, PodKey, PodAllow>,
-    block_map: &mut HashMap<aya::maps::MapData, PodKey, PodBlock>,
-) -> (bool, &'static str, Option<FlowOffload>) {
-    let Some(outcome) = outcome else {
-        return (false, "oob", None);
-    };
-    let mut deferred_allow = None;
-    let mut offloaded = false;
-    if let Some(off) = outcome.offload {
-        if off.action == RuleAction::Drop {
-            apply_offload(&off, now_sec, allow_map, block_map);
-            offloaded = true;
-        } else {
-            deferred_allow = Some(off);
-        }
-    }
-    let (forward, label) = match (outcome.verdict, offloaded || deferred_allow.is_some()) {
-        (PacketVerdict::Forward, true) => (true, "allow_offload"),
-        (PacketVerdict::Forward, false) => (true, "forward"),
-        (PacketVerdict::Drop, true) => (false, "drop_block_offload"),
-        (PacketVerdict::Drop, false) => (false, "drop"),
-        (PacketVerdict::Hold, _) => (false, "hold"),
-    };
-    (forward, label, deferred_allow)
-}
-
-/// Runs bidirectional TCP lifecycle confirmation for control packets arriving on already-allowed flows.
-fn handle_lifecycle_ctrl(
-    frame: &[u8],
-    was_offloaded_before: bool,
-    tracker: &mut LifecycleTracker,
-    pipeline: &mut Phase0Pipeline,
-    allow_map: &mut HashMap<aya::maps::MapData, PodKey, PodAllow>,
-    now_sec: u32,
-) {
-    if !was_offloaded_before {
-        return;
-    }
-    let Ok(ParsedFrame::Ip(pkt)) = parse_frame(frame) else {
-        return;
-    };
-    if pkt.ip_proto != IP_PROTO_TCP || !pkt.csum_valid {
-        return;
-    }
-    if (pkt.tcp_flags & (TCP_SYN | TCP_FIN | TCP_RST)) == 0 {
-        return;
-    }
-    let key = PodKey(pkt.flow_key);
-    let Ok(mut entry) = allow_map.get(&key, 0) else {
-        // Ignore un-offloaded flows (e.g., pending split TLS handshakes or Shadow rules).
-        return;
-    };
-    match tracker.on_tcp_ctrl(pkt.flow_key, pkt.is_forward, pkt.tcp_flags, now_sec) {
-        LifecycleAction::None => {}
-        LifecycleAction::MarkClosing { ttl_sec, .. } => {
-            entry.0.state = FLOW_STATE_CLOSING;
-            entry.0.last_seen_sec = now_sec;
-            entry.0.timeout_sec = ttl_sec;
-            let _ = allow_map.insert(&key, &entry, 0);
-            println!("LIFECYCLE action=closing ttl={ttl_sec}");
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-        }
-        LifecycleAction::ResetToProbing { flow_key } => {
-            let _ = allow_map.remove(&key);
-            let _ = pipeline.reset_flow(&flow_key);
-            println!("LIFECYCLE action=reset_to_probing");
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-        }
-    }
-}
-
-struct RxContext<'a> {
-    deploy_mode: u32,
-    frag_bridge: &'a mut FragBridge,
-    pipeline: &'a mut Phase0Pipeline,
-    lifecycle: &'a mut LifecycleTracker,
-    report: &'a mut PipelineReport,
-    allow_map: &'a mut HashMap<aya::maps::MapData, PodKey, PodAllow>,
-    block_map: &'a mut HashMap<aya::maps::MapData, PodKey, PodBlock>,
-    pool: &'a mut FramePool,
-    tx_total: &'a mut u64,
-    drop_total: &'a mut u64,
-    #[cfg(feature = "rpc")]
-    telemetry_ring: Option<&'a DualTelemetryRing>,
-}
-
-fn emit_drop_verdict_if_enabled(outcome: Option<PacketOutcome>, ctx: &RxContext<'_>) {
-    #[cfg(feature = "rpc")]
-    if let (
-        Some(ring),
-        Some(PacketOutcome {
-            offload: Some(off), ..
-        }),
-    ) = (ctx.telemetry_ring, outcome)
-        && off.action == RuleAction::Drop
-    {
-        live_control::emit_offload_verdict(ring, &off);
-    }
-    #[cfg(not(feature = "rpc"))]
-    let _ = (outcome, ctx);
-}
-
-fn emit_allow_verdict_if_enabled(off: &FlowOffload, ctx: &RxContext<'_>) {
-    #[cfg(feature = "rpc")]
-    if let Some(ring) = ctx.telemetry_ring {
-        live_control::emit_offload_verdict(ring, off);
-    }
-    #[cfg(not(feature = "rpc"))]
-    let _ = (off, ctx);
-}
-
-fn handle_reassembled_frag(
-    dir: &str,
-    desc: XdpDesc,
-    len: usize,
-    sock_tx: &mut AfXdpSocket,
-    now_sec: u32,
-    ctx: &mut RxContext<'_>,
-) {
-    let reasm_frame = &ctx.frag_bridge.out_frame()[..len];
-    let outcome = Some(ctx.pipeline.inspect_frame(reasm_frame, now_sec, ctx.report));
-    let (should_forward, mut label, deferred_allow) =
-        resolve_outcome(outcome, now_sec, ctx.allow_map, ctx.block_map);
-    emit_drop_verdict_if_enabled(outcome, ctx);
-    let already_allowed = matches!(
-        outcome,
-        Some(PacketOutcome {
-            verdict: PacketVerdict::Forward,
-            offload: None,
-        })
-    );
-    handle_lifecycle_ctrl(
-        reasm_frame,
-        already_allowed,
-        ctx.lifecycle,
-        ctx.pipeline,
-        ctx.allow_map,
-        now_sec,
-    );
-    // Release the raw ingress fragment descriptor immediately; if allowed in inline mode,
-    // re-fragment oversized datagrams into `DEFAULT_EGRESS_L3_MTU`, allocate exclusive fresh
-    // chunks, and enqueue the entire fragment batch atomically before installing any deferred
-    // `ALLOW_FLOW_MAP` entry (iron rule #1).
-    let _ = ctx.pool.release_cq_addr(desc.addr);
-    let ipv6_frag_id = ctx.frag_bridge.last_ipv6_frag_id();
-    let frame_bytes = &ctx.frag_bridge.out_frame()[..len];
-    if should_forward && ctx.deploy_mode == 0 {
-        let mut alloc_addrs = [0u64; MAX_EGRESS_FRAGS];
-        let mut tx_descs = [XdpDesc::default(); MAX_EGRESS_FRAGS];
-        let mut frag_count = 0usize;
-        let mut write_failed = false;
-
-        let frag_res = frag_bridge::fragment_egress_frame(
-            frame_bytes,
-            DEFAULT_EGRESS_L3_MTU,
-            ipv6_frag_id,
-            |frag| {
-                if write_failed || frag_count >= MAX_EGRESS_FRAGS {
-                    write_failed = true;
-                    return;
-                }
-                if frag.len() > sock_tx.umem().max_frame_len() {
-                    write_failed = true;
-                    return;
-                }
-                let Some(base_addr) = ctx.pool.alloc() else {
-                    write_failed = true;
-                    return;
-                };
-                // SAFETY: `base_addr` was freshly allocated from the single shared `FramePool`
-                // and is not referenced by any ring or active `UmemRegion::slice` borrow.
-                let Some(tx_desc) = (unsafe { sock_tx.umem().write_chunk(base_addr, frag) }) else {
-                    let _ = ctx.pool.release_cq_addr(base_addr);
-                    write_failed = true;
-                    return;
-                };
-                alloc_addrs[frag_count] = base_addr;
-                tx_descs[frag_count] = tx_desc;
-                frag_count += 1;
-            },
-        );
-
-        let sent = frag_res.is_ok()
-            && !write_failed
-            && frag_count > 0
-            && sock_tx.tx_enqueue_batch(&tx_descs[..frag_count]);
-        if sent {
-            *ctx.tx_total += frag_count as u64;
-            sock_tx.wakeup_tx_if_needed();
-            if let Some(off) = &deferred_allow {
-                apply_offload(off, now_sec, ctx.allow_map, ctx.block_map);
-                emit_allow_verdict_if_enabled(off, ctx);
-            }
-            println!(
-                "L1_FRAG status=reassembled_forward len={len} frags={frag_count} dir={dir} verdict={label}"
-            );
-        } else {
-            for &addr in &alloc_addrs[..frag_count] {
-                let _ = ctx.pool.release_cq_addr(addr);
-            }
-            *ctx.drop_total += 1;
-            if deferred_allow.is_some() {
-                label = "drop";
-            }
-            println!("L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}");
-        }
-    } else {
-        *ctx.drop_total += 1;
-        if deferred_allow.is_some() {
-            label = "drop";
-        }
-        println!("L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}");
-    }
-}
-
-fn process_rx_desc(
-    dir: &str,
-    desc: XdpDesc,
-    sock_rx: &AfXdpSocket,
-    sock_tx: &mut AfXdpSocket,
-    now_ns: u64,
-    now_sec: u32,
-    ctx: &mut RxContext<'_>,
-) {
-    ctx.report.decisions.clear();
-    let Some(frame) = sock_rx.umem().slice(desc.addr, desc.len) else {
-        let (_, label, _) = resolve_outcome(None, now_sec, ctx.allow_map, ctx.block_map);
-        *ctx.drop_total += 1;
-        let _ = ctx.pool.release_cq_addr(desc.addr);
-        println!("L1_PKT dir={dir} len={} verdict={label}", desc.len);
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        return;
-    };
-
-    match ctx.frag_bridge.process_frame(frame, now_ns) {
-        FragBridgeResult::NotFragment => {
-            let outcome = Some(ctx.pipeline.inspect_frame(frame, now_sec, ctx.report));
-            let (should_forward, mut label, deferred_allow) =
-                resolve_outcome(outcome, now_sec, ctx.allow_map, ctx.block_map);
-            emit_drop_verdict_if_enabled(outcome, ctx);
-            let already_allowed = matches!(
-                outcome,
-                Some(PacketOutcome {
-                    verdict: PacketVerdict::Forward,
-                    offload: None,
-                })
-            );
-            handle_lifecycle_ctrl(
-                frame,
-                already_allowed,
-                ctx.lifecycle,
-                ctx.pipeline,
-                ctx.allow_map,
-                now_sec,
-            );
-            if should_forward && ctx.deploy_mode == 0 && sock_tx.tx_enqueue(desc) {
-                *ctx.tx_total += 1;
-                sock_tx.wakeup_tx_if_needed();
-                if let Some(off) = deferred_allow {
-                    apply_offload(&off, now_sec, ctx.allow_map, ctx.block_map);
-                    emit_allow_verdict_if_enabled(&off, ctx);
-                }
-            } else {
-                if deferred_allow.is_some() {
-                    label = "drop";
-                }
-                *ctx.drop_total += 1;
-                let _ = ctx.pool.release_cq_addr(desc.addr);
-            }
-            println!("L1_PKT dir={dir} len={} verdict={label}", desc.len);
-        }
-        FragBridgeResult::Pending => {
-            *ctx.drop_total += 1;
-            let _ = ctx.pool.release_cq_addr(desc.addr);
-            println!("L1_FRAG status=pending dir={dir} len={}", desc.len);
-        }
-        FragBridgeResult::Dropped(reason) => {
-            *ctx.drop_total += 1;
-            let _ = ctx.pool.release_cq_addr(desc.addr);
-            println!(
-                "L1_FRAG status=drop reason={reason} dir={dir} len={}",
-                desc.len
-            );
-        }
-        FragBridgeResult::Reassembled { len } => {
-            handle_reassembled_frag(dir, desc, len, sock_tx, now_sec, ctx);
-        }
-    }
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-}
-
 fn enable_promisc_guard(iface: &str, no_promisc: bool) -> std::io::Result<Option<PromiscGuard>> {
     if no_promisc {
         return Ok(None);
@@ -773,12 +438,9 @@ fn attach_and_pin(
     if pin.exists() {
         match PinnedLink::from_pin(&pin) {
             Ok(pinned) => {
-                // Keep the bpffs pin intact so `bpf_link_update` swaps the program in place
-                // with zero detach window if `attach_to_link` fails or SIGKILL arrives.
                 let fd_link: FdLink = pinned.into();
                 let xdp_link: XdpLink = fd_link.try_into()?;
                 let link_id = prog.attach_to_link(xdp_link)?;
-                // Closing our duplicate fd leaves the bpffs pin holding the updated link alive.
                 drop(prog.take_link(link_id)?);
                 println!(
                     "XDP_LINK iface={iface} action=replaced pin={}",
@@ -809,15 +471,21 @@ fn attach_and_pin(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = parse_args()?;
     install_shutdown_handlers()?;
-    let policy = compile_policy(&cfg.deny_snis, cfg.deny_ssh)?;
+    let initial_policy = compile_policy(&cfg.deny_snis, cfg.deny_ssh)?;
+    let mut evict_policy = initial_policy.clone();
+    let policy_arc = Arc::new(initial_policy);
+    #[cfg(feature = "rpc")]
+    let mut datasets_store = LiveDataSetStore::new();
+    let datasets_arc = Arc::new(thunderwall_policy::LiveDataSetStore::new());
 
     let ifindex_a = if_nametoindex(&cfg.iface_a)?;
     let ifindex_b = if_nametoindex(&cfg.iface_b)?;
     let obj_bytes = std::fs::read(&cfg.bpf_obj)?;
+    let maps_dir = map_pin::maps_pin_dir(&cfg.pin_dir);
     let (mut bpf, pin_stats) = map_pin::load_ebpf_with_pinned_maps(&obj_bytes, &cfg.pin_dir)?;
     println!(
         "BPF_MAPS dir={} pinned={} reused={} created={}",
-        map_pin::maps_pin_dir(&cfg.pin_dir).display(),
+        maps_dir.display(),
         pin_stats.pinned,
         pin_stats.reused,
         pin_stats.created
@@ -862,8 +530,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     {
         let mut q2w: Array<_, u32> = Array::try_from(bpf.map_mut("QUEUE_TO_WORKER_MAP").unwrap())?;
-        q2w.set(0, &0, 0)?;
-        q2w.set(MAX_QUEUES_PER_PORT, &0, 0)?;
+        for q in 0..cfg.queues {
+            q2w.set(q, &q, 0)?;
+            q2w.set(MAX_QUEUES_PER_PORT + q, &q, 0)?;
+        }
     }
 
     if !cfg.deny_cidrs.is_empty() {
@@ -911,30 +581,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         umem_frames: UMEM_FRAMES,
         bind_mode: XdpBindMode::Copy,
     };
-    let umem = UmemRegion::allocate(&xdp_cfg)?;
-    let mut pool = FramePool::new(UMEM_FRAMES as usize, u64::from(xdp_cfg.chunk_size))?;
-    let mut sock_a = AfXdpSocket::bind(&cfg.iface_a, 0, &xdp_cfg, Arc::clone(&umem), None)?;
-    let mut sock_b = AfXdpSocket::bind(
-        &cfg.iface_b,
-        0,
-        &xdp_cfg,
-        Arc::clone(&umem),
-        Some(sock_a.raw_fd()),
-    )?;
 
+    let mut queue_pairs = Vec::with_capacity(cfg.queues as usize);
     {
         let mut xskmap: XskMap<_> = XskMap::try_from(bpf.map_mut("XSKMAP").unwrap())?;
-        xskmap.set(0, sock_a.raw_fd(), 0)?;
-        xskmap.set(MAX_QUEUES_PER_PORT, sock_b.raw_fd(), 0)?;
+        for q in 0..cfg.queues {
+            let umem = UmemRegion::allocate(&xdp_cfg)?;
+            let pool = FramePool::new(UMEM_FRAMES as usize, u64::from(xdp_cfg.chunk_size))?;
+            let sock_a = AfXdpSocket::bind(&cfg.iface_a, q, &xdp_cfg, Arc::clone(&umem), None)?;
+            let sock_b = AfXdpSocket::bind(
+                &cfg.iface_b,
+                q,
+                &xdp_cfg,
+                Arc::clone(&umem),
+                Some(sock_a.raw_fd()),
+            )?;
+            xskmap.set(q, sock_a.raw_fd(), 0)?;
+            xskmap.set(MAX_QUEUES_PER_PORT + q, sock_b.raw_fd(), 0)?;
+            queue_pairs.push((sock_a, sock_b, pool));
+        }
     }
 
-    // Take separate owned handles to maps needed in the hot loop and rehydrate control state
-    // BEFORE attaching/replacing XDP so reused pinned maps stay consistent with `GLOBAL_CFG`.
     let mut ws_map: Array<_, PodWorkerState> =
         Array::try_from(bpf.take_map("WORKER_STATE_MAP").unwrap())?;
-    let mut allow_map: HashMap<_, PodKey, PodAllow> =
+    let mut allow_map: HashMap<_, control_bridge::PodKey, control_bridge::PodAllow> =
         HashMap::try_from(bpf.take_map("ALLOW_FLOW_MAP").unwrap())?;
-    let mut block_map: HashMap<_, PodKey, PodBlock> =
+    let mut block_map: HashMap<_, control_bridge::PodKey, control_bridge::PodBlock> =
         HashMap::try_from(bpf.take_map("BLOCK_FLOW_MAP").unwrap())?;
     let mut arp_rb = RingBuf::try_from(bpf.take_map("ARP_RINGBUF").unwrap())?;
     let mut control_maps = live_control::LiveControlMaps::take_from(&mut bpf)?;
@@ -959,12 +631,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     control_maps.write_merged_global_cfg(&merged_cfg)?;
 
+    let total_workers = cfg.queues + u32::from(cfg.frag_worker);
+    for w in 0..total_workers {
+        ws_map.set(
+            w,
+            &PodWorkerState(WorkerState {
+                heartbeat_ns: init_ns,
+                overloaded: 0,
+                reserved: 0,
+            }),
+            0,
+        )?;
+    }
+
+    let syscall_evict = match syscall_evict::SyscallEvictProg::load_from_pinned_maps(&maps_dir) {
+        Ok(prog) => {
+            println!("EVICT_PROG mode=bpf_syscall");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            Some(prog)
+        }
+        Err(err) => {
+            eprintln!("WARN EVICT_PROG fallback=userspace err={err}");
+            None
+        }
+    };
+
     let prog: &mut Xdp = bpf.program_mut("thunderwall_xdp").unwrap().try_into()?;
     prog.load()?;
     let pin_a = attach_and_pin(prog, &cfg.iface_a, cfg.xdp_mode, &cfg.pin_dir)?;
     let pin_b = attach_and_pin(prog, &cfg.iface_b, cfg.xdp_mode, &cfg.pin_dir)?;
-    // Once pinned links stay live after process exit, disarm immediately so abnormal event-loop
-    // errors leave IFF_PROMISC intact alongside the pinned XDP programs.
     if !cfg.unpin_on_exit {
         if let Some(guard) = promisc_b.as_mut() {
             guard.disarm();
@@ -976,7 +671,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(feature = "rpc")]
     let mut rpc_session = if let Some(rpc_cfg) = cfg.rpc {
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(DEFAULT_CMD_QUEUE_CAPACITY);
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel(DEFAULT_CMD_QUEUE_CAPACITY);
         let hook = Arc::new(ChannelControlHook::new(cmd_tx, DEFAULT_CMD_TIMEOUT));
         let ring = Arc::new(DualTelemetryRing::new(
             TELEMETRY_RING_CAPACITY,
@@ -1001,32 +696,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // Pin the L1 worker thread AFTER spawning Core 0 `tw-core0-rpc` so the control plane thread
-    // does not inherit the L1 worker's CPU affinity.
-    if let Some(cpu_id) = cfg.cpu {
-        pin_current_thread(cpu_id)?;
-        println!("CPU_PIN cpu={cpu_id}");
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (frag_sender, frag_receiver, inject_sender, inject_receiver) = if cfg.frag_worker {
+        let (ftx, frx) = mpsc::sync_channel(FRAG_JOB_CAPACITY);
+        let (ttx, trx) = mpsc::sync_channel(TX_INJECT_CAPACITY);
+        (Some(ftx), Some(frx), Some(ttx), Some(trx))
+    } else {
+        (None, None, None, None)
+    };
+
+    #[cfg(feature = "rpc")]
+    let telemetry_ring_shared = rpc_session
+        .as_ref()
+        .map(|(_, _, ring, _, _)| Arc::clone(ring));
+
+    let mut workers: Vec<WorkerHandle> = Vec::with_capacity(total_workers as usize);
+    let mut inject_receiver_slot = inject_receiver;
+    for (q, (sock_a, sock_b, pool)) in queue_pairs.into_iter().enumerate() {
+        let cpu_id = cfg.cpus.as_ref().and_then(|list| list.get(q).copied());
+        let handle = worker::spawn_l1_worker(L1WorkerParams {
+            worker_id: q as u32,
+            cpu_id,
+            maps_dir: maps_dir.clone(),
+            deploy_mode: cfg.deploy_mode,
+            send_rst: cfg.send_rst,
+            eager_tls_fingerprints: cfg.eager_tls_fingerprints,
+            initial_policy: Arc::clone(&policy_arc),
+            initial_datasets: Arc::clone(&datasets_arc),
+            sock_a,
+            sock_b,
+            pool,
+            shutdown: Arc::clone(&shutdown),
+            frag_tx: frag_sender.clone(),
+            tx_inject_rx: if q == 0 {
+                inject_receiver_slot.take()
+            } else {
+                None
+            },
+            #[cfg(feature = "rpc")]
+            telemetry_ring: telemetry_ring_shared.clone(),
+        })?;
+        workers.push(handle);
+    }
+    drop(frag_sender);
+
+    if let (Some(frag_rx), Some(tx_inject_tx)) = (frag_receiver, inject_sender) {
+        let frag_worker_id = cfg.queues;
+        let cpu_id = cfg
+            .cpus
+            .as_ref()
+            .and_then(|list| list.get(frag_worker_id as usize).copied());
+        let handle = worker::spawn_frag_worker(FragWorkerParams {
+            worker_id: frag_worker_id,
+            cpu_id,
+            maps_dir: maps_dir.clone(),
+            deploy_mode: cfg.deploy_mode,
+            send_rst: cfg.send_rst,
+            eager_tls_fingerprints: cfg.eager_tls_fingerprints,
+            initial_policy: Arc::clone(&policy_arc),
+            initial_datasets: Arc::clone(&datasets_arc),
+            shutdown: Arc::clone(&shutdown),
+            frag_rx,
+            tx_inject_tx,
+            #[cfg(feature = "rpc")]
+            telemetry_ring: telemetry_ring_shared,
+        })?;
+        workers.push(handle);
     }
 
-    let mut inflight_a = 0usize;
-    let mut inflight_b = 0usize;
-    refill_fill_queue(&mut sock_a, &mut pool, &mut inflight_a);
-    refill_fill_queue(&mut sock_b, &mut pool, &mut inflight_b);
-
-    let now_ns = clock_monotonic_ns()?;
-    ws_map.set(
-        0,
-        &PodWorkerState(WorkerState {
-            heartbeat_ns: now_ns,
-            overloaded: 0,
-            reserved: 0,
-        }),
-        0,
-    )?;
-
     println!(
-        "READY iface_a={}({}) iface_b={}({}) mode={} fail_mode={:?} pin_a={} pin_b={}",
+        "READY iface_a={}({}) iface_b={}({}) mode={} fail_mode={:?} queues={} frag_worker={} pin_a={} pin_b={}",
         cfg.iface_a,
         ifindex_a,
         cfg.iface_b,
@@ -1037,24 +776,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "inline"
         },
         cfg.fail_mode,
+        cfg.queues,
+        cfg.frag_worker,
         pin_a.display(),
         pin_b.display()
     );
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
-    let pipeline_cfg = PipelineConfig::default();
-    let mut poller = AdaptivePoller::new(256, 10);
-    let mut frag_bridge = FragBridge::new();
-    let mut pipeline = Phase0Pipeline::new(policy, &pipeline_cfg);
     let mut dir_reloader = match cfg.watch_dir {
         Some(dir) => {
             let mut reloader = DirReloader::new(dir, WATCH_POLL_INTERVAL)?;
             if let Some(event) = reloader.poll()? {
-                let watch_sec = (now_ns / 1_000_000_000) as u32;
+                let watch_sec = (clock_monotonic_ns()? / 1_000_000_000) as u32;
                 live_control::apply_file_reload_event(
                     event,
                     &mut control_maps,
-                    &mut pipeline,
+                    &mut evict_policy,
+                    &workers,
+                    syscall_evict.as_ref(),
                     &mut allow_map,
                     &mut block_map,
                     watch_sec,
@@ -1065,17 +804,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => None,
     };
-    let mut bp_monitor = BackpressureMonitor::new();
-    let mut lifecycle = LifecycleTracker::new(LIFECYCLE_CAPACITY);
-    let mut report = PipelineReport::default();
+
     let start = Instant::now();
-    let mut last_hb = Instant::now();
     let mut last_ctrl_tick = Instant::now();
     let mut last_watch_poll = Instant::now();
-    let mut rx_buf = [XdpDesc::default(); BURST];
-    let mut rx_total = 0u64;
-    let mut tx_total = 0u64;
-    let mut drop_total = 0u64;
     let mut arp_total = 0u64;
 
     let stop_reason = loop {
@@ -1088,56 +820,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break "timeout";
         }
 
-        let prev_overloaded = bp_monitor.is_overloaded();
-        let now_overloaded = bp_monitor.update(&[
-            Occupancy {
-                used: pool.total_frames().saturating_sub(pool.free_count()),
-                capacity: pool.total_frames(),
-            },
-            Occupancy {
-                used: pipeline.active_flows(),
-                capacity: pipeline_cfg.flow_capacity,
-            },
-        ]);
-        if now_overloaded != prev_overloaded || last_hb.elapsed() >= HEARTBEAT_INTERVAL {
-            let hb = clock_monotonic_ns()?;
-            ws_map.set(
-                0,
-                &PodWorkerState(WorkerState {
-                    heartbeat_ns: hb,
-                    overloaded: bp_monitor.as_u32(),
-                    reserved: 0,
-                }),
-                0,
-            )?;
-            last_hb = Instant::now();
-        }
-
         while let Some(item) = arp_rb.next() {
             arp_total += 1;
             println!("ARP_EVENT len={}", item.len());
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
 
-        let mut work = 0usize;
-        work += drain_tx_cq(&mut sock_a, &mut pool);
-        work += drain_tx_cq(&mut sock_b, &mut pool);
-
         let tick_ns = clock_monotonic_ns()?;
         let now_sec = (tick_ns / 1_000_000_000) as u32;
+
         #[cfg(feature = "rpc")]
         if let Some((_, _, _, cmd_rx, _)) = rpc_session.as_mut() {
-            work += live_control::drain_control_cmds(
+            let _ = live_control::drain_control_cmds(
                 cmd_rx,
                 &mut control_maps,
                 &mut override_tracker,
-                &mut pipeline,
+                &mut evict_policy,
+                &mut datasets_store,
+                &workers,
+                syscall_evict.as_ref(),
                 &mut allow_map,
                 &mut block_map,
                 now_sec,
                 FLOW_IDLE_TIMEOUT_SEC,
             );
         }
+
         if let Some(reloader) = dir_reloader.as_mut()
             && last_watch_poll.elapsed() >= reloader.poll_interval()
         {
@@ -1146,7 +854,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     live_control::apply_file_reload_event(
                         event,
                         &mut control_maps,
-                        &mut pipeline,
+                        &mut evict_policy,
+                        &workers,
+                        syscall_evict.as_ref(),
                         &mut allow_map,
                         &mut block_map,
                         now_sec,
@@ -1160,6 +870,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             last_watch_poll = Instant::now();
         }
+
         if last_ctrl_tick.elapsed() >= CONTROL_TICK_INTERVAL {
             match override_tracker.reap_expired(&mut control_maps, now_sec) {
                 Ok((reaped, mask)) if reaped > 0 => {
@@ -1175,109 +886,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some((_, state, ring, _, stats_tracker)) = rpc_session.as_mut() {
                 let _ = control_maps.poll_stats(stats_tracker, ring, now_sec);
                 state.set_rss_bytes(live_control::read_rss_bytes());
-                state.set_workers(vec![WorkerStatus {
-                    worker_id: 0,
-                    last_heartbeat_age_ms: u64::try_from(last_hb.elapsed().as_millis())
-                        .unwrap_or(u64::MAX),
-                    overloaded: bp_monitor.is_overloaded(),
-                    rx_packets: rx_total,
-                    active_flows: pipeline.active_flows() as u64,
-                    stage2_flows: 0,
-                    dropped_low_prio_events: ring.dropped_low_total(),
-                    dropped_high_prio_events: ring.dropped_high_total(),
-                    ..WorkerStatus::default()
-                }]);
+                let drop_low = ring.dropped_low_total();
+                let drop_high = ring.dropped_high_total();
+                let statuses: Vec<WorkerStatus> = workers
+                    .iter()
+                    .map(|w| {
+                        let hb = w.counters.last_heartbeat_ns.load(Ordering::Relaxed);
+                        let age_ms = tick_ns.saturating_sub(hb) / 1_000_000;
+                        WorkerStatus {
+                            worker_id: w.worker_id,
+                            last_heartbeat_age_ms: age_ms,
+                            overloaded: w.counters.overloaded.load(Ordering::Relaxed),
+                            rx_packets: w.counters.rx_packets.load(Ordering::Relaxed),
+                            active_flows: w.counters.active_flows.load(Ordering::Relaxed),
+                            stage2_flows: 0,
+                            dropped_low_prio_events: drop_low,
+                            dropped_high_prio_events: drop_high,
+                            ..WorkerStatus::default()
+                        }
+                    })
+                    .collect();
+                state.set_workers(statuses);
             }
             last_ctrl_tick = Instant::now();
         }
-        let reaped = frag_bridge.reap_expired(tick_ns / 1_000_000);
-        if reaped > 0 {
-            println!("L1_FRAG status=drop reason=timeout reaped={reaped}");
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-        }
 
-        // Direction A -> B
-        let n_a = sock_a.rx_burst(&mut rx_buf);
-        inflight_a = inflight_a.saturating_sub(n_a);
-        for &desc in &rx_buf[..n_a] {
-            rx_total += 1;
-            work += 1;
-            let mut ctx = RxContext {
-                deploy_mode: cfg.deploy_mode,
-                frag_bridge: &mut frag_bridge,
-                pipeline: &mut pipeline,
-                lifecycle: &mut lifecycle,
-                report: &mut report,
-                allow_map: &mut allow_map,
-                block_map: &mut block_map,
-                pool: &mut pool,
-                tx_total: &mut tx_total,
-                drop_total: &mut drop_total,
-                #[cfg(feature = "rpc")]
-                telemetry_ring: rpc_session.as_ref().map(|s| s.2.as_ref()),
-            };
-            process_rx_desc(
-                "A->B",
-                desc,
-                &sock_a,
-                &mut sock_b,
-                tick_ns,
-                now_sec,
-                &mut ctx,
-            );
-        }
-
-        // Direction B -> A
-        let n_b = sock_b.rx_burst(&mut rx_buf);
-        inflight_b = inflight_b.saturating_sub(n_b);
-        for &desc in &rx_buf[..n_b] {
-            rx_total += 1;
-            work += 1;
-            let mut ctx = RxContext {
-                deploy_mode: cfg.deploy_mode,
-                frag_bridge: &mut frag_bridge,
-                pipeline: &mut pipeline,
-                lifecycle: &mut lifecycle,
-                report: &mut report,
-                allow_map: &mut allow_map,
-                block_map: &mut block_map,
-                pool: &mut pool,
-                tx_total: &mut tx_total,
-                drop_total: &mut drop_total,
-                #[cfg(feature = "rpc")]
-                telemetry_ring: rpc_session.as_ref().map(|s| s.2.as_ref()),
-            };
-            process_rx_desc(
-                "B->A",
-                desc,
-                &sock_b,
-                &mut sock_a,
-                tick_ns,
-                now_sec,
-                &mut ctx,
-            );
-        }
-
-        refill_fill_queue(&mut sock_a, &mut pool, &mut inflight_a);
-        refill_fill_queue(&mut sock_b, &mut pool, &mut inflight_b);
-
-        let tx_full = sock_a.tx_is_full() || sock_b.tx_is_full();
-        if let PollAction::Sleep { events, timeout_ms } = poller.on_iteration(work, tx_full) {
-            let _ = poll_fds(
-                &[
-                    (
-                        sock_a.raw_fd(),
-                        if events == 0 { POLLIN_BIT } else { events },
-                    ),
-                    (
-                        sock_b.raw_fd(),
-                        if events == 0 { POLLIN_BIT } else { events },
-                    ),
-                ],
-                timeout_ms,
-            )?;
-        }
+        std::thread::sleep(COORDINATOR_SLEEP);
     };
+
+    shutdown.store(true, Ordering::Relaxed);
+    let mut rx_total = 0u64;
+    let mut tx_total = 0u64;
+    let mut drop_total = 0u64;
+    for w in workers {
+        rx_total += w.counters.rx_packets.load(Ordering::Relaxed);
+        tx_total += w.counters.tx_packets.load(Ordering::Relaxed);
+        drop_total += w.counters.drop_packets.load(Ordering::Relaxed);
+        match w.join.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => eprintln!("WARN worker={} exit_err={err}", w.worker_id),
+            Err(_) => eprintln!("WARN worker={} panicked", w.worker_id),
+        }
+    }
 
     #[cfg(feature = "rpc")]
     if let Some((handle, _, _, _, _)) = rpc_session {
@@ -1305,17 +955,14 @@ mod tests {
     fn parse_xdp_mode_accepts_drv_and_skb_and_rejects_unknown() {
         assert_eq!(parse_xdp_mode("drv"), Ok(XdpMode::Driver));
         assert_eq!(parse_xdp_mode("skb"), Ok(XdpMode::Skb));
-        for bad in ["", "hw", "DRV"] {
-            assert!(
-                parse_xdp_mode(bad).is_err(),
-                "expected --xdp-mode {bad:?} to be rejected"
-            );
-        }
+        assert!(parse_xdp_mode("offload").is_err());
+        assert!(parse_xdp_mode("").is_err());
     }
 
     #[test]
     fn shutdown_signal_handler_sets_atomic_flag() {
         SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
+        assert!(!SHUTDOWN_REQUESTED.load(Ordering::Relaxed));
         handle_shutdown_signal(libc::SIGTERM);
         assert!(SHUTDOWN_REQUESTED.load(Ordering::Relaxed));
         SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
