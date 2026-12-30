@@ -1,0 +1,470 @@
+//! Integration tests for fixed-capacity `FlowSlab`, `Stage2Slab`, and `ReasmSlab` wiring in
+//! [`Phase0Pipeline`].
+
+use std::io::Cursor;
+
+use thunderwall_engine::{Phase0Pipeline, PipelineConfig};
+use thunderwall_io::{PcapIo, write_pcap};
+use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
+
+fn internet_checksum(bytes: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        sum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        i += 2;
+    }
+    if i < bytes.len() {
+        sum += u32::from(bytes[i]) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn build_eth_ipv4_tcp(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let ip_len = 20 + 20 + payload.len();
+    let mut frame = Vec::with_capacity(14 + ip_len);
+    frame.extend_from_slice(&[0xaa; 6]);
+    frame.extend_from_slice(&[0xbb; 6]);
+    frame.extend_from_slice(&0x0800u16.to_be_bytes());
+
+    let mut ip = [0u8; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 6;
+    ip[12..16].copy_from_slice(&src_ip);
+    ip[16..20].copy_from_slice(&dst_ip);
+    let ip_csum = internet_checksum(&ip);
+    ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+    frame.extend_from_slice(&ip);
+
+    let tcp_len = 20 + payload.len();
+    let mut tcp = vec![0u8; tcp_len];
+    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[12] = 0x50;
+    tcp[13] = flags;
+    tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+    tcp[20..].copy_from_slice(payload);
+
+    let mut pseudo = Vec::with_capacity(12 + tcp_len);
+    pseudo.extend_from_slice(&src_ip);
+    pseudo.extend_from_slice(&dst_ip);
+    pseudo.push(0);
+    pseudo.push(6);
+    pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
+    pseudo.extend_from_slice(&tcp);
+    let tcp_csum = internet_checksum(&pseudo);
+    tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+    frame.extend_from_slice(&tcp);
+    frame
+}
+
+fn build_tls_client_hello(sni: &str) -> Vec<u8> {
+    let mut sni_body = Vec::new();
+    let list_len = 1 + 2 + sni.len();
+    sni_body.extend_from_slice(&(list_len as u16).to_be_bytes());
+    sni_body.push(0);
+    sni_body.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+    sni_body.extend_from_slice(sni.as_bytes());
+
+    let mut exts = Vec::new();
+    exts.extend_from_slice(&0x0000u16.to_be_bytes());
+    exts.extend_from_slice(&(sni_body.len() as u16).to_be_bytes());
+    exts.extend_from_slice(&sni_body);
+
+    exts.extend_from_slice(&0x002bu16.to_be_bytes());
+    exts.extend_from_slice(&3u16.to_be_bytes());
+    exts.push(2);
+    exts.extend_from_slice(&0x0304u16.to_be_bytes());
+
+    let mut ch = Vec::new();
+    ch.extend_from_slice(&0x0303u16.to_be_bytes());
+    ch.extend_from_slice(&[0x33; 32]);
+    ch.push(0);
+    ch.extend_from_slice(&2u16.to_be_bytes());
+    ch.extend_from_slice(&0x1301u16.to_be_bytes());
+    ch.push(1);
+    ch.push(0);
+    ch.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    ch.extend_from_slice(&exts);
+
+    let mut hs = Vec::with_capacity(4 + ch.len());
+    hs.push(0x01);
+    let len = ch.len();
+    hs.push(((len >> 16) & 0xff) as u8);
+    hs.push(((len >> 8) & 0xff) as u8);
+    hs.push((len & 0xff) as u8);
+    hs.extend_from_slice(&ch);
+
+    let mut record = Vec::with_capacity(5 + hs.len());
+    record.push(0x16);
+    record.extend_from_slice(&0x0301u16.to_be_bytes());
+    record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    record.extend_from_slice(&hs);
+    record
+}
+
+fn rule(priority: u32, id: &str, cel: &str, action: RuleAction) -> RuleSpec {
+    RuleSpec {
+        priority,
+        id: id.to_string(),
+        src_cidrs: Vec::new(),
+        dst_cidrs: Vec::new(),
+        ip_protos: vec![6],
+        dst_ports: vec![(443, 443)],
+        cel_expr: cel.to_string(),
+        action,
+        mode: RuleMode::Enforce,
+        max_packets: 16,
+        max_bytes: 16_384,
+    }
+}
+
+fn run_batch(
+    pipeline: &mut Phase0Pipeline,
+    packets: &[(u64, Vec<u8>)],
+) -> thunderwall_engine::PipelineReport {
+    let mut pcap_bytes = Vec::new();
+    let refs: Vec<(u64, &[u8])> = packets.iter().map(|(ts, b)| (*ts, b.as_slice())).collect();
+    write_pcap(&mut pcap_bytes, &refs).expect("write pcap");
+    let mut io = PcapIo::from_reader(Cursor::new(pcap_bytes)).expect("open pcap");
+    pipeline.run_io(&mut io).expect("run pipeline")
+}
+
+#[test]
+fn flow_slab_flood_lru_eviction_releases_stage2_and_reasm_without_leaks() {
+    let rules = vec![
+        rule(10, "drop-truncated", "dpi.truncated", RuleAction::Drop),
+        rule(
+            20,
+            "drop-evil-sni",
+            "tls.sni.endsWith('.evil.com')",
+            RuleAction::Drop,
+        ),
+    ];
+    let snapshot = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
+    let config = PipelineConfig {
+        flow_capacity: 4,
+        stage2_capacity: 4,
+        reasm_pages: 16,
+        max_pages_per_source: Some(4),
+        ..PipelineConfig::default()
+    };
+    let mut pipeline = Phase0Pipeline::new(snapshot, &config);
+
+    let ch = build_tls_client_hello("allowed.example.com");
+    let split = 24;
+
+    let flood: Vec<(u64, Vec<u8>)> = (0u16..10)
+        .map(|i| {
+            (
+                1_000_000_000 + u64::from(i) * 1_000,
+                build_eth_ipv4_tcp(
+                    [10, 0, 0, (i as u8) + 1],
+                    [93, 184, 216, 34],
+                    40_000 + i,
+                    443,
+                    1,
+                    0x10,
+                    &ch[..split],
+                ),
+            )
+        })
+        .collect();
+
+    let report = run_batch(&mut pipeline, &flood);
+    assert!(report.flow_evictions >= 6);
+    assert_eq!(report.flow_evictions, 6);
+    assert_eq!(report.reasm_pool_exhausted, 0);
+    assert_eq!(report.decisions, []);
+    assert!(pipeline.active_flows() <= 4);
+    assert_eq!(pipeline.active_flows(), 4);
+    // All 6 evicted flows returned both Stage2Slab slots and ReasmSlab pages cleanly.
+    assert_eq!(pipeline.free_stage2_slots(), 0);
+    assert_eq!(pipeline.free_reasm_pages(), 16 - 4);
+
+    // Completing the 4 surviving MRU flows (6..=9) returns every remaining slot and page.
+    let tail: Vec<(u64, Vec<u8>)> = (6u16..10)
+        .map(|i| {
+            (
+                2_000_000_000 + u64::from(i) * 1_000,
+                build_eth_ipv4_tcp(
+                    [10, 0, 0, (i as u8) + 1],
+                    [93, 184, 216, 34],
+                    40_000 + i,
+                    443,
+                    1 + split as u32,
+                    0x18,
+                    &ch[split..],
+                ),
+            )
+        })
+        .collect();
+    let tail_report = run_batch(&mut pipeline, &tail);
+    assert_eq!(tail_report.flow_evictions, 0);
+    assert_eq!(tail_report.decisions.len(), 4);
+    assert!(
+        tail_report
+            .decisions
+            .iter()
+            .all(|d| d.action == RuleAction::Allow && !d.dpi_truncated)
+    );
+    assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity);
+    assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages);
+}
+
+#[test]
+fn stage2_slab_exhaustion_fails_closed_with_truncated_drop() {
+    let rules = vec![
+        rule(10, "drop-truncated", "dpi.truncated", RuleAction::Drop),
+        rule(20, "inspect-tls", "tls.has_sni", RuleAction::Allow),
+    ];
+    let snapshot = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
+    let config = PipelineConfig {
+        flow_capacity: 8,
+        stage2_capacity: 1,
+        reasm_pages: 8,
+        ..PipelineConfig::default()
+    };
+    let mut pipeline = Phase0Pipeline::new(snapshot, &config);
+
+    let ch = build_tls_client_hello("pending.example.com");
+    let split = 24;
+    let pkt1 = build_eth_ipv4_tcp(
+        [10, 0, 1, 1],
+        [1, 1, 1, 1],
+        50_001,
+        443,
+        1,
+        0x10,
+        &ch[..split],
+    );
+    let pkt2 = build_eth_ipv4_tcp(
+        [10, 0, 1, 2],
+        [1, 1, 1, 1],
+        50_002,
+        443,
+        1,
+        0x10,
+        &ch[..split],
+    );
+
+    let report = run_batch(
+        &mut pipeline,
+        &[(1_000_000_000, pkt1), (1_000_001_000, pkt2)],
+    );
+    assert_eq!(report.pending_segments, 1);
+    assert_eq!(report.reasm_pool_exhausted, 1);
+    assert_eq!(report.decisions.len(), 1);
+    assert_eq!(report.decisions[0].action, RuleAction::Drop);
+    assert!(report.decisions[0].dpi_truncated);
+    assert_eq!(report.decisions[0].matched_rule_id, Some(0));
+    assert_eq!(report.decisions[0].flow_key.ep1_port, 50_002);
+    assert_eq!(pipeline.active_flows(), 2);
+    assert_eq!(pipeline.free_stage2_slots(), 0);
+    assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages - 1);
+
+    // Follow-up segment on already-decided flow #2 must short-circuit without re-evaluating.
+    let pkt2_cont = build_eth_ipv4_tcp(
+        [10, 0, 1, 2],
+        [1, 1, 1, 1],
+        50_002,
+        443,
+        1 + split as u32,
+        0x18,
+        &ch[split..],
+    );
+    let cont_report = run_batch(&mut pipeline, &[(2_000_000_000, pkt2_cont)]);
+    assert_eq!(cont_report.decisions, []);
+    assert_eq!(cont_report.reasm_pool_exhausted, 0);
+
+    // Finishing flow #1 releases the sole Stage2Slab slot and ReasmSlab page.
+    let pkt1_cont = build_eth_ipv4_tcp(
+        [10, 0, 1, 1],
+        [1, 1, 1, 1],
+        50_001,
+        443,
+        1 + split as u32,
+        0x18,
+        &ch[split..],
+    );
+    let done_report = run_batch(&mut pipeline, &[(3_000_000_000, pkt1_cont)]);
+    assert_eq!(done_report.decisions.len(), 1);
+    assert_eq!(done_report.decisions[0].action, RuleAction::Allow);
+    assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity);
+    assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages);
+}
+
+#[test]
+fn reasm_pool_exhaustion_fails_closed_and_frees_stage2() {
+    let rules = vec![
+        rule(10, "drop-truncated", "dpi.truncated", RuleAction::Drop),
+        rule(20, "inspect-tls", "tls.has_sni", RuleAction::Allow),
+    ];
+    let ch = build_tls_client_hello("quota.example.com");
+    let split = 24;
+
+    let pool_cfg = PipelineConfig {
+        flow_capacity: 8,
+        stage2_capacity: 8,
+        reasm_pages: 1,
+        max_pages_per_source: None,
+        ..PipelineConfig::default()
+    };
+    let mut pool_pipe = Phase0Pipeline::new(
+        PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
+        &pool_cfg,
+    );
+    let pool_report = run_batch(
+        &mut pool_pipe,
+        &[
+            (
+                1_000_000_000,
+                build_eth_ipv4_tcp(
+                    [10, 0, 2, 1],
+                    [1, 1, 1, 1],
+                    51_001,
+                    443,
+                    1,
+                    0x10,
+                    &ch[..split],
+                ),
+            ),
+            (
+                1_000_001_000,
+                build_eth_ipv4_tcp(
+                    [10, 0, 2, 2],
+                    [1, 1, 1, 1],
+                    51_002,
+                    443,
+                    1,
+                    0x10,
+                    &ch[..split],
+                ),
+            ),
+        ],
+    );
+    assert_eq!(pool_report.reasm_pool_exhausted, 1);
+    assert_eq!(pool_report.decisions.len(), 1);
+    assert_eq!(pool_report.decisions[0].action, RuleAction::Drop);
+    assert!(pool_report.decisions[0].dpi_truncated);
+    assert_eq!(pool_pipe.free_stage2_slots(), pool_cfg.stage2_capacity - 1);
+    assert_eq!(pool_pipe.free_reasm_pages(), 0);
+}
+
+#[test]
+fn reasm_source_quota_exhaustion_fails_closed_and_frees_stage2() {
+    let rules = vec![
+        rule(10, "drop-truncated", "dpi.truncated", RuleAction::Drop),
+        rule(20, "inspect-tls", "tls.has_sni", RuleAction::Allow),
+    ];
+    let ch = build_tls_client_hello("quota.example.com");
+    let split = 24;
+
+    let quota_cfg = PipelineConfig {
+        flow_capacity: 8,
+        stage2_capacity: 8,
+        reasm_pages: 2,
+        max_pages_per_source: Some(1),
+        ..PipelineConfig::default()
+    };
+    let mut quota_pipe = Phase0Pipeline::new(
+        PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
+        &quota_cfg,
+    );
+    let quota_report = run_batch(
+        &mut quota_pipe,
+        &[
+            (
+                1_000_000_000,
+                build_eth_ipv4_tcp(
+                    [10, 0, 3, 1],
+                    [1, 1, 1, 1],
+                    52_001,
+                    443,
+                    1,
+                    0x10,
+                    &ch[..split],
+                ),
+            ),
+            (
+                1_000_001_000,
+                build_eth_ipv4_tcp(
+                    [10, 0, 3, 1],
+                    [1, 1, 1, 1],
+                    52_002,
+                    443,
+                    1,
+                    0x10,
+                    &ch[..split],
+                ),
+            ),
+        ],
+    );
+    assert_eq!(quota_report.reasm_pool_exhausted, 1);
+    assert_eq!(quota_report.decisions.len(), 1);
+    assert_eq!(quota_report.decisions[0].action, RuleAction::Drop);
+    assert!(quota_report.decisions[0].dpi_truncated);
+    assert_eq!(
+        quota_pipe.free_stage2_slots(),
+        quota_cfg.stage2_capacity - 1
+    );
+    assert_eq!(quota_pipe.free_reasm_pages(), 1);
+}
+
+#[test]
+fn decided_benign_tls_flow_releases_stage2_and_reasm_with_zero_leak() {
+    let rules = vec![rule(
+        10,
+        "drop-evil-sni",
+        "tls.sni.endsWith('.evil.com')",
+        RuleAction::Drop,
+    )];
+    let snapshot = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
+    let config = PipelineConfig {
+        flow_capacity: 8,
+        stage2_capacity: 4,
+        reasm_pages: 16,
+        ..PipelineConfig::default()
+    };
+    let mut pipeline = Phase0Pipeline::new(snapshot, &config);
+
+    let ch = build_tls_client_hello("benign.example.com");
+    let pkt1 = build_eth_ipv4_tcp([10, 0, 4, 1], [93, 184, 216, 34], 53_001, 443, 1, 0x18, &ch);
+    let pkt2 = build_eth_ipv4_tcp(
+        [10, 0, 4, 1],
+        [93, 184, 216, 34],
+        53_001,
+        443,
+        1 + ch.len() as u32,
+        0x18,
+        b"application-data",
+    );
+
+    let report = run_batch(
+        &mut pipeline,
+        &[(1_000_000_000, pkt1), (1_001_000_000, pkt2)],
+    );
+    assert_eq!(report.decisions.len(), 1);
+    let d = &report.decisions[0];
+    assert_eq!(d.action, RuleAction::Allow);
+    assert_ne!(d.sni_hash, 0);
+    assert_ne!(d.etld1_hash, 0);
+    assert_ne!(d.ja4_hash, 0);
+    assert_eq!(pipeline.active_flows(), 1);
+    assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity);
+    assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages);
+}
