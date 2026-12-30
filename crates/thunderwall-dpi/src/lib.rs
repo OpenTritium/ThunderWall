@@ -6,6 +6,7 @@
 //! - `OpenGFW` / USENIX Security 2023 `FET` 5-rule lightweight exemption classifier
 //! - Pure-Rust hashing & `eTLD+1` helpers (`fnv1a_64`, `sha256`, `sha256_trunc12_hex`)
 //! - Bounded `ReasmSlab` with strict conflicting-overlap detection
+//! - Bounded `IpFragReasm` for IPv4/IPv6 fragment reassembly with strict overlap detection
 //! - Zero-copy parsers for `DNS`, `HTTP/1.1`, multi-record TLS `ClientHello` + `JA4`, QUIC v1/v2
 //!   Initial decryption, and outer `SSH` / `WireGuard` / `OpenVPN` headers
 
@@ -15,6 +16,7 @@ pub mod facts;
 pub mod fet;
 pub mod flow;
 pub mod flow_slab;
+pub mod frag;
 pub mod hash;
 pub mod parsers;
 pub mod reasm;
@@ -30,6 +32,10 @@ pub use facts::{
 pub use fet::{FetResult, classify_fet};
 pub use flow::{FlowEntry, FlowEntryHot, FlowEntryMeta, FlowMeta, Stage2State};
 pub use flow_slab::{EvictedFlow, FlowMetaSlab, FlowSlab, Stage2Slab};
+pub use frag::{
+    DEFAULT_FRAG_TIMEOUT_MS, DEFAULT_MAX_DATAGRAM_BYTES, DEFAULT_MAX_DATAGRAMS, FragError,
+    FragInput, FragKey, FragStatus, IpFragReasm,
+};
 pub use hash::{extract_etld1, fnv1a_64, fnv1a_64_ascii_lower, sha256, sha256_trunc12_hex};
 pub use parsers::dns::{DnsAnswer, DnsFacts, parse_dns, parse_dns_tcp};
 pub use parsers::http::{HttpFacts, HttpParseStatus, MAX_HTTP_HEADER_BYTES, parse_http1_request};
