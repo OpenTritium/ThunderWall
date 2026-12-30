@@ -2,7 +2,7 @@
 
 Phase 1 Aya eBPF XDP fast-path crate (`bpfel-unknown-none`).
 
-> **Status** (as of commit `213dfbf`): `src/main.rs` implements the `#![no_std]`/`#![no_main]` Aya 0.3 `thunderwall_xdp` program behind the opt-in `--features bpf` flag (`aya-ebpf = "0.3"`). Verified on a Linux `6.12.122+deb13-amd64` KVM VM via an `aya 0.16` loader: verifier PASS (`xlated 14672B`, `jited 8794B`), `XDP_DRV` attach + bpffs pin survival across `SIGABRT` (`rc=134`), and **15/15 `bpftool prog run` tests**. Default host builds remain clean without `bpf-linker`.
+> **Status**: `src/main.rs` implements the `#![no_std]`/`#![no_main]` Aya 0.3 `thunderwall_xdp` program behind the opt-in `--features bpf` flag (`aya-ebpf = "0.3"`). Verified on a Linux `6.12.122+deb13-amd64` KVM VM via `aya 0.16` loader: verifier PASS (`xlated 21608B`, `jited 12998B`, 15 maps), `XDP_DRV` attach + bpffs pin survival across `SIGABRT`/`SIGKILL`, **26/26 `bpftool prog run` tests**, and **17/17 live dual-NIC wire tests**. Default host builds remain clean without `bpf-linker`.
 
 Shared `#[repr(C)]` ABI types and compile-time size/alignment assertions live in [`../thunderwall-common/src/lib.rs`](../thunderwall-common/src/lib.rs). The full design is in [`../../docs/architecture.md`](../../docs/architecture.md) (§3.1, §4, §5.3, §9.2).
 
@@ -10,13 +10,14 @@ Shared `#[repr(C)]` ABI types and compile-time size/alignment assertions live in
 
 Actual ELF map names emitted by `src/main.rs` are shown in backticks:
 
-- [x] `GLOBAL_CFG` (`Array<GlobalCfg>`, max 1; holds `override_active_mask`, `default_fail_mode`, `ifindex_a`, `ifindex_b`, `deploy_mode`, `reserved`)
-- [x] `OVERRIDE_FLOW_MAP` (`HashMap<CanonicalFlowKey, BlockFlowVal>`, max 16,384) and `OVERRIDE_IPV4_MAP` (`HashMap<[u8; 4], BlockFlowVal>`, max 16,384) — emergency overrides checked with `expire_sec`; skipped with 0 lookups when `override_active_mask == 0`
-- [ ] IPv6 (`OVERRIDE_MASK_IPV6`) and CIDR (`OVERRIDE_MASK_CIDR`) override maps, plus non-drop (bypass/allow) override actions (not yet implemented in `src/main.rs`)
+- [x] `GLOBAL_CFG` (`Array<GlobalCfg>`, max 1, exact 32B; holds `override_active_mask`, `default_fail_mode`, `ifindex_a`, `ifindex_b`, `deploy_mode`, `l2_flags`, `frag_xsk_slot`, `reserved`)
+- [x] `OVERRIDE_FLOW_MAP` (`HashMap<CanonicalFlowKey, BlockFlowVal>`, max 16,384), `OVERRIDE_IPV4_MAP` (`HashMap<[u8; 4], BlockFlowVal>`, max 16,384), and `OVERRIDE_IPV6_MAP` (`HashMap<[u8; 16], BlockFlowVal>`, max 16,384) — emergency overrides checked with `expire_sec`; skipped with 0 lookups when `override_active_mask == 0`
+- [ ] CIDR (`OVERRIDE_MASK_CIDR`) override map and non-drop (bypass/allow) override actions (not yet implemented in `src/main.rs`)
 - [x] `BLOCK_FLOW_MAP` (`LruHashMap<CanonicalFlowKey, BlockFlowVal>`, max 65,536 — value 24B; physically separated from `ALLOW_FLOW_MAP`, checked first, never kicked back to L1 by `SYN`; note: currently `LruHashMap` rather than non-LRU `HashMap`)
 - [x] `ALLOW_FLOW_MAP` (`LruHashMap<CanonicalFlowKey, AllowFlowVal>`, max 131,072 — key `CanonicalFlowKey` 40B, value `AllowFlowVal` 64B, `align(64)`)
+- [x] `CTRL_NOTIFY_MAP` (`LruHashMap<CanonicalFlowKey, u64>`, max 65,536 — last `CLOCK_MONOTONIC` ns when a `SYN(no ACK)`/`FIN`/`RST` on an established `ALLOW_FLOW_MAP` flow was sent to L1; enforces 1/5s per-flow rate limiting)
 - [x] `FLOW_STATS_MAP` (`PerCpuHashMap<CanonicalFlowKey, FlowStats>`, max 131,072 — referred to as `PerCpuStats` in `docs/architecture.md`, key `CanonicalFlowKey` 40B, value `thunderwall_common::FlowStats` 16B: `packets`, `bytes`; avoids cross-CPU cache-line bouncing)
-- [x] `STAGE0_DENY_V4` (`LpmTrie<[u8; 4], u32>`, max 65,536, `BPF_F_NO_PREALLOC = 1` — stateless IPv4 CIDR denylist for new/unclassified flows only; IPv6 LPM trie, static bidirectional bypass, and rate-limit token buckets remain pending)
+- [x] `STAGE0_DENY_V4` (`LpmTrie<[u8; 4], u32>`, max 65,536, `BPF_F_NO_PREALLOC = 1`) and `STAGE0_DENY_V6` (`LpmTrie<[u8; 16], u32>`, max 65,536, `BPF_F_NO_PREALLOC = 1`) — stateless IPv4/IPv6 CIDR denylists for new/unclassified flows only; static bidirectional bypass and rate-limit token buckets remain pending
 - [ ] `IpTagMap` (static entity-tag blocks updated in place without recompiling rules — not yet implemented in `src/main.rs`)
 - [x] `QUEUE_TO_WORKER_MAP` (`Array<u32>`, max 128 — maps `port_id * MAX_QUEUES_PER_PORT + ctx->rx_queue_index` → `worker_id`, where `MAX_QUEUES_PER_PORT = 32`)
 - [x] `WORKER_STATE_MAP` (`Array<WorkerState>`, max 64 — value `thunderwall_common::WorkerState` 16B: `heartbeat_ns: u64`, `overloaded: u32`, `reserved: u32`)
@@ -32,21 +33,23 @@ Every packet entering L0 XDP (`XDP_DRV`) MUST follow this exact 5-step sequence 
   - Allows only `IPv4` (variable IHL `5..=15`), `IPv6` (bounded max 4 extension headers: `HOPOPT`, `ROUTING`, `DSTOPT`, `AH`, `FRAGMENT`), `ARP`, and up to 2 VLAN tags (`802.1Q` / `802.1AD`).
   - Unknown EtherType, `>2` stacked VLAN tags, `>4` IPv6 extension headers, or malformed headers fail closed with `XDP_DROP`.
   - `ARP`: writes a best-effort 20B `ArpSummaryEvent` to `ARP_RINGBUF` (`reserve`/`write`/`submit`) and forwards via `DEVMAP` in Tier 1B (`XDP_DROP` in Tier 1A), independent of L1 health.
-  - IPv4/IPv6 fragments: redirected via `send_to_l1` (`XSKMAP` with worker health/fail-mode check).
+  - `STP` (dst MAC `01:80:C2:00:00:00`, 802.3 length `<= 0x05DC`) and `LLDP` (`0x88CC`): controlled per port via `GLOBAL_CFG.l2_flags` (`L2_FLAG_ALLOW_STP_{A,B}`, `L2_FLAG_ALLOW_LLDP_{A,B}`); default `XDP_DROP`.
+  - IPv4/IPv6 fragments: redirected via `send_frag_to_l1` to `GLOBAL_CFG.frag_xsk_slot` (or the ingress queue slot when set to `FRAG_SLOT_INGRESS = u32::MAX`), with full worker health/fail-mode check.
   - Complete IP packets: builds canonical bidirectional `CanonicalFlowKey` (smaller `(ip, port)` in `ep0`, larger in `ep1`; direction bit stays local and never enters the key struct).
-  - [ ] Pending: per-port `STP`/`LLDP` passthrough switch (currently dropped as unknown EtherType) and routing fragments to a dedicated fixed fragment-reassembly worker (currently uses the ingress queue's `QUEUE_TO_WORKER_MAP`/`XSKMAP` slot).
-- [x] **2. Override bitmask fast-skip (`OVERRIDE_FLOW_MAP` / `OVERRIDE_IPV4_MAP`)**
+  - [ ] Pending: binding a dedicated fragment-reassembly `AF_XDP` worker socket in `thunderwall-loader` (currently sets `frag_xsk_slot = FRAG_SLOT_INGRESS`).
+- [x] **2. Override bitmask fast-skip (`OVERRIDE_FLOW_MAP` / `OVERRIDE_IPV4_MAP` / `OVERRIDE_IPV6_MAP`)**
   - Reads `GLOBAL_CFG.override_active_mask`; if `0` (normal steady state), skips override lookups with **0 map lookups**.
-  - Checks `OVERRIDE_FLOW_MAP` (`OVERRIDE_MASK_FLOW`) and `OVERRIDE_IPV4_MAP` (`OVERRIDE_MASK_IPV4`) on `src`/`dst`, validates `expire_sec`, and returns `XDP_DROP` on hit.
-  - [ ] Pending: IPv6/CIDR override maps (`OVERRIDE_MASK_IPV6`, `OVERRIDE_MASK_CIDR`) and bypass (allow) override actions.
+  - Checks `OVERRIDE_FLOW_MAP` (`OVERRIDE_MASK_FLOW`), `OVERRIDE_IPV4_MAP` (`OVERRIDE_MASK_IPV4`), and `OVERRIDE_IPV6_MAP` (`OVERRIDE_MASK_IPV6`) on `src`/`dst`, validates `expire_sec`, and returns `XDP_DROP` on hit.
+  - [ ] Pending: CIDR override map (`OVERRIDE_MASK_CIDR`) and bypass (allow) override actions.
 - [x] **3. Separated flow tables (`BLOCK_FLOW_MAP` then `ALLOW_FLOW_MAP`)**
   - Checks `BLOCK_FLOW_MAP` first: unexpired hit returns `XDP_DROP` (never kicked back to L1 on `SYN`).
-  - Checks `ALLOW_FLOW_MAP` next: if `state == FLOW_STATE_ALLOW`, not idle-expired (`timeout_sec`), and `!is_pure_syn`, increments `FLOW_STATS_MAP` (per-CPU, no atomics), then redirects via `DEVMAP` in Tier 1B or returns `XDP_DROP` in Tier 1A.
-  - [ ] Pending: `SYN` (without `ACK`) / `FIN` / `RST` per-flow rate-limited (e.g. 1/5s) control-packet copy to L1. Currently pure `SYN` falls through to Steps 4–5 rather than sending a rate-limited copy, and `FIN`/`RST` follow the normal `ALLOW_FLOW_MAP` fast path.
+  - Checks `ALLOW_FLOW_MAP` next: if `state == FLOW_STATE_ALLOW` and not idle-expired (`timeout_sec`):
+    - Normal packets: increments `FLOW_STATS_MAP` (per-CPU, no atomics), then redirects via `DEVMAP` in Tier 1B or returns `XDP_DROP` in Tier 1A.
+    - TCP `SYN(no ACK)` / `FIN` / `RST`: rate-limited via `CTRL_NOTIFY_MAP` to **1 notification per 5 seconds per flow** via `send_to_l1`; packets inside the 5s window stay on the `FLOW_STATS_MAP` + `DEVMAP` fast path so spoofed floods cannot amplify into L1 DoS.
 - [x] **4. Stage 0 hard defense (new / undecided flows only)**
-  - Evaluates stateless `STAGE0_DENY_V4` (`LpmTrie<[u8; 4], u32>`, `BPF_F_NO_PREALLOC = 1`) on IPv4 `src` and `dst`.
+  - Evaluates stateless `STAGE0_DENY_V4` (`LpmTrie<[u8; 4], u32>`) and `STAGE0_DENY_V6` (`LpmTrie<[u8; 16], u32>`), both with `BPF_F_NO_PREALLOC = 1`, on `src` and `dst`.
   - No complex multi-dimensional stateful `ALLOW` rules in L0.
-  - [ ] Pending: IPv6 Stage 0 denylist, explicit static bidirectional bypass, rate-limit token buckets, and `IpTagMap` static tag blocks.
+  - [ ] Pending: explicit static bidirectional bypass, rate-limit token buckets, and `IpTagMap` static tag blocks.
 - [x] **5. Backpressure & heartbeat check → L1 (`XSKMAP`)**
   - Looks up `worker_id = QUEUE_TO_WORKER_MAP[port_id * MAX_QUEUES_PER_PORT + ctx->rx_queue_index]` (defaults to `0` if missing), then reads `WORKER_STATE_MAP[worker_id]`.
   - If `heartbeat_ns == 0`, `overloaded != 0`, or `now_ns.saturating_sub(heartbeat_ns) > 200_000_000` (200 ms), enforces `default_fail_mode`: `DEVMAP` for `FailMode::Open`, `XDP_DROP` for `FailMode::Closed` (in Tier 1A always `XDP_DROP`). **Tier 1B NEVER returns `XDP_PASS`.**
@@ -67,16 +70,19 @@ All links and maps are pinned on bpffs (`mount -t bpf bpffs /sys/fs/bpf`) under 
   - `/sys/fs/bpf/thunderwall/maps/GLOBAL_CFG`
   - `/sys/fs/bpf/thunderwall/maps/OVERRIDE_FLOW_MAP`
   - `/sys/fs/bpf/thunderwall/maps/OVERRIDE_IPV4_MAP`
+  - `/sys/fs/bpf/thunderwall/maps/OVERRIDE_IPV6_MAP`
   - `/sys/fs/bpf/thunderwall/maps/BLOCK_FLOW_MAP`
   - `/sys/fs/bpf/thunderwall/maps/ALLOW_FLOW_MAP`
+  - `/sys/fs/bpf/thunderwall/maps/CTRL_NOTIFY_MAP`
   - `/sys/fs/bpf/thunderwall/maps/FLOW_STATS_MAP`
   - `/sys/fs/bpf/thunderwall/maps/STAGE0_DENY_V4`
+  - `/sys/fs/bpf/thunderwall/maps/STAGE0_DENY_V6`
   - `/sys/fs/bpf/thunderwall/maps/QUEUE_TO_WORKER_MAP`
   - `/sys/fs/bpf/thunderwall/maps/WORKER_STATE_MAP`
   - `/sys/fs/bpf/thunderwall/maps/XSKMAP`
   - `/sys/fs/bpf/thunderwall/maps/DEVMAP`
   - `/sys/fs/bpf/thunderwall/maps/ARP_RINGBUF`
-- **Pending Maps (not yet in `src/main.rs`)**: `IpTagMap`, IPv6/CIDR override maps, IPv6 Stage 0 denylist.
+- **Pending Maps (not yet in `src/main.rs`)**: `IpTagMap`, CIDR override map.
 
 ## Timebase Contract: `bpf_ktime_get_ns()` == `CLOCK_MONOTONIC`
 

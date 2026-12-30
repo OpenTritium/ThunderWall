@@ -40,6 +40,12 @@ const BURST: usize = 32;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(25);
 const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
 
+const L2_FLAG_ALLOW_STP_A: u32 = 1 << 0;
+const L2_FLAG_ALLOW_LLDP_A: u32 = 1 << 1;
+const L2_FLAG_ALLOW_STP_B: u32 = 1 << 2;
+const L2_FLAG_ALLOW_LLDP_B: u32 = 1 << 3;
+const FRAG_SLOT_INGRESS: u32 = u32::MAX;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PodGlobalCfg {
@@ -48,8 +54,11 @@ struct PodGlobalCfg {
     ifindex_a: u32,
     ifindex_b: u32,
     deploy_mode: u32,
+    l2_flags: u32,
+    frag_xsk_slot: u32,
     reserved: u32,
 }
+const _: () = assert!(core::mem::size_of::<PodGlobalCfg>() == 32);
 // SAFETY: `PodGlobalCfg` is `#[repr(C)]` with only `u32` fields and no padding.
 unsafe impl Pod for PodGlobalCfg {}
 
@@ -77,6 +86,7 @@ struct PodWorkerState(WorkerState);
 // SAFETY: `WorkerState` is `#[repr(C)]` 16 bytes with fixed integer fields and no padding.
 unsafe impl Pod for PodWorkerState {}
 
+#[expect(clippy::struct_excessive_bools)]
 struct Config {
     bpf_obj: PathBuf,
     iface_a: String,
@@ -87,6 +97,8 @@ struct Config {
     deny_snis: Vec<String>,
     deny_cidrs: Vec<String>,
     deny_ssh: bool,
+    allow_stp: bool,
+    allow_lldp: bool,
     max_seconds: Option<u64>,
     unpin_on_exit: bool,
 }
@@ -101,6 +113,8 @@ fn parse_args() -> Result<Config, String> {
     let mut deny_snis = Vec::new();
     let mut deny_cidrs = Vec::new();
     let mut deny_ssh = false;
+    let mut allow_stp = false;
+    let mut allow_lldp = false;
     let mut max_seconds = None;
     let mut unpin_on_exit = false;
 
@@ -122,6 +136,8 @@ fn parse_args() -> Result<Config, String> {
             "--deny-sni" => deny_snis.push(it.next().ok_or("missing --deny-sni")?),
             "--deny-cidr" => deny_cidrs.push(it.next().ok_or("missing --deny-cidr")?),
             "--deny-ssh" => deny_ssh = true,
+            "--allow-stp" => allow_stp = true,
+            "--allow-lldp" => allow_lldp = true,
             "--max-seconds" => {
                 let s = it.next().ok_or("missing --max-seconds")?;
                 max_seconds = Some(
@@ -144,6 +160,8 @@ fn parse_args() -> Result<Config, String> {
         deny_snis,
         deny_cidrs,
         deny_ssh,
+        allow_stp,
+        allow_lldp,
         max_seconds,
         unpin_on_exit,
     })
@@ -198,18 +216,24 @@ fn compile_policy(
     Ok(PolicyCompiler::compile(&rules, RuleAction::Allow)?)
 }
 
-fn parse_ipv4_cidr(s: &str) -> Result<(u8, [u8; 4]), String> {
+enum ParsedCidr {
+    V4(u32, [u8; 4]),
+    V6(u32, [u8; 16]),
+}
+
+fn parse_cidr(s: &str) -> Result<ParsedCidr, String> {
     let (ip_s, plen_s) = s
         .split_once('/')
         .ok_or_else(|| format!("invalid CIDR {s}"))?;
     let plen: u32 = plen_s
         .parse()
         .map_err(|_| format!("invalid prefix {plen_s}"))?;
-    if plen > 32 {
-        return Err(format!("prefix > 32 in {s}"));
+    let ip: std::net::IpAddr = ip_s.parse().map_err(|_| format!("invalid IP {ip_s}"))?;
+    match ip {
+        std::net::IpAddr::V4(v4) if plen <= 32 => Ok(ParsedCidr::V4(plen, v4.octets())),
+        std::net::IpAddr::V6(v6) if plen <= 128 => Ok(ParsedCidr::V6(plen, v6.octets())),
+        _ => Err(format!("prefix out of range in {s}")),
     }
-    let ip: std::net::Ipv4Addr = ip_s.parse().map_err(|_| format!("invalid IPv4 {ip_s}"))?;
-    Ok((plen as u8, ip.octets()))
 }
 
 fn refill_fill_queue(sock: &mut AfXdpSocket, pool: &mut FramePool, in_flight: &mut usize) {
@@ -326,6 +350,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let obj_bytes = std::fs::read(&cfg.bpf_obj)?;
     let mut bpf = Ebpf::load(&obj_bytes)?;
 
+    let mut l2_flags = 0u32;
+    if cfg.allow_stp {
+        l2_flags |= L2_FLAG_ALLOW_STP_A | L2_FLAG_ALLOW_STP_B;
+    }
+    if cfg.allow_lldp {
+        l2_flags |= L2_FLAG_ALLOW_LLDP_A | L2_FLAG_ALLOW_LLDP_B;
+    }
     {
         let mut gcfg: Array<_, PodGlobalCfg> = Array::try_from(bpf.map_mut("GLOBAL_CFG").unwrap())?;
         gcfg.set(
@@ -336,6 +367,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ifindex_a,
                 ifindex_b,
                 deploy_mode: cfg.deploy_mode,
+                l2_flags,
+                frag_xsk_slot: FRAG_SLOT_INGRESS,
                 reserved: 0,
             },
             0,
@@ -355,11 +388,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if !cfg.deny_cidrs.is_empty() {
-        let mut lpm: LpmTrie<_, [u8; 4], u32> =
-            LpmTrie::try_from(bpf.map_mut("STAGE0_DENY_V4").unwrap())?;
+        let mut deny_v4 = Vec::new();
+        let mut deny_v6 = Vec::new();
         for cidr in &cfg.deny_cidrs {
-            let (plen, octets) = parse_ipv4_cidr(cidr)?;
-            lpm.insert(&LpmKey::new(u32::from(plen), octets), &1, 0)?;
+            match parse_cidr(cidr)? {
+                ParsedCidr::V4(plen, octets) => deny_v4.push((plen, octets)),
+                ParsedCidr::V6(plen, octets) => deny_v6.push((plen, octets)),
+            }
+        }
+        if !deny_v4.is_empty() {
+            let mut lpm4: LpmTrie<_, [u8; 4], u32> =
+                LpmTrie::try_from(bpf.map_mut("STAGE0_DENY_V4").unwrap())?;
+            for (plen, octets) in deny_v4 {
+                lpm4.insert(&LpmKey::new(plen, octets), &1, 0)?;
+            }
+        }
+        if !deny_v6.is_empty() {
+            let mut lpm6: LpmTrie<_, [u8; 16], u32> =
+                LpmTrie::try_from(bpf.map_mut("STAGE0_DENY_V6").unwrap())?;
+            for (plen, octets) in deny_v6 {
+                lpm6.insert(&LpmKey::new(plen, octets), &1, 0)?;
+            }
         }
     }
 
