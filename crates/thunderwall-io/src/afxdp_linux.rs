@@ -655,6 +655,197 @@ pub fn if_nametoindex(ifname: &str) -> io::Result<u32> {
     Ok(idx)
 }
 
+const _: () = assert!(
+    libc::IFF_PROMISC >= 0 && libc::IFF_PROMISC <= libc::c_short::MAX as libc::c_int,
+    "IFF_PROMISC must fit in libc::c_short"
+);
+
+fn promisc_transition(orig_flags: libc::c_short, enable: bool) -> (libc::c_short, bool) {
+    let promisc_bit = libc::IFF_PROMISC as libc::c_short;
+    let is_set = (orig_flags & promisc_bit) != 0;
+    if enable {
+        if is_set {
+            (orig_flags, false)
+        } else {
+            (orig_flags | promisc_bit, true)
+        }
+    } else if is_set {
+        (orig_flags & !promisc_bit, true)
+    } else {
+        (orig_flags, false)
+    }
+}
+
+fn validate_iface_name(iface: &str) -> io::Result<CString> {
+    if iface.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "interface name must not be empty",
+        ));
+    }
+    if iface.len() >= libc::IFNAMSIZ {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "interface name length {} must be less than IFNAMSIZ ({})",
+                iface.len(),
+                libc::IFNAMSIZ
+            ),
+        ));
+    }
+    CString::new(iface).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "interface name contains interior NUL byte",
+        )
+    })
+}
+
+fn open_ioctl_socket() -> io::Result<OwnedFd> {
+    // SAFETY: Standard POSIX datagram socket used solely for `SIOCGIFFLAGS`/`SIOCSIFFLAGS`.
+    let raw_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is newly created and owned exclusively by the returned `OwnedFd`.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+}
+
+fn make_ifreq(c_iface: &CString) -> libc::ifreq {
+    // SAFETY: `libc::ifreq` is plain-old-data and zero-initialization is valid for all fields.
+    let mut req: libc::ifreq = unsafe { zeroed() };
+    let bytes = c_iface.as_bytes_with_nul();
+    debug_assert!(bytes.len() <= req.ifr_name.len());
+    // SAFETY: `validate_iface_name` ensures `bytes.len() <= libc::IFNAMSIZ`, and `req.ifr_name`
+    // is a freshly zeroed non-overlapping byte buffer of length `libc::IFNAMSIZ`.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            req.ifr_name.as_mut_ptr().cast::<u8>(),
+            bytes.len(),
+        );
+    }
+    req
+}
+
+fn get_iface_flags(fd: RawFd, c_iface: &CString) -> io::Result<libc::c_short> {
+    let mut req = make_ifreq(c_iface);
+    // SAFETY: `fd` is a valid socket descriptor and `req` carries a NUL-terminated interface name.
+    let rc = unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS, &raw mut req) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: A successful `SIOCGIFFLAGS` call initializes `req.ifr_ifru.ifru_flags`.
+    Ok(unsafe { req.ifr_ifru.ifru_flags })
+}
+
+fn set_iface_flags(fd: RawFd, c_iface: &CString, flags: libc::c_short) -> io::Result<()> {
+    let mut req = make_ifreq(c_iface);
+    req.ifr_ifru.ifru_flags = flags;
+    // SAFETY: `fd` is a valid socket descriptor and `req` carries a NUL-terminated interface name
+    // with `ifru_flags` initialized for `SIOCSIFFLAGS`.
+    let rc = unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS, &raw mut req) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Returns `true` if `IFF_PROMISC` is currently enabled on `iface`.
+///
+/// # Errors
+/// Returns [`io::Error`] with [`io::ErrorKind::InvalidInput`] if `iface` is empty, contains an
+/// interior NUL byte, or has length `>= IFNAMSIZ`, or the OS error if socket creation or
+/// `SIOCGIFFLAGS` fails.
+pub fn is_promisc(iface: &str) -> io::Result<bool> {
+    let c_iface = validate_iface_name(iface)?;
+    let fd = open_ioctl_socket()?;
+    let flags = get_iface_flags(fd.as_raw_fd(), &c_iface)?;
+    Ok((flags & (libc::IFF_PROMISC as libc::c_short)) != 0)
+}
+
+/// RAII guard that enables `IFF_PROMISC` on a network interface and clears only that bit on
+/// restore or drop unless disarmed.
+#[derive(Debug)]
+pub struct PromiscGuard {
+    iface: CString,
+    orig_flags: libc::c_short,
+    changed: bool,
+    disarmed: bool,
+}
+
+impl PromiscGuard {
+    /// Ensures `IFF_PROMISC` is set on `iface`, recording whether this call enabled it.
+    ///
+    /// # Errors
+    /// Returns [`io::Error`] with [`io::ErrorKind::InvalidInput`] if `iface` is invalid, or the
+    /// OS error if socket creation, `SIOCGIFFLAGS`, or `SIOCSIFFLAGS` fails.
+    pub fn enable(iface: &str) -> io::Result<Self> {
+        let c_iface = validate_iface_name(iface)?;
+        let fd = open_ioctl_socket()?;
+        let orig_flags = get_iface_flags(fd.as_raw_fd(), &c_iface)?;
+        let (new_flags, changed) = promisc_transition(orig_flags, true);
+        if changed {
+            set_iface_flags(fd.as_raw_fd(), &c_iface, new_flags)?;
+        }
+        Ok(Self {
+            iface: c_iface,
+            orig_flags,
+            changed,
+            disarmed: false,
+        })
+    }
+
+    /// Returns `true` if `IFF_PROMISC` was already enabled before [`Self::enable`] ran.
+    pub const fn was_already_promisc(&self) -> bool {
+        !self.changed
+    }
+
+    /// Returns `true` if [`Self::enable`] turned on `IFF_PROMISC`.
+    pub const fn changed(&self) -> bool {
+        self.changed
+    }
+
+    /// Returns the original `ifru_flags` observed when [`Self::enable`] ran.
+    pub const fn orig_flags(&self) -> libc::c_short {
+        self.orig_flags
+    }
+
+    /// Prevents [`Self::restore`] and [`Drop`] from clearing `IFF_PROMISC`.
+    pub fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+
+    /// Re-reads current interface flags and clears only `IFF_PROMISC` if this guard enabled it
+    /// and has not been disarmed.
+    ///
+    /// # Errors
+    /// Returns [`io::Error`] if socket creation, `SIOCGIFFLAGS`, or `SIOCSIFFLAGS` fails.
+    pub fn restore(mut self) -> io::Result<()> {
+        self.restore_inner()
+    }
+
+    fn restore_inner(&mut self) -> io::Result<()> {
+        if !self.changed || self.disarmed {
+            return Ok(());
+        }
+        self.disarmed = true;
+        let fd = open_ioctl_socket()?;
+        let cur_flags = get_iface_flags(fd.as_raw_fd(), &self.iface)?;
+        let (new_flags, need_write) = promisc_transition(cur_flags, false);
+        if need_write {
+            set_iface_flags(fd.as_raw_fd(), &self.iface, new_flags)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PromiscGuard {
+    fn drop(&mut self) {
+        let _ = self.restore_inner();
+    }
+}
+
 /// Blocks on `poll(2)` for one or more `AF_XDP` socket file descriptors.
 ///
 /// # Errors
@@ -823,5 +1014,63 @@ mod tests {
             umem.slice(0, headroom),
             Some(vec![0u8; headroom as usize].as_slice())
         );
+    }
+
+    #[test]
+    fn promisc_transition_sets_clears_and_preserves_unrelated_flags() {
+        let up = libc::IFF_UP as libc::c_short;
+        let running = libc::IFF_RUNNING as libc::c_short;
+        let promisc = libc::IFF_PROMISC as libc::c_short;
+        let high_bit = 0x8000_u16.cast_signed();
+        let base = up | running | high_bit;
+
+        assert_eq!(promisc_transition(base, true), (base | promisc, true));
+        assert_eq!(
+            promisc_transition(base | promisc, true),
+            (base | promisc, false)
+        );
+        assert_eq!(promisc_transition(base | promisc, false), (base, true));
+        assert_eq!(promisc_transition(base, false), (base, false));
+    }
+
+    #[test]
+    fn validate_iface_name_enforces_empty_nul_and_ifnamsiz() {
+        assert_eq!(
+            validate_iface_name("").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            validate_iface_name("eth0\0x").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let too_long = "a".repeat(libc::IFNAMSIZ);
+        assert_eq!(
+            validate_iface_name(&too_long).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let max_valid = "a".repeat(libc::IFNAMSIZ - 1);
+        let c_name = validate_iface_name(&max_valid).expect("15-byte iface name must succeed");
+        assert_eq!(c_name.to_str().unwrap(), max_valid);
+        assert_eq!(c_name.as_bytes_with_nul().len(), libc::IFNAMSIZ);
+    }
+
+    #[test]
+    fn promisc_queries_reject_invalid_and_missing_interfaces() {
+        let too_long = "x".repeat(libc::IFNAMSIZ);
+        for bad in ["", "eth0\0x", too_long.as_str()] {
+            assert_eq!(
+                is_promisc(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                PromiscGuard::enable(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+
+        let err_get = is_promisc("tw_no_such_nic0").unwrap_err();
+        assert_eq!(err_get.raw_os_error(), Some(libc::ENODEV));
+        let err_enable = PromiscGuard::enable("tw_no_such_nic0").unwrap_err();
+        assert_eq!(err_enable.raw_os_error(), Some(libc::ENODEV));
     }
 }

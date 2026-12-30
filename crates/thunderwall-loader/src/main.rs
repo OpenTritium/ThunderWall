@@ -33,7 +33,7 @@ use thunderwall_engine::{
 };
 use thunderwall_io::afxdp_abi::{AfXdpConfig, XdpBindMode, XdpDesc};
 use thunderwall_io::afxdp_linux::{
-    AfXdpSocket, UmemRegion, clock_monotonic_ns, if_nametoindex, poll_fds,
+    AfXdpSocket, PromiscGuard, UmemRegion, clock_monotonic_ns, if_nametoindex, poll_fds,
 };
 use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, parse_frame};
 use thunderwall_io::poller::{AdaptivePoller, POLLIN_BIT, PollAction};
@@ -105,6 +105,7 @@ struct Config {
     allow_lldp: bool,
     max_seconds: Option<u64>,
     unpin_on_exit: bool,
+    no_promisc: bool,
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -122,6 +123,7 @@ fn parse_args() -> Result<Config, String> {
     let mut allow_lldp = false;
     let mut max_seconds = None;
     let mut unpin_on_exit = false;
+    let mut no_promisc = false;
 
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -155,6 +157,7 @@ fn parse_args() -> Result<Config, String> {
                 );
             }
             "--unpin-on-exit" => unpin_on_exit = true,
+            "--no-promisc" => no_promisc = true,
             other => return Err(format!("unknown flag: {other}")),
         }
     }
@@ -174,6 +177,7 @@ fn parse_args() -> Result<Config, String> {
         allow_lldp,
         max_seconds,
         unpin_on_exit,
+        no_promisc,
     })
 }
 
@@ -550,6 +554,28 @@ fn process_rx_desc(
     let _ = std::io::Write::flush(&mut std::io::stdout());
 }
 
+fn enable_promisc_guard(iface: &str, no_promisc: bool) -> std::io::Result<Option<PromiscGuard>> {
+    if no_promisc {
+        return Ok(None);
+    }
+    let guard = PromiscGuard::enable(iface)?;
+    println!(
+        "PROMISC iface={iface} enabled={} already={}",
+        guard.changed(),
+        guard.was_already_promisc()
+    );
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    Ok(Some(guard))
+}
+
+fn restore_promisc_guard(iface: &str, guard: Option<PromiscGuard>) {
+    if let Some(guard) = guard
+        && let Err(err) = guard.restore()
+    {
+        eprintln!("WARN promisc restore iface={iface} err={err}");
+    }
+}
+
 fn attach_and_pin(
     prog: &mut Xdp,
     iface: &str,
@@ -648,6 +674,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tag_map.insert(&ip.octets(), &1, 0)?;
         }
     }
+
+    let promisc_a = enable_promisc_guard(&cfg.iface_a, cfg.no_promisc)?;
+    let promisc_b = enable_promisc_guard(&cfg.iface_b, cfg.no_promisc)?;
 
     let xdp_cfg = AfXdpConfig {
         mtu_a: 1500,
@@ -870,6 +899,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cfg.unpin_on_exit {
         let _ = std::fs::remove_file(&pin_a);
         let _ = std::fs::remove_file(&pin_b);
+        restore_promisc_guard(&cfg.iface_b, promisc_b);
+        restore_promisc_guard(&cfg.iface_a, promisc_a);
+    } else {
+        if let Some(mut guard) = promisc_b {
+            guard.disarm();
+        }
+        if let Some(mut guard) = promisc_a {
+            guard.disarm();
+        }
     }
     Ok(())
 }

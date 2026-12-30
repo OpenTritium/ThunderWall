@@ -229,6 +229,7 @@ version = "0.1.0"
 dependencies = [
  "aya",
  "libc",
+ "thunderwall-api",
  "thunderwall-common",
  "thunderwall-dpi",
  "thunderwall-engine",
