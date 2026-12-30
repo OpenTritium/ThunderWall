@@ -11,6 +11,19 @@ pub const OVERRIDE_MASK_IPV4: u32 = 1 << 1;
 pub const OVERRIDE_MASK_IPV6: u32 = 1 << 2;
 pub const OVERRIDE_MASK_CIDR: u32 = 1 << 3;
 
+/// `BlockFlowVal::flags` bit turning an override map hit into transparent bypass instead of drop.
+pub const OVERRIDE_FLAG_BYPASS: u16 = 1 << 0;
+
+/// `GlobalCfg::l2_flags` bits for per-port link-local L2 passthrough and optional `IP_TAG_V4_MAP`.
+pub const L2_FLAG_ALLOW_STP_A: u32 = 1 << 0;
+pub const L2_FLAG_ALLOW_LLDP_A: u32 = 1 << 1;
+pub const L2_FLAG_ALLOW_STP_B: u32 = 1 << 2;
+pub const L2_FLAG_ALLOW_LLDP_B: u32 = 1 << 3;
+pub const CFG_FLAG_IP_TAG_ACTIVE: u32 = 1 << 4;
+
+/// Sentinel value for `GlobalCfg::frag_xsk_slot` routing fragments via the ingress queue slot.
+pub const FRAG_SLOT_INGRESS: u32 = u32::MAX;
+
 /// `AllowFlowVal::state` values.
 pub const FLOW_STATE_PROBING: u8 = 0;
 pub const FLOW_STATE_ALLOW: u8 = 1;
@@ -185,8 +198,21 @@ pub struct ArpSummaryEvent {
     pub reserved: u16,
 }
 
+/// Directional key for L0 `CTRL_NOTIFY_MAP` rate limiting (exact 48 bytes).
+///
+/// Keying by `(flow_key, is_forward)` ensures each direction gets its own 1/5s budget so a
+/// `FIN`/`SYN` from one endpoint never suppresses the peer's confirming `FIN-ACK`/`SYN-ACK`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CtrlNotifyKey {
+    pub flow_key: CanonicalFlowKey,
+    pub is_forward: u8,
+    pub reserved: [u8; 7],
+}
+
 const _: () = assert!(size_of::<CanonicalFlowKey>() == 40);
 const _: () = assert!(align_of::<CanonicalFlowKey>() == 2);
+const _: () = assert!(size_of::<CtrlNotifyKey>() == 48);
 const _: () = assert!(size_of::<AllowFlowVal>() == 64);
 const _: () = assert!(align_of::<AllowFlowVal>() == 64);
 const _: () = assert!(size_of::<BlockFlowVal>() == 24);

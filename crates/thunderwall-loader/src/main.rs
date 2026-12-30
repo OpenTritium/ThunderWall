@@ -11,14 +11,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod lifecycle;
+
 use aya::Ebpf;
 use aya::Pod;
 use aya::maps::lpm_trie::Key as LpmKey;
 use aya::maps::{Array, DevMap, HashMap, LpmTrie, RingBuf, XskMap};
 use aya::programs::links::FdLink;
 use aya::programs::{Xdp, XdpMode};
+use lifecycle::{LifecycleAction, LifecycleTracker, TCP_FIN, TCP_RST, TCP_SYN};
 use thunderwall_common::{
-    AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FLOW_STATE_ALLOW, FailMode, WorkerState,
+    AllowFlowVal, BlockFlowVal, CFG_FLAG_IP_TAG_ACTIVE, CanonicalFlowKey, FLOW_STATE_ALLOW,
+    FLOW_STATE_CLOSING, FRAG_SLOT_INGRESS, FailMode, L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B,
+    L2_FLAG_ALLOW_STP_A, L2_FLAG_ALLOW_STP_B, WorkerState,
 };
 use thunderwall_engine::{
     FlowOffload, PacketOutcome, PacketVerdict, Phase0Pipeline, PipelineConfig, PipelineReport,
@@ -27,7 +32,7 @@ use thunderwall_io::afxdp_abi::{AfXdpConfig, XdpBindMode, XdpDesc};
 use thunderwall_io::afxdp_linux::{
     AfXdpSocket, UmemRegion, clock_monotonic_ns, if_nametoindex, poll_fds,
 };
-use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP};
+use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, parse_frame};
 use thunderwall_io::poller::{AdaptivePoller, POLLIN_BIT, PollAction};
 use thunderwall_io::umem::FramePool;
 use thunderwall_policy::{PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec};
@@ -39,12 +44,7 @@ const FILL_TARGET: usize = 128;
 const BURST: usize = 32;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(25);
 const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
-
-const L2_FLAG_ALLOW_STP_A: u32 = 1 << 0;
-const L2_FLAG_ALLOW_LLDP_A: u32 = 1 << 1;
-const L2_FLAG_ALLOW_STP_B: u32 = 1 << 2;
-const L2_FLAG_ALLOW_LLDP_B: u32 = 1 << 3;
-const FRAG_SLOT_INGRESS: u32 = u32::MAX;
+const LIFECYCLE_CAPACITY: usize = 4_096;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -96,6 +96,7 @@ struct Config {
     deploy_mode: u32,
     deny_snis: Vec<String>,
     deny_cidrs: Vec<String>,
+    deny_tag_ips: Vec<std::net::Ipv4Addr>,
     deny_ssh: bool,
     allow_stp: bool,
     allow_lldp: bool,
@@ -112,6 +113,7 @@ fn parse_args() -> Result<Config, String> {
     let mut deploy_mode = 0u32;
     let mut deny_snis = Vec::new();
     let mut deny_cidrs = Vec::new();
+    let mut deny_tag_ips = Vec::new();
     let mut deny_ssh = false;
     let mut allow_stp = false;
     let mut allow_lldp = false;
@@ -135,6 +137,10 @@ fn parse_args() -> Result<Config, String> {
             "--span" => deploy_mode = 1,
             "--deny-sni" => deny_snis.push(it.next().ok_or("missing --deny-sni")?),
             "--deny-cidr" => deny_cidrs.push(it.next().ok_or("missing --deny-cidr")?),
+            "--deny-tag-ip" => {
+                let s = it.next().ok_or("missing --deny-tag-ip")?;
+                deny_tag_ips.push(s.parse().map_err(|e| format!("bad --deny-tag-ip: {e}"))?);
+            }
             "--deny-ssh" => deny_ssh = true,
             "--allow-stp" => allow_stp = true,
             "--allow-lldp" => allow_lldp = true,
@@ -159,6 +165,7 @@ fn parse_args() -> Result<Config, String> {
         deploy_mode,
         deny_snis,
         deny_cidrs,
+        deny_tag_ips,
         deny_ssh,
         allow_stp,
         allow_lldp,
@@ -324,6 +331,51 @@ fn resolve_outcome(
     }
 }
 
+/// Runs bidirectional TCP lifecycle confirmation for control packets arriving on already-allowed flows.
+fn handle_lifecycle_ctrl(
+    frame: &[u8],
+    was_offloaded_before: bool,
+    tracker: &mut LifecycleTracker,
+    pipeline: &mut Phase0Pipeline,
+    allow_map: &mut HashMap<aya::maps::MapData, PodKey, PodAllow>,
+    now_sec: u32,
+) {
+    if !was_offloaded_before {
+        return;
+    }
+    let Ok(ParsedFrame::Ip(pkt)) = parse_frame(frame) else {
+        return;
+    };
+    if pkt.ip_proto != IP_PROTO_TCP || !pkt.csum_valid {
+        return;
+    }
+    if (pkt.tcp_flags & (TCP_SYN | TCP_FIN | TCP_RST)) == 0 {
+        return;
+    }
+    let key = PodKey(pkt.flow_key);
+    let Ok(mut entry) = allow_map.get(&key, 0) else {
+        // Ignore un-offloaded flows (e.g., pending split TLS handshakes or Shadow rules).
+        return;
+    };
+    match tracker.on_tcp_ctrl(pkt.flow_key, pkt.is_forward, pkt.tcp_flags, now_sec) {
+        LifecycleAction::None => {}
+        LifecycleAction::MarkClosing { ttl_sec, .. } => {
+            entry.0.state = FLOW_STATE_CLOSING;
+            entry.0.last_seen_sec = now_sec;
+            entry.0.timeout_sec = ttl_sec;
+            let _ = allow_map.insert(&key, &entry, 0);
+            println!("LIFECYCLE action=closing ttl={ttl_sec}");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+        LifecycleAction::ResetToProbing { flow_key } => {
+            let _ = allow_map.remove(&key);
+            let _ = pipeline.reset_flow(&flow_key);
+            println!("LIFECYCLE action=reset_to_probing");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+    }
+}
+
 fn attach_and_pin(
     prog: &mut Xdp,
     iface: &str,
@@ -356,6 +408,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if cfg.allow_lldp {
         l2_flags |= L2_FLAG_ALLOW_LLDP_A | L2_FLAG_ALLOW_LLDP_B;
+    }
+    if !cfg.deny_tag_ips.is_empty() {
+        l2_flags |= CFG_FLAG_IP_TAG_ACTIVE;
     }
     {
         let mut gcfg: Array<_, PodGlobalCfg> = Array::try_from(bpf.map_mut("GLOBAL_CFG").unwrap())?;
@@ -409,6 +464,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for (plen, octets) in deny_v6 {
                 lpm6.insert(&LpmKey::new(plen, octets), &1, 0)?;
             }
+        }
+    }
+
+    if !cfg.deny_tag_ips.is_empty() {
+        let mut tag_map: HashMap<_, [u8; 4], u32> =
+            HashMap::try_from(bpf.map_mut("IP_TAG_V4_MAP").unwrap())?;
+        for ip in &cfg.deny_tag_ips {
+            tag_map.insert(&ip.octets(), &1, 0)?;
         }
     }
 
@@ -487,6 +550,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut poller = AdaptivePoller::new(256, 10);
     let mut pipeline = Phase0Pipeline::new(policy, &PipelineConfig::default());
+    let mut lifecycle = LifecycleTracker::new(LIFECYCLE_CAPACITY);
     let mut report = PipelineReport::default();
     let start = Instant::now();
     let mut last_hb = Instant::now();
@@ -536,11 +600,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rx_total += 1;
             work += 1;
             report.decisions.clear();
-            let outcome = sock_a
-                .umem()
-                .slice(desc.addr, desc.len)
-                .map(|frame| pipeline.inspect_frame(frame, now_sec, &mut report));
+            let frame_opt = sock_a.umem().slice(desc.addr, desc.len);
+            let outcome =
+                frame_opt.map(|frame| pipeline.inspect_frame(frame, now_sec, &mut report));
             let action = resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
+            if let Some(frame) = frame_opt {
+                let already_allowed = matches!(
+                    outcome,
+                    Some(PacketOutcome {
+                        verdict: PacketVerdict::Forward,
+                        offload: None,
+                    })
+                );
+                handle_lifecycle_ctrl(
+                    frame,
+                    already_allowed,
+                    &mut lifecycle,
+                    &mut pipeline,
+                    &mut allow_map,
+                    now_sec,
+                );
+            }
             if action.0 && cfg.deploy_mode == 0 && sock_b.tx_enqueue(*desc) {
                 tx_total += 1;
                 sock_b.wakeup_tx_if_needed();
@@ -559,11 +639,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rx_total += 1;
             work += 1;
             report.decisions.clear();
-            let outcome = sock_b
-                .umem()
-                .slice(desc.addr, desc.len)
-                .map(|frame| pipeline.inspect_frame(frame, now_sec, &mut report));
+            let frame_opt = sock_b.umem().slice(desc.addr, desc.len);
+            let outcome =
+                frame_opt.map(|frame| pipeline.inspect_frame(frame, now_sec, &mut report));
             let action = resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
+            if let Some(frame) = frame_opt {
+                let already_allowed = matches!(
+                    outcome,
+                    Some(PacketOutcome {
+                        verdict: PacketVerdict::Forward,
+                        offload: None,
+                    })
+                );
+                handle_lifecycle_ctrl(
+                    frame,
+                    already_allowed,
+                    &mut lifecycle,
+                    &mut pipeline,
+                    &mut allow_map,
+                    now_sec,
+                );
+            }
             if action.0 && cfg.deploy_mode == 0 && sock_a.tx_enqueue(*desc) {
                 tx_total += 1;
                 sock_a.wakeup_tx_if_needed();

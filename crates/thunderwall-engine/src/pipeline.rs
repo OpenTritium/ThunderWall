@@ -573,6 +573,16 @@ impl Phase0Pipeline {
         }
     }
 
+    /// Removes `key` from `FlowSlab` and releases any attached `Stage2Slab` / QUIC slot so a
+    /// confirmed TCP 5-tuple reuse undergoes fresh DPI inspection.
+    pub fn reset_flow(&mut self, key: &CanonicalFlowKey) -> bool {
+        let Some(removed) = self.flows.remove(key) else {
+            return false;
+        };
+        self.release_stage2_slot(removed.hot.stage2_idx);
+        true
+    }
+
     /// Returns the number of live flows currently stored in `FlowSlab`.
     #[inline]
     pub const fn active_flows(&self) -> usize {
