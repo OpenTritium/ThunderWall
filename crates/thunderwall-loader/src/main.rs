@@ -28,7 +28,8 @@ use thunderwall_common::{
     L2_FLAG_ALLOW_STP_A, L2_FLAG_ALLOW_STP_B, WorkerState,
 };
 use thunderwall_engine::{
-    FlowOffload, PacketOutcome, PacketVerdict, Phase0Pipeline, PipelineConfig, PipelineReport,
+    BackpressureMonitor, FlowOffload, Occupancy, PacketOutcome, PacketVerdict, Phase0Pipeline,
+    PipelineConfig, PipelineReport,
 };
 use thunderwall_io::afxdp_abi::{AfXdpConfig, XdpBindMode, XdpDesc};
 use thunderwall_io::afxdp_linux::{
@@ -402,6 +403,79 @@ struct RxContext<'a> {
     drop_total: &'a mut u64,
 }
 
+fn handle_reassembled_frag(
+    dir: &str,
+    desc: XdpDesc,
+    len: usize,
+    sock_tx: &mut AfXdpSocket,
+    now_sec: u32,
+    ctx: &mut RxContext<'_>,
+) {
+    let reasm_frame = &ctx.frag_bridge.out_frame()[..len];
+    let outcome = Some(ctx.pipeline.inspect_frame(reasm_frame, now_sec, ctx.report));
+    let (should_forward, mut label, deferred_allow) =
+        resolve_outcome(outcome, now_sec, ctx.allow_map, ctx.block_map);
+    let already_allowed = matches!(
+        outcome,
+        Some(PacketOutcome {
+            verdict: PacketVerdict::Forward,
+            offload: None,
+        })
+    );
+    handle_lifecycle_ctrl(
+        reasm_frame,
+        already_allowed,
+        ctx.lifecycle,
+        ctx.pipeline,
+        ctx.allow_map,
+        now_sec,
+    );
+    // Release the raw ingress fragment descriptor immediately; if allowed in inline mode
+    // and within standard Ethernet+VLAN MTU (1522B), copy into an exclusive fresh chunk
+    // and transmit before installing any deferred `ALLOW_FLOW_MAP` entry (iron rule #1).
+    let _ = ctx.pool.release_cq_addr(desc.addr);
+    let frame_bytes = &ctx.frag_bridge.out_frame()[..len];
+    if should_forward
+        && ctx.deploy_mode == 0
+        && len <= 1522
+        && len <= sock_tx.umem().max_frame_len()
+    {
+        let mut sent = false;
+        if let Some(base_addr) = ctx.pool.alloc() {
+            // SAFETY: `base_addr` was freshly allocated from the single shared `FramePool`
+            // and is not referenced by any ring or active `UmemRegion::slice` borrow.
+            let written = unsafe { sock_tx.umem().write_chunk(base_addr, frame_bytes) };
+            if let Some(tx_desc) = written
+                && sock_tx.tx_enqueue(tx_desc)
+            {
+                sent = true;
+                *ctx.tx_total += 1;
+                sock_tx.wakeup_tx_if_needed();
+                if let Some(off) = &deferred_allow {
+                    apply_offload(off, now_sec, ctx.allow_map, ctx.block_map);
+                }
+            } else {
+                let _ = ctx.pool.release_cq_addr(base_addr);
+            }
+        }
+        if sent {
+            println!("L1_FRAG status=reassembled_forward len={len} dir={dir} verdict={label}");
+        } else {
+            *ctx.drop_total += 1;
+            if deferred_allow.is_some() {
+                label = "drop";
+            }
+            println!("L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}");
+        }
+    } else {
+        *ctx.drop_total += 1;
+        if deferred_allow.is_some() {
+            label = "drop";
+        }
+        println!("L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}");
+    }
+}
+
 fn process_rx_desc(
     dir: &str,
     desc: XdpDesc,
@@ -470,47 +544,7 @@ fn process_rx_desc(
             );
         }
         FragBridgeResult::Reassembled { len } => {
-            let reasm_frame = &ctx.frag_bridge.out_frame()[..len];
-            let outcome = Some(ctx.pipeline.inspect_frame(reasm_frame, now_sec, ctx.report));
-            let (should_forward, mut label, deferred_allow) =
-                resolve_outcome(outcome, now_sec, ctx.allow_map, ctx.block_map);
-            let already_allowed = matches!(
-                outcome,
-                Some(PacketOutcome {
-                    verdict: PacketVerdict::Forward,
-                    offload: None,
-                })
-            );
-            handle_lifecycle_ctrl(
-                reasm_frame,
-                already_allowed,
-                ctx.lifecycle,
-                ctx.pipeline,
-                ctx.allow_map,
-                now_sec,
-            );
-            // Release the ingress fragment UMEM descriptor immediately. Safe TX of reassembled
-            // frames requires per-chunk mutable UMEM access in a follow-up `thunderwall-io` slice
-            // (both sockets share `Arc<UmemRegion>`, so `Arc::get_mut` is unavailable here).
-            // Because no packet is queued on TX, `deferred_allow` is intentionally NOT installed
-            // into `ALLOW_FLOW_MAP` (iron rule #1); `Drop` offloads are already written above.
-            *ctx.drop_total += 1;
-            let _ = ctx.pool.release_cq_addr(desc.addr);
-            if should_forward {
-                let status_label = if deferred_allow.is_some() {
-                    "allow_tx_deferred"
-                } else {
-                    label
-                };
-                println!(
-                    "L1_FRAG status=reassembled_allow_tx_deferred len={len} dir={dir} verdict={status_label}"
-                );
-            } else {
-                if deferred_allow.is_some() {
-                    label = "drop";
-                }
-                println!("L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}");
-            }
+            handle_reassembled_frag(dir, desc, len, sock_tx, now_sec, ctx);
         }
     }
     let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -688,9 +722,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
+    let pipeline_cfg = PipelineConfig::default();
     let mut poller = AdaptivePoller::new(256, 10);
     let mut frag_bridge = FragBridge::new();
-    let mut pipeline = Phase0Pipeline::new(policy, &PipelineConfig::default());
+    let mut pipeline = Phase0Pipeline::new(policy, &pipeline_cfg);
+    let mut bp_monitor = BackpressureMonitor::new();
     let mut lifecycle = LifecycleTracker::new(LIFECYCLE_CAPACITY);
     let mut report = PipelineReport::default();
     let start = Instant::now();
@@ -708,13 +744,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
 
-        if last_hb.elapsed() >= HEARTBEAT_INTERVAL {
+        let prev_overloaded = bp_monitor.is_overloaded();
+        let now_overloaded = bp_monitor.update(&[
+            Occupancy {
+                used: pool.total_frames().saturating_sub(pool.free_count()),
+                capacity: pool.total_frames(),
+            },
+            Occupancy {
+                used: pipeline.active_flows(),
+                capacity: pipeline_cfg.flow_capacity,
+            },
+        ]);
+        if now_overloaded != prev_overloaded || last_hb.elapsed() >= HEARTBEAT_INTERVAL {
             let hb = clock_monotonic_ns()?;
             ws_map.set(
                 0,
                 &PodWorkerState(WorkerState {
                     heartbeat_ns: hb,
-                    overloaded: 0,
+                    overloaded: bp_monitor.as_u32(),
                     reserved: 0,
                 }),
                 0,
