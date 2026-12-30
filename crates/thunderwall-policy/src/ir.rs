@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use thunderwall_common::{
     FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP,
-    FACT_L3_L4, FACT_TCP_OVERLAP, FACT_TLS,
+    FACT_L3_L4, FACT_OPENVPN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS, FACT_WIREGUARD,
 };
 
 use crate::RuleAction;
@@ -51,6 +51,17 @@ pub enum FieldId {
     DpiTruncated,
     DnsCacheHit,
     DnsMismatch,
+    QuicIsQuic,
+    QuicVersion,
+    QuicIs0Rtt,
+    SshPresent,
+    SshVersion,
+    SshSoftware,
+    WgPresent,
+    WgKind,
+    OvpnPresent,
+    OvpnOpcode,
+    OvpnIsControlReset,
 }
 
 impl FieldId {
@@ -84,6 +95,17 @@ impl FieldId {
             "dpi.truncated" => Some(Self::DpiTruncated),
             "dns.cache_hit" => Some(Self::DnsCacheHit),
             "dns.mismatch" => Some(Self::DnsMismatch),
+            "quic.is_quic" => Some(Self::QuicIsQuic),
+            "quic.version" => Some(Self::QuicVersion),
+            "quic.is_0rtt" => Some(Self::QuicIs0Rtt),
+            "ssh.present" => Some(Self::SshPresent),
+            "ssh.version" => Some(Self::SshVersion),
+            "ssh.software" => Some(Self::SshSoftware),
+            "wg.present" => Some(Self::WgPresent),
+            "wg.kind" => Some(Self::WgKind),
+            "ovpn.present" => Some(Self::OvpnPresent),
+            "ovpn.opcode" => Some(Self::OvpnOpcode),
+            "ovpn.is_control_reset" => Some(Self::OvpnIsControlReset),
             _ => None,
         }
     }
@@ -119,6 +141,17 @@ impl FieldId {
             Self::DpiTruncated => "dpi.truncated",
             Self::DnsCacheHit => "dns.cache_hit",
             Self::DnsMismatch => "dns.mismatch",
+            Self::QuicIsQuic => "quic.is_quic",
+            Self::QuicVersion => "quic.version",
+            Self::QuicIs0Rtt => "quic.is_0rtt",
+            Self::SshPresent => "ssh.present",
+            Self::SshVersion => "ssh.version",
+            Self::SshSoftware => "ssh.software",
+            Self::WgPresent => "wg.present",
+            Self::WgKind => "wg.kind",
+            Self::OvpnPresent => "ovpn.present",
+            Self::OvpnOpcode => "ovpn.opcode",
+            Self::OvpnIsControlReset => "ovpn.is_control_reset",
         }
     }
 
@@ -137,7 +170,10 @@ impl FieldId {
             | Self::DnsQtype
             | Self::DnsRcode
             | Self::DnsLabelMaxLen
-            | Self::DnsQnameLen => FieldType::U64,
+            | Self::DnsQnameLen
+            | Self::QuicVersion
+            | Self::WgKind
+            | Self::OvpnOpcode => FieldType::U64,
             Self::DnsQname
             | Self::DnsEtld1
             | Self::HttpMethod
@@ -146,7 +182,9 @@ impl FieldId {
             | Self::TlsSni
             | Self::TlsEtld1
             | Self::TlsAlpn
-            | Self::TlsJa4 => FieldType::Str,
+            | Self::TlsJa4
+            | Self::SshVersion
+            | Self::SshSoftware => FieldType::Str,
             Self::DnsValidProto
             | Self::TlsHasSni
             | Self::TlsHasEch
@@ -154,7 +192,13 @@ impl FieldId {
             | Self::TcpOverlap
             | Self::DpiTruncated
             | Self::DnsCacheHit
-            | Self::DnsMismatch => FieldType::Bool,
+            | Self::DnsMismatch
+            | Self::QuicIsQuic
+            | Self::QuicIs0Rtt
+            | Self::SshPresent
+            | Self::WgPresent
+            | Self::OvpnPresent
+            | Self::OvpnIsControlReset => FieldType::Bool,
         }
     }
 
@@ -187,6 +231,10 @@ impl FieldId {
             Self::DpiTruncated => FACT_DPI_TRUNCATED,
             Self::DnsCacheHit => FACT_DNS_CACHE_HIT,
             Self::DnsMismatch => FACT_DNS_MISMATCH,
+            Self::QuicIsQuic | Self::QuicVersion | Self::QuicIs0Rtt => FACT_QUIC,
+            Self::SshPresent | Self::SshVersion | Self::SshSoftware => FACT_SSH,
+            Self::WgPresent | Self::WgKind => FACT_WIREGUARD,
+            Self::OvpnPresent | Self::OvpnOpcode | Self::OvpnIsControlReset => FACT_OPENVPN,
         }
     }
 

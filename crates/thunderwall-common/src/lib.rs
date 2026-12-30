@@ -31,6 +31,10 @@ pub const FACT_TCP_OVERLAP: u32 = 1 << 6;
 pub const FACT_DPI_TRUNCATED: u32 = 1 << 7;
 pub const FACT_DNS_CACHE_HIT: u32 = 1 << 8;
 pub const FACT_DNS_MISMATCH: u32 = 1 << 9;
+pub const FACT_QUIC: u32 = 1 << 10;
+pub const FACT_SSH: u32 = 1 << 11;
+pub const FACT_WIREGUARD: u32 = 1 << 12;
+pub const FACT_OPENVPN: u32 = 1 << 13;
 
 /// Action verdict shared across L0/L1.
 #[repr(u8)]
