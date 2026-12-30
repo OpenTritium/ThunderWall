@@ -1035,6 +1035,28 @@ impl Phase0Pipeline {
             return;
         }
 
+        let keepalive_tcp_dns = decision.mode == RuleMode::Enforce
+            && decision.action == RuleAction::Allow
+            && (pkt.dst_port == 53 || pkt.src_port == 53)
+            && (self.policy.all_needed_facts() & FACT_DNS) != 0;
+        if keepalive_tcp_dns {
+            // Keep TCP/53 DNS flows in L1 with FLOW_DECIDED cleared and stage2 released so
+            // server->client responses (e.g., DNSSEC TC=1 TCP fallback) and follow-up queries
+            // are each inspected rather than bypassed by bidirectional ALLOW_FLOW_MAP.
+            self.pending_allows[flow_idx as usize] = None;
+            let entry = self
+                .flows
+                .get_by_idx_mut(flow_idx)
+                .expect("flow slot must remain live");
+            entry.hot.stage2_idx = NONE_IDX;
+            entry.hot.flags = 0;
+            entry.hot.eval_cursor = decision
+                .matched_rule_id
+                .and_then(|id| u32::try_from(id).ok())
+                .unwrap_or(NO_MATCHED_RULE);
+            return;
+        }
+
         let entry = self
             .flows
             .get_by_idx_mut(flow_idx)

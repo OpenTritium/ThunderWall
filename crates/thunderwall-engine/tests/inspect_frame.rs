@@ -803,6 +803,7 @@ fn build_dnssec_a_response(
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn dnssec_metadata_and_symbolic_qtypes_work_end_to_end_on_udp_and_tcp() {
     let rules = vec![
         spec(
@@ -887,31 +888,53 @@ fn dnssec_metadata_and_symbolic_qtypes_work_end_to_end_on_udp_and_tcp() {
         PacketVerdict::Forward
     );
 
-    // Signed TCP/53 response matches via parse_dns_tcp.
+    // Signed TCP/53 response after a non-matching client query on the same flow
+    // must still be inspected and dropped (with Drop offload) rather than bypassed by Allow.
+    let mut tcp_query = Vec::with_capacity(2 + q_ok.len());
+    tcp_query.extend_from_slice(&(q_ok.len() as u16).to_be_bytes());
+    tcp_query.extend_from_slice(&q_ok);
+    let q_tcp_signed = p.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 53105, 53, 1, &tcp_query, false),
+        101,
+        &mut rep,
+    );
+    assert_eq!(q_tcp_signed.verdict, PacketVerdict::Forward);
+    assert!(q_tcp_signed.offload.is_none());
+
     let mut tcp_signed = Vec::with_capacity(2 + r_signed.len());
     tcp_signed.extend_from_slice(&(r_signed.len() as u16).to_be_bytes());
     tcp_signed.extend_from_slice(&r_signed);
+    let r_tcp_signed = p.inspect_frame(
+        &tcp_frame(SERVER, CLIENT, 53, 53105, 1, &tcp_signed, false),
+        101,
+        &mut rep,
+    );
+    assert_eq!(r_tcp_signed.verdict, PacketVerdict::Drop);
     assert_eq!(
-        p.inspect_frame(
-            &tcp_frame(SERVER, CLIENT, 53, 53105, 1, &tcp_signed, false),
-            101,
-            &mut rep
-        )
-        .verdict,
-        PacketVerdict::Drop
+        r_tcp_signed
+            .offload
+            .expect("tcp signed drop offload")
+            .action,
+        RuleAction::Drop
     );
 
-    // Unsigned TCP/53 response does NOT match.
+    // Unsigned TCP/53 response after a client query on the same flow stays Forward.
+    let q_tcp_unsigned = p.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 53106, 53, 1, &tcp_query, false),
+        101,
+        &mut rep,
+    );
+    assert_eq!(q_tcp_unsigned.verdict, PacketVerdict::Forward);
+    assert!(q_tcp_unsigned.offload.is_none());
+
     let mut tcp_unsigned = Vec::with_capacity(2 + r_unsigned.len());
     tcp_unsigned.extend_from_slice(&(r_unsigned.len() as u16).to_be_bytes());
     tcp_unsigned.extend_from_slice(&r_unsigned);
-    assert_eq!(
-        p.inspect_frame(
-            &tcp_frame(SERVER, CLIENT, 53, 53106, 1, &tcp_unsigned, false),
-            101,
-            &mut rep
-        )
-        .verdict,
-        PacketVerdict::Forward
+    let r_tcp_unsigned = p.inspect_frame(
+        &tcp_frame(SERVER, CLIENT, 53, 53106, 1, &tcp_unsigned, false),
+        101,
+        &mut rep,
     );
+    assert_eq!(r_tcp_unsigned.verdict, PacketVerdict::Forward);
+    assert!(r_tcp_unsigned.offload.is_none());
 }
