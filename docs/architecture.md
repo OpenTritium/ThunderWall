@@ -202,14 +202,14 @@ flowchart TD
     subgraph C1["Core 1 · 原生同步 TPC Worker (std::thread 绑核)"]
         IO1["自持 AF_XDP 环 + 40行标准 poll() (无io_uring)"]
         MEM1["冷热拆池: UMEM + Bumpalo + FlowSlab/Stage2/Meta/Reasm/Frag"]
-        ENG1["核内独占态: Bit-Vector预筛 + Typed IR + 懒DPI + aho-corasick"]
+        ENG1["核内独占态: Bit-Vector预筛 + Typed IR + 懒DPI + Live DataSet"]
         RB1["分级 SPSC (高优告警环 + 常规流环)"]
     end
 
     subgraph CN["Core N · 原生同步 TPC Worker (std::thread 绑核)"]
         ION["自持 AF_XDP 环 + 40行标准 poll() (无io_uring)"]
         MEMN["冷热拆池: UMEM + Bumpalo + FlowSlab/Stage2/Meta/Reasm/Frag"]
-        ENGN["核内独占态: Bit-Vector预筛 + Typed IR + 懒DPI + aho-corasick"]
+        ENGN["核内独占态: Bit-Vector预筛 + Typed IR + 懒DPI + Live DataSet"]
         RBN["分级 SPSC (高优告警环 + 常规流环)"]
     end
 
@@ -285,7 +285,7 @@ Retina/Iris 适用于无序监测订阅，而防火墙是严格 **First-Match**�
 | **L2 数据链路层** | `Ethernet II`、`802.1Q (VLAN)`、`QinQ`、`ARP`、`LLDP`/`STP` | **L0 eBPF**：EtherType 白名单 + 有界 VLAN 剥离 + 端口对无状态直通；`ARP` 20B 摘要（`ArpSummaryEvent`）经 `ARP_RINGBUF` 送 Core 0 | Phase 1 |
 | **L3 网络层** | `IPv4`/`IPv6`、`ICMP`/`ICMPv6`、有界 IP 分片、`GRE`/`IPIP`、可选 `NDP` 资产采集与 `ICMP Tunnel` | **L0 eBPF**：头解析、高优黑名单 `LpmTrie`、所有分片踢入固定 L1 核；<br>**L1**：固定核 `FragSlab`（3s 回收，畸形/微小分片丢弃）；超 2 层隧道封装默认 `XDP_DROP` | 基础 Phase 1；NDP/隧道 Phase 3 |
 | **L4 传输层** | `TCP`、`UDP`、**`QUIC v1/v2`** (RFC 9000/9001/9369)、**`TLS 1.2/1.3`** | **L0 eBPF**：Canonical `Allow/BlockFlowMap` + `PerCpuStats`（`FLOW_STATS_MAP`，`FlowStats` 16B）；<br>**L1**：`JA4T`、TCP 分段重组与反重叠、**只读 SNI 提取**（仅观测判决，不做代理式目标 IP 篡改；含 TLS 后量子跨段重组、SNI/ALPN/`JA4`/`has_ech`）、QUIC v1/v2 Initial 多包 `CRYPTO` 重组（终判前**拦截 0-RTT**） | TLS Phase 0；QUIC v1/v2 Phase 2 |
-| **L5 应用层** | **① 核心原生纯 Rust 解析器（只吐客观原子字段）**：`DNS` (`valid_proto`/`qname`/`etld1`/`qtype`/`label_max_len`/`rcode` 及 `DoT`/`DoH`/`DoQ` 元数据)、`HTTP/1.1`、`SSH`、`OpenVPN` (外层)、`WireGuard`、`SOCKS4/5`、`HTTP CONNECT`<br>**② 零代码规则与 SIMD 特征匹配**：商业远控 (`AnyDesk`/`ToDesk`/`RustDesk`/`TeamViewer`)、数据库与中间件 (`MySQL`/`PG`/`Redis`/`MongoDB`/`Kafka`)、Shadow-AI/SaaS、C2 指纹（全靠 **`DataSet` + 纯 Rust `aho-corasick`/`regex-automata`** 匹配）<br>**③ 可选实验/扩展套件（Feature-Gated，默认关闭）**：`SMB`/`RDP`/`DHCP`、`BitTorrent` & `PT (uTP/MSE-PE)`、通用反规避行为分析（`VLESS`/`Hysteria2`/`MTProto`/`Stratum` 统计启发式，输出 `evasion.confidence` + `signals`）、明文 `IKE` 跟踪（注：`IKEv2` 加密 ESP Child SA 需外部主机探针同步） | **有序候选集按需懒驱动 `DpiDispatcher`**（借鉴 OpenGFW 增量产出 + **`done` 早停自我注销**，4 态：`Probing -> Dissecting / Behavioral -> Decided`，观测预算仅计非重传有效载荷包，默认 ≤16 包 / 16KB）；保留内部 `CustomDissector` Rust Trait 扩展私有/OT 协议 | ① DNS/HTTP1.1/TLS Phase 0，SSH/VPN Phase 2；② Phase 2；③ Phase 3 按需 |
+| **L5 应用层** | **① 核心原生纯 Rust 解析器（只吐客观原子字段）**：`DNS` (`valid_proto`/`qname`/`etld1`/`qtype`/`label_max_len`/`rcode` 及 `DoT`/`DoH`/`DoQ` 元数据)、`HTTP/1.1`、`SSH`、`OpenVPN` (外层)、`WireGuard`、`SOCKS4/5`、`HTTP CONNECT`（注：SaaS/远控/C2 在边界侧直接通过 `DOMAIN`/`JA4`/`CIDR`/`EntityTags` 实时集合匹配；已剔除数据库/中间件与载荷正则多模扫描）<br>**② 可选实验/扩展套件（Feature-Gated，默认关闭）**：`SMB`/`RDP`/`DHCP`、`BitTorrent` & `PT (uTP/MSE-PE)`、通用反规避行为分析（`VLESS`/`Hysteria2`/`MTProto`/`Stratum` 统计启发式，输出 `evasion.confidence` + `signals`）、明文 `IKE` 跟踪（注：`IKEv2` 加密 ESP Child SA 需外部主机探针同步） | **有序候选集按需懒驱动 `DpiDispatcher`**（借鉴 OpenGFW 增量产出 + **`done` 早停自我注销**，4 态：`Probing -> Dissecting / Behavioral -> Decided`，观测预算仅计非重传有效载荷包，默认 ≤16 包 / 16KB）；保留内部 `CustomDissector` Rust Trait 扩展私有/OT 协议 | ① DNS/HTTP1.1/TLS Phase 0，SSH/VPN/SOCKS Phase 2；② Phase 3 按需 |
 
 ### 6.3 协议层与行为特征层严格解耦 + 跨连接降维 + 诚实安全边界
 
@@ -315,7 +315,7 @@ Retina/Iris 适用于无序监测订阅，而防火墙是严格 **First-Match**�
 | **核隔离与内存** | **`core_affinity` + `bumpalo` + 自研定长冷热 Slab** | 128B `FlowEntry` + 懒分配 `Stage2`/`Meta`/`Reasm` 池，彻底消灭热路径全局堆分配。 |
 | **内核 eBPF** | **`aya` (0.16+)** + **`aya-ebpf`** | 100% 纯 Rust 前后端共享 `#[repr(C)]` 类型；原生 CO-RE/BTF、`BPF Link & Map Pinning`、`PERCPU_HASH`、`RingBuf`。 |
 | **报文接入与 I/O** | **自持原生 AF_XDP 封装（~350 行 `libc`/`rustix`）+ 40 行 `poll()` + `PacketIO` Trait** | 完全掌控 `XDP_COPY`/`XDP_ZEROCOPY`、`XDP_SHARED_UMEM` 与独立 FQ/CQ；`PacketIO` 仅抽象 `AfXdpIo`（支持 `XDP_DRV` 与 `XDP_SKB` 通用回退）与 `PcapIo`（离线回归）。 |
-| **协议与多模匹配** | **`etherparse` + 纯 Rust 原生核心解析器 + `aho-corasick` / `regex-automata`** | 100% 纯 Rust 零 C++ FFI；`aho-corasick` 内置 AVX2/NEON Teddy SIMD，`regex-automata` 仅 Block 模式扫描有界缓冲，绝不破坏定长 RSS。 |
+| **协议解析** | **纯 Rust 零外部依赖原生核心解析器（`thunderwall-io` / `thunderwall-dpi`）** | 100% 纯 Rust 零 C++ FFI、核心数据面零外部 crate 依赖，避免载荷正则/多模扫描破坏确定性 RSS 与攻击面最小化。 |
 | **规则引擎** | **`cel-parser`（仅 Core 0 前端）+ Bit-Vector 预索引 + 零分配 Typed IR + `arc-swap`** | 保留 CEL 灵活表达力，热路径彻底零堆分配、零树爆炸、零优先级反转。 |
 | **序列化与 RPC** | **Protobuf (`buffa`) + `connectrpc` (0.10+) + `tokio-rustls`** | 全栈唯一序列化协议；一份服务同时支持 Connect / 原生 gRPC / gRPC-Web / `curl` JSON，跨公网 NAT 纳管直接复用反向出站 HTTP/2 双向流（443 端口）。 |
 | **核间无锁遥测** | **`rtrb`**（每 worker 独立高优告警 + 常规流双 SPSC 环） | 零跨核 CAS 竞争；水位 >75% 仅丢常规 `ALLOW` 并上报 `dropped_events`，严保 `DROP`/`Alert`/`Unknown` 不丢，绝不反压转发核。 |
@@ -423,7 +423,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **Phase 0：离线内核与零爆炸规则闭环** | 4~5 周 | `proto/`（统一 `FlowEvent` + `flow_id`）、`fw-common`（`const_assert!` 字节布局）、`PcapIo`、冷热拆池 Slab + 无 UB 4-Way `DnsCache` + `bumpalo`；**`DNS`（含 `valid_proto`/`label_max_len` 原子字段）+ `HTTP/1.1` + `TLS 1.2/1.3`（只读 SNI、后量子跨段重组、`JA4`/`has_ech`）+ 0 状态 `FET` 轻量全加密特征**；**`cel-parser` + Bit-Vector 预索引 + 零分配 Typed IR + 懒 DPI** + Shadow + Fuzz 语料 | 离线回放 10 万条混合 PCAP：50→2,000 规则单包耗时近恒定、**随机交错规则与线性求值 100% 等价（零反转）**、热路径堆分配次数逼近 0、连续压测 RSS 呈直线、脱同步/重叠/超 32KB 截断/53 端口非 DNS 密文测试 100% 检出；非法规则 100% NACK。 |
 | **Phase 1：L0/L1 真机 Tier 1A/1B MVP** | 6~8 周 | `fw-ebpf`（**含 `BPF Link + Maps Pinning`**、`XDP_DRV + XDP_COPY`、`OverrideMap` 位图快跳、分离 `Allow/BlockFlowMap` + `PerCpuStats`（`FLOW_STATS_MAP`）+ `IpTagMap`、EtherType 白名单、分片固定核分流、背压/心跳 `DEVMAP` 降级）；自持 AF_XDP + 40 行 `poll()`（支持对称 RSS 与单 L1 核多队列模式）；Core 0 ConnectRPC（`uds`/`tls_token`/`plaintext`）+ `FileWatch` + 分级 `rtrb` 遥测 | 1G/2.5G/10G 真机打流：大象流 Bypass 率 >90% 且真正 0 拷贝直通、空载 CPU <3%；**`SIGKILL` 强杀 `fw-engine`，200ms 内触发 `DEVMAP` 降级且 L0 黑名单不撤、办公网 ping 丢包 ≤1**；伪造 `SYN`/`FIN` 洪泛与 `ReasmSlab` 4,096 块压测不触发误降级且 RSS 平直。 |
-| **Phase 2：QUIC/现代流量补齐与零中断加固** | 6~8 周 | **QUIC v1/v2 Initial 解密 + 后量子多包 `CRYPTO` 帧重组（严禁 0-RTT 透传）**；Tier 1B 跨分段原始帧暂存重放与反重叠；纯 Rust **`aho-corasick` + `regex-automata`**；**Core 0 后台批量扫描 `AllowFlowMap` 实现零惊群存量急刹**（含 `etld1_hash` 泛域名）与 `FlowInterimUpdate`/`FlowSummary`；**原地热重启（`XDP_COPY` 零硬件队列重置）**；补齐 `SSH`/`OpenVPN`/`WireGuard` 外层识别 + 7×24h 混沌 Soak 压测 | 热重启期间持续 SSH / 大文件下载 **0 断链**；`evict_existing` 泛域名封禁 50ms 内阻断存量加密连接且**零正常流回踢惊群**；Keep-Alive 请求#2 与 PQ Chrome HTTP/3 100% 检出；7×24h 混沌/碎片洪泛 Soak 零泄漏零崩溃。 |
+| **Phase 2：QUIC/现代流量补齐与零中断加固** | 6~8 周 | **QUIC v1/v2 Initial 解密 + 后量子多包 `CRYPTO` 帧重组（严禁 0-RTT 透传）**；Tier 1B 跨分段原始帧暂存重放与反重叠；**Core 0 后台批量扫描 `AllowFlowMap` 实现零惊群存量急刹**（含 `etld1_hash` 泛域名）与 `FlowInterimUpdate`/`FlowSummary`；**原地热重启（`XDP_COPY` 零硬件队列重置）**；补齐 `SSH`/`OpenVPN`/`WireGuard` 外层识别 + 7×24h 混沌 Soak 压测 | 热重启期间持续 SSH / 大文件下载 **0 断链**；`evict_existing` 泛域名封禁 50ms 内阻断存量加密连接且**零正常流回踢惊群**；Keep-Alive 请求#2 与 PQ Chrome HTTP/3 100% 检出；7×24h 混沌/碎片洪泛 Soak 零泄漏零崩溃。 |
 | **Phase 3：需求驱动的生态与扩展能力** | 按需排期 | 生产运维刚需：双机 HA / 硬件 Bypass 网卡联调、Prometheus `/metrics`、**反向出站 ConnectRPC 双向流穿 NAT 纳管**、mTLS 证书热轮换；按客户真实需求通过 feature-gated `CustomDissector` 扩展 `SMB`/`RDP`/`PT`/实验性反规避行为分析或行业私有协议。 | 反向出站穿多层 NAT 稳定纳管；HA 主备倒换与硬件 Bypass 掉电实测业务不断链。 |
 
 ---
@@ -443,6 +443,7 @@ flowchart LR
   3. **实时 `DOMAIN` 与 `JA4` Stage 1 数据集 + CEL `.inDataSet(...)`**：`LiveDataSetStore` 支持精确与前导 `*.` 通配域名匹配（ASCII 小写化、去尾点、零堆匹配）及 JA4 精确匹配、`replace_all=true` 零盲区替换、内置 `domain_deny`/`ja4_deny` 规则与自定义 `tls.sni.inDataSet("...")`；通过 `WorkerControlMsg::SwapDataSets` 广播至全部 worker（实测 JA4 `t13d010200_0f2cb44170f4_b9a491fefe05` 精确拦截与清空恢复）。
   4. **主动 TCP `RST|ACK` 干扰（`rst_inject.rs`）**：支持 `UpsertFlowOverride(send_rst=true)`（拒绝 `send_rst && bypass`）与 `--send-rst` 策略阻断（含 Tier 1A `--span --send-rst`），构造 IPv4/VLAN/IPv6 校验和合法的双方向 `TCP RST|ACK` 帧并实测两端收到有效 RST 帧（`RST_INJECT sent=2 reason=override|policy`）。
   5. **多队列对称 RSS TPC 与跨队列分片收敛（`worker.rs`）**：支持 `--queues N`、`--cpus list`（兼容 `--cpu`）与 `--frag-worker`，每队列独占 `UmemRegion`/`FramePool`/`(sock_a, sock_b)` 并通过独立 `tw-frag` 线程收敛跨队列 IP 分片。2 队列 `veth` 实测（`--xdp-mode drv`，`CPU_PIN worker=0 cpu=1`、`worker=1 cpu=2`、`FRAG_WORKER worker=2 status=ready`）：32 个多端口 UDP 包分流命中双队列（`worker0_rx=21`、`worker1_rx=19`），`2042B` 分片 UDP 经 `tw-frag` 重组并重分片为 2 个有效帧且载荷逐字节一致。
+- **真实协议抓包与 KVM 内联 DPI 复验（`d8d2f71`）**：通过 Docker 隔离网真实抓包（Caddy `2.11.9`、OpenSSL `4.1.1`、curl `8.24.0`、OpenSSH `10.6`、OpenVPN）及 Debian 13（`6.12.122+deb13-amd64`）KVM **10/10 实机内联测试**（含真实内核 WireGuard `wg0`、双包 PQ `curl --http3-only` QUIC v1 Initial、HTTP/1.1 Keep-Alive P0.2、EDNS0/TXT 隧道 DNS、独立 `dns.cache_hit && dns.mismatch`、乱序 IPv4/IPv6 分片及 FET 正负样本），并按 TDD 修复 3 项真实缺陷：非 QUIC UDP `Enforce Drop` 静默放行、`parse_openvpn_outer` 在 QUIC 1-RTT 短包上的控制重置误报、独立 `dns.mismatch` 规则未按需提取 TLS/QUIC/HTTP 域名。同时收敛 DPI 范围：剔除数据库/中间件与载荷正则/多模扫描，保留核心传输/隧道协议与 Phase 3 按需扩展。
 - **尚存诚实边界**：
   1. 无 TLS MITM 解密（ECH 内层 SNI、HTTP/2-3 连接合并与域前置不可见）。
   2. 多队列 RSS TPC 实测基于 2 队列 `veth`（`XDP_DRV` + `XDP_COPY`），尚未在物理多队列 RSS 网卡（`i226-V`/`X710`）与 `XDP_ZEROCOPY` 上压测。
