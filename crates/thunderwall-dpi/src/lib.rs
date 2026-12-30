@@ -18,10 +18,14 @@ pub mod flow;
 pub mod flow_slab;
 pub mod frag;
 pub mod hash;
+pub mod lru_map;
 pub mod parsers;
 pub mod plugin;
 pub mod quic_cid;
 pub mod reasm;
+pub mod types;
+
+pub use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash, MonotonicNs, MonotonicSec};
 
 pub use crypto::{
     Aes128, aes128_gcm_decrypt_in_place, hkdf_expand_label, hkdf_extract, hmac_sha256,
@@ -42,6 +46,7 @@ pub use frag::{
 pub use hash::{
     extract_etld1, fnv1a_32, fnv1a_64, fnv1a_64_ascii_lower, sha256, sha256_trunc12_hex,
 };
+pub use lru_map::{FixedHashKey, FixedLruIter, FixedLruMap};
 pub use parsers::dns::{DnsAnswer, DnsFacts, parse_dns, parse_dns_tcp};
 pub use parsers::http::{HttpFacts, HttpParseStatus, MAX_HTTP_HEADER_BYTES, parse_http1_request};
 pub use parsers::ja4t::{Ja4tFacts, MAX_JA4T_LEN, parse_ja4t};
@@ -74,3 +79,4 @@ pub use quic_cid::{
 pub use reasm::{
     DEFAULT_MAX_FLOW_BYTES, MAX_PAGES_PER_FLOW, PAGE_SIZE, ReasmError, ReasmSlab, ReasmStream,
 };
+pub use types::{FlowIdx, MetaIdx, Stage2Idx};

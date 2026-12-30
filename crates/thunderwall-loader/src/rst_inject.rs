@@ -3,9 +3,8 @@
 //! Used both for immediate inline/SPAN policy disruption (`--send-rst`) and for control-plane
 //! emergency `UpsertFlowOverride(send_rst = true)` tear-downs.
 
-use std::collections::{HashMap, VecDeque};
-
 use thunderwall_common::CanonicalFlowKey;
+use thunderwall_dpi::FixedLruMap;
 use thunderwall_io::parse::{
     ETH_TYPE_IPV4, ETH_TYPE_IPV6, ETH_TYPE_VLAN, IP_PROTO_TCP, ParsedFrame, TCP_ACK, TCP_FIN,
     TCP_RST, TCP_SYN, parse_frame,
@@ -21,7 +20,7 @@ const TCP_HDR_LEN: usize = 20;
 
 /// Cached L2/L3/L4 TCP metadata normalized so `ep_a` sits on the `iface_a` side and `ep_b` sits
 /// on the `iface_b` side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RstFlowMeta {
     pub eth_a_to_b: [u8; ETH_HDR_LEN],
     pub vlan_id: u16,
@@ -34,21 +33,17 @@ pub struct RstFlowMeta {
     pub b_next_seq: u32,
 }
 
-/// Bounded FIFO cache mapping canonical TCP flow keys to [`RstFlowMeta`].
+/// Bounded LRU cache mapping canonical TCP flow keys to [`RstFlowMeta`].
 #[derive(Debug)]
 pub struct RstMetaCache {
-    capacity: usize,
-    entries: HashMap<CanonicalFlowKey, RstFlowMeta>,
-    order: VecDeque<CanonicalFlowKey>,
+    entries: Option<FixedLruMap<CanonicalFlowKey, RstFlowMeta>>,
 }
 
 impl RstMetaCache {
     /// Creates a cache retaining at most `capacity` active TCP flow entries.
     pub fn new(capacity: usize) -> Self {
         Self {
-            capacity,
-            entries: HashMap::with_capacity(capacity.min(4_096)),
-            order: VecDeque::with_capacity(capacity.min(4_096)),
+            entries: (capacity > 0).then(|| FixedLruMap::new(capacity)),
         }
     }
 
@@ -56,7 +51,8 @@ impl RstMetaCache {
     ///
     /// Ignores non-TCP, malformed, fragmented, or bad-checksum frames.
     pub fn observe_frame(&mut self, frame: &[u8], ingress_is_a: bool) -> Option<CanonicalFlowKey> {
-        if self.capacity == 0 || frame.len() < ETH_HDR_LEN {
+        let map = self.entries.as_mut()?;
+        if frame.len() < ETH_HDR_LEN {
             return None;
         }
         let ParsedFrame::Ip(pkt) = parse_frame(frame).ok()? else {
@@ -92,7 +88,7 @@ impl RstMetaCache {
         let peer_ack = ((pkt.tcp_flags & TCP_ACK) != 0).then_some(pkt.ack);
 
         let key = pkt.flow_key;
-        if let Some(meta) = self.entries.get_mut(&key) {
+        if let Some(meta) = map.get_touch(&key) {
             if ingress_is_a {
                 meta.a_next_seq = next_seq;
                 if let Some(ack) = peer_ack {
@@ -105,12 +101,6 @@ impl RstMetaCache {
                 }
             }
             return Some(key);
-        }
-
-        if self.entries.len() >= self.capacity
-            && let Some(victim) = self.order.pop_front()
-        {
-            self.entries.remove(&victim);
         }
 
         let inner_ethertype = if pkt.ip_version == 6 {
@@ -154,14 +144,13 @@ impl RstMetaCache {
             }
         };
 
-        self.entries.insert(key, meta);
-        self.order.push_back(key);
+        let _ = map.insert(key, meta);
         Some(key)
     }
 
     /// Returns cached metadata for canonical flow `key`, if present.
     pub fn get(&self, key: &CanonicalFlowKey) -> Option<RstFlowMeta> {
-        self.entries.get(key).copied()
+        self.entries.as_ref()?.get(key).copied()
     }
 
     /// Returns up to `max_matches` cached TCP flows matching `target`.
@@ -170,11 +159,14 @@ impl RstMetaCache {
         target: &OverrideTargetSpec,
         max_matches: usize,
     ) -> Vec<RstFlowMeta> {
+        let Some(map) = self.entries.as_ref() else {
+            return Vec::new();
+        };
         if max_matches == 0 {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for (key, meta) in &self.entries {
+        for (key, meta) in map.iter() {
             if out.len() >= max_matches {
                 break;
             }
@@ -187,12 +179,12 @@ impl RstMetaCache {
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.as_ref().map_or(0, FixedLruMap::len)
     }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 }
 

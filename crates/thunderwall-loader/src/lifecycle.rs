@@ -3,9 +3,8 @@
 //! Prevents single-packet spoofed `FIN`/`RST`/`SYN` packets from tearing down an offloaded
 //! `ALLOW_FLOW_MAP` entry: a state transition fires only after the opposite direction confirms.
 
-use std::collections::HashMap;
-
 use thunderwall_common::CanonicalFlowKey;
+use thunderwall_dpi::FixedLruMap;
 
 /// Shortened TTL applied to `ALLOW_FLOW_MAP` once both peers confirm graceful close.
 pub const CLOSING_TTL_SEC: u32 = 5;
@@ -33,13 +32,14 @@ pub enum LifecycleAction {
     ResetToProbing { flow_key: CanonicalFlowKey },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PendingKind {
+    #[default]
     Close,
     Syn,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct PendingCtrl {
     kind: PendingKind,
     is_forward: bool,
@@ -49,18 +49,14 @@ struct PendingCtrl {
 /// Bounded map tracking unconfirmed one-sided TCP control signals per canonical flow.
 #[derive(Debug)]
 pub struct LifecycleTracker {
-    capacity: usize,
-    entries: HashMap<CanonicalFlowKey, PendingCtrl>,
-    order: Vec<CanonicalFlowKey>,
+    entries: Option<FixedLruMap<CanonicalFlowKey, PendingCtrl>>,
 }
 
 impl LifecycleTracker {
     /// Creates a bounded tracker retaining at most `capacity` unconfirmed entries.
     pub fn new(capacity: usize) -> Self {
         Self {
-            capacity,
-            entries: HashMap::with_capacity(capacity),
-            order: Vec::with_capacity(capacity),
+            entries: (capacity > 0).then(|| FixedLruMap::new(capacity)),
         }
     }
 
@@ -94,7 +90,7 @@ impl LifecycleTracker {
         let is_syn_ack = has_syn && has_ack;
         let _ = is_syn_ack;
 
-        if let Some(prev) = self.entries.get(&flow_key).copied()
+        if let Some(prev) = self.entries.as_ref().and_then(|m| m.get(&flow_key).copied())
             && prev.expire_sec >= now_sec
             && prev.is_forward != is_forward
             && prev.kind == kind
@@ -129,48 +125,32 @@ impl LifecycleTracker {
     /// Number of unconfirmed pending control markers currently tracked.
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.as_ref().map_or(0, FixedLruMap::len)
     }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     fn remove(&mut self, key: &CanonicalFlowKey) {
-        self.entries.remove(key);
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.swap_remove(pos);
+        if let Some(map) = self.entries.as_mut() {
+            let _ = map.remove(key);
         }
     }
 
     fn record(&mut self, key: CanonicalFlowKey, val: PendingCtrl, now_sec: u32) {
-        if self.capacity == 0 {
+        let Some(map) = self.entries.as_mut() else {
             return;
-        }
-        if let Some(slot) = self.entries.get_mut(&key) {
+        };
+        if let Some(slot) = map.get_touch(&key) {
             *slot = val;
             return;
         }
-        if self.entries.len() >= self.capacity {
-            // Reclaim expired entries first, otherwise drop oldest inserted entry.
-            let mut idx = 0;
-            while idx < self.order.len() {
-                let k = self.order[idx];
-                if self.entries.get(&k).is_some_and(|e| e.expire_sec < now_sec) {
-                    self.entries.remove(&k);
-                    self.order.swap_remove(idx);
-                } else {
-                    idx += 1;
-                }
-            }
-            while self.entries.len() >= self.capacity && !self.order.is_empty() {
-                let victim = self.order.remove(0);
-                self.entries.remove(&victim);
-            }
+        if map.len() >= map.capacity() {
+            let _ = map.reap_lru_while(map.capacity(), |_, e| e.expire_sec < now_sec);
         }
-        self.entries.insert(key, val);
-        self.order.push(key);
+        let _ = map.insert(key, val);
     }
 }
 

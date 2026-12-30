@@ -1,6 +1,6 @@
 //! QUIC bidirectional confirmation, CID migration table, and `0-RTT` handling.
 
-use thunderwall_common::CanonicalFlowKey;
+use thunderwall_common::{CanonicalFlowKey, DomainHash, Etld1Hash, Ja4Hash, MonotonicSec};
 use thunderwall_dpi::flow_slab::{FlowSlab, Stage2Slab};
 use thunderwall_dpi::parsers::ja4t::Ja4tFacts;
 use thunderwall_dpi::parsers::quic::{
@@ -8,14 +8,14 @@ use thunderwall_dpi::parsers::quic::{
 };
 use thunderwall_dpi::quic_cid::{QUIC_MAX_CID_LEN, QuicCidEntry, QuicCidKey, QuicCidTable};
 use thunderwall_dpi::reasm::{ReasmSlab, ReasmStream};
+use thunderwall_dpi::{FlowIdx, Stage2Idx};
 use thunderwall_io::parse::ParsedIp;
 use thunderwall_policy::{PacketMeta, RuleAction, RuleMode};
 
 use super::eval::{record_flow_decision, release_stage2_slot_parts};
 use super::fact_view::LiveFactView;
 use super::types::{
-    EvalResult, FLOW_ALLOW_PENDING, FlowDecision, NONE_IDX, PendingAllow, PendingQuicAllow,
-    PipelineReport,
+    EvalResult, FLOW_ALLOW_PENDING, FlowDecision, PendingAllow, PendingQuicAllow, PipelineReport,
 };
 
 pub(super) struct UdpQuicCtx<'a> {
@@ -33,18 +33,18 @@ pub(super) struct UdpQuicCtx<'a> {
     pub(super) reasm_streams: &'a mut [ReasmStream],
     pub(super) quic_reasms: &'a mut [QuicCryptoReasm],
     pub(super) quic_active: &'a mut [bool],
-    pub(super) evicted_slots: [Option<u32>; 2],
+    pub(super) evicted_slots: [Option<FlowIdx>; 2],
     pub(super) evicted_len: usize,
 }
 
 impl UdpQuicCtx<'_> {
-    pub(super) fn record_evicted(&mut self, flow_idx: u32) {
+    pub(super) fn record_evicted(&mut self, flow_idx: FlowIdx) {
         if self.evicted_len < self.evicted_slots.len() {
             self.evicted_slots[self.evicted_len] = Some(flow_idx);
             self.evicted_len += 1;
         }
     }
-    pub(super) fn release_stage2_slot(&mut self, stage2_idx: u32) {
+    pub(super) fn release_stage2_slot(&mut self, stage2_idx: Stage2Idx) {
         release_stage2_slot_parts(
             stage2_idx,
             self.stage2,
@@ -58,16 +58,16 @@ impl UdpQuicCtx<'_> {
     pub(super) fn ensure_quic_slot(
         &mut self,
         flow_key: CanonicalFlowKey,
-        now_sec: u32,
+        now_sec: MonotonicSec,
         report: &mut PipelineReport,
-    ) -> Result<(u32, u32), u32> {
+    ) -> Result<(FlowIdx, Stage2Idx), FlowIdx> {
         let (flow_idx, evicted) = self.flows.insert_or_evict(flow_key, now_sec);
         if let Some(evicted) = evicted {
             report.flow_evictions += 1;
             self.release_stage2_slot(evicted.stage2_idx);
-            self.pending_allows[flow_idx as usize] = None;
-            self.flow_ja4t[flow_idx as usize] = None;
-            self.flow_tunnel_hash[flow_idx as usize] = 0;
+            self.pending_allows[flow_idx.as_usize()] = None;
+            self.flow_ja4t[flow_idx.as_usize()] = None;
+            self.flow_tunnel_hash[flow_idx.as_usize()] = 0;
             self.record_evicted(flow_idx);
         }
         let (existing_flags, existing_s2) = {
@@ -77,13 +77,13 @@ impl UdpQuicCtx<'_> {
                 .expect("inserted QUIC flow slot must be live");
             (entry.hot.flags, entry.hot.stage2_idx)
         };
-        if existing_flags == 0 && self.flow_tunnel_hash[flow_idx as usize] == 0 {
-            self.flow_tunnel_hash[flow_idx as usize] = self.cur_tunnel_hash;
+        if existing_flags == 0 && self.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
+            self.flow_tunnel_hash[flow_idx.as_usize()] = self.cur_tunnel_hash;
         }
-        if existing_s2 != NONE_IDX {
+        if existing_s2.is_some() {
             if self
                 .quic_active
-                .get(existing_s2 as usize)
+                .get(existing_s2.as_usize())
                 .copied()
                 .unwrap_or(false)
             {
@@ -97,8 +97,8 @@ impl UdpQuicCtx<'_> {
             report.reasm_pool_exhausted += 1;
             return Err(flow_idx);
         };
-        self.quic_reasms[new_idx as usize].reset();
-        self.quic_active[new_idx as usize] = true;
+        self.quic_reasms[new_idx.as_usize()].reset();
+        self.quic_active[new_idx.as_usize()] = true;
         let entry = self
             .flows
             .get_by_idx_mut(flow_idx)
@@ -109,8 +109,8 @@ impl UdpQuicCtx<'_> {
 
     pub(super) fn finish_quic_flow_decision(
         &mut self,
-        flow_idx: u32,
-        now_sec: u32,
+        flow_idx: FlowIdx,
+        now_sec: MonotonicSec,
         decision: &FlowDecision,
         quic_meta: Option<&QuicEvalMeta>,
     ) {
@@ -121,9 +121,9 @@ impl UdpQuicCtx<'_> {
             return;
         }
         let mut saved = meta.saved;
-        saved.sni_hash = decision.sni_hash;
-        saved.etld1_hash = decision.etld1_hash;
-        saved.ja4_hash = decision.ja4_hash;
+        saved.sni_hash = DomainHash::new(decision.sni_hash);
+        saved.etld1_hash = Etld1Hash::new(decision.etld1_hash);
+        saved.ja4_hash = Ja4Hash::new(decision.ja4_hash);
         saved.last_seen_sec = now_sec;
 
         if decision.mode == RuleMode::Enforce
@@ -136,7 +136,7 @@ impl UdpQuicCtx<'_> {
                 .get_by_idx_mut(flow_idx)
                 .expect("QUIC flow slot must remain live");
             entry.hot.flags |= FLOW_ALLOW_PENDING;
-            self.pending_allows[flow_idx as usize] = Some(PendingAllow::Quic(PendingQuicAllow {
+            self.pending_allows[flow_idx.as_usize()] = Some(PendingAllow::Quic(PendingQuicAllow {
                 decision: *decision,
                 initiator_is_forward: self.initiator_is_forward,
                 version: meta.version,
@@ -151,7 +151,7 @@ impl UdpQuicCtx<'_> {
             && decision.action == RuleAction::Drop
             && self.tunnel_depth == 0
         {
-            self.pending_allows[flow_idx as usize] = None;
+            self.pending_allows[flow_idx.as_usize()] = None;
             saved.blocked = true;
             let odcid_len = usize::from(meta.odcid_len);
             if let Some(key) = QuicCidKey::new(
@@ -168,7 +168,7 @@ impl UdpQuicCtx<'_> {
     pub(super) fn apply_eval(
         &mut self,
         flow_key: CanonicalFlowKey,
-        now_sec: u32,
+        now_sec: MonotonicSec,
         eval: &EvalResult,
         report: &mut PipelineReport,
     ) -> bool {
@@ -214,9 +214,9 @@ impl UdpQuicCtx<'_> {
                     if let Some(evicted) = evicted {
                         report.flow_evictions += 1;
                         self.release_stage2_slot(evicted.stage2_idx);
-                        self.pending_allows[flow_idx as usize] = None;
-                        self.flow_ja4t[flow_idx as usize] = None;
-                        self.flow_tunnel_hash[flow_idx as usize] = 0;
+                        self.pending_allows[flow_idx.as_usize()] = None;
+                        self.flow_ja4t[flow_idx.as_usize()] = None;
+                        self.flow_tunnel_hash[flow_idx.as_usize()] = 0;
                         self.record_evicted(flow_idx);
                     }
                     let (existing_flags, existing_s2) = {
@@ -226,10 +226,10 @@ impl UdpQuicCtx<'_> {
                             .expect("flow slot must remain live");
                         (entry.hot.flags, entry.hot.stage2_idx)
                     };
-                    if existing_flags == 0 && self.flow_tunnel_hash[flow_idx as usize] == 0 {
-                        self.flow_tunnel_hash[flow_idx as usize] = self.cur_tunnel_hash;
+                    if existing_flags == 0 && self.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
+                        self.flow_tunnel_hash[flow_idx.as_usize()] = self.cur_tunnel_hash;
                     }
-                    if existing_s2 != NONE_IDX {
+                    if existing_s2.is_some() {
                         self.release_stage2_slot(existing_s2);
                     }
                     let entry = self

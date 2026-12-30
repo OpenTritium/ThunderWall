@@ -484,9 +484,9 @@ fn multi_packet_pq_quic_v1_initial_blocked_by_sni_and_ja4_and_persists_hashes() 
     let entry = pipeline
         .flow_entry(&d.flow_key)
         .expect("decided QUIC flow stored in FlowSlab");
-    assert_eq!(entry.meta.sni_hash, d.sni_hash);
-    assert_eq!(entry.meta.etld1_hash, d.etld1_hash);
-    assert_eq!(entry.meta.ja4_hash, d.ja4_hash);
+    assert_eq!(entry.meta.sni_hash.raw(), d.sni_hash);
+    assert_eq!(entry.meta.etld1_hash.raw(), d.etld1_hash);
+    assert_eq!(entry.meta.ja4_hash.raw(), d.ja4_hash);
 
     // Subsequent 0-RTT on an already-decided flow short-circuits without holding or duplicating.
     let post_0rtt = [0xd0, 0x00, 0x00, 0x00, 0x01, 0x00, 0xaa];

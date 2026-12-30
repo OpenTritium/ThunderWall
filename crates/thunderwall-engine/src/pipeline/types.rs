@@ -6,11 +6,11 @@ use thunderwall_common::CanonicalFlowKey;
 use thunderwall_dpi::quic_cid::{
     DEFAULT_QUIC_CID_CAPACITY, DEFAULT_QUIC_CID_TTL_SEC, QUIC_MAX_CID_LEN, QuicCidEntry,
 };
+use thunderwall_dpi::{FlowIdx, Stage2Idx};
 use thunderwall_policy::{RuleAction, RuleMode};
 
 use super::quic::QuicEvalMeta;
 
-pub(super) const NONE_IDX: u32 = u32::MAX;
 pub(super) const NO_MATCHED_RULE: u32 = u32::MAX;
 pub(super) const FLOW_DECIDED: u32 = 1 << 0;
 pub(super) const FLOW_ACTION_ALLOW: u32 = 1 << 1;
@@ -253,7 +253,7 @@ impl UdpOutcome {
 pub(super) enum EvalResult {
     Decided {
         decision: FlowDecision,
-        quic_slot: Option<(u32, Option<u32>)>,
+        quic_slot: Option<(FlowIdx, Option<Stage2Idx>)>,
         quic_meta: Option<QuicEvalMeta>,
         explicit_zero_rtt_drop: bool,
         stateless_drop: bool,

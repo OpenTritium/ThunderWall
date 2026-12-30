@@ -3,7 +3,10 @@
 
 use core::fmt;
 
+use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash, MonotonicSec};
+
 use crate::hash::fnv1a_64;
+use crate::lru_map::{FixedHashKey, FixedLruMap};
 use crate::parsers::quic::is_quic_short_header;
 
 /// Minimum Connection ID length accepted into [`QuicCidTable`] to limit accidental collisions.
@@ -14,8 +17,6 @@ pub const QUIC_MAX_CID_LEN: usize = 20;
 pub const DEFAULT_QUIC_CID_CAPACITY: usize = 1_024;
 /// Default lazy expiry TTL (seconds) for entries in [`QuicCidTable`].
 pub const DEFAULT_QUIC_CID_TTL_SEC: u32 = 300;
-
-const NONE_IDX: u32 = u32::MAX;
 
 /// Lookup key scoped by server endpoint (`server_ip`, `server_port`, `ip_version`) and CID.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -48,6 +49,19 @@ impl QuicCidKey {
     }
 }
 
+impl FixedHashKey for QuicCidKey {
+    #[inline]
+    fn fixed_hash(&self) -> u64 {
+        let mut buf = [0u8; 40];
+        buf[..16].copy_from_slice(&self.server_ip);
+        buf[16..18].copy_from_slice(&self.server_port.to_ne_bytes());
+        buf[18] = self.ip_version;
+        buf[19] = self.cid_len;
+        buf[20..40].copy_from_slice(&self.cid);
+        fnv1a_64(&buf)
+    }
+}
+
 /// Cached handshake facts and verdict state carried across passive QUIC CID migration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(clippy::struct_excessive_bools)]
@@ -61,11 +75,11 @@ pub struct QuicCidEntry {
     pub alpn_buf: [u8; 255],
     pub alpn_len: u8,
     pub ja4: [u8; 36],
-    pub sni_hash: u64,
-    pub etld1_hash: u64,
-    pub ja4_hash: u64,
+    pub sni_hash: DomainHash,
+    pub etld1_hash: Etld1Hash,
+    pub ja4_hash: Ja4Hash,
     pub blocked: bool,
-    pub last_seen_sec: u32,
+    pub last_seen_sec: MonotonicSec,
 }
 
 impl Default for QuicCidEntry {
@@ -80,11 +94,11 @@ impl Default for QuicCidEntry {
             alpn_buf: [0u8; 255],
             alpn_len: 0,
             ja4: [0u8; 36],
-            sni_hash: 0,
-            etld1_hash: 0,
-            ja4_hash: 0,
+            sni_hash: DomainHash::ZERO,
+            etld1_hash: Etld1Hash::ZERO,
+            ja4_hash: Ja4Hash::ZERO,
             blocked: false,
-            last_seen_sec: 0,
+            last_seen_sec: MonotonicSec::ZERO,
         }
     }
 }
@@ -109,39 +123,13 @@ impl QuicCidEntry {
     }
 }
 
-#[derive(Clone, Copy)]
-struct QuicCidSlot {
-    key: QuicCidKey,
-    entry: QuicCidEntry,
-    prev: u32,
-    next: u32,
-}
-
-impl Default for QuicCidSlot {
-    fn default() -> Self {
-        Self {
-            key: QuicCidKey::default(),
-            entry: QuicCidEntry::default(),
-            prev: NONE_IDX,
-            next: NONE_IDX,
-        }
-    }
-}
-
 /// Fixed-capacity open-addressing + intrusive LRU cache indexed by [`QuicCidKey`].
 ///
-/// Tracks `len_counts` and `active_len_mask` so 1-RTT short-header lookups only probe CID
-/// lengths currently stored in the table (typically a single hash lookup).
+/// Backed by [`FixedLruMap`] and tracks `len_counts` and `active_len_mask` so 1-RTT short-header
+/// lookups only probe CID lengths currently stored in the table (typically a single hash lookup).
 #[derive(Clone)]
 pub struct QuicCidTable {
-    slots: Box<[QuicCidSlot]>,
-    index_slots: Box<[u32]>,
-    index_mask: usize,
-    free_list: Box<[u32]>,
-    free_top: usize,
-    len: usize,
-    head: u32,
-    tail: u32,
+    map: FixedLruMap<QuicCidKey, QuicCidEntry>,
     ttl_sec: u32,
     len_counts: [u32; QUIC_MAX_CID_LEN + 1],
     active_len_mask: u32,
@@ -154,28 +142,8 @@ impl QuicCidTable {
     ///
     /// Panics if `capacity == 0` or exceeds `u32::MAX - 1`.
     pub fn new(capacity: usize, ttl_sec: u32) -> Self {
-        assert!(capacity > 0, "QuicCidTable capacity must be at least 1");
-        assert!(
-            capacity <= (u32::MAX - 1) as usize,
-            "QuicCidTable capacity exceeds u32 index space"
-        );
-        let index_len = capacity
-            .checked_mul(2)
-            .and_then(usize::checked_next_power_of_two)
-            .expect("QuicCidTable index size overflow");
-        let slots = vec![QuicCidSlot::default(); capacity].into_boxed_slice();
-        let index_slots = vec![NONE_IDX; index_len].into_boxed_slice();
-        #[expect(clippy::cast_possible_truncation)]
-        let free_list: Box<[u32]> = (0..capacity).rev().map(|idx| idx as u32).collect();
         Self {
-            slots,
-            index_slots,
-            index_mask: index_len - 1,
-            free_list,
-            free_top: capacity,
-            len: 0,
-            head: NONE_IDX,
-            tail: NONE_IDX,
+            map: FixedLruMap::new(capacity),
             ttl_sec,
             len_counts: [0; QUIC_MAX_CID_LEN + 1],
             active_len_mask: 0,
@@ -185,13 +153,13 @@ impl QuicCidTable {
     /// Returns the number of live slots currently stored.
     #[inline]
     pub const fn len(&self) -> usize {
-        self.len
+        self.map.len()
     }
 
     /// Returns `true` if no entries are stored.
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.map.is_empty()
     }
 
     /// Returns the bitmask of CID lengths currently present in the table.
@@ -201,70 +169,37 @@ impl QuicCidTable {
     }
 
     /// Inserts or refreshes `key`. Returns `true` if an existing LRU entry was evicted.
-    ///
-    /// # Panics
-    ///
-    /// Panics only if the internal open-addressing index invariant is violated.
     pub fn insert(&mut self, key: QuicCidKey, entry: QuicCidEntry) -> bool {
         let cid_len = usize::from(key.cid_len);
         if !(QUIC_MIN_TRACKED_CID_LEN..=QUIC_MAX_CID_LEN).contains(&cid_len) {
             return false;
         }
-        if let Some(pos) = self.find_index_pos(&key) {
-            let idx = self.index_slots[pos];
-            self.slots[idx as usize].entry = entry;
-            if self.head != idx {
-                self.unlink(idx);
-                self.push_front(idx);
-            }
+        if let Some(slot) = self.map.get_touch(&key) {
+            *slot = entry;
             return false;
         }
-
-        let (idx, evicted) = if self.free_top > 0 {
-            self.free_top -= 1;
-            (self.free_list[self.free_top], false)
-        } else {
-            let victim_idx = self.tail;
-            debug_assert_ne!(victim_idx, NONE_IDX);
-            let victim_key = self.slots[victim_idx as usize].key;
-            let victim_pos = self
-                .find_index_pos(&victim_key)
-                .expect("evicted QuicCidTable slot missing from index");
-            self.remove_from_index(victim_pos);
-            self.unlink(victim_idx);
+        let evicted = self.map.insert(key, entry);
+        let did_evict = if let Some((victim_key, _)) = evicted {
             self.decrement_len_count(usize::from(victim_key.cid_len));
-            self.len -= 1;
-            (victim_idx, true)
+            true
+        } else {
+            false
         };
-
-        self.slots[idx as usize] = QuicCidSlot {
-            key,
-            entry,
-            prev: NONE_IDX,
-            next: NONE_IDX,
-        };
-        self.len += 1;
         self.increment_len_count(cid_len);
-        self.insert_into_index(idx, &key);
-        self.push_front(idx);
-        evicted
+        did_evict
     }
 
     /// Looks up a single validated [`QuicCidKey`], applying lazy TTL eviction and LRU refresh.
-    pub fn lookup(&mut self, key: &QuicCidKey, now_sec: u32) -> Option<QuicCidEntry> {
-        let pos = self.find_index_pos(key)?;
-        let idx = self.index_slots[pos];
-        let entry = self.slots[idx as usize].entry;
-        if now_sec.saturating_sub(entry.last_seen_sec) > self.ttl_sec {
-            self.remove_at_index_pos(pos, idx);
+    pub fn lookup(&mut self, key: &QuicCidKey, now_sec: MonotonicSec) -> Option<QuicCidEntry> {
+        let entry = *self.map.get(key)?;
+        if now_sec.elapsed_since(entry.last_seen_sec) > self.ttl_sec {
+            let _ = self.map.remove(key);
+            self.decrement_len_count(usize::from(key.cid_len));
             return None;
         }
-        self.slots[idx as usize].entry.last_seen_sec = now_sec;
-        if self.head != idx {
-            self.unlink(idx);
-            self.push_front(idx);
-        }
-        Some(self.slots[idx as usize].entry)
+        let slot = self.map.get_touch(key)?;
+        slot.last_seen_sec = now_sec;
+        Some(*slot)
     }
 
     /// Probes active CID lengths against a QUIC 1-RTT short header (`packet[1..1 + len]`).
@@ -274,7 +209,7 @@ impl QuicCidTable {
         server_port: u16,
         ip_version: u8,
         packet: &[u8],
-        now_sec: u32,
+        now_sec: MonotonicSec,
     ) -> Option<QuicCidEntry> {
         if !is_quic_short_header(packet) {
             return None;
@@ -299,6 +234,26 @@ impl QuicCidTable {
         None
     }
 
+    /// Reaps up to `max_steps` expired entries from the LRU tail and updates `active_len_mask`.
+    pub fn reap_expired(&mut self, now_sec: MonotonicSec, max_steps: usize) -> usize {
+        let mut reaped = 0usize;
+        while reaped < max_steps {
+            let Some((_, entry)) = self.map.peek_lru() else {
+                break;
+            };
+            if now_sec.elapsed_since(entry.last_seen_sec) <= self.ttl_sec {
+                break;
+            }
+            if let Some((victim_key, _)) = self.map.pop_lru() {
+                self.decrement_len_count(usize::from(victim_key.cid_len));
+                reaped += 1;
+            } else {
+                break;
+            }
+        }
+        reaped
+    }
+
     #[inline]
     fn increment_len_count(&mut self, cid_len: usize) {
         self.len_counts[cid_len] += 1;
@@ -312,117 +267,13 @@ impl QuicCidTable {
             self.active_len_mask &= !(1u32 << cid_len);
         }
     }
-
-    fn remove_at_index_pos(&mut self, pos: usize, idx: u32) {
-        let cid_len = usize::from(self.slots[idx as usize].key.cid_len);
-        self.remove_from_index(pos);
-        self.unlink(idx);
-        self.decrement_len_count(cid_len);
-        self.slots[idx as usize] = QuicCidSlot::default();
-        self.free_list[self.free_top] = idx;
-        self.free_top += 1;
-        self.len -= 1;
-    }
-
-    #[inline]
-    fn bucket_for_key(&self, key: &QuicCidKey) -> usize {
-        #[expect(clippy::cast_possible_truncation)]
-        let bucket = (hash_quic_cid_key(key) as usize) & self.index_mask;
-        bucket
-    }
-
-    fn find_index_pos(&self, key: &QuicCidKey) -> Option<usize> {
-        let mut pos = self.bucket_for_key(key);
-        loop {
-            let slot_idx = self.index_slots[pos];
-            if slot_idx == NONE_IDX {
-                return None;
-            }
-            if &self.slots[slot_idx as usize].key == key {
-                return Some(pos);
-            }
-            pos = (pos + 1) & self.index_mask;
-        }
-    }
-
-    fn insert_into_index(&mut self, slot_idx: u32, key: &QuicCidKey) {
-        let mut pos = self.bucket_for_key(key);
-        loop {
-            if self.index_slots[pos] == NONE_IDX {
-                self.index_slots[pos] = slot_idx;
-                return;
-            }
-            pos = (pos + 1) & self.index_mask;
-        }
-    }
-
-    fn remove_from_index(&mut self, mut hole: usize) {
-        let mask = self.index_mask;
-        let mut next = (hole + 1) & mask;
-        loop {
-            let slot_idx = self.index_slots[next];
-            if slot_idx == NONE_IDX {
-                self.index_slots[hole] = NONE_IDX;
-                return;
-            }
-            let ideal = self.bucket_for_key(&self.slots[slot_idx as usize].key);
-            let dist_next = next.wrapping_sub(ideal) & mask;
-            let dist_hole = hole.wrapping_sub(ideal) & mask;
-            if dist_hole < dist_next {
-                self.index_slots[hole] = slot_idx;
-                hole = next;
-            }
-            next = (next + 1) & mask;
-        }
-    }
-
-    fn push_front(&mut self, idx: u32) {
-        let slot = &mut self.slots[idx as usize];
-        slot.prev = NONE_IDX;
-        slot.next = self.head;
-        if self.head == NONE_IDX {
-            self.tail = idx;
-        } else {
-            self.slots[self.head as usize].prev = idx;
-        }
-        self.head = idx;
-    }
-
-    fn unlink(&mut self, idx: u32) {
-        let prev = self.slots[idx as usize].prev;
-        let next = self.slots[idx as usize].next;
-        if prev == NONE_IDX {
-            self.head = next;
-        } else {
-            self.slots[prev as usize].next = next;
-        }
-        if next == NONE_IDX {
-            self.tail = prev;
-        } else {
-            self.slots[next as usize].prev = prev;
-        }
-        let slot = &mut self.slots[idx as usize];
-        slot.prev = NONE_IDX;
-        slot.next = NONE_IDX;
-    }
-}
-
-#[inline]
-fn hash_quic_cid_key(key: &QuicCidKey) -> u64 {
-    let mut buf = [0u8; 40];
-    buf[..16].copy_from_slice(&key.server_ip);
-    buf[16..18].copy_from_slice(&key.server_port.to_ne_bytes());
-    buf[18] = key.ip_version;
-    buf[19] = key.cid_len;
-    buf[20..40].copy_from_slice(&key.cid);
-    fnv1a_64(&buf)
 }
 
 impl fmt::Debug for QuicCidTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("QuicCidTable")
-            .field("len", &self.len)
-            .field("capacity", &self.slots.len())
+            .field("len", &self.map.len())
+            .field("capacity", &self.map.capacity())
             .field("ttl_sec", &self.ttl_sec)
             .field("active_len_mask", &self.active_len_mask)
             .finish_non_exhaustive()
@@ -445,11 +296,11 @@ mod tests {
             has_sni: !sni.is_empty(),
             has_ja4: true,
             ja4: *b"q13d0304h3_000000000000_000000000000",
-            sni_hash: 0x1234,
-            etld1_hash: 0x5678,
-            ja4_hash: 0x9abc,
+            sni_hash: DomainHash::new(0x1234),
+            etld1_hash: Etld1Hash::new(0x5678),
+            ja4_hash: Ja4Hash::new(0x9abc),
             blocked,
-            last_seen_sec: now_sec,
+            last_seen_sec: MonotonicSec::new(now_sec),
             ..QuicCidEntry::default()
         };
         let bytes = sni.as_bytes();
@@ -483,18 +334,28 @@ mod tests {
         assert_eq!(table.len(), 2);
         assert_eq!(table.active_len_mask(), (1 << 4) | (1 << 8));
 
-        // Longest-first lookup picks the 8-byte CID match over its 4-byte prefix.
         let hit8 = table
-            .lookup_short_header(srv, 443, 4, &short_pkt(&[1, 2, 3, 4, 5, 6, 7, 8]), 15)
+            .lookup_short_header(
+                srv,
+                443,
+                4,
+                &short_pkt(&[1, 2, 3, 4, 5, 6, 7, 8]),
+                MonotonicSec::new(15),
+            )
             .expect("8-byte hit");
         assert_eq!(hit8.sni(), Some("eight.example"));
 
         let hit4 = table
-            .lookup_short_header(srv, 443, 4, &short_pkt(&[1, 2, 3, 4, 9, 9, 9, 9]), 15)
+            .lookup_short_header(
+                srv,
+                443,
+                4,
+                &short_pkt(&[1, 2, 3, 4, 9, 9, 9, 9]),
+                MonotonicSec::new(15),
+            )
             .expect("4-byte hit");
         assert_eq!(hit4.sni(), Some("four.example"));
 
-        // Different server IP, port, or IP version must miss.
         assert!(
             table
                 .lookup_short_header(
@@ -502,30 +363,40 @@ mod tests {
                     443,
                     4,
                     &short_pkt(&[1, 2, 3, 4, 9, 9, 9, 9]),
-                    15
+                    MonotonicSec::new(15),
                 )
                 .is_none()
         );
         assert!(
             table
-                .lookup_short_header(srv, 8443, 4, &short_pkt(&[1, 2, 3, 4, 9, 9, 9, 9]), 15)
+                .lookup_short_header(
+                    srv,
+                    8443,
+                    4,
+                    &short_pkt(&[1, 2, 3, 4, 9, 9, 9, 9]),
+                    MonotonicSec::new(15),
+                )
                 .is_none()
         );
         assert!(
             table
-                .lookup_short_header(srv, 443, 6, &short_pkt(&[1, 2, 3, 4, 9, 9, 9, 9]), 15)
+                .lookup_short_header(
+                    srv,
+                    443,
+                    6,
+                    &short_pkt(&[1, 2, 3, 4, 9, 9, 9, 9]),
+                    MonotonicSec::new(15),
+                )
                 .is_none()
         );
-
-        // Short (<21B) or long-header packets must miss.
         assert!(
             table
-                .lookup_short_header(srv, 443, 4, &[0x40; 20], 15)
+                .lookup_short_header(srv, 443, 4, &[0x40; 20], MonotonicSec::new(15))
                 .is_none()
         );
         assert!(
             table
-                .lookup_short_header(srv, 443, 4, &[0xc0; 30], 15)
+                .lookup_short_header(srv, 443, 4, &[0xc0; 30], MonotonicSec::new(15))
                 .is_none()
         );
     }
@@ -546,29 +417,54 @@ mod tests {
 
         assert!(!table.insert(k_a, sample_entry("a.example", false, 100)));
         assert!(!table.insert(k_b, sample_entry("b.example", true, 101)));
-        // Refreshing k_a keeps k_a MRU so k_b is evicted when k_c arrives.
-        assert_eq!(table.lookup(&k_a, 102).unwrap().sni(), Some("a.example"));
+        assert_eq!(
+            table.lookup(&k_a, MonotonicSec::new(102)).unwrap().sni(),
+            Some("a.example")
+        );
         assert!(table.insert(k_c, sample_entry("c.example", false, 103)));
         assert_eq!(table.len(), 2);
         assert_eq!(table.active_len_mask(), (1 << 4) | (1 << 6));
-        assert!(table.lookup(&k_b, 104).is_none());
+        assert!(table.lookup(&k_b, MonotonicSec::new(104)).is_none());
 
-        // Overwriting an existing key does not evict or double-count len_counts.
         assert!(!table.insert(k_a, sample_entry("a2.example", true, 105)));
         assert_eq!(table.len(), 2);
-        let updated = table.lookup(&k_a, 105).expect("updated entry");
+        let updated = table
+            .lookup(&k_a, MonotonicSec::new(105))
+            .expect("updated entry");
         assert_eq!(updated.sni(), Some("a2.example"));
         assert!(updated.blocked);
 
         // Clock moving backwards must not expire live entries.
-        assert!(table.lookup(&k_c, 90).is_some());
+        assert!(table.lookup(&k_c, MonotonicSec::new(90)).is_some());
 
         // Lazy TTL expiry clears len_counts and active_len_mask.
-        assert!(table.lookup(&k_c, 134).is_none());
+        assert!(table.lookup(&k_c, MonotonicSec::new(134)).is_none());
         assert_eq!(table.len(), 1);
         assert_eq!(table.active_len_mask(), 1 << 4);
-        assert!(table.lookup(&k_a, 136).is_none());
+        assert!(table.lookup(&k_a, MonotonicSec::new(136)).is_none());
         assert!(table.is_empty());
         assert_eq!(table.active_len_mask(), 0);
+    }
+
+    #[test]
+    fn reap_expired_clears_stale_tail_and_updates_active_len_mask() {
+        let srv = ip4([10, 2, 0, 2]);
+        let mut table = QuicCidTable::new(4, 30);
+        let k4 = QuicCidKey::new(srv, 443, 4, &[1, 2, 3, 4]).unwrap();
+        let k8 = QuicCidKey::new(srv, 443, 4, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let k10 = QuicCidKey::new(srv, 443, 4, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap();
+
+        table.insert(k4, sample_entry("old1.example", false, 10));
+        table.insert(k8, sample_entry("old2.example", false, 15));
+        table.insert(k10, sample_entry("fresh.example", false, 40));
+
+        assert_eq!(table.reap_expired(MonotonicSec::new(50), 1), 1);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.active_len_mask(), (1 << 8) | (1 << 10));
+        assert_eq!(table.reap_expired(MonotonicSec::new(50), 8), 1);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.active_len_mask(), 1 << 10);
+        assert_eq!(table.reap_expired(MonotonicSec::new(50), 8), 0);
+        assert_eq!(table.reap_expired(MonotonicSec::new(5), 8), 0);
     }
 }

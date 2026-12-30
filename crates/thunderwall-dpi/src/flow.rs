@@ -2,37 +2,39 @@
 
 use core::mem::{align_of, size_of};
 
-use thunderwall_common::CanonicalFlowKey;
+use thunderwall_common::{CanonicalFlowKey, DomainHash, Etld1Hash, Ja4Hash, MonotonicSec};
+
+use crate::types::{FlowIdx, MetaIdx, Stage2Idx};
 
 /// Cache-line 0 (hot lookup and resume cursor): exact 64 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlowEntryHot {
-    pub key: CanonicalFlowKey, // 40B
-    pub snapshot_gen: u32,     // 44B
-    pub eval_cursor: u32,      // 48B
-    pub last_seen_tick: u32,   // 52B
-    pub stage2_idx: u32,       // 56B (u32::MAX when not allocated)
-    pub flags: u32,            // 60B
-    pub pkt_count: u16,        // 62B
-    pub app_proto_id: u16,     // 64B
+    pub key: CanonicalFlowKey,        // 40B
+    pub snapshot_gen: u32,            // 44B
+    pub eval_cursor: u32,             // 48B
+    pub last_seen_tick: MonotonicSec, // 52B
+    pub stage2_idx: Stage2Idx,        // 56B (Stage2Idx::NONE when not allocated)
+    pub flags: u32,                   // 60B
+    pub pkt_count: u16,               // 62B
+    pub app_proto_id: u16,            // 64B
 }
 
 /// Cache-line 1 (LRU links, candidate mask, and persisted cross-packet fact hashes): exact 64 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlowEntryMeta {
-    pub candidate_mask: u64,  //  8B
-    pub sni_hash: u64,        // 16B
-    pub etld1_hash: u64,      // 24B
-    pub ja4_hash: u64,        // 32B
-    pub dns_domain_hash: u64, // 40B
-    pub ja4t_hash: u32,       // 44B
-    pub lru_prev: u32,        // 48B
-    pub lru_next: u32,        // 52B
-    pub meta_idx: u32,        // 56B (u32::MAX when not allocated)
-    pub fact_mask: u32,       // 60B
-    pub byte_count: u32,      // 64B
+    pub candidate_mask: u64,         //  8B
+    pub sni_hash: DomainHash,        // 16B
+    pub etld1_hash: Etld1Hash,       // 24B
+    pub ja4_hash: Ja4Hash,           // 32B
+    pub dns_domain_hash: DomainHash, // 40B
+    pub ja4t_hash: u32,              // 44B
+    pub lru_prev: FlowIdx,           // 48B
+    pub lru_next: FlowIdx,           // 52B
+    pub meta_idx: MetaIdx,           // 56B (MetaIdx::NONE when not allocated)
+    pub fact_mask: u32,              // 60B
+    pub byte_count: u32,             // 64B
 }
 
 /// L1 `FlowSlab` entry (exact 128 bytes, two cache lines).

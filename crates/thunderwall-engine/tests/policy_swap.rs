@@ -198,7 +198,7 @@ fn replace_policy_invalidates_stale_pending_allows_and_enforces_new_snapshot() {
 
     let pre_swap = *pipeline.flow_entry(&flow1_key).expect("flow 1 tracked");
     assert_ne!(pre_swap.hot.flags, 0);
-    assert_ne!(pre_swap.meta.sni_hash, 0);
+    assert!(!pre_swap.meta.sni_hash.is_zero());
 
     // Swap in stricter Policy v2 that denies allowed.example.
     let old = pipeline.replace_policy(policy_v2());
@@ -210,9 +210,9 @@ fn replace_policy_invalidates_stale_pending_allows_and_enforces_new_snapshot() {
     let post_swap = *pipeline.flow_entry(&flow1_key).expect("flow 1 remains");
     assert_eq!(post_swap.hot.flags, 0);
     assert_eq!(post_swap.hot.eval_cursor, 0);
-    assert_eq!(post_swap.meta.sni_hash, 0);
-    assert_eq!(post_swap.meta.etld1_hash, 0);
-    assert_eq!(post_swap.meta.ja4_hash, 0);
+    assert!(post_swap.meta.sni_hash.is_zero());
+    assert!(post_swap.meta.etld1_hash.is_zero());
+    assert!(post_swap.meta.ja4_hash.is_zero());
     assert_eq!(pipeline.free_stage2_slots(), initial_stage2);
 
     // Peer reverse empty ACK on Flow 1 must NOT promote the stale v1 ALLOW to FlowOffload::Allow.

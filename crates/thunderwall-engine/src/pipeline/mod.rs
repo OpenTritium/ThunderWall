@@ -9,9 +9,11 @@ mod types;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use thunderwall_common::{CanonicalFlowKey, FACT_DNS, FACT_HTTP, FACT_JA4T};
+use thunderwall_common::{
+    CanonicalFlowKey, DomainHash, Etld1Hash, FACT_DNS, FACT_HTTP, FACT_JA4T, Ja4Hash, MonotonicSec,
+};
 use thunderwall_dpi::flow::FlowEntry;
-use thunderwall_dpi::flow_slab::{FlowSlab, Stage2Slab};
+use thunderwall_dpi::flow_slab::{EvictedFlow, FlowSlab, Stage2Slab};
 use thunderwall_dpi::hash::fnv1a_64_ascii_lower;
 use thunderwall_dpi::parsers::dns::{DnsFacts, parse_dns};
 use thunderwall_dpi::parsers::ja4t::{Ja4tFacts, parse_ja4t};
@@ -20,7 +22,9 @@ use thunderwall_dpi::parsers::quic::{
 };
 use thunderwall_dpi::quic_cid::{QuicCidKey, QuicCidTable};
 use thunderwall_dpi::reasm::{DEFAULT_MAX_FLOW_BYTES, ReasmError, ReasmSlab, ReasmStream};
-use thunderwall_dpi::{AppPluginDispatcher, DnsCache, DnsEntry, parsers::tls::TlsScratch};
+use thunderwall_dpi::{
+    AppPluginDispatcher, DnsCache, DnsEntry, FlowIdx, Stage2Idx, parsers::tls::TlsScratch,
+};
 use thunderwall_io::parse::{
     IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, ParsedIp, TCP_ACK, TCP_RST, TCP_SYN, parse_frame,
 };
@@ -31,12 +35,12 @@ use eval::{
     evaluate_packet, expected_ack_for, packet_meta_from_parsed, peer_confirms_allow,
     record_flow_decision, release_stage2_slot_parts, tracked_outcome, tunnel_identity_hash,
 };
-use pending_dns::PendingDnsTable;
+use pending_dns::{PendingDnsKey, PendingDnsTable};
 use quic::{UdpQuicCtx, peer_confirms_quic_allow};
 use types::{
     EvalResult, FLOW_ACTION_ALLOW, FLOW_ACTION_DROP, FLOW_ALLOW_PENDING, FLOW_DECIDED,
-    FLOW_HTTP_INIT_FWD, FLOW_KEEPALIVE_HTTP, FLOW_MODE_SHADOW, NO_MATCHED_RULE, NONE_IDX,
-    PendingAllow, PendingTcpAllow, UdpOutcome,
+    FLOW_HTTP_INIT_FWD, FLOW_KEEPALIVE_HTTP, FLOW_MODE_SHADOW, NO_MATCHED_RULE, PendingAllow,
+    PendingTcpAllow, UdpOutcome,
 };
 
 pub use types::{
@@ -129,6 +133,17 @@ impl InspectionPipeline {
         self.plugin_dispatcher = dispatcher;
     }
 
+    fn cleanup_evicted_flow(&mut self, flow_idx: FlowIdx, evicted: EvictedFlow) {
+        self.release_stage2_slot(evicted.stage2_idx);
+        let slot = flow_idx.as_usize();
+        self.pending_allows[slot] = None;
+        self.flow_ja4t[slot] = None;
+        self.flow_tunnel_hash[slot] = 0;
+        if let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() {
+            dispatcher.reset_flow(slot);
+        }
+    }
+
     /// Removes `key` from `FlowSlab` and releases any attached `Stage2Slab` / QUIC slot so a
     /// confirmed TCP 5-tuple reuse undergoes fresh DPI inspection.
     pub fn reset_flow(&mut self, key: &CanonicalFlowKey) -> bool {
@@ -137,24 +152,17 @@ impl InspectionPipeline {
             return false;
         };
         if let Some(slot) = removed_slot {
-            self.flow_ja4t[slot as usize] = None;
-            self.flow_tunnel_hash[slot as usize] = 0;
-            if let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() {
-                dispatcher.reset_flow(slot as usize);
-            }
+            self.cleanup_evicted_flow(
+                slot,
+                EvictedFlow {
+                    key: *key,
+                    stage2_idx: removed.hot.stage2_idx,
+                    meta_idx: removed.meta.meta_idx,
+                },
+            );
+            return true;
         }
         self.release_stage2_slot(removed.hot.stage2_idx);
-        if (removed.hot.flags & FLOW_ALLOW_PENDING) != 0 {
-            for slot in &mut *self.pending_allows {
-                if slot
-                    .as_ref()
-                    .is_some_and(|pending| pending.decision().flow_key == *key)
-                {
-                    *slot = None;
-                    break;
-                }
-            }
-        }
         true
     }
 
@@ -194,7 +202,7 @@ impl InspectionPipeline {
                 .get_mut(&pending.decision().flow_key)
                 .map(|entry| {
                     if (entry.hot.flags & FLOW_ALLOW_PENDING) == 0 {
-                        return NONE_IDX;
+                        return Stage2Idx::NONE;
                     }
                     // Clear FLOW_DECIDED and decision metadata alongside FLOW_ALLOW_PENDING so
                     // subsequent packets re-evaluate under the new snapshot instead of inheriting
@@ -205,10 +213,10 @@ impl InspectionPipeline {
                         | FLOW_ACTION_DROP
                         | FLOW_MODE_SHADOW);
                     entry.hot.eval_cursor = 0;
-                    entry.meta.sni_hash = 0;
-                    entry.meta.etld1_hash = 0;
-                    entry.meta.ja4_hash = 0;
-                    std::mem::replace(&mut entry.hot.stage2_idx, NONE_IDX)
+                    entry.meta.sni_hash = DomainHash::ZERO;
+                    entry.meta.etld1_hash = Etld1Hash::ZERO;
+                    entry.meta.ja4_hash = Ja4Hash::ZERO;
+                    std::mem::replace(&mut entry.hot.stage2_idx, Stage2Idx::NONE)
                 });
             if let Some(stage2_idx) = stage2_to_release {
                 release_stage2_slot_parts(
@@ -328,6 +336,7 @@ impl InspectionPipeline {
         let meta = packet_meta_from_parsed(&pkt);
         let is_dns = pkt.ip_proto == IP_PROTO_UDP && (pkt.dst_port == 53 || pkt.src_port == 53);
         let tracked = pkt.ip_proto == IP_PROTO_TCP || (pkt.ip_proto == IP_PROTO_UDP && !is_dns);
+        let now = MonotonicSec::new(now_sec);
         let cur_tunnel_hash = tunnel_identity_hash(&pkt.tunnel);
         let decisions_before = report.decisions.len();
         let zero_rtt_before = report.quic_0rtt_held;
@@ -336,7 +345,7 @@ impl InspectionPipeline {
             && self
                 .flows
                 .index_of(&pkt.flow_key)
-                .is_some_and(|idx| self.flow_tunnel_hash[idx as usize] != cur_tunnel_hash);
+                .is_some_and(|idx| self.flow_tunnel_hash[idx.as_usize()] != cur_tunnel_hash);
         if tunnel_collision {
             // Do not read or mutate the cached FlowSlab entry owned by a different outer tunnel
             // context (or untunneled flow); evaluate this frame statelessly without L0 offload.
@@ -371,7 +380,7 @@ impl InspectionPipeline {
                 None,
                 pre_ja4t,
                 None,
-                now_sec,
+                now,
                 report,
             );
             let enforced_drop = report
@@ -393,10 +402,10 @@ impl InspectionPipeline {
         };
 
         let (confirmed_allow, stateless_drop) = if pkt.ip_proto == IP_PROTO_UDP {
-            let udp = self.process_udp(&pkt, &meta, cur_tunnel_hash, now_sec, report);
+            let udp = self.process_udp(&pkt, &meta, cur_tunnel_hash, now, report);
             (udp.confirmed_allow, udp.stateless_drop)
         } else if pkt.ip_proto == IP_PROTO_TCP {
-            self.process_tcp(&pkt, &meta, cur_tunnel_hash, now_sec, report)
+            self.process_tcp(&pkt, &meta, cur_tunnel_hash, now, report)
         } else {
             let _ = evaluate_packet(
                 &self.policy,
@@ -419,7 +428,7 @@ impl InspectionPipeline {
                 None,
                 None,
                 None,
-                now_sec,
+                now,
                 report,
             );
             (None, false)
@@ -461,7 +470,7 @@ impl InspectionPipeline {
         pkt: &ParsedIp<'_>,
         meta: &PacketMeta,
         cur_tunnel_hash: u64,
-        now_sec: u32,
+        now_sec: MonotonicSec,
         report: &mut PipelineReport,
     ) -> UdpOutcome {
         if pkt.dst_port == 53 || pkt.src_port == 53 {
@@ -547,7 +556,7 @@ impl InspectionPipeline {
         let evicted_len = quic_ctx.evicted_len;
         if let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() {
             for slot in evicted_slots.into_iter().take(evicted_len).flatten() {
-                dispatcher.reset_flow(slot as usize);
+                dispatcher.reset_flow(slot.as_usize());
             }
         }
         UdpOutcome {
@@ -560,7 +569,7 @@ impl InspectionPipeline {
         &mut self,
         pkt: &ParsedIp<'_>,
         meta: &PacketMeta,
-        now_sec: u32,
+        now_sec: MonotonicSec,
         report: &mut PipelineReport,
     ) {
         let dns = parse_dns(pkt.l4_payload);
@@ -568,13 +577,16 @@ impl InspectionPipeline {
             if dns.is_response {
                 self.record_dns_response(meta, &dns, now_sec, report);
             } else {
-                let qname_hash = fnv1a_64_ascii_lower(dns.qname().as_bytes());
-                if self.pending_dns.insert(
-                    (meta.src_ip, pkt.src_port, dns.txid),
-                    qname_hash,
-                    now_sec.saturating_add(10),
-                    now_sec,
-                ) {
+                let qname_hash = DomainHash::from_domain(dns.qname());
+                let key = PendingDnsKey {
+                    client_ip: meta.src_ip,
+                    src_port: pkt.src_port,
+                    txid: dns.txid,
+                };
+                if self
+                    .pending_dns
+                    .insert(key, qname_hash, now_sec.saturating_add(10), now_sec)
+                {
                     report.pending_dns_evictions += 1;
                 }
             }
@@ -609,25 +621,29 @@ impl InspectionPipeline {
         &mut self,
         meta: &PacketMeta,
         dns: &DnsFacts<'_>,
-        now_sec: u32,
+        now_sec: MonotonicSec,
         report: &mut PipelineReport,
     ) {
         if !self.trusted_dns_servers.is_empty() && !self.trusted_dns_servers.contains(&meta.src_ip)
         {
             return;
         }
-        let key = (meta.dst_ip, meta.dst_port, dns.txid);
+        let key = PendingDnsKey {
+            client_ip: meta.dst_ip,
+            src_port: meta.dst_port,
+            txid: dns.txid,
+        };
         let Some(pending) = self.pending_dns.remove(&key) else {
             return;
         };
         if pending.expire_sec < now_sec {
             return;
         }
-        let qname_hash = fnv1a_64_ascii_lower(dns.qname().as_bytes());
+        let qname_hash = DomainHash::from_domain(dns.qname());
         if qname_hash != pending.qname_hash {
             return;
         }
-        let etld1_hash = fnv1a_64_ascii_lower(dns.etld1().as_bytes());
+        let etld1_hash = Etld1Hash::from_etld1(dns.etld1());
         let max_records = usize::from(dns.answer_count).min(8);
         for ans in &dns.answers[..max_records] {
             let ttl = ans.ttl.max(1);
@@ -645,7 +661,7 @@ impl InspectionPipeline {
         }
     }
 
-    fn release_stage2_slot(&mut self, stage2_idx: u32) {
+    fn release_stage2_slot(&mut self, stage2_idx: Stage2Idx) {
         release_stage2_slot_parts(
             stage2_idx,
             &mut self.stage2,
@@ -656,7 +672,12 @@ impl InspectionPipeline {
         );
     }
 
-    fn apply_tcp_decision(&mut self, flow_idx: u32, pkt: &ParsedIp<'_>, decision: &FlowDecision) {
+    fn apply_tcp_decision(
+        &mut self,
+        flow_idx: FlowIdx,
+        pkt: &ParsedIp<'_>,
+        decision: &FlowDecision,
+    ) {
         let keepalive_http = decision.mode == RuleMode::Enforce
             && decision.action == RuleAction::Allow
             && (decision.facts_requested & FACT_HTTP) != 0;
@@ -666,12 +687,12 @@ impl InspectionPipeline {
             // Limitation: Content-Length / Transfer-Encoding body framing and pipelined requests
             // sharing one TCP segment are not parsed; non-HTTP body segments yield NotHttp and
             // pass without dropping or offloading.
-            self.pending_allows[flow_idx as usize] = None;
+            self.pending_allows[flow_idx.as_usize()] = None;
             let entry = self
                 .flows
                 .get_by_idx_mut(flow_idx)
                 .expect("flow slot must remain live");
-            entry.hot.stage2_idx = NONE_IDX;
+            entry.hot.stage2_idx = Stage2Idx::NONE;
             entry.hot.flags = FLOW_KEEPALIVE_HTTP
                 | if pkt.is_forward {
                     FLOW_HTTP_INIT_FWD
@@ -693,12 +714,12 @@ impl InspectionPipeline {
             // Keep TCP/53 DNS flows in L1 with FLOW_DECIDED cleared and stage2 released so
             // server->client responses (e.g., DNSSEC TC=1 TCP fallback) and follow-up queries
             // are each inspected rather than bypassed by bidirectional ALLOW_FLOW_MAP.
-            self.pending_allows[flow_idx as usize] = None;
+            self.pending_allows[flow_idx.as_usize()] = None;
             let entry = self
                 .flows
                 .get_by_idx_mut(flow_idx)
                 .expect("flow slot must remain live");
-            entry.hot.stage2_idx = NONE_IDX;
+            entry.hot.stage2_idx = Stage2Idx::NONE;
             entry.hot.flags = 0;
             entry.hot.eval_cursor = decision
                 .matched_rule_id
@@ -720,29 +741,29 @@ impl InspectionPipeline {
             // Iron rule #1: defer TCP ALLOW offload until a valid opposite-direction segment
             // acknowledges this deciding packet (or sends reverse payload) without RST.
             entry.hot.flags |= FLOW_ALLOW_PENDING;
-            self.pending_allows[flow_idx as usize] = Some(PendingAllow::Tcp(PendingTcpAllow {
+            self.pending_allows[flow_idx.as_usize()] = Some(PendingAllow::Tcp(PendingTcpAllow {
                 decision: *decision,
                 expected_ack: expected_ack_for(pkt),
                 initiator_is_forward: pkt.is_forward,
             }));
         } else {
-            self.pending_allows[flow_idx as usize] = None;
+            self.pending_allows[flow_idx.as_usize()] = None;
         }
     }
 
     fn try_confirm_pending_allow(
         &mut self,
-        flow_idx: u32,
+        flow_idx: FlowIdx,
         pkt: &ParsedIp<'_>,
     ) -> Option<FlowOffload> {
-        let Some(PendingAllow::Tcp(pending)) = self.pending_allows[flow_idx as usize] else {
+        let Some(PendingAllow::Tcp(pending)) = self.pending_allows[flow_idx.as_usize()] else {
             return None;
         };
         debug_assert_eq!(pending.decision.flow_key, pkt.flow_key);
         if pending.decision.flow_key != pkt.flow_key || !peer_confirms_allow(pkt, &pending) {
             return None;
         }
-        self.pending_allows[flow_idx as usize] = None;
+        self.pending_allows[flow_idx.as_usize()] = None;
         let entry = self
             .flows
             .get_by_idx_mut(flow_idx)
@@ -757,18 +778,18 @@ impl InspectionPipeline {
 
     fn try_confirm_pending_quic_allow(
         &mut self,
-        flow_idx: u32,
+        flow_idx: FlowIdx,
         pkt: &ParsedIp<'_>,
-        now_sec: u32,
+        now_sec: MonotonicSec,
     ) -> Option<FlowOffload> {
-        let Some(PendingAllow::Quic(pending)) = self.pending_allows[flow_idx as usize] else {
+        let Some(PendingAllow::Quic(pending)) = self.pending_allows[flow_idx.as_usize()] else {
             return None;
         };
         debug_assert_eq!(pending.decision.flow_key, pkt.flow_key);
         if pending.decision.flow_key != pkt.flow_key || !peer_confirms_quic_allow(pkt, &pending) {
             return None;
         }
-        self.pending_allows[flow_idx as usize] = None;
+        self.pending_allows[flow_idx.as_usize()] = None;
         let entry = self
             .flows
             .get_by_idx_mut(flow_idx)
@@ -796,14 +817,14 @@ impl InspectionPipeline {
 
     fn ensure_tcp_stage2_slot(
         &mut self,
-        flow_idx: u32,
-        existing_stage2_idx: u32,
+        flow_idx: FlowIdx,
+        existing_stage2_idx: Stage2Idx,
         pkt: &ParsedIp<'_>,
         meta: &PacketMeta,
-        now_sec: u32,
+        now_sec: MonotonicSec,
         report: &mut PipelineReport,
-    ) -> Option<u32> {
-        if existing_stage2_idx != NONE_IDX {
+    ) -> Option<Stage2Idx> {
+        if existing_stage2_idx.is_some() {
             return Some(existing_stage2_idx);
         }
         let Some(new_idx) = self.stage2.alloc() else {
@@ -819,7 +840,7 @@ impl InspectionPipeline {
                 &mut self.tls_scratch,
                 None,
                 self.plugin_dispatcher.as_deref_mut(),
-                Some(flow_idx as usize),
+                Some(flow_idx.as_usize()),
                 pkt,
                 meta,
                 pkt.l4_payload,
@@ -828,7 +849,7 @@ impl InspectionPipeline {
                 true,
                 false,
                 None,
-                self.flow_ja4t[flow_idx as usize],
+                self.flow_ja4t[flow_idx.as_usize()],
                 None,
                 now_sec,
                 report,
@@ -839,7 +860,7 @@ impl InspectionPipeline {
             return None;
         };
         let src_id = fnv1a_64_ascii_lower(&meta.src_ip);
-        self.reasm_streams[new_idx as usize] = ReasmStream::for_source(src_id);
+        self.reasm_streams[new_idx.as_usize()] = ReasmStream::for_source(src_id);
         let entry = self
             .flows
             .get_by_idx_mut(flow_idx)
@@ -854,7 +875,7 @@ impl InspectionPipeline {
         pkt: &ParsedIp<'_>,
         meta: &PacketMeta,
         cur_tunnel_hash: u64,
-        now_sec: u32,
+        now_sec: MonotonicSec,
         report: &mut PipelineReport,
     ) -> (Option<FlowOffload>, bool) {
         let is_pure_syn = (pkt.tcp_flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN;
@@ -882,13 +903,7 @@ impl InspectionPipeline {
                 let (flow_idx, evicted) = self.flows.insert_or_evict(pkt.flow_key, now_sec);
                 if let Some(evicted) = evicted {
                     report.flow_evictions += 1;
-                    self.release_stage2_slot(evicted.stage2_idx);
-                    self.pending_allows[flow_idx as usize] = None;
-                    self.flow_ja4t[flow_idx as usize] = None;
-                    self.flow_tunnel_hash[flow_idx as usize] = 0;
-                    if let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() {
-                        dispatcher.reset_flow(flow_idx as usize);
-                    }
+                    self.cleanup_evicted_flow(flow_idx, evicted);
                 }
                 let existing_flags = self
                     .flows
@@ -896,8 +911,8 @@ impl InspectionPipeline {
                     .expect("inserted flow slot must be live")
                     .hot
                     .flags;
-                if existing_flags == 0 && self.flow_tunnel_hash[flow_idx as usize] == 0 {
-                    self.flow_tunnel_hash[flow_idx as usize] = cur_tunnel_hash;
+                if existing_flags == 0 && self.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
+                    self.flow_tunnel_hash[flow_idx.as_usize()] = cur_tunnel_hash;
                 }
                 if (existing_flags & FLOW_ALLOW_PENDING) != 0 {
                     return (self.try_confirm_pending_allow(flow_idx, pkt), false);
@@ -905,7 +920,7 @@ impl InspectionPipeline {
                 if (existing_flags & FLOW_DECIDED) != 0 {
                     return (None, false);
                 }
-                self.flow_ja4t[flow_idx as usize] = ja4t;
+                self.flow_ja4t[flow_idx.as_usize()] = ja4t;
                 if let Some(entry) = self.flows.get_by_idx_mut(flow_idx) {
                     entry.meta.ja4t_hash = ja4t.map_or(0, |j| j.hash);
                 }
@@ -919,7 +934,7 @@ impl InspectionPipeline {
                     &mut self.tls_scratch,
                     None,
                     self.plugin_dispatcher.as_deref_mut(),
-                    Some(flow_idx as usize),
+                    Some(flow_idx.as_usize()),
                     pkt,
                     meta,
                     pkt.l4_payload,
@@ -943,13 +958,7 @@ impl InspectionPipeline {
         let (flow_idx, evicted) = self.flows.insert_or_evict(pkt.flow_key, now_sec);
         if let Some(evicted) = evicted {
             report.flow_evictions += 1;
-            self.release_stage2_slot(evicted.stage2_idx);
-            self.pending_allows[flow_idx as usize] = None;
-            self.flow_ja4t[flow_idx as usize] = None;
-            self.flow_tunnel_hash[flow_idx as usize] = 0;
-            if let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() {
-                dispatcher.reset_flow(flow_idx as usize);
-            }
+            self.cleanup_evicted_flow(flow_idx, evicted);
         }
 
         let (existing_flags, existing_stage2_idx) = {
@@ -959,8 +968,8 @@ impl InspectionPipeline {
                 .expect("inserted flow slot must be live");
             (existing.hot.flags, existing.hot.stage2_idx)
         };
-        if existing_flags == 0 && self.flow_tunnel_hash[flow_idx as usize] == 0 {
-            self.flow_tunnel_hash[flow_idx as usize] = cur_tunnel_hash;
+        if existing_flags == 0 && self.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
+            self.flow_tunnel_hash[flow_idx.as_usize()] = cur_tunnel_hash;
         }
         if (existing_flags & FLOW_ALLOW_PENDING) != 0 {
             return (self.try_confirm_pending_allow(flow_idx, pkt), false);
@@ -976,9 +985,9 @@ impl InspectionPipeline {
                 return (None, false);
             }
         }
-        if is_pure_syn && wants_ja4t && self.flow_ja4t[flow_idx as usize].is_none() {
+        if is_pure_syn && wants_ja4t && self.flow_ja4t[flow_idx.as_usize()].is_none() {
             let ja4t = parse_ja4t(pkt.tcp_flags, pkt.tcp_window, pkt.tcp_options);
-            self.flow_ja4t[flow_idx as usize] = ja4t;
+            self.flow_ja4t[flow_idx.as_usize()] = ja4t;
             if let Some(entry) = self.flows.get_by_idx_mut(flow_idx) {
                 entry.meta.ja4t_hash = ja4t.map_or(0, |j| j.hash);
             }
@@ -994,7 +1003,7 @@ impl InspectionPipeline {
         let mut truncated = false;
         let mut pool_failed = false;
         let copied = {
-            let stream = &mut self.reasm_streams[stage2_idx as usize];
+            let stream = &mut self.reasm_streams[stage2_idx.as_usize()];
             match self.reasm.push(stream, pkt.seq, pkt.l4_payload) {
                 Ok(_) => {}
                 Err(ReasmError::OverlapDetected) => overlap = true,
@@ -1024,7 +1033,7 @@ impl InspectionPipeline {
             &mut self.tls_scratch,
             None,
             self.plugin_dispatcher.as_deref_mut(),
-            Some(flow_idx as usize),
+            Some(flow_idx.as_usize()),
             pkt,
             meta,
             eval_payload,
@@ -1033,7 +1042,7 @@ impl InspectionPipeline {
             truncated,
             false,
             None,
-            self.flow_ja4t[flow_idx as usize],
+            self.flow_ja4t[flow_idx.as_usize()],
             None,
             now_sec,
             report,
@@ -1052,7 +1061,7 @@ impl InspectionPipeline {
         &mut self,
         pkt: &ParsedIp<'_>,
         meta: &PacketMeta,
-        now_sec: u32,
+        now_sec: MonotonicSec,
         report: &mut PipelineReport,
     ) -> (Option<FlowOffload>, bool) {
         let mut candidates = self.policy.index().candidates(meta);

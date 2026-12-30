@@ -8,24 +8,24 @@
 
 use core::fmt;
 
-use thunderwall_common::CanonicalFlowKey;
+use thunderwall_common::{CanonicalFlowKey, MonotonicSec};
 
 use crate::flow::{FlowEntry, FlowMeta, Stage2State};
-use crate::hash::fnv1a_64;
+use crate::lru_map::FixedHashKey;
+use crate::types::{FlowIdx, MetaIdx, Stage2Idx};
 
-const NONE_IDX: u32 = u32::MAX;
-const SLOT_EMPTY: u32 = u32::MAX;
 const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
 
-/// Metadata returned when [`FlowSlab::insert_or_evict`] evicts the least-recently-used flow.
+/// Metadata returned when [`FlowSlab::insert_or_evict`] evicts the least-recently-used flow
+/// or [`FlowSlab::pop_expired_tail`] reaps an idle flow.
 ///
-/// Callers MUST release any valid `stage2_idx` or `meta_idx` (values other than `u32::MAX`)
-/// back to [`Stage2Slab`] / [`FlowMetaSlab`] and enforce fail-closed eviction handling.
+/// Callers MUST release any valid `stage2_idx` or `meta_idx` back to [`Stage2Slab`] /
+/// [`FlowMetaSlab`] and enforce fail-closed eviction handling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EvictedFlow {
     pub key: CanonicalFlowKey,
-    pub stage2_idx: u32,
-    pub meta_idx: u32,
+    pub stage2_idx: Stage2Idx,
+    pub meta_idx: MetaIdx,
 }
 
 /// Fixed-capacity slab managing 128-byte [`FlowEntry`] records with O(1) LRU eviction.
@@ -35,13 +35,13 @@ pub struct EvictedFlow {
 pub struct FlowSlab {
     entries: Box<[FlowEntry]>,
     in_use: Box<[bool]>,
-    index_slots: Box<[u32]>,
+    index_slots: Box<[FlowIdx]>,
     index_mask: usize,
-    free_list: Box<[u32]>,
+    free_list: Box<[FlowIdx]>,
     free_top: usize,
     len: usize,
-    lru_head: u32,
-    lru_tail: u32,
+    lru_head: FlowIdx,
+    lru_tail: FlowIdx,
 }
 
 impl fmt::Debug for FlowSlab {
@@ -75,10 +75,13 @@ impl FlowSlab {
             .and_then(usize::checked_next_power_of_two)
             .expect("FlowSlab index table size overflow");
 
-        let entries = vec![empty_flow_entry(); capacity].into_boxed_slice();
+        let entries = vec![FlowEntry::default(); capacity].into_boxed_slice();
         let in_use = vec![false; capacity].into_boxed_slice();
-        let index_slots = vec![SLOT_EMPTY; index_len].into_boxed_slice();
-        let free_list: Box<[u32]> = (0..capacity).rev().map(|idx| idx as u32).collect();
+        let index_slots = vec![FlowIdx::NONE; index_len].into_boxed_slice();
+        let free_list: Box<[FlowIdx]> = (0..capacity)
+            .rev()
+            .map(|idx| FlowIdx::new(idx as u32))
+            .collect();
 
         Self {
             entries,
@@ -88,8 +91,8 @@ impl FlowSlab {
             free_list,
             free_top: capacity,
             len: 0,
-            lru_head: NONE_IDX,
-            lru_tail: NONE_IDX,
+            lru_head: FlowIdx::NONE,
+            lru_tail: FlowIdx::NONE,
         }
     }
 
@@ -116,7 +119,7 @@ impl FlowSlab {
     pub fn get(&self, key: &CanonicalFlowKey) -> Option<&FlowEntry> {
         let pos = self.find_index_pos(key)?;
         let idx = self.index_slots[pos];
-        Some(&self.entries[idx as usize])
+        Some(&self.entries[idx.as_usize()])
     }
 
     /// Looks up a live flow entry mutably by its canonical bidirectional key.
@@ -126,37 +129,37 @@ impl FlowSlab {
     pub fn get_mut(&mut self, key: &CanonicalFlowKey) -> Option<&mut FlowEntry> {
         let pos = self.find_index_pos(key)?;
         let idx = self.index_slots[pos];
-        Some(&mut self.entries[idx as usize])
+        Some(&mut self.entries[idx.as_usize()])
     }
 
     /// Returns a reference to a live entry by slot index, or `None` if free or out of range.
     #[inline]
-    pub fn get_by_idx(&self, idx: u32) -> Option<&FlowEntry> {
+    pub fn get_by_idx(&self, idx: FlowIdx) -> Option<&FlowEntry> {
         if !self.is_slot_live(idx) {
             return None;
         }
-        Some(&self.entries[idx as usize])
+        Some(&self.entries[idx.as_usize()])
     }
 
     /// Returns a mutable reference to a live entry by slot index, or `None` if free or out of range.
     ///
     /// Callers MUST NOT modify `hot.key`, `meta.lru_prev`, or `meta.lru_next`.
     #[inline]
-    pub fn get_by_idx_mut(&mut self, idx: u32) -> Option<&mut FlowEntry> {
+    pub fn get_by_idx_mut(&mut self, idx: FlowIdx) -> Option<&mut FlowEntry> {
         if !self.is_slot_live(idx) {
             return None;
         }
-        Some(&mut self.entries[idx as usize])
+        Some(&mut self.entries[idx.as_usize()])
     }
 
     /// Updates `last_seen_tick` and moves a live slot to the MRU head of the intrusive LRU list.
     ///
     /// Out-of-range or free slot indices are ignored without mutating slab state.
-    pub fn touch(&mut self, idx: u32, now_tick: u32) {
+    pub fn touch(&mut self, idx: FlowIdx, now_tick: MonotonicSec) {
         if !self.is_slot_live(idx) {
             return;
         }
-        self.entries[idx as usize].hot.last_seen_tick = now_tick;
+        self.entries[idx.as_usize()].hot.last_seen_tick = now_tick;
         if self.lru_head != idx {
             self.lru_unlink(idx);
             self.lru_push_front(idx);
@@ -174,8 +177,8 @@ impl FlowSlab {
     pub fn insert_or_evict(
         &mut self,
         key: CanonicalFlowKey,
-        now_tick: u32,
-    ) -> (u32, Option<EvictedFlow>) {
+        now_tick: MonotonicSec,
+    ) -> (FlowIdx, Option<EvictedFlow>) {
         if let Some(pos) = self.find_index_pos(&key) {
             let idx = self.index_slots[pos];
             self.touch(idx, now_tick);
@@ -187,8 +190,8 @@ impl FlowSlab {
             (self.free_list[self.free_top], None)
         } else {
             let victim_idx = self.lru_tail;
-            debug_assert_ne!(victim_idx, NONE_IDX);
-            let victim = &self.entries[victim_idx as usize];
+            debug_assert!(victim_idx.is_some());
+            let victim = &self.entries[victim_idx.as_usize()];
             let evicted = EvictedFlow {
                 key: victim.hot.key,
                 stage2_idx: victim.hot.stage2_idx,
@@ -199,16 +202,16 @@ impl FlowSlab {
                 .expect("evicted LRU slot missing from FlowSlab index");
             self.remove_from_index(victim_pos);
             self.lru_unlink(victim_idx);
-            self.in_use[victim_idx as usize] = false;
+            self.in_use[victim_idx.as_usize()] = false;
             self.len -= 1;
             (victim_idx, Some(evicted))
         };
 
-        let mut entry = empty_flow_entry();
+        let mut entry = FlowEntry::default();
         entry.hot.key = key;
         entry.hot.last_seen_tick = now_tick;
-        self.entries[idx as usize] = entry;
-        self.in_use[idx as usize] = true;
+        self.entries[idx.as_usize()] = entry;
+        self.in_use[idx.as_usize()] = true;
         self.len += 1;
         self.insert_into_index(idx, &key);
         self.lru_push_front(idx);
@@ -218,7 +221,7 @@ impl FlowSlab {
 
     /// Returns the slab slot index currently holding `key`, if live.
     #[inline]
-    pub fn index_of(&self, key: &CanonicalFlowKey) -> Option<u32> {
+    pub fn index_of(&self, key: &CanonicalFlowKey) -> Option<FlowIdx> {
         self.find_index_pos(key).map(|pos| self.index_slots[pos])
     }
 
@@ -226,11 +229,11 @@ impl FlowSlab {
     pub fn remove(&mut self, key: &CanonicalFlowKey) -> Option<FlowEntry> {
         let pos = self.find_index_pos(key)?;
         let idx = self.index_slots[pos];
-        let removed = self.entries[idx as usize];
+        let removed = self.entries[idx.as_usize()];
         self.remove_from_index(pos);
         self.lru_unlink(idx);
-        self.entries[idx as usize] = empty_flow_entry();
-        self.in_use[idx as usize] = false;
+        self.entries[idx.as_usize()] = FlowEntry::default();
+        self.in_use[idx.as_usize()] = false;
         self.free_list[self.free_top] = idx;
         self.free_top += 1;
         self.len -= 1;
@@ -238,33 +241,36 @@ impl FlowSlab {
     }
 
     #[inline]
-    fn is_slot_live(&self, idx: u32) -> bool {
-        self.in_use.get(idx as usize).copied().unwrap_or(false)
+    fn is_slot_live(&self, idx: FlowIdx) -> bool {
+        if idx.is_none() {
+            return false;
+        }
+        self.in_use.get(idx.as_usize()).copied().unwrap_or(false)
     }
 
     #[inline]
     fn bucket_for_key(&self, key: &CanonicalFlowKey) -> usize {
-        (hash_flow_key(key) as usize) & self.index_mask
+        (key.fixed_hash() as usize) & self.index_mask
     }
 
     fn find_index_pos(&self, key: &CanonicalFlowKey) -> Option<usize> {
         let mut pos = self.bucket_for_key(key);
         loop {
             let slot_idx = self.index_slots[pos];
-            if slot_idx == SLOT_EMPTY {
+            if slot_idx.is_none() {
                 return None;
             }
-            if &self.entries[slot_idx as usize].hot.key == key {
+            if &self.entries[slot_idx.as_usize()].hot.key == key {
                 return Some(pos);
             }
             pos = (pos + 1) & self.index_mask;
         }
     }
 
-    fn insert_into_index(&mut self, slot_idx: u32, key: &CanonicalFlowKey) {
+    fn insert_into_index(&mut self, slot_idx: FlowIdx, key: &CanonicalFlowKey) {
         let mut pos = self.bucket_for_key(key);
         loop {
-            if self.index_slots[pos] == SLOT_EMPTY {
+            if self.index_slots[pos].is_none() {
                 self.index_slots[pos] = slot_idx;
                 return;
             }
@@ -278,11 +284,11 @@ impl FlowSlab {
         let mut next = (hole + 1) & mask;
         loop {
             let slot_idx = self.index_slots[next];
-            if slot_idx == SLOT_EMPTY {
-                self.index_slots[hole] = SLOT_EMPTY;
+            if slot_idx.is_none() {
+                self.index_slots[hole] = FlowIdx::NONE;
                 return;
             }
-            let ideal = self.bucket_for_key(&self.entries[slot_idx as usize].hot.key);
+            let ideal = self.bucket_for_key(&self.entries[slot_idx.as_usize()].hot.key);
             let dist_next = next.wrapping_sub(ideal) & mask;
             let dist_hole = hole.wrapping_sub(ideal) & mask;
             if dist_hole < dist_next {
@@ -293,58 +299,35 @@ impl FlowSlab {
         }
     }
 
-    fn lru_push_front(&mut self, idx: u32) {
-        let slot = &mut self.entries[idx as usize];
-        slot.meta.lru_prev = NONE_IDX;
+    fn lru_push_front(&mut self, idx: FlowIdx) {
+        let slot = &mut self.entries[idx.as_usize()];
+        slot.meta.lru_prev = FlowIdx::NONE;
         slot.meta.lru_next = self.lru_head;
-        if self.lru_head == NONE_IDX {
+        if self.lru_head.is_none() {
             self.lru_tail = idx;
         } else {
-            self.entries[self.lru_head as usize].meta.lru_prev = idx;
+            self.entries[self.lru_head.as_usize()].meta.lru_prev = idx;
         }
         self.lru_head = idx;
     }
 
-    fn lru_unlink(&mut self, idx: u32) {
-        let prev = self.entries[idx as usize].meta.lru_prev;
-        let next = self.entries[idx as usize].meta.lru_next;
-        if prev == NONE_IDX {
+    fn lru_unlink(&mut self, idx: FlowIdx) {
+        let prev = self.entries[idx.as_usize()].meta.lru_prev;
+        let next = self.entries[idx.as_usize()].meta.lru_next;
+        if prev.is_none() {
             self.lru_head = next;
         } else {
-            self.entries[prev as usize].meta.lru_next = next;
+            self.entries[prev.as_usize()].meta.lru_next = next;
         }
-        if next == NONE_IDX {
+        if next.is_none() {
             self.lru_tail = prev;
         } else {
-            self.entries[next as usize].meta.lru_prev = prev;
+            self.entries[next.as_usize()].meta.lru_prev = prev;
         }
-        let slot = &mut self.entries[idx as usize];
-        slot.meta.lru_prev = NONE_IDX;
-        slot.meta.lru_next = NONE_IDX;
+        let slot = &mut self.entries[idx.as_usize()];
+        slot.meta.lru_prev = FlowIdx::NONE;
+        slot.meta.lru_next = FlowIdx::NONE;
     }
-}
-
-#[inline]
-fn empty_flow_entry() -> FlowEntry {
-    let mut entry = FlowEntry::default();
-    entry.hot.stage2_idx = NONE_IDX;
-    entry.meta.lru_prev = NONE_IDX;
-    entry.meta.lru_next = NONE_IDX;
-    entry.meta.meta_idx = NONE_IDX;
-    entry
-}
-
-#[inline]
-fn hash_flow_key(key: &CanonicalFlowKey) -> u64 {
-    let mut buf = [0u8; 40];
-    buf[..16].copy_from_slice(&key.ep0_ip);
-    buf[16..32].copy_from_slice(&key.ep1_ip);
-    buf[32..34].copy_from_slice(&key.ep0_port.to_ne_bytes());
-    buf[34..36].copy_from_slice(&key.ep1_port.to_ne_bytes());
-    buf[36..38].copy_from_slice(&key.vlan_id.to_ne_bytes());
-    buf[38] = key.ip_proto;
-    buf[39] = key.ip_version;
-    fnv1a_64(&buf)
 }
 
 struct FixedPool<T> {
@@ -469,27 +452,27 @@ impl Stage2Slab {
     }
 
     /// Allocates a zeroed [`Stage2State`] slot, returning `None` when exhausted.
-    pub fn alloc(&mut self) -> Option<u32> {
-        self.pool.alloc()
+    pub fn alloc(&mut self) -> Option<Stage2Idx> {
+        self.pool.alloc().map(Stage2Idx::new)
     }
 
     /// Returns a reference to an allocated slot, or `None` if free or out of range.
     #[inline]
-    pub fn get(&self, idx: u32) -> Option<&Stage2State> {
-        self.pool.get(idx)
+    pub fn get(&self, idx: Stage2Idx) -> Option<&Stage2State> {
+        self.pool.get(idx.raw())
     }
 
     /// Returns a mutable reference to an allocated slot, or `None` if free or out of range.
     #[inline]
-    pub fn get_mut(&mut self, idx: u32) -> Option<&mut Stage2State> {
-        self.pool.get_mut(idx)
+    pub fn get_mut(&mut self, idx: Stage2Idx) -> Option<&mut Stage2State> {
+        self.pool.get_mut(idx.raw())
     }
 
     /// Releases an allocated slot back to the free list.
     ///
     /// Returns `false` if `idx` is out of range or already free (double-free guard).
-    pub fn release(&mut self, idx: u32) -> bool {
-        self.pool.release(idx)
+    pub fn release(&mut self, idx: Stage2Idx) -> bool {
+        self.pool.release(idx.raw())
     }
 }
 
@@ -531,27 +514,27 @@ impl FlowMetaSlab {
     }
 
     /// Allocates a zeroed [`FlowMeta`] slot, returning `None` when exhausted.
-    pub fn alloc(&mut self) -> Option<u32> {
-        self.pool.alloc()
+    pub fn alloc(&mut self) -> Option<MetaIdx> {
+        self.pool.alloc().map(MetaIdx::new)
     }
 
     /// Returns a reference to an allocated slot, or `None` if free or out of range.
     #[inline]
-    pub fn get(&self, idx: u32) -> Option<&FlowMeta> {
-        self.pool.get(idx)
+    pub fn get(&self, idx: MetaIdx) -> Option<&FlowMeta> {
+        self.pool.get(idx.raw())
     }
 
     /// Returns a mutable reference to an allocated slot, or `None` if free or out of range.
     #[inline]
-    pub fn get_mut(&mut self, idx: u32) -> Option<&mut FlowMeta> {
-        self.pool.get_mut(idx)
+    pub fn get_mut(&mut self, idx: MetaIdx) -> Option<&mut FlowMeta> {
+        self.pool.get_mut(idx.raw())
     }
 
     /// Releases an allocated slot back to the free list.
     ///
     /// Returns `false` if `idx` is out of range or already free (double-free guard).
-    pub fn release(&mut self, idx: u32) -> bool {
-        self.pool.release(idx)
+    pub fn release(&mut self, idx: MetaIdx) -> bool {
+        self.pool.release(idx.raw())
     }
 }
 
@@ -571,11 +554,7 @@ mod tests {
     }
 
     fn assert_slab_invariants(slab: &FlowSlab) {
-        let occupied = slab
-            .index_slots
-            .iter()
-            .filter(|&&slot| slot != SLOT_EMPTY)
-            .count();
+        let occupied = slab.index_slots.iter().filter(|s| s.is_some()).count();
         assert_eq!(occupied, slab.len);
         assert_eq!(slab.free_top + slab.len, slab.capacity());
 
@@ -585,27 +564,27 @@ mod tests {
         // Verify forward and backward intrusive LRU chains visit exact `len` unique live slots.
         let mut forward = Vec::with_capacity(slab.len);
         let mut cur = slab.lru_head;
-        let mut prev = NONE_IDX;
-        while cur != NONE_IDX {
-            assert!(slab.in_use[cur as usize]);
-            assert_eq!(slab.entries[cur as usize].meta.lru_prev, prev);
+        let mut prev = FlowIdx::NONE;
+        while cur.is_some() {
+            assert!(slab.in_use[cur.as_usize()]);
+            assert_eq!(slab.entries[cur.as_usize()].meta.lru_prev, prev);
             forward.push(cur);
             assert!(forward.len() <= slab.len);
             prev = cur;
-            cur = slab.entries[cur as usize].meta.lru_next;
+            cur = slab.entries[cur.as_usize()].meta.lru_next;
         }
         assert_eq!(prev, slab.lru_tail);
         assert_eq!(forward.len(), slab.len);
 
         let mut backward = Vec::with_capacity(slab.len);
         let mut cur = slab.lru_tail;
-        let mut next = NONE_IDX;
-        while cur != NONE_IDX {
-            assert_eq!(slab.entries[cur as usize].meta.lru_next, next);
+        let mut next = FlowIdx::NONE;
+        while cur.is_some() {
+            assert_eq!(slab.entries[cur.as_usize()].meta.lru_next, next);
             backward.push(cur);
             assert!(backward.len() <= slab.len);
             next = cur;
-            cur = slab.entries[cur as usize].meta.lru_prev;
+            cur = slab.entries[cur.as_usize()].meta.lru_prev;
         }
         assert_eq!(next, slab.lru_head);
         backward.reverse();
@@ -613,7 +592,7 @@ mod tests {
 
         // Every live slot must resolve to itself via the open-addressing index table.
         for &slot_idx in &forward {
-            let entry_key = slab.entries[slot_idx as usize].hot.key;
+            let entry_key = slab.entries[slot_idx.as_usize()].hot.key;
             let pos = slab.find_index_pos(&entry_key).expect("live key missing");
             assert_eq!(slab.index_slots[pos], slot_idx);
         }
@@ -630,59 +609,59 @@ mod tests {
         let k3 = key(3);
         let k4 = key(4);
 
-        let (i1, e1) = slab.insert_or_evict(k1, 10);
-        let (i2, e2) = slab.insert_or_evict(k2, 11);
-        let (i3, e3) = slab.insert_or_evict(k3, 12);
+        let (i1, e1) = slab.insert_or_evict(k1, MonotonicSec::new(10));
+        let (i2, e2) = slab.insert_or_evict(k2, MonotonicSec::new(11));
+        let (i3, e3) = slab.insert_or_evict(k3, MonotonicSec::new(12));
         assert!(e1.is_none() && e2.is_none() && e3.is_none());
         assert_eq!(slab.len(), 3);
         assert!(!slab.is_empty());
 
-        // Fresh entries initialize auxiliary slab pointers to the u32::MAX sentinel.
+        // Fresh entries initialize auxiliary slab pointers to the NONE sentinel.
         let entry1 = slab.get(&k1).unwrap();
-        assert_eq!(entry1.hot.stage2_idx, u32::MAX);
-        assert_eq!(entry1.meta.meta_idx, u32::MAX);
-        assert_eq!(entry1.hot.last_seen_tick, 10);
+        assert_eq!(entry1.hot.stage2_idx, Stage2Idx::NONE);
+        assert_eq!(entry1.meta.meta_idx, MetaIdx::NONE);
+        assert_eq!(entry1.hot.last_seen_tick, MonotonicSec::new(10));
 
         // Attach auxiliary indices to verify they are returned verbatim on eviction.
-        slab.get_mut(&k1).unwrap().hot.stage2_idx = 11;
-        slab.get_mut(&k1).unwrap().meta.meta_idx = 21;
-        slab.get_mut(&k2).unwrap().hot.stage2_idx = 12;
-        slab.get_mut(&k2).unwrap().meta.meta_idx = 22;
+        slab.get_mut(&k1).unwrap().hot.stage2_idx = Stage2Idx::new(11);
+        slab.get_mut(&k1).unwrap().meta.meta_idx = MetaIdx::new(21);
+        slab.get_mut(&k2).unwrap().hot.stage2_idx = Stage2Idx::new(12);
+        slab.get_mut(&k2).unwrap().meta.meta_idx = MetaIdx::new(22);
 
         // Touch k1 so LRU order becomes [MRU: k1, k3, LRU: k2].
-        slab.touch(i1, 20);
-        assert_eq!(slab.get(&k1).unwrap().hot.last_seen_tick, 20);
+        slab.touch(i1, MonotonicSec::new(20));
+        assert_eq!(slab.get(&k1).unwrap().hot.last_seen_tick, MonotonicSec::new(20));
 
         // Re-inserting existing k3 promotes it to MRU without evicting anyone.
-        let (i3_again, ev_dup) = slab.insert_or_evict(k3, 25);
+        let (i3_again, ev_dup) = slab.insert_or_evict(k3, MonotonicSec::new(25));
         assert_eq!(i3_again, i3);
         assert!(ev_dup.is_none());
-        assert_eq!(slab.get(&k3).unwrap().hot.last_seen_tick, 25);
+        assert_eq!(slab.get(&k3).unwrap().hot.last_seen_tick, MonotonicSec::new(25));
 
         // Inserting k4 at exact capacity must evict k2 (the oldest untouched slot).
-        let (i4, evicted) = slab.insert_or_evict(k4, 30);
+        let (i4, evicted) = slab.insert_or_evict(k4, MonotonicSec::new(30));
         assert_eq!(i4, i2);
         assert_eq!(
             evicted,
             Some(EvictedFlow {
                 key: k2,
-                stage2_idx: 12,
-                meta_idx: 22,
+                stage2_idx: Stage2Idx::new(12),
+                meta_idx: MetaIdx::new(22),
             })
         );
         assert!(slab.get(&k2).is_none());
-        assert_eq!(slab.get(&k4).unwrap().hot.stage2_idx, u32::MAX);
-        assert_eq!(slab.get(&k4).unwrap().meta.meta_idx, u32::MAX);
-        assert_eq!(slab.get(&k1).unwrap().hot.stage2_idx, 11);
-        assert_eq!(slab.get(&k1).unwrap().meta.meta_idx, 21);
+        assert_eq!(slab.get(&k4).unwrap().hot.stage2_idx, Stage2Idx::NONE);
+        assert_eq!(slab.get(&k4).unwrap().meta.meta_idx, MetaIdx::NONE);
+        assert_eq!(slab.get(&k1).unwrap().hot.stage2_idx, Stage2Idx::new(11));
+        assert_eq!(slab.get(&k1).unwrap().meta.meta_idx, MetaIdx::new(21));
 
         // Touching a removed or out-of-range index must be a safe no-op.
         assert!(slab.remove(&k1).is_some());
         assert!(slab.remove(&k1).is_none());
-        slab.touch(i1, 999);
-        slab.touch(999, 999);
+        slab.touch(i1, MonotonicSec::new(999));
+        slab.touch(FlowIdx::new(999), MonotonicSec::new(999));
         assert_eq!(slab.get_by_idx(i1), None);
-        assert_eq!(slab.get_by_idx(999), None);
+        assert_eq!(slab.get_by_idx(FlowIdx::new(999)), None);
         assert_eq!(slab.len(), 2);
         assert_slab_invariants(&slab);
     }
@@ -692,19 +671,19 @@ mod tests {
         let mut single = FlowSlab::new(1);
         let k1 = key(10);
         let k2 = key(20);
-        let (s1, ev1) = single.insert_or_evict(k1, 1);
-        assert_eq!(s1, 0);
+        let (s1, ev1) = single.insert_or_evict(k1, MonotonicSec::new(1));
+        assert_eq!(s1, FlowIdx::new(0));
         assert!(ev1.is_none());
-        single.get_mut(&k1).unwrap().hot.stage2_idx = 7;
-        single.get_mut(&k1).unwrap().meta.meta_idx = 9;
-        let (s2, ev2) = single.insert_or_evict(k2, 2);
-        assert_eq!(s2, 0);
+        single.get_mut(&k1).unwrap().hot.stage2_idx = Stage2Idx::new(7);
+        single.get_mut(&k1).unwrap().meta.meta_idx = MetaIdx::new(9);
+        let (s2, ev2) = single.insert_or_evict(k2, MonotonicSec::new(2));
+        assert_eq!(s2, FlowIdx::new(0));
         assert_eq!(
             ev2,
             Some(EvictedFlow {
                 key: k1,
-                stage2_idx: 7,
-                meta_idx: 9,
+                stage2_idx: Stage2Idx::new(7),
+                meta_idx: MetaIdx::new(9),
             })
         );
         assert!(single.remove(&k2).is_some());
@@ -717,7 +696,7 @@ mod tests {
         let mut live = Vec::new();
         for id in 0..8 {
             let k = key(id);
-            slab.insert_or_evict(k, id);
+            slab.insert_or_evict(k, MonotonicSec::new(id));
             live.push(k);
         }
         for id in (0..8).step_by(2) {
@@ -726,7 +705,10 @@ mod tests {
             assert!(slab.remove(&key(id)).is_none());
         }
         for id in (1..8).step_by(2) {
-            assert_eq!(slab.get(&key(id)).unwrap().hot.last_seen_tick, id);
+            assert_eq!(
+                slab.get(&key(id)).unwrap().hot.last_seen_tick,
+                MonotonicSec::new(id)
+            );
         }
         assert_slab_invariants(&slab);
     }
@@ -737,7 +719,8 @@ mod tests {
         const KEY_SPACE: u32 = 160;
 
         let mut slab = FlowSlab::new(CAPACITY);
-        let mut model: HashMap<CanonicalFlowKey, (u32, u32, u32)> = HashMap::new();
+        let mut model: HashMap<CanonicalFlowKey, (MonotonicSec, Stage2Idx, MetaIdx)> =
+            HashMap::new();
         let mut order: Vec<CanonicalFlowKey> = Vec::new(); // front = LRU, back = MRU
         let mut rng: u64 = 0x517c_c1b7_2722_0a95;
         let mut next_rand = || {
@@ -748,15 +731,16 @@ mod tests {
         };
 
         for tick in 0u32..5_000 {
+            let now = MonotonicSec::new(tick);
             let k = key((next_rand() % u64::from(KEY_SPACE)) as u32);
             match next_rand() % 10 {
                 0..=4 => {
-                    let (idx, evicted) = slab.insert_or_evict(k, tick);
+                    let (idx, evicted) = slab.insert_or_evict(k, now);
                     if let Some(pos) = order.iter().position(|item| *item == k) {
                         assert!(evicted.is_none());
                         order.remove(pos);
                         order.push(k);
-                        model.get_mut(&k).unwrap().0 = tick;
+                        model.get_mut(&k).unwrap().0 = now;
                     } else {
                         if order.len() == CAPACITY {
                             let expected_key = order.remove(0);
@@ -772,13 +756,13 @@ mod tests {
                         } else {
                             assert!(evicted.is_none());
                         }
-                        let s2 = tick.wrapping_mul(3);
-                        let meta = tick.wrapping_mul(5);
+                        let s2 = Stage2Idx::new(tick.wrapping_mul(3));
+                        let meta = MetaIdx::new(tick.wrapping_mul(5));
                         let entry = slab.get_by_idx_mut(idx).unwrap();
                         entry.hot.stage2_idx = s2;
                         entry.meta.meta_idx = meta;
                         order.push(k);
-                        model.insert(k, (tick, s2, meta));
+                        model.insert(k, (now, s2, meta));
                     }
                 }
                 5..=6 => {
@@ -790,11 +774,11 @@ mod tests {
                         assert_eq!(entry.meta.meta_idx, exp_meta);
                         let pos = slab.find_index_pos(&k).unwrap();
                         let idx = slab.index_slots[pos];
-                        slab.touch(idx, tick);
+                        slab.touch(idx, now);
                         let ord_pos = order.iter().position(|item| *item == k).unwrap();
                         order.remove(ord_pos);
                         order.push(k);
-                        model.get_mut(&k).unwrap().0 = tick;
+                        model.get_mut(&k).unwrap().0 = now;
                     } else {
                         assert!(got.is_none());
                     }
@@ -835,7 +819,7 @@ mod tests {
         let mut s2_empty = Stage2Slab::new(0);
         assert_eq!(s2_empty.alloc(), None);
         assert_eq!(s2_empty.free_count(), 0);
-        assert!(!s2_empty.release(0));
+        assert!(!s2_empty.release(Stage2Idx::new(0)));
 
         let mut s2 = Stage2Slab::new(66);
         assert_eq!(s2.capacity(), 66);
@@ -848,10 +832,10 @@ mod tests {
         }
         assert_eq!(s2.free_count(), 0);
         assert_eq!(s2.alloc(), None);
-        assert_eq!(s2.get(66), None);
-        assert_eq!(s2.get_mut(u32::MAX), None);
-        assert!(!s2.release(66));
-        assert!(!s2.release(u32::MAX));
+        assert_eq!(s2.get(Stage2Idx::new(66)), None);
+        assert_eq!(s2.get_mut(Stage2Idx::NONE), None);
+        assert!(!s2.release(Stage2Idx::new(66)));
+        assert!(!s2.release(Stage2Idx::NONE));
 
         // Release, reject double-release, verify zeroized reuse across >64-bit bitmap boundary.
         let recycled = s2_ids[65];

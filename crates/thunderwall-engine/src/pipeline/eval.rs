@@ -1,13 +1,14 @@
 //! Lazy DPI orchestration, policy evaluation, decision tracking, and helpers.
 
 use thunderwall_common::{
-    EVASION_SIGNAL_DNS_INVALID_PROTO, EVASION_SIGNAL_DNS_MISMATCH, EVASION_SIGNAL_DPI_TRUNCATED,
-    EVASION_SIGNAL_HTTP_CL_TE_CONFLICT, EVASION_SIGNAL_HTTP_HOST_CONFLICT,
-    EVASION_SIGNAL_HTTP_INVALID_CTL, EVASION_SIGNAL_HTTP_PATH_TRAVERSAL,
-    EVASION_SIGNAL_NDP_MAC_MISMATCH, EVASION_SIGNAL_TCP_OVERLAP, FACT_DNS, FACT_DNS_CACHE_HIT,
-    FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP, FACT_JA4T, FACT_L3_L4, FACT_NDP,
-    FACT_OPENVPN, FACT_PLUGIN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL,
-    FACT_WIREGUARD,
+    DomainHash, EVASION_SIGNAL_DNS_INVALID_PROTO, EVASION_SIGNAL_DNS_MISMATCH,
+    EVASION_SIGNAL_DPI_TRUNCATED, EVASION_SIGNAL_HTTP_CL_TE_CONFLICT,
+    EVASION_SIGNAL_HTTP_HOST_CONFLICT, EVASION_SIGNAL_HTTP_INVALID_CTL,
+    EVASION_SIGNAL_HTTP_PATH_TRAVERSAL, EVASION_SIGNAL_NDP_MAC_MISMATCH,
+    EVASION_SIGNAL_TCP_OVERLAP, Etld1Hash, FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH,
+    FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP, FACT_JA4T, FACT_L3_L4, FACT_NDP, FACT_OPENVPN,
+    FACT_PLUGIN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL, FACT_WIREGUARD,
+    Ja4Hash, MonotonicSec,
 };
 use thunderwall_dpi::flow::FlowEntry;
 use thunderwall_dpi::flow_slab::Stage2Slab;
@@ -27,7 +28,8 @@ use thunderwall_dpi::parsers::tunnels::{
 use thunderwall_dpi::quic_cid::QuicCidEntry;
 use thunderwall_dpi::reasm::{ReasmSlab, ReasmStream};
 use thunderwall_dpi::{
-    AppPluginDispatcher, AppPluginInput, AppPluginStatus, DnsCache, classify_fet,
+    AppPluginDispatcher, AppPluginInput, AppPluginStatus, DnsCache, FlowIdx, Stage2Idx,
+    classify_fet,
 };
 use thunderwall_io::parse::{ParsedIp, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, TunnelMeta};
 use thunderwall_policy::{LiveDataSetStore, PacketMeta, PolicySnapshot, RuleAction, RuleMode};
@@ -36,22 +38,22 @@ use super::fact_view::{LiveFactView, copy_tls_fields_to_view};
 use super::quic::{QuicEvalMeta, UdpQuicCtx, capture_client_initial_meta, read_quic_version};
 use super::types::{
     EvalResult, FLOW_ACTION_ALLOW, FLOW_ACTION_DROP, FLOW_ALLOW_PENDING, FLOW_DECIDED,
-    FLOW_MODE_SHADOW, FlowDecision, FlowOffload, NO_MATCHED_RULE, NONE_IDX, PacketOutcome,
-    PacketVerdict, PendingTcpAllow, PipelineReport,
+    FLOW_MODE_SHADOW, FlowDecision, FlowOffload, NO_MATCHED_RULE, PacketOutcome, PacketVerdict,
+    PendingTcpAllow, PipelineReport,
 };
 
 pub(super) fn release_stage2_slot_parts(
-    stage2_idx: u32,
+    stage2_idx: Stage2Idx,
     stage2: &mut Stage2Slab,
     reasm: &mut ReasmSlab,
     reasm_streams: &mut [ReasmStream],
     quic_reasms: &mut [QuicCryptoReasm],
     quic_active: &mut [bool],
 ) {
-    if stage2_idx == NONE_IDX {
+    if stage2_idx.is_none() {
         return;
     }
-    let idx = stage2_idx as usize;
+    let idx = stage2_idx.as_usize();
     if let Some(active) = quic_active.get_mut(idx)
         && *active
     {
@@ -170,15 +172,15 @@ pub(super) fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecisio
         RuleAction::Drop => flags |= FLOW_ACTION_DROP,
         RuleAction::ShadowLog => {}
     }
-    entry.hot.stage2_idx = NONE_IDX;
+    entry.hot.stage2_idx = Stage2Idx::NONE;
     entry.hot.flags = flags;
     entry.hot.eval_cursor = decision
         .matched_rule_id
         .and_then(|id| u32::try_from(id).ok())
         .unwrap_or(NO_MATCHED_RULE);
-    entry.meta.sni_hash = decision.sni_hash;
-    entry.meta.etld1_hash = decision.etld1_hash;
-    entry.meta.ja4_hash = decision.ja4_hash;
+    entry.meta.sni_hash = DomainHash::new(decision.sni_hash);
+    entry.meta.etld1_hash = Etld1Hash::new(decision.etld1_hash);
+    entry.meta.ja4_hash = Ja4Hash::new(decision.ja4_hash);
     entry.meta.ja4t_hash = decision.ja4t_hash;
 }
 
@@ -227,7 +229,7 @@ pub(super) fn evaluate_packet<'a>(
     pre_dns: Option<&DnsFacts<'a>>,
     pre_ja4t: Option<Ja4tFacts>,
     quic_short_hint: Option<(bool, Option<&QuicCidEntry>)>,
-    now_sec: u32,
+    now_sec: MonotonicSec,
     report: &mut PipelineReport,
 ) -> EvalResult {
     const SYN_ALLOWED_FACTS: u32 = FACT_L3_L4 | FACT_JA4T | FACT_TUNNEL;
@@ -265,7 +267,7 @@ pub(super) fn evaluate_packet<'a>(
     let mut quic_attempted = false;
     let mut quic_zero_rtt = false;
     let mut quic_need_more = false;
-    let mut quic_slot: Option<(u32, Option<u32>)> = None;
+    let mut quic_slot: Option<(FlowIdx, Option<Stage2Idx>)> = None;
     let mut quic_meta: Option<QuicEvalMeta> = None;
     if let Some(entry) = migrated_entry {
         view.quic_is_quic = true;
@@ -403,7 +405,7 @@ pub(super) fn evaluate_packet<'a>(
                                 Ok((flow_idx, stage2_idx)) => {
                                     quic_slot = Some((flow_idx, Some(stage2_idx)));
                                     let mut ja4 = [0u8; 36];
-                                    let reasm = &mut ctx.quic_reasms[stage2_idx as usize];
+                                    let reasm = &mut ctx.quic_reasms[stage2_idx.as_usize()];
                                     match reasm.process_initial(payload, &mut ja4, tls_scratch) {
                                         QuicInitialOutcome::Complete(quic) => {
                                             v.quic_version = quic.version;
@@ -583,8 +585,8 @@ pub(super) fn evaluate_packet<'a>(
                     provided |= FACT_DNS_CACHE_HIT;
                     let domain = v.tls_sni().or_else(|| v.http.and_then(|h| h.host));
                     if let Some(dom) = domain {
-                        let d_hash = fnv1a_64_ascii_lower(dom.as_bytes());
-                        let e_hash = fnv1a_64_ascii_lower(extract_etld1(dom).as_bytes());
+                        let d_hash = DomainHash::from_domain(dom);
+                        let e_hash = Etld1Hash::from_domain(dom);
                         v.dns_mismatch = d_hash != entry.domain_hash && e_hash != entry.etld1_hash;
                         provided |= FACT_DNS_MISMATCH;
                     } else if !need_more {
@@ -680,7 +682,7 @@ pub(super) fn evaluate_packet<'a>(
             {
                 quic_slot = Some((flow_idx, Some(stage2_idx)));
                 let mut ja4 = [0u8; 36];
-                let reasm = &mut ctx.quic_reasms[stage2_idx as usize];
+                let reasm = &mut ctx.quic_reasms[stage2_idx.as_usize()];
                 match reasm.process_initial(payload, &mut ja4, tls_scratch) {
                     QuicInitialOutcome::Complete(quic) => {
                         view.quic_is_quic = true;
@@ -993,7 +995,7 @@ mod tests {
         )
         .expect("policy compiles");
         let mut pipeline = InspectionPipeline::new(policy, &PipelineConfig::default());
-        let (idx, _) = pipeline.flows.insert_or_evict(key, 1);
+        let (idx, _) = pipeline.flows.insert_or_evict(key, MonotonicSec::new(1));
         let s2 = pipeline.stage2.alloc().expect("stage2 slot");
         pipeline.flows.get_by_idx_mut(idx).unwrap().hot.stage2_idx = s2;
 
@@ -1025,12 +1027,12 @@ mod tests {
         record_flow_decision(pipeline.flows.get_by_idx_mut(idx).unwrap(), &decision);
 
         let entry = pipeline.flows.get(&key).expect("flow remains in slab");
-        assert_eq!(entry.hot.stage2_idx, u32::MAX);
+        assert_eq!(entry.hot.stage2_idx, Stage2Idx::NONE);
         assert_eq!(entry.hot.flags, FLOW_DECIDED | FLOW_ACTION_DROP);
         assert_eq!(entry.hot.eval_cursor, 0);
-        assert_eq!(entry.meta.sni_hash, 0x11);
-        assert_eq!(entry.meta.etld1_hash, 0x22);
-        assert_eq!(entry.meta.ja4_hash, 0x33);
+        assert_eq!(entry.meta.sni_hash, DomainHash::new(0x11));
+        assert_eq!(entry.meta.etld1_hash, Etld1Hash::new(0x22));
+        assert_eq!(entry.meta.ja4_hash, Ja4Hash::new(0x33));
         assert_eq!(pipeline.free_stage2_slots(), 1_024);
 
         let allow_decision = FlowDecision {

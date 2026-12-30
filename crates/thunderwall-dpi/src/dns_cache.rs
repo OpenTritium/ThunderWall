@@ -13,6 +13,8 @@ use core::hint::spin_loop;
 use core::mem::{align_of, size_of};
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
+use thunderwall_common::{DomainHash, Etld1Hash, MonotonicSec};
+
 const WAYS: usize = 4;
 const MAX_READ_RETRIES: usize = 2;
 const FLAG_VALID: u32 = 1 << 0;
@@ -22,9 +24,9 @@ const FLAG_VALID: u32 = 1 << 0;
 pub struct DnsEntry {
     pub client_ip: [u8; 16],
     pub resolved_ip: [u8; 16],
-    pub domain_hash: u64,
-    pub etld1_hash: u64,
-    pub expire_sec: u32,
+    pub domain_hash: DomainHash,
+    pub etld1_hash: Etld1Hash,
+    pub expire_sec: MonotonicSec,
     pub flags: u32,
 }
 
@@ -39,14 +41,14 @@ impl DnsEntry {
         c1.copy_from_slice(&self.client_ip[8..16]);
         r0.copy_from_slice(&self.resolved_ip[..8]);
         r1.copy_from_slice(&self.resolved_ip[8..16]);
-        let meta = u64::from(self.expire_sec) | (u64::from(self.flags | FLAG_VALID) << 32);
+        let meta = u64::from(self.expire_sec.raw()) | (u64::from(self.flags | FLAG_VALID) << 32);
         [
             u64::from_ne_bytes(c0),
             u64::from_ne_bytes(c1),
             u64::from_ne_bytes(r0),
             u64::from_ne_bytes(r1),
-            self.domain_hash,
-            self.etld1_hash,
+            self.domain_hash.raw(),
+            self.etld1_hash.raw(),
             meta,
         ]
     }
@@ -59,20 +61,20 @@ impl DnsEntry {
         client_ip[8..16].copy_from_slice(&raw[1].to_ne_bytes());
         resolved_ip[..8].copy_from_slice(&raw[2].to_ne_bytes());
         resolved_ip[8..16].copy_from_slice(&raw[3].to_ne_bytes());
-        let expire_sec = raw[6] as u32;
+        let expire_sec = MonotonicSec::new(raw[6] as u32);
         let flags = (raw[6] >> 32) as u32;
         Self {
             client_ip,
             resolved_ip,
-            domain_hash: raw[4],
-            etld1_hash: raw[5],
+            domain_hash: DomainHash::new(raw[4]),
+            etld1_hash: Etld1Hash::new(raw[5]),
             expire_sec,
             flags,
         }
     }
 
     #[inline]
-    fn is_valid_at(self, now_sec: u32) -> bool {
+    fn is_valid_at(self, now_sec: MonotonicSec) -> bool {
         (self.flags & FLAG_VALID) != 0 && self.expire_sec > now_sec
     }
 }
@@ -208,7 +210,7 @@ impl DnsCache {
         &self,
         client_ip: [u8; 16],
         resolved_ip: [u8; 16],
-        now_sec: u32,
+        now_sec: MonotonicSec,
     ) -> Option<DnsEntry> {
         let base = self.set_base(&client_ip, &resolved_ip);
         for slot in &self.slots[base..base + WAYS] {
@@ -229,10 +231,10 @@ impl DnsCache {
     /// Inserts or refreshes an entry, skipping identical hot entries with >50% TTL left.
     ///
     /// Returns `true` when written, `false` when skipped (dirty check) or contended.
-    pub fn insert(&self, entry: DnsEntry, now_sec: u32, ttl_sec: u32) -> bool {
+    pub fn insert(&self, entry: DnsEntry, now_sec: MonotonicSec, ttl_sec: u32) -> bool {
         let base = self.set_base(&entry.client_ip, &entry.resolved_ip);
         let mut victim_idx = base;
-        let mut victim_expire = u32::MAX;
+        let mut victim_expire = MonotonicSec::new(u32::MAX);
 
         for offset in 0..WAYS {
             let idx = base + offset;
@@ -244,7 +246,7 @@ impl DnsCache {
                 && cur.client_ip == entry.client_ip
                 && cur.resolved_ip == entry.resolved_ip
             {
-                let remaining = cur.expire_sec.saturating_sub(now_sec);
+                let remaining = cur.expire_sec.elapsed_since(now_sec);
                 if cur.domain_hash == entry.domain_hash
                     && cur.etld1_hash == entry.etld1_hash
                     && remaining > ttl_sec / 2
@@ -255,7 +257,7 @@ impl DnsCache {
             }
             if !cur.is_valid_at(now_sec) {
                 victim_idx = idx;
-                victim_expire = 0;
+                victim_expire = MonotonicSec::ZERO;
             } else if cur.expire_sec < victim_expire {
                 victim_idx = idx;
                 victim_expire = cur.expire_sec;
@@ -285,18 +287,18 @@ mod tests {
         let entry = DnsEntry {
             client_ip: ip4(1),
             resolved_ip: ip4(2),
-            domain_hash: 0xaaa,
-            etld1_hash: 0xbbb,
-            expire_sec: 160,
+            domain_hash: DomainHash::new(0xaaa),
+            etld1_hash: Etld1Hash::new(0xbbb),
+            expire_sec: MonotonicSec::new(160),
             flags: 0,
         };
-        assert!(cache.insert(entry, 100, 60));
+        assert!(cache.insert(entry, MonotonicSec::new(100), 60));
         // Same value with >50% TTL left skips write to prevent MESI bouncing.
-        assert!(!cache.insert(entry, 110, 60));
-        let got = cache.lookup(ip4(1), ip4(2), 120).unwrap();
-        assert_eq!(got.domain_hash, 0xaaa);
-        assert_eq!(got.etld1_hash, 0xbbb);
-        assert!(cache.lookup(ip4(1), ip4(2), 160).is_none());
+        assert!(!cache.insert(entry, MonotonicSec::new(110), 60));
+        let got = cache.lookup(ip4(1), ip4(2), MonotonicSec::new(120)).unwrap();
+        assert_eq!(got.domain_hash, DomainHash::new(0xaaa));
+        assert_eq!(got.etld1_hash, Etld1Hash::new(0xbbb));
+        assert!(cache.lookup(ip4(1), ip4(2), MonotonicSec::new(160)).is_none());
     }
 
     #[test]
@@ -313,12 +315,12 @@ mod tests {
                     let entry = DnsEntry {
                         client_ip: ip4(k),
                         resolved_ip: ip4(k.wrapping_add(1)),
-                        domain_hash,
-                        etld1_hash: domain_hash ^ 0xdead_beef,
-                        expire_sec: 1_000,
+                        domain_hash: DomainHash::new(domain_hash),
+                        etld1_hash: Etld1Hash::new(domain_hash ^ 0xdead_beef),
+                        expire_sec: MonotonicSec::new(1_000),
                         flags: 0,
                     };
-                    let _ = c.insert(entry, 10, 990);
+                    let _ = c.insert(entry, MonotonicSec::new(10), 990);
                 }
             }));
         }
@@ -327,10 +329,11 @@ mod tests {
             let c = Arc::clone(&cache);
             handles.push(thread::spawn(move || {
                 for i in 0u8..255 {
-                    if let Some(got) = c.lookup(ip4(i), ip4(i.wrapping_add(1)), 10) {
+                    if let Some(got) = c.lookup(ip4(i), ip4(i.wrapping_add(1)), MonotonicSec::new(10))
+                    {
                         let expected = u64::from(i).wrapping_mul(0x1111_2222_3333_4445);
-                        assert_eq!(got.domain_hash, expected);
-                        assert_eq!(got.etld1_hash, expected ^ 0xdead_beef);
+                        assert_eq!(got.domain_hash, DomainHash::new(expected));
+                        assert_eq!(got.etld1_hash, Etld1Hash::new(expected ^ 0xdead_beef));
                     }
                 }
             }));
