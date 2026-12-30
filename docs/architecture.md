@@ -73,7 +73,7 @@ flowchart TD
     NIC <--> XDP
     XDP -->|"命中有效流 (1次查表)"| FAST
     XDP -->|"新流 / 分片 / 需深审 (经背压与心跳检查)"| XSK
-    XDP -.->|"ARP 42B摘要进 RingBuf"| TEL
+    XDP -.->|"ARP 20B摘要进 RingBuf"| TEL
     SNAP -.->|"批间与10ms唤醒检查版本号"| EVAL
     XSK --> MEM --> EVAL
     EVAL <--> DNS
@@ -93,7 +93,7 @@ flowchart TD
 
 1. **EtherType 白名单与有界头解析**：
    - 仅放行 `IPv4`/`IPv6`/`ARP`/受控 `802.1Q VLAN`（最多展开 2 层 VLAN + 可选 IPv4 变长 IHL + 最多 4 层 IPv6 扩展头）；`STP`/`LLDP` 按端口开关受控透传，未知 EtherType、超深扩展头或解析畸形**默认 `XDP_DROP`**（严禁直通）。
-   - `ARP` 在 Tier 1B 立即 `DEVMAP` 直通，同时经 `bpf_ringbuf_output()` 拷 42B 摘要异步送 Core 0（单包不双发，L1 故障也不影响 ARP）。
+   - `ARP` 在 Tier 1B 立即 `DEVMAP` 直通，同时经 `ARP_RINGBUF` 写入 20B 紧凑摘要 `thunderwall_common::ArpSummaryEvent`（字段：`sender_ip` 4B、`target_ip` 4B、`sender_mac` 6B、`vlan_id` 2B、`op` 2B、`reserved` 2B）异步送 Core 0（单包不双发，L1 故障也不影响 ARP）。
    - 任何 **IPv4/IPv6 分片包**（无完整 L4 端口）统一经 `XSKMAP` 导向固定分片重组 worker，绝不在多核 RSS 下撕裂重组表。
    - 对完整 IP 包构造 **Canonical 双向 `FlowKey`**（较小端点放 `ep0`、较大放 `ep1`；**方向 bit 绝不进 Key 结构体**，仅作局部变量）。
 2. **急刹位图快跳（`OverrideMap`）**：
@@ -102,7 +102,7 @@ flowchart TD
    - **先查独立 `BlockFlowMap`**（防海量短命正常流用 LRU 把已封禁流挤出复活！）：命中直接 `XDP_DROP`（**`BlockFlowMap` 严禁被任何 `SYN` 踢回 L1**，仅允许空闲/TTL 过期）。
    - **再查 `AllowFlowMap`**（`BPF_MAP_TYPE_LRU_HASH`）：
      - 命中且未空闲超时（TCP 300s / UDP 60s）且非 `FLOW_PROBING`：
-       - 若为普通数据包：在独立的同 Key **`BPF_MAP_TYPE_PERCPU_HASH`** 累加 `packets`/`bytes`（零原子指令、零多核缓存行乒乓！）；Tier 1B 执行 `bpf_redirect_map(&DEVMAP, peer_ifindex, XDP_DROP)` 零拷贝线速直通，Tier 1A 直接 `XDP_DROP` 丢弃镜像副本。
+       - 若为普通数据包：在独立的同 Key **`FLOW_STATS_MAP`（`BPF_MAP_TYPE_PERCPU_HASH`，value 为 `thunderwall_common::FlowStats` 16B）** 累加 `packets`/`bytes`（零原子指令、零多核缓存行乒乓！）；Tier 1B 执行 `bpf_redirect_map(&DEVMAP, peer_ifindex, XDP_DROP)` 零拷贝线速直通，Tier 1A 直接 `XDP_DROP` 丢弃镜像副本。
        - 若为 **`SYN(无ACK)` / `FIN` / `RST`**：**绝不无验证直接删改表项或踢回整条大象流**（防 100x 伪造包放大 DoS）；仅按每流限频（如 1 次/5s）将控制包副本或单包送 L1，由 L1 验证对端双向确认（`SYN-ACK` 匹配 `SEQ+1` 或 `FIN-ACK`）后再原子重置为 `FLOW_PROBING`（递增 `flow_gen`）或置 `closing` 标志缩 TTL 至 5s。
 4. **Stage 0 硬防线（仅新流/未决流触发，不拖慢大象流）**：
    - 仅下沉最高优先级的**无状态威胁黑名单 `LpmTrie`（`DROP`）**、**显式双向静态 Bypass** 与限速令牌桶，以及按 `IpTagMap` 原地更新的静态标签封禁。
@@ -116,7 +116,7 @@ flowchart TD
 > 1. **防脱同步诱饵与卸载乱序**：L1 在 DPI 前强制校验 L3/L4 校验和、禁带载荷 `SYN`（TFO）无检放行、发现同 `SEQ` 不同字节重叠分段立即打标 `evasion.tcp_overlap=true` 阻断；**严禁仅凭单向 `ClientHello` 就卸载 L0**，必须等**对端回包确认覆盖 `SEQ+len`（如 `ServerHello` 或对应 `ACK`）且首包 TX 出队完成后**，才将 `ALLOW` 回写 L0，彻底消除诱饵绕过与卸载乱序。
 > 2. **零惊群存量急刹（取代全局 `policy_epoch` 踢回）**：L0 `AllowFlowMap` 终判时留存紧凑元指纹（`sni_hash: u64` + **`etld1_hash: u64`** 支持 `*.evil.com` 泛域名 + `ja4_hash: u64` + `app_proto_id: u16` + `flow_gen: u32`）。当外部推紧急策略 `evict_existing=true` 时，**不再递增全局 epoch 把全网数万大象流惊群踢回 L1**，而是由 **Core 0 后台用 `BPF_MAP_LOOKUP_BATCH` 遍历 `AllowFlowMap` 比对指纹，命中者直接写入 `BlockFlowMap`（并经 `BPF_PROG_TYPE_SYSCALL` 校验 `flow_gen` 防 ABA 删除旧 `AllowFlowMap` + 可选发 RST）**——零惊群、零 XSK 冲爆！
 > 3. **多请求与首包暂存边界**：命中含 `http.*` 或 `payload.matches` 分支的明文流，**禁止首请求后卸载 L0**（保持在 L1 持续逐请求审查，防 HTTP/1.1 Keep-Alive 请求#2 走私）；Tier 1B 跨分段拼包**严禁长期扣留 UMEM 帧**，必须拷贝进 `ReasmSlab` 并归还 UMEM，单流暂存超时 ≤50ms，超 32KB 未闭合强制打标 `dpi.truncated=true`（默认 `DROP`）。
-> 4. **全生命周期遥测闭环**：`FlowEvent` 统一携带贯穿会话的 `flow_id: u64` 与 `oneof { FlowVerdict, FlowInterimUpdate, FlowSummary }`；Core 0 定时批量扫描 `PerCpuStats` 对活跃大流按阈值（每 10MB 或 60s）发 `FlowInterimUpdate` 防静默长流外泄，老化清理时发 `FlowSummary`（并诚实声明极高并发下内核 LRU 静默淘汰不保证 100% `FlowSummary` 触达，但 100% 保证首包 `FlowVerdict`）。
+> 4. **全生命周期遥测闭环**：`FlowEvent` 统一携带贯穿会话的 `flow_id: u64` 与 `oneof { FlowVerdict, FlowInterimUpdate, FlowSummary }`；Core 0 定时批量扫描 `PerCpuStats`（即 `FLOW_STATS_MAP`，`BPF_MAP_TYPE_PERCPU_HASH`，value 为 `thunderwall_common::FlowStats` 16B）对活跃大流按阈值（每 10MB 或 60s）发 `FlowInterimUpdate` 防静默长流外泄，老化清理时发 `FlowSummary`（并诚实声明极高并发下内核 LRU 静默淘汰不保证 100% `FlowSummary` 触达，但 100% 保证首包 `FlowVerdict`）。
 
 ### 3.2 核心交互时序
 
@@ -139,7 +139,7 @@ sequenceDiagram
 
     Note over Net,L0: 阶段二: 90%+ 大象流纯内核 0 拷贝线速直通
     Net->>L0: 包N..M (大文件/视频流)
-    L0->>L0: Override快跳(0查表) -> 命中 AllowFlowMap -> 累加 PerCpuStats
+    L0->>L0: Override快跳(0查表) -> 命中 AllowFlowMap -> 累加 PerCpuStats(FLOW_STATS_MAP)
     L0->>Net: Tier 1B DEVMAP 零拷贝直通 / Tier 1A XDP_DROP 丢弃副本
 
     Note over L0,Ext: 阶段三A: 定向急刹 (毫秒级, 0惊群)
@@ -282,16 +282,16 @@ Retina/Iris 适用于无序监测订阅，而防火墙是严格 **First-Match**�
 | TCP/IP 层 | 涵盖协议分类 | 引擎归属与落地机制 | 分期归属 |
 | :--- | :--- | :--- | :--- |
 | **L1 物理层** | `IEEE 802.3 PHY`、光学 TAP、硬件 Bypass 继电器 | 网卡驱动 / 物理基础设施 | 硬件基线 |
-| **L2 数据链路层** | `Ethernet II`、`802.1Q (VLAN)`、`QinQ`、`ARP`、`LLDP`/`STP` | **L0 eBPF**：EtherType 白名单 + 有界 VLAN 剥离 + 端口对无状态直通；`ARP` 42B 摘要经 RingBuf 送 Core 0 | Phase 1 |
+| **L2 数据链路层** | `Ethernet II`、`802.1Q (VLAN)`、`QinQ`、`ARP`、`LLDP`/`STP` | **L0 eBPF**：EtherType 白名单 + 有界 VLAN 剥离 + 端口对无状态直通；`ARP` 20B 摘要（`ArpSummaryEvent`）经 `ARP_RINGBUF` 送 Core 0 | Phase 1 |
 | **L3 网络层** | `IPv4`/`IPv6`、`ICMP`/`ICMPv6`、有界 IP 分片、`GRE`/`IPIP`、可选 `NDP` 资产采集与 `ICMP Tunnel` | **L0 eBPF**：头解析、高优黑名单 `LpmTrie`、所有分片踢入固定 L1 核；<br>**L1**：固定核 `FragSlab`（3s 回收，畸形/微小分片丢弃）；超 2 层隧道封装默认 `XDP_DROP` | 基础 Phase 1；NDP/隧道 Phase 3 |
-| **L4 传输层** | `TCP`、`UDP`、**`QUIC v1/v2`** (RFC 9000/9001/9369)、**`TLS 1.2/1.3`** | **L0 eBPF**：Canonical `Allow/BlockFlowMap` + `PerCpuStats`；<br>**L1**：`JA4T`、TCP 分段重组与反重叠、**只读 SNI 提取**（仅观测判决，不做代理式目标 IP 篡改；含 TLS 后量子跨段重组、SNI/ALPN/`JA4`/`has_ech`）、QUIC v1/v2 Initial 多包 `CRYPTO` 重组（终判前**拦截 0-RTT**） | TLS Phase 0；QUIC v1/v2 Phase 2 |
+| **L4 传输层** | `TCP`、`UDP`、**`QUIC v1/v2`** (RFC 9000/9001/9369)、**`TLS 1.2/1.3`** | **L0 eBPF**：Canonical `Allow/BlockFlowMap` + `PerCpuStats`（`FLOW_STATS_MAP`，`FlowStats` 16B）；<br>**L1**：`JA4T`、TCP 分段重组与反重叠、**只读 SNI 提取**（仅观测判决，不做代理式目标 IP 篡改；含 TLS 后量子跨段重组、SNI/ALPN/`JA4`/`has_ech`）、QUIC v1/v2 Initial 多包 `CRYPTO` 重组（终判前**拦截 0-RTT**） | TLS Phase 0；QUIC v1/v2 Phase 2 |
 | **L5 应用层** | **① 核心原生纯 Rust 解析器（只吐客观原子字段）**：`DNS` (`valid_proto`/`qname`/`etld1`/`qtype`/`label_max_len`/`rcode` 及 `DoT`/`DoH`/`DoQ` 元数据)、`HTTP/1.1`、`SSH`、`OpenVPN` (外层)、`WireGuard`、`SOCKS4/5`、`HTTP CONNECT`<br>**② 零代码规则与 SIMD 特征匹配**：商业远控 (`AnyDesk`/`ToDesk`/`RustDesk`/`TeamViewer`)、数据库与中间件 (`MySQL`/`PG`/`Redis`/`MongoDB`/`Kafka`)、Shadow-AI/SaaS、C2 指纹（全靠 **`DataSet` + 纯 Rust `aho-corasick`/`regex-automata`** 匹配）<br>**③ 可选实验/扩展套件（Feature-Gated，默认关闭）**：`SMB`/`RDP`/`DHCP`、`BitTorrent` & `PT (uTP/MSE-PE)`、通用反规避行为分析（`VLESS`/`Hysteria2`/`MTProto`/`Stratum` 统计启发式，输出 `evasion.confidence` + `signals`）、明文 `IKE` 跟踪（注：`IKEv2` 加密 ESP Child SA 需外部主机探针同步） | **有序候选集按需懒驱动 `DpiDispatcher`**（借鉴 OpenGFW 增量产出 + **`done` 早停自我注销**，4 态：`Probing -> Dissecting / Behavioral -> Decided`，观测预算仅计非重传有效载荷包，默认 ≤16 包 / 16KB）；保留内部 `CustomDissector` Rust Trait 扩展私有/OT 协议 | ① DNS/HTTP1.1/TLS Phase 0，SSH/VPN Phase 2；② Phase 2；③ Phase 3 按需 |
 
 ### 6.3 协议层与行为特征层严格解耦 + 跨连接降维 + 诚实安全边界
 
 绝不把隧道/反规避的主观判定写死在具体协议连接解析层内，统一拆为三层闭环（以 53 端口 / DNS 隧道为例）：
 
-1. **协议解析层（L1 纯客观，只吐原子事实）**：协议解析器不判断“是否隧道”，仅向 `FlowFact` 输出客观字段（如 `dns.valid_proto`、`dns.qname_len`、`dns.label_max_len`、`dns.qtype`、`dns.rcode`、`tls.sni`、`tls.has_ech`）。
+1. **协议解析层（L1 纯客观，只吐原子事实）**：协议解析器不判断“是否隧道”，仅向 `FlowFact` 输出客观字段（如 `dns.valid_proto`、`dns.qname_len`、`dns.label_max_len`、`dns.qtype`、`dns.rcode`、`tls.sni`、`tls.has_ech`；其中 `dns.qtype`/`dns.rcode` 底层以数值 wire code（`U64`）存储，策略规则支持标准符号名如 `"TXT"`、`"NULL"`、`"NXDOMAIN"`，由 `thunderwall-policy` 在编译期映射为对应 wire code）。
 2. **L1 单流行为特征层（实时毫秒级拦截显性隧道，零额外大状态）**：
    - **借鉴 OpenGFW / USENIX Security 2023 `FET`（Fully Encrypted Traffic）**：用 **5 条确定性轻量豁免规则**（`Popcount` 比特 1 密度 `3.4~4.6` + 首 6 字节/整体/连续 20B 可打印 ASCII 占比 + 已知协议头豁免）取代昂贵的 256-bin 香农熵直方图——**快 10 倍、0 持久化状态内存**。
    - **端口伪装与显性编码**：通过通用组合特征（如 `dst.port == 53 && (!dns.valid_proto || fet.yes)` 单包打死借 53 端口跑非 DNS 密文的隧道；`dns.label_max_len > 48 && dns.qtype in ["TXT","NULL"]` 抓显性编码外泄），无需给每种隧道工具写专属解析器。
@@ -422,6 +422,6 @@ flowchart LR
 | 阶段 | 校准周期 | 核心交付物 | 硬核验收门禁 |
 | :--- | :--- | :--- | :--- |
 | **Phase 0：离线内核与零爆炸规则闭环** | 4~5 周 | `proto/`（统一 `FlowEvent` + `flow_id`）、`fw-common`（`const_assert!` 字节布局）、`PcapIo`、冷热拆池 Slab + 无 UB 4-Way `DnsCache` + `bumpalo`；**`DNS`（含 `valid_proto`/`label_max_len` 原子字段）+ `HTTP/1.1` + `TLS 1.2/1.3`（只读 SNI、后量子跨段重组、`JA4`/`has_ech`）+ 0 状态 `FET` 轻量全加密特征**；**`cel-parser` + Bit-Vector 预索引 + 零分配 Typed IR + 懒 DPI** + Shadow + Fuzz 语料 | 离线回放 10 万条混合 PCAP：50→2,000 规则单包耗时近恒定、**随机交错规则与线性求值 100% 等价（零反转）**、热路径堆分配次数逼近 0、连续压测 RSS 呈直线、脱同步/重叠/超 32KB 截断/53 端口非 DNS 密文测试 100% 检出；非法规则 100% NACK。 |
-| **Phase 1：L0/L1 真机 Tier 1A/1B MVP** | 6~8 周 | `fw-ebpf`（**含 `BPF Link + Maps Pinning`**、`XDP_DRV + XDP_COPY`、`OverrideMap` 位图快跳、分离 `Allow/BlockFlowMap` + `PerCpuStats` + `IpTagMap`、EtherType 白名单、分片固定核分流、背压/心跳 `DEVMAP` 降级）；自持 AF_XDP + 40 行 `poll()`（支持对称 RSS 与单 L1 核多队列模式）；Core 0 ConnectRPC（`uds`/`tls_token`/`plaintext`）+ `FileWatch` + 分级 `rtrb` 遥测 | 1G/2.5G/10G 真机打流：大象流 Bypass 率 >90% 且真正 0 拷贝直通、空载 CPU <3%；**`SIGKILL` 强杀 `fw-engine`，200ms 内触发 `DEVMAP` 降级且 L0 黑名单不撤、办公网 ping 丢包 ≤1**；伪造 `SYN`/`FIN` 洪泛与 `ReasmSlab` 4,096 块压测不触发误降级且 RSS 平直。 |
+| **Phase 1：L0/L1 真机 Tier 1A/1B MVP** | 6~8 周 | `fw-ebpf`（**含 `BPF Link + Maps Pinning`**、`XDP_DRV + XDP_COPY`、`OverrideMap` 位图快跳、分离 `Allow/BlockFlowMap` + `PerCpuStats`（`FLOW_STATS_MAP`）+ `IpTagMap`、EtherType 白名单、分片固定核分流、背压/心跳 `DEVMAP` 降级）；自持 AF_XDP + 40 行 `poll()`（支持对称 RSS 与单 L1 核多队列模式）；Core 0 ConnectRPC（`uds`/`tls_token`/`plaintext`）+ `FileWatch` + 分级 `rtrb` 遥测 | 1G/2.5G/10G 真机打流：大象流 Bypass 率 >90% 且真正 0 拷贝直通、空载 CPU <3%；**`SIGKILL` 强杀 `fw-engine`，200ms 内触发 `DEVMAP` 降级且 L0 黑名单不撤、办公网 ping 丢包 ≤1**；伪造 `SYN`/`FIN` 洪泛与 `ReasmSlab` 4,096 块压测不触发误降级且 RSS 平直。 |
 | **Phase 2：QUIC/现代流量补齐与零中断加固** | 6~8 周 | **QUIC v1/v2 Initial 解密 + 后量子多包 `CRYPTO` 帧重组（严禁 0-RTT 透传）**；Tier 1B 跨分段原始帧暂存重放与反重叠；纯 Rust **`aho-corasick` + `regex-automata`**；**Core 0 后台批量扫描 `AllowFlowMap` 实现零惊群存量急刹**（含 `etld1_hash` 泛域名）与 `FlowInterimUpdate`/`FlowSummary`；**原地热重启（`XDP_COPY` 零硬件队列重置）**；补齐 `SSH`/`OpenVPN`/`WireGuard` 外层识别 + 7×24h 混沌 Soak 压测 | 热重启期间持续 SSH / 大文件下载 **0 断链**；`evict_existing` 泛域名封禁 50ms 内阻断存量加密连接且**零正常流回踢惊群**；Keep-Alive 请求#2 与 PQ Chrome HTTP/3 100% 检出；7×24h 混沌/碎片洪泛 Soak 零泄漏零崩溃。 |
 | **Phase 3：需求驱动的生态与扩展能力** | 按需排期 | 生产运维刚需：双机 HA / 硬件 Bypass 网卡联调、Prometheus `/metrics`、**反向出站 ConnectRPC 双向流穿 NAT 纳管**、mTLS 证书热轮换；按客户真实需求通过 feature-gated `CustomDissector` 扩展 `SMB`/`RDP`/`PT`/实验性反规避行为分析或行业私有协议。 | 反向出站穿多层 NAT 稳定纳管；HA 主备倒换与硬件 Bypass 掉电实测业务不断链。 |

@@ -5,6 +5,8 @@ use std::fmt;
 use std::io;
 
 pub mod afxdp_abi;
+#[cfg(all(target_os = "linux", feature = "afxdp"))]
+pub mod afxdp_linux;
 pub mod parse;
 pub mod pcap;
 pub mod poller;

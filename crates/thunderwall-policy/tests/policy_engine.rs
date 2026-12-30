@@ -1,6 +1,6 @@
 use thunderwall_common::{
     FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP,
-    FACT_L3_L4, FACT_TCP_OVERLAP, FACT_TLS,
+    FACT_L3_L4, FACT_OPENVPN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS, FACT_WIREGUARD,
 };
 use thunderwall_policy::{
     CandidateMask2048, Cidr, CompileErrorCode, ExprArena, FactView, FieldId, FieldType,
@@ -127,6 +127,7 @@ fn intersection_preserves_first_match_order() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn field_ids_map_cleanly_to_types_and_fact_bits() {
     let cases = [
         ("src.ip", FieldId::SrcIp, FieldType::Ip, FACT_L3_L4),
@@ -195,6 +196,62 @@ fn field_ids_map_cleanly_to_types_and_fact_bits() {
             FieldId::DnsMismatch,
             FieldType::Bool,
             FACT_DNS_MISMATCH,
+        ),
+        (
+            "quic.is_quic",
+            FieldId::QuicIsQuic,
+            FieldType::Bool,
+            FACT_QUIC,
+        ),
+        (
+            "quic.version",
+            FieldId::QuicVersion,
+            FieldType::U64,
+            FACT_QUIC,
+        ),
+        (
+            "quic.is_0rtt",
+            FieldId::QuicIs0Rtt,
+            FieldType::Bool,
+            FACT_QUIC,
+        ),
+        (
+            "ssh.present",
+            FieldId::SshPresent,
+            FieldType::Bool,
+            FACT_SSH,
+        ),
+        ("ssh.version", FieldId::SshVersion, FieldType::Str, FACT_SSH),
+        (
+            "ssh.software",
+            FieldId::SshSoftware,
+            FieldType::Str,
+            FACT_SSH,
+        ),
+        (
+            "wg.present",
+            FieldId::WgPresent,
+            FieldType::Bool,
+            FACT_WIREGUARD,
+        ),
+        ("wg.kind", FieldId::WgKind, FieldType::U64, FACT_WIREGUARD),
+        (
+            "ovpn.present",
+            FieldId::OvpnPresent,
+            FieldType::Bool,
+            FACT_OPENVPN,
+        ),
+        (
+            "ovpn.opcode",
+            FieldId::OvpnOpcode,
+            FieldType::U64,
+            FACT_OPENVPN,
+        ),
+        (
+            "ovpn.is_control_reset",
+            FieldId::OvpnIsControlReset,
+            FieldType::Bool,
+            FACT_OPENVPN,
         ),
     ];
 

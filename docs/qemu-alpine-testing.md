@@ -3,7 +3,7 @@
 This guide covers host preparation, building `thunderwall-ebpf` (once wired in Phase 1), booting a dual-NIC Alpine Linux VM with [scripts/qemu-alpine-xdp-test.sh](../scripts/qemu-alpine-xdp-test.sh), preparing Tier 1B port-pair NICs, and running the Phase 1 acceptance gates from [docs/architecture.md](architecture.md) §9.2.
 
 > [!NOTE]
-> `crates/thunderwall-ebpf` is currently a Phase 0 placeholder excluded from host workspace builds until `aya-ebpf` and `bpf-linker` are wired in Phase 1. The build and `SIGKILL` commands below apply once the eBPF program is wired.
+> `crates/thunderwall-ebpf/src/main.rs` implements the `thunderwall_xdp` Aya 0.3 program behind `--features bpf` (verified on Debian 13 `trixie` `nocloud` KVM with Linux `6.12.122+deb13-amd64`; see Section 7 below). Default host builds omit `--features bpf`.
 
 ## 1. Host Prerequisites
 
@@ -48,17 +48,19 @@ bpftool btf dump file /sys/kernel/btf/vmlinux format c | head -n 5
 
 If `/dev/kvm` is missing or not read/write by your user, `qemu-alpine-xdp-test.sh boot` falls back to TCG emulation (functional for smoke tests, not valid for latency, throughput, or CPU gates).
 
-## 2. Building `thunderwall-ebpf` with `bpf-linker` (Phase 1)
-
-Once `aya-ebpf` is added to `crates/thunderwall-ebpf/Cargo.toml`:
+## 2. Building `thunderwall-ebpf` with `bpf-linker`
 
 ```bash
 cargo +nightly build \
     --manifest-path crates/thunderwall-ebpf/Cargo.toml \
+    --features bpf \
     --target bpfel-unknown-none \
     -Z build-std=core \
     --release
 ```
+
+> [!WARNING]
+> `aya-ebpf 0.3` emits the legacy `maps` ELF section, so `bpftool prog load` (libbpf v1.0+) rejects the resulting object. Load and pin it with an `aya` Rust loader (verified with `aya 0.16`).
 
 Verify `bpf-linker` is on `PATH` and matches the host LLVM/Clang major version if you hit bitcode mismatch errors.
 
@@ -154,7 +156,7 @@ Run those commands inside the Alpine VM. Keep `eth0` untouched so SSH over `127.
 
 1. **Elephant-flow bypass rate >90% & zero-copy `DEVMAP` forwarding**:
    - Run sustained TCP/UDP traffic between `ns-left` and `ns-right` (e.g., `iperf3`) while ThunderWall is active in Tier 1B.
-   - Verify established flows appear in `/sys/fs/bpf/thunderwall/maps/AllowFlowMap`, packet/byte counters increment in `/sys/fs/bpf/thunderwall/maps/FlowStatsMap`, and L1 XSK delivery drops to control/new-flow packets only.
+   - Verify established flows appear in `/sys/fs/bpf/thunderwall/maps/ALLOW_FLOW_MAP`, packet/byte counters increment in `/sys/fs/bpf/thunderwall/maps/FLOW_STATS_MAP`, and L1 XSK delivery drops to control/new-flow packets only.
 2. **Idle CPU <3%**:
    - Measure steady-state process CPU with no traffic (validate definitively on bare-metal hardware, not TCG).
 3. **`SIGKILL` fail-open survival (≤1 dropped ping, L0 denies retained)**:
@@ -166,7 +168,25 @@ Run those commands inside the Alpine VM. Keep `eth0` untouched so SSH over `127.
      - `DEVMAP` fail-open activates within 200ms (never `XDP_PASS` in Tier 1B).
      - `≤1` ping packet is dropped.
      - Pinned `bpf_link`s and maps under `/sys/fs/bpf/thunderwall/` remain intact via `bpftool link show` and `bpftool map show`.
-     - Existing `BlockFlowMap` / `Stage0DenyTrie` / `OverrideMap` denies continue dropping traffic.
+     - Existing `BLOCK_FLOW_MAP` / `STAGE0_DENY_V4` / `OVERRIDE_FLOW_MAP` / `OVERRIDE_IPV4_MAP` denies continue dropping traffic.
 4. **Forged `SYN`/`FIN` flood & `ReasmSlab` 4,096-block pressure test**:
-   - Inject forged `SYN`/`FIN` packets against an established `AllowFlowMap` flow and verify they are rate-limited to L1 without tearing down the flow or evicting `BlockFlowMap` entries.
+   - Inject forged `SYN`/`FIN` packets against an established `ALLOW_FLOW_MAP` flow and verify they are rate-limited to L1 without tearing down the flow or evicting `BLOCK_FLOW_MAP` entries.
    - Saturate `ReasmSlab` up to 4,096 blocks and verify no false `Degraded` transition occurs and process RSS stays flat.
+
+## 7. Verified Debian 13 (`trixie`) `nocloud` KVM Workflow
+
+Commit `213dfbf` verified `thunderwall-ebpf` end-to-end inside a **Debian 13 (`trixie`) `nocloud` qcow2** KVM VM (bootable directly via `./scripts/qemu-alpine-xdp-test.sh boot /path/to/debian-13-nocloud-amd64.qcow2`).
+
+- **Why Debian 13 `nocloud` beats Kali / full ISOs**: it is a minimal headless qcow2 cloud image with no installer step, desktop, or pentest bloat, boots straight to a root serial console under KVM, and ships Linux `6.12.122+deb13-amd64` with BTF and `AF_XDP` support out of the box.
+- **In-guest packages**:
+  ```bash
+  apt-get update && apt-get install -y openssh-server ethtool bpftool iputils-ping tcpdump iperf3
+  ```
+- **Kernel BTF / `XDP_SOCKETS` check**:
+  ```bash
+  uname -r   # verified on 6.12.122+deb13-amd64
+  ls -l /sys/kernel/btf/vmlinux
+  grep -E 'CONFIG_(BPF_SYSCALL|DEBUG_INFO_BTF|XDP_SOCKETS)=' "/boot/config-$(uname -r)"
+  ```
+- **`aya 0.16` loader requirement**: `aya-ebpf 0.3` emits the legacy `maps` ELF section, so `bpftool prog load` (libbpf v1.0+) rejects the ELF. Load and pin `thunderwall_xdp` via an **`aya 0.16`** Rust loader (verified verifier PASS: `xlated 14672B`, `jited 8794B`, `XDP_DRV` attach + bpffs pin survival across `SIGABRT` `rc=134`).
+- **`bpftool prog run` `ctx_in` gotcha**: When supplying `ctx_in`, Linux `bpf_prog_test_run_xdp` does **not** auto-populate `xdp_md.data_end`. Write `data.len() as u32` at byte offset `4`, and set `ingress_ifindex` (offset `12`) to a real netdev index on the guest kernel (e.g., `lo=1`, `enp0s3=3`). All **15/15** `bpftool prog run` cases passed with this context layout.

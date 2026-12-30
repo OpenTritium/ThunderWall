@@ -1,17 +1,25 @@
 //! Deterministic offline PCAP replay pipeline for Phase 0 verification.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use thunderwall_common::{
     CanonicalFlowKey, FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED,
-    FACT_FET, FACT_HTTP, FACT_L3_L4, FACT_TCP_OVERLAP, FACT_TLS,
+    FACT_FET, FACT_HTTP, FACT_L3_L4, FACT_OPENVPN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS,
+    FACT_WIREGUARD,
 };
 use thunderwall_dpi::flow::FlowEntry;
 use thunderwall_dpi::flow_slab::{FlowSlab, Stage2Slab};
-use thunderwall_dpi::hash::{extract_etld1, fnv1a_64_ascii_lower};
+use thunderwall_dpi::hash::{extract_etld1, fnv1a_64, fnv1a_64_ascii_lower};
 use thunderwall_dpi::parsers::dns::{DnsFacts, parse_dns, parse_dns_tcp};
 use thunderwall_dpi::parsers::http::{HttpFacts, HttpParseStatus, parse_http1_request};
+use thunderwall_dpi::parsers::quic::{
+    QuicCryptoReasm, QuicInitialOutcome, QuicPacketKind, classify_quic_packet,
+};
 use thunderwall_dpi::parsers::tls::{TlsParseStatus, TlsScratch, parse_tls_client_hello_buffered};
+use thunderwall_dpi::parsers::tunnels::{
+    OpenVpnFacts, SshFacts, WireGuardKind, parse_openvpn_outer, parse_ssh_banner,
+    parse_wireguard_outer,
+};
 use thunderwall_dpi::reasm::{DEFAULT_MAX_FLOW_BYTES, ReasmError, ReasmSlab, ReasmStream};
 use thunderwall_dpi::{DnsCache, DnsEntry, classify_fet};
 use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, ParsedIp, parse_frame};
@@ -39,6 +47,8 @@ pub struct PipelineConfig {
     pub dns_cache_sets: usize,
     /// Seed for `DnsCache` hashing.
     pub dns_cache_seed: u64,
+    /// Fixed capacity of the pending DNS query table (evicts expired/oldest when full).
+    pub pending_dns_capacity: usize,
     /// Trusted DNS resolver addresses (empty = accept only matching in-flight queries).
     pub trusted_dns_servers: HashSet<[u8; 16]>,
 }
@@ -52,6 +62,7 @@ impl Default for PipelineConfig {
             max_pages_per_source: Some(64),
             dns_cache_sets: 1_024,
             dns_cache_seed: 0x517c_c1b7_2722_0a95,
+            pending_dns_capacity: 4_096,
             trusted_dns_servers: HashSet::new(),
         }
     }
@@ -88,13 +99,239 @@ pub struct PipelineReport {
     pub reasm_pool_exhausted: u64,
     pub flow_evictions: u64,
     pub dns_cache_inserts: u64,
+    pub pending_dns_evictions: u64,
+    /// Number of QUIC `0-RTT` datagrams intercepted before an Initial decision (held without
+    /// emitting `Allow`, or explicitly dropped when a `FACT_QUIC` `Drop` rule matches).
+    pub quic_0rtt_held: u64,
     pub decisions: Vec<FlowDecision>,
 }
+
+type PendingDnsKey = ([u8; 16], u16, u16);
 
 #[derive(Clone, Copy)]
 struct PendingDnsQuery {
     qname_hash: u64,
     expire_sec: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PendingDnsSlot {
+    key: PendingDnsKey,
+    qname_hash: u64,
+    expire_sec: u32,
+    prev: u32,
+    next: u32,
+}
+
+impl Default for PendingDnsSlot {
+    fn default() -> Self {
+        Self {
+            key: ([0u8; 16], 0, 0),
+            qname_hash: 0,
+            expire_sec: 0,
+            prev: NONE_IDX,
+            next: NONE_IDX,
+        }
+    }
+}
+
+/// Fixed-capacity, zero-allocation-after-init pending DNS query table using open addressing
+/// with backward-shift deletion and an intrusive recency list (oldest at tail, newest at head).
+struct PendingDnsTable {
+    slots: Box<[PendingDnsSlot]>,
+    index_slots: Box<[u32]>,
+    index_mask: usize,
+    free_list: Box<[u32]>,
+    free_top: usize,
+    len: usize,
+    head: u32,
+    tail: u32,
+}
+
+impl PendingDnsTable {
+    fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "PendingDnsTable capacity must be at least 1");
+        assert!(
+            capacity <= (u32::MAX - 1) as usize,
+            "PendingDnsTable capacity exceeds u32 index space"
+        );
+        let index_len = capacity
+            .checked_mul(2)
+            .and_then(usize::checked_next_power_of_two)
+            .expect("PendingDnsTable index size overflow");
+        let slots = vec![PendingDnsSlot::default(); capacity].into_boxed_slice();
+        let index_slots = vec![NONE_IDX; index_len].into_boxed_slice();
+        let free_list: Box<[u32]> = (0..capacity).rev().map(|idx| idx as u32).collect();
+        Self {
+            slots,
+            index_slots,
+            index_mask: index_len - 1,
+            free_list,
+            free_top: capacity,
+            len: 0,
+            head: NONE_IDX,
+            tail: NONE_IDX,
+        }
+    }
+
+    #[inline]
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Inserts or refreshes `key`. Returns `true` if a live (unexpired) entry was evicted.
+    fn insert(
+        &mut self,
+        key: PendingDnsKey,
+        qname_hash: u64,
+        expire_sec: u32,
+        now_sec: u32,
+    ) -> bool {
+        if let Some(pos) = self.find_index_pos(&key) {
+            let idx = self.index_slots[pos];
+            self.slots[idx as usize].qname_hash = qname_hash;
+            self.slots[idx as usize].expire_sec = expire_sec;
+            if self.head != idx {
+                self.unlink(idx);
+                self.push_front(idx);
+            }
+            return false;
+        }
+
+        let (idx, evicted_live) = if self.free_top > 0 {
+            self.free_top -= 1;
+            (self.free_list[self.free_top], false)
+        } else {
+            let victim_idx = self.tail;
+            debug_assert_ne!(victim_idx, NONE_IDX);
+            let victim = self.slots[victim_idx as usize];
+            let evicted_live = victim.expire_sec >= now_sec;
+            let victim_pos = self
+                .find_index_pos(&victim.key)
+                .expect("evicted PendingDnsTable slot missing from index");
+            self.remove_from_index(victim_pos);
+            self.unlink(victim_idx);
+            self.len -= 1;
+            (victim_idx, evicted_live)
+        };
+
+        self.slots[idx as usize] = PendingDnsSlot {
+            key,
+            qname_hash,
+            expire_sec,
+            prev: NONE_IDX,
+            next: NONE_IDX,
+        };
+        self.len += 1;
+        self.insert_into_index(idx, &key);
+        self.push_front(idx);
+        evicted_live
+    }
+
+    fn remove(&mut self, key: &PendingDnsKey) -> Option<PendingDnsQuery> {
+        let pos = self.find_index_pos(key)?;
+        let idx = self.index_slots[pos];
+        let slot = self.slots[idx as usize];
+        self.remove_from_index(pos);
+        self.unlink(idx);
+        self.slots[idx as usize] = PendingDnsSlot::default();
+        self.free_list[self.free_top] = idx;
+        self.free_top += 1;
+        self.len -= 1;
+        Some(PendingDnsQuery {
+            qname_hash: slot.qname_hash,
+            expire_sec: slot.expire_sec,
+        })
+    }
+
+    #[inline]
+    fn bucket_for_key(&self, key: &PendingDnsKey) -> usize {
+        (hash_pending_dns_key(key) as usize) & self.index_mask
+    }
+
+    fn find_index_pos(&self, key: &PendingDnsKey) -> Option<usize> {
+        let mut pos = self.bucket_for_key(key);
+        loop {
+            let slot_idx = self.index_slots[pos];
+            if slot_idx == NONE_IDX {
+                return None;
+            }
+            if &self.slots[slot_idx as usize].key == key {
+                return Some(pos);
+            }
+            pos = (pos + 1) & self.index_mask;
+        }
+    }
+
+    fn insert_into_index(&mut self, slot_idx: u32, key: &PendingDnsKey) {
+        let mut pos = self.bucket_for_key(key);
+        loop {
+            if self.index_slots[pos] == NONE_IDX {
+                self.index_slots[pos] = slot_idx;
+                return;
+            }
+            pos = (pos + 1) & self.index_mask;
+        }
+    }
+
+    fn remove_from_index(&mut self, mut hole: usize) {
+        let mask = self.index_mask;
+        let mut next = (hole + 1) & mask;
+        loop {
+            let slot_idx = self.index_slots[next];
+            if slot_idx == NONE_IDX {
+                self.index_slots[hole] = NONE_IDX;
+                return;
+            }
+            let ideal = self.bucket_for_key(&self.slots[slot_idx as usize].key);
+            let dist_next = next.wrapping_sub(ideal) & mask;
+            let dist_hole = hole.wrapping_sub(ideal) & mask;
+            if dist_hole < dist_next {
+                self.index_slots[hole] = slot_idx;
+                hole = next;
+            }
+            next = (next + 1) & mask;
+        }
+    }
+
+    fn push_front(&mut self, idx: u32) {
+        let slot = &mut self.slots[idx as usize];
+        slot.prev = NONE_IDX;
+        slot.next = self.head;
+        if self.head == NONE_IDX {
+            self.tail = idx;
+        } else {
+            self.slots[self.head as usize].prev = idx;
+        }
+        self.head = idx;
+    }
+
+    fn unlink(&mut self, idx: u32) {
+        let prev = self.slots[idx as usize].prev;
+        let next = self.slots[idx as usize].next;
+        if prev == NONE_IDX {
+            self.head = next;
+        } else {
+            self.slots[prev as usize].next = next;
+        }
+        if next == NONE_IDX {
+            self.tail = prev;
+        } else {
+            self.slots[next as usize].prev = prev;
+        }
+        let slot = &mut self.slots[idx as usize];
+        slot.prev = NONE_IDX;
+        slot.next = NONE_IDX;
+    }
+}
+
+#[inline]
+fn hash_pending_dns_key(key: &PendingDnsKey) -> u64 {
+    let mut buf = [0u8; 20];
+    buf[..16].copy_from_slice(&key.0);
+    buf[16..18].copy_from_slice(&key.1.to_ne_bytes());
+    buf[18..20].copy_from_slice(&key.2.to_ne_bytes());
+    fnv1a_64(&buf)
 }
 
 /// Zero-allocation, 100% safe fact view bridging `thunderwall-dpi` into `thunderwall-policy`.
@@ -115,6 +352,12 @@ struct LiveFactView<'a> {
     dpi_truncated: bool,
     dns_cache_hit: bool,
     dns_mismatch: bool,
+    quic_is_quic: bool,
+    quic_version: u32,
+    quic_is_0rtt: bool,
+    ssh: Option<SshFacts<'a>>,
+    wg_kind: Option<WireGuardKind>,
+    ovpn: Option<OpenVpnFacts>,
 }
 
 impl Default for LiveFactView<'_> {
@@ -135,6 +378,12 @@ impl Default for LiveFactView<'_> {
             dpi_truncated: false,
             dns_cache_hit: false,
             dns_mismatch: false,
+            quic_is_quic: false,
+            quic_version: 0,
+            quic_is_0rtt: false,
+            ssh: None,
+            wg_kind: None,
+            ovpn: None,
         }
     }
 }
@@ -168,6 +417,12 @@ impl FactView for LiveFactView<'_> {
             FieldId::DpiTruncated => self.dpi_truncated,
             FieldId::DnsCacheHit => self.dns_cache_hit,
             FieldId::DnsMismatch => self.dns_mismatch,
+            FieldId::QuicIsQuic => self.quic_is_quic,
+            FieldId::QuicIs0Rtt => self.quic_is_0rtt,
+            FieldId::SshPresent => self.ssh.is_some(),
+            FieldId::WgPresent => self.wg_kind.is_some(),
+            FieldId::OvpnPresent => self.ovpn.is_some(),
+            FieldId::OvpnIsControlReset => self.ovpn.is_some_and(|o| o.is_control_reset),
             _ => false,
         }
     }
@@ -178,6 +433,15 @@ impl FactView for LiveFactView<'_> {
             FieldId::DnsRcode => self.dns.map_or(0, |d| u64::from(d.rcode)),
             FieldId::DnsLabelMaxLen => self.dns.map_or(0, |d| u64::from(d.label_max_len)),
             FieldId::DnsQnameLen => self.dns.map_or(0, |d| u64::from(d.qname_len)),
+            FieldId::QuicVersion => u64::from(self.quic_version),
+            FieldId::WgKind => match self.wg_kind {
+                None => 0,
+                Some(WireGuardKind::Initiation) => 1,
+                Some(WireGuardKind::Response) => 2,
+                Some(WireGuardKind::CookieReply) => 3,
+                Some(WireGuardKind::Transport) => 4,
+            },
+            FieldId::OvpnOpcode => self.ovpn.map_or(0, |o| u64::from(o.opcode)),
             _ => 0,
         }
     }
@@ -195,6 +459,8 @@ impl FactView for LiveFactView<'_> {
             FieldId::TlsJa4 if self.has_ja4 => {
                 core::str::from_utf8(&self.tls_ja4_buf).unwrap_or("")
             }
+            FieldId::SshVersion => self.ssh.map_or("", |s| s.proto_version),
+            FieldId::SshSoftware => self.ssh.map_or("", |s| s.software),
             _ => "",
         }
     }
@@ -207,9 +473,11 @@ pub struct Phase0Pipeline {
     stage2: Stage2Slab,
     reasm: ReasmSlab,
     reasm_streams: Box<[ReasmStream]>,
+    quic_reasms: Box<[QuicCryptoReasm]>,
+    quic_active: Box<[bool]>,
     dns_cache: DnsCache,
     trusted_dns_servers: HashSet<[u8; 16]>,
-    pending_dns: HashMap<([u8; 16], u16, u16), PendingDnsQuery>,
+    pending_dns: PendingDnsTable,
     scratch: Box<[u8]>,
     tls_scratch: TlsScratch,
 }
@@ -221,6 +489,7 @@ impl std::fmt::Debug for Phase0Pipeline {
             .field("active_flows", &self.flows.len())
             .field("free_stage2_slots", &self.stage2.free_count())
             .field("free_reasm_pages", &self.reasm.free_pages())
+            .field("pending_dns_len", &self.pending_dns.len())
             .field("dns_cache", &self.dns_cache)
             .finish_non_exhaustive()
     }
@@ -237,16 +506,21 @@ impl Phase0Pipeline {
             config.max_pages_per_source,
         );
         let reasm_streams = vec![ReasmStream::new(); config.stage2_capacity].into_boxed_slice();
+        let quic_reasms = vec![QuicCryptoReasm::new(); config.stage2_capacity].into_boxed_slice();
+        let quic_active = vec![false; config.stage2_capacity].into_boxed_slice();
         let dns_cache = DnsCache::new(config.dns_cache_sets, config.dns_cache_seed);
+        let pending_dns = PendingDnsTable::new(config.pending_dns_capacity);
         Self {
             policy,
             flows,
             stage2,
             reasm,
             reasm_streams,
+            quic_reasms,
+            quic_active,
             dns_cache,
             trusted_dns_servers: config.trusted_dns_servers.clone(),
-            pending_dns: HashMap::new(),
+            pending_dns,
             scratch: vec![0u8; DEFAULT_MAX_FLOW_BYTES].into_boxed_slice(),
             tls_scratch: TlsScratch::new(),
         }
@@ -256,6 +530,18 @@ impl Phase0Pipeline {
     #[inline]
     pub const fn active_flows(&self) -> usize {
         self.flows.len()
+    }
+
+    /// Returns a live `FlowEntry` by canonical flow key for inspection/tests.
+    #[inline]
+    pub fn flow_entry(&self, key: &CanonicalFlowKey) -> Option<&FlowEntry> {
+        self.flows.get(key)
+    }
+
+    /// Returns the number of in-flight DNS queries currently tracked in `PendingDnsTable`.
+    #[inline]
+    pub const fn pending_dns_len(&self) -> usize {
+        self.pending_dns.len()
     }
 
     /// Returns the number of free `Stage2Slab` slots available for pending TCP flows.
@@ -318,6 +604,7 @@ impl Phase0Pipeline {
                 &self.policy,
                 &self.dns_cache,
                 &mut self.tls_scratch,
+                None,
                 &pkt,
                 &meta,
                 pkt.l4_payload,
@@ -339,42 +626,29 @@ impl Phase0Pipeline {
         report: &mut PipelineReport,
     ) {
         if pkt.dst_port == 53 || pkt.src_port == 53 {
-            let dns = parse_dns(pkt.l4_payload);
-            if dns.valid_proto {
-                if dns.is_response {
-                    self.record_dns_response(meta, &dns, now_sec, report);
-                } else {
-                    let qname_hash = fnv1a_64_ascii_lower(dns.qname().as_bytes());
-                    self.pending_dns.insert(
-                        (meta.src_ip, pkt.src_port, dns.txid),
-                        PendingDnsQuery {
-                            qname_hash,
-                            expire_sec: now_sec.saturating_add(10),
-                        },
-                    );
-                }
-            }
-            let _ = evaluate_packet(
-                &self.policy,
-                &self.dns_cache,
-                &mut self.tls_scratch,
-                pkt,
-                meta,
-                pkt.l4_payload,
-                false,
-                false,
-                false,
-                Some(&dns),
-                now_sec,
-                report,
-            );
+            self.process_udp_dns(pkt, meta, now_sec, report);
             return;
         }
 
-        let _ = evaluate_packet(
+        if let Some(existing) = self.flows.get(&pkt.flow_key)
+            && (existing.hot.flags & FLOW_DECIDED) != 0
+        {
+            return;
+        }
+
+        let mut quic_ctx = UdpQuicCtx {
+            flows: &mut self.flows,
+            stage2: &mut self.stage2,
+            reasm: &mut self.reasm,
+            reasm_streams: &mut self.reasm_streams,
+            quic_reasms: &mut self.quic_reasms,
+            quic_active: &mut self.quic_active,
+        };
+        let eval = evaluate_packet(
             &self.policy,
             &self.dns_cache,
             &mut self.tls_scratch,
+            Some(&mut quic_ctx),
             pkt,
             meta,
             pkt.l4_payload,
@@ -382,6 +656,47 @@ impl Phase0Pipeline {
             false,
             false,
             None,
+            now_sec,
+            report,
+        );
+        quic_ctx.apply_eval(pkt.flow_key, now_sec, &eval, report);
+    }
+
+    fn process_udp_dns(
+        &mut self,
+        pkt: &ParsedIp<'_>,
+        meta: &PacketMeta,
+        now_sec: u32,
+        report: &mut PipelineReport,
+    ) {
+        let dns = parse_dns(pkt.l4_payload);
+        if dns.valid_proto {
+            if dns.is_response {
+                self.record_dns_response(meta, &dns, now_sec, report);
+            } else {
+                let qname_hash = fnv1a_64_ascii_lower(dns.qname().as_bytes());
+                if self.pending_dns.insert(
+                    (meta.src_ip, pkt.src_port, dns.txid),
+                    qname_hash,
+                    now_sec.saturating_add(10),
+                    now_sec,
+                ) {
+                    report.pending_dns_evictions += 1;
+                }
+            }
+        }
+        let _ = evaluate_packet(
+            &self.policy,
+            &self.dns_cache,
+            &mut self.tls_scratch,
+            None,
+            pkt,
+            meta,
+            pkt.l4_payload,
+            false,
+            false,
+            false,
+            Some(&dns),
             now_sec,
             report,
         );
@@ -428,12 +743,14 @@ impl Phase0Pipeline {
     }
 
     fn release_stage2_slot(&mut self, stage2_idx: u32) {
-        if stage2_idx != NONE_IDX {
-            if let Some(stream) = self.reasm_streams.get_mut(stage2_idx as usize) {
-                self.reasm.release(stream);
-            }
-            let _ = self.stage2.release(stage2_idx);
-        }
+        release_stage2_slot_parts(
+            stage2_idx,
+            &mut self.stage2,
+            &mut self.reasm,
+            &mut self.reasm_streams,
+            &mut self.quic_reasms,
+            &mut self.quic_active,
+        );
     }
 
     fn process_tcp(
@@ -466,10 +783,11 @@ impl Phase0Pipeline {
             let Some(new_idx) = self.stage2.alloc() else {
                 // Stage2Slab exhausted: fail-closed immediately without buffering.
                 report.reasm_pool_exhausted += 1;
-                let decision = evaluate_packet(
+                let EvalResult::Decided { decision, .. } = evaluate_packet(
                     &self.policy,
                     &self.dns_cache,
                     &mut self.tls_scratch,
+                    None,
                     pkt,
                     meta,
                     pkt.l4_payload,
@@ -479,8 +797,9 @@ impl Phase0Pipeline {
                     None,
                     now_sec,
                     report,
-                )
-                .expect("truncated evaluation must always emit a decision");
+                ) else {
+                    panic!("truncated evaluation must always emit a decision");
+                };
                 let entry = self
                     .flows
                     .get_by_idx_mut(flow_idx)
@@ -527,6 +846,7 @@ impl Phase0Pipeline {
             &self.policy,
             &self.dns_cache,
             &mut self.tls_scratch,
+            None,
             pkt,
             meta,
             eval_payload,
@@ -538,7 +858,7 @@ impl Phase0Pipeline {
             report,
         );
 
-        if let Some(decision) = outcome {
+        if let EvalResult::Decided { decision, .. } = outcome {
             self.release_stage2_slot(stage2_idx);
             let entry = self
                 .flows
@@ -549,6 +869,195 @@ impl Phase0Pipeline {
             report.pending_segments += 1;
         }
     }
+}
+
+fn release_stage2_slot_parts(
+    stage2_idx: u32,
+    stage2: &mut Stage2Slab,
+    reasm: &mut ReasmSlab,
+    reasm_streams: &mut [ReasmStream],
+    quic_reasms: &mut [QuicCryptoReasm],
+    quic_active: &mut [bool],
+) {
+    if stage2_idx == NONE_IDX {
+        return;
+    }
+    let idx = stage2_idx as usize;
+    if let Some(active) = quic_active.get_mut(idx)
+        && *active
+    {
+        if let Some(quic) = quic_reasms.get_mut(idx) {
+            quic.reset();
+        }
+        *active = false;
+    } else if let Some(stream) = reasm_streams.get_mut(idx) {
+        reasm.release(stream);
+    }
+    let _ = stage2.release(stage2_idx);
+}
+
+struct UdpQuicCtx<'a> {
+    flows: &'a mut FlowSlab,
+    stage2: &'a mut Stage2Slab,
+    reasm: &'a mut ReasmSlab,
+    reasm_streams: &'a mut [ReasmStream],
+    quic_reasms: &'a mut [QuicCryptoReasm],
+    quic_active: &'a mut [bool],
+}
+
+impl UdpQuicCtx<'_> {
+    fn release_stage2_slot(&mut self, stage2_idx: u32) {
+        release_stage2_slot_parts(
+            stage2_idx,
+            self.stage2,
+            self.reasm,
+            self.reasm_streams,
+            self.quic_reasms,
+            self.quic_active,
+        );
+    }
+
+    fn ensure_quic_slot(
+        &mut self,
+        flow_key: CanonicalFlowKey,
+        now_sec: u32,
+        report: &mut PipelineReport,
+    ) -> Result<(u32, u32), u32> {
+        let (flow_idx, evicted) = self.flows.insert_or_evict(flow_key, now_sec);
+        if let Some(evicted) = evicted {
+            report.flow_evictions += 1;
+            self.release_stage2_slot(evicted.stage2_idx);
+        }
+        let existing_s2 = self
+            .flows
+            .get_by_idx(flow_idx)
+            .expect("inserted QUIC flow slot must be live")
+            .hot
+            .stage2_idx;
+        if existing_s2 != NONE_IDX {
+            if self
+                .quic_active
+                .get(existing_s2 as usize)
+                .copied()
+                .unwrap_or(false)
+            {
+                return Ok((flow_idx, existing_s2));
+            }
+            report.reasm_pool_exhausted += 1;
+            return Err(flow_idx);
+        }
+
+        let Some(new_idx) = self.stage2.alloc() else {
+            report.reasm_pool_exhausted += 1;
+            return Err(flow_idx);
+        };
+        self.quic_reasms[new_idx as usize].reset();
+        self.quic_active[new_idx as usize] = true;
+        let entry = self
+            .flows
+            .get_by_idx_mut(flow_idx)
+            .expect("QUIC flow slot must remain live");
+        entry.hot.stage2_idx = new_idx;
+        Ok((flow_idx, new_idx))
+    }
+
+    fn apply_eval(
+        &mut self,
+        flow_key: CanonicalFlowKey,
+        now_sec: u32,
+        eval: &EvalResult,
+        report: &mut PipelineReport,
+    ) {
+        match eval {
+            EvalResult::Decided {
+                decision,
+                quic_slot,
+                explicit_zero_rtt_drop,
+            } => {
+                if let Some((flow_idx, stage2_idx)) = *quic_slot {
+                    if let Some(idx) = stage2_idx {
+                        self.release_stage2_slot(idx);
+                    }
+                    let entry = self
+                        .flows
+                        .get_by_idx_mut(flow_idx)
+                        .expect("QUIC flow slot must remain live");
+                    record_flow_decision(entry, decision);
+                } else if *explicit_zero_rtt_drop {
+                    let (flow_idx, evicted) = self.flows.insert_or_evict(flow_key, now_sec);
+                    if let Some(evicted) = evicted {
+                        report.flow_evictions += 1;
+                        self.release_stage2_slot(evicted.stage2_idx);
+                    }
+                    let existing_s2 = self
+                        .flows
+                        .get_by_idx(flow_idx)
+                        .expect("flow slot must remain live")
+                        .hot
+                        .stage2_idx;
+                    if existing_s2 != NONE_IDX {
+                        self.release_stage2_slot(existing_s2);
+                    }
+                    let entry = self
+                        .flows
+                        .get_by_idx_mut(flow_idx)
+                        .expect("flow slot must remain live");
+                    record_flow_decision(entry, decision);
+                }
+            }
+            EvalResult::Pending { quic_buffered } => {
+                if *quic_buffered {
+                    report.pending_segments += 1;
+                }
+            }
+        }
+    }
+}
+
+enum EvalResult {
+    Decided {
+        decision: FlowDecision,
+        quic_slot: Option<(u32, Option<u32>)>,
+        explicit_zero_rtt_drop: bool,
+    },
+    Pending {
+        quic_buffered: bool,
+    },
+}
+
+#[inline]
+fn read_quic_version(payload: &[u8]) -> u32 {
+    if let Some(bytes) = payload.get(1..5) {
+        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    } else {
+        0
+    }
+}
+
+fn copy_tls_fields_to_view(
+    view: &mut LiveFactView<'_>,
+    has_sni: bool,
+    has_ech: bool,
+    sni: Option<&str>,
+    alpn: Option<&str>,
+    ja4: [u8; 36],
+) {
+    view.tls_has_sni = has_sni;
+    view.tls_has_ech = has_ech;
+    if let Some(sni) = sni {
+        let bytes = sni.as_bytes();
+        let n = bytes.len().min(view.tls_sni_buf.len());
+        view.tls_sni_buf[..n].copy_from_slice(&bytes[..n]);
+        view.tls_sni_len = n;
+    }
+    if let Some(alpn) = alpn {
+        let bytes = alpn.as_bytes();
+        let n = bytes.len().min(view.tls_alpn_buf.len());
+        view.tls_alpn_buf[..n].copy_from_slice(&bytes[..n]);
+        view.tls_alpn_len = n;
+    }
+    view.tls_ja4_buf = ja4;
+    view.has_ja4 = true;
 }
 
 fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecision) {
@@ -574,6 +1083,7 @@ fn evaluate_packet<'a>(
     policy: &PolicySnapshot,
     dns_cache: &DnsCache,
     tls_scratch: &mut TlsScratch,
+    mut quic_ctx: Option<&mut UdpQuicCtx<'_>>,
     pkt: &ParsedIp<'_>,
     meta: &PacketMeta,
     payload: &'a [u8],
@@ -583,7 +1093,7 @@ fn evaluate_packet<'a>(
     pre_dns: Option<&DnsFacts<'a>>,
     now_sec: u32,
     report: &mut PipelineReport,
-) -> Option<FlowDecision> {
+) -> EvalResult {
     let mut view = LiveFactView {
         tcp_overlap: overlap,
         dpi_truncated: truncated,
@@ -606,118 +1116,273 @@ fn evaluate_packet<'a>(
         initial_bits |= FACT_DNS;
     }
 
-    let mut need_more = false;
-    let mut newly_flagged_truncated = false;
-    let outcome = policy.eval_lazy(meta, &mut view, initial_bits, |missing, v| {
-        let mut provided = 0u32;
+    let mut cur_overlap = overlap;
+    let mut cur_truncated = truncated;
+    let mut quic_attempted = false;
+    let mut quic_zero_rtt = false;
+    let mut quic_need_more = false;
+    let mut quic_slot: Option<(u32, Option<u32>)> = None;
+    let mut total_facts_requested = 0u32;
 
-        if (missing & FACT_DNS) != 0 {
-            let dns = if is_tcp {
-                parse_dns_tcp(payload)
-            } else {
-                parse_dns(payload)
+    let (outcome, need_more) = loop {
+        let mut need_more = false;
+        let mut newly_flagged_overlap = false;
+        let mut newly_flagged_truncated = false;
+        let mut pass_attempted = 0u32;
+
+        let outcome = policy.eval_lazy(meta, &mut view, initial_bits, |missing, v| {
+            let mut provided = 0u32;
+
+            if (missing & FACT_DNS) != 0 {
+                let dns = if is_tcp {
+                    parse_dns_tcp(payload)
+                } else {
+                    parse_dns(payload)
+                };
+                v.dns = Some(dns);
+                provided |= FACT_DNS;
+            }
+
+            if is_tcp {
+                if (missing & FACT_TLS) != 0 {
+                    let mut ja4 = [0u8; 36];
+                    match parse_tls_client_hello_buffered(payload, &mut ja4, tls_scratch) {
+                        TlsParseStatus::Complete(tls) => {
+                            copy_tls_fields_to_view(
+                                v,
+                                tls.has_sni,
+                                tls.has_ech,
+                                tls.sni,
+                                tls.alpn,
+                                tls.ja4,
+                            );
+                            provided |= FACT_TLS;
+                        }
+                        TlsParseStatus::NeedMore => {
+                            need_more = true;
+                        }
+                        TlsParseStatus::Truncated => {
+                            v.dpi_truncated = true;
+                            newly_flagged_truncated = true;
+                            provided |= FACT_DPI_TRUNCATED | FACT_TLS;
+                        }
+                        TlsParseStatus::NotTls => {}
+                    }
+                }
+                if (missing & FACT_QUIC) != 0 {
+                    v.quic_is_quic = false;
+                    v.quic_version = 0;
+                    v.quic_is_0rtt = false;
+                    provided |= FACT_QUIC;
+                }
+            } else if (missing & (FACT_TLS | FACT_QUIC)) != 0 && !quic_attempted {
+                quic_attempted = true;
+                if let Some(ctx) = quic_ctx.as_deref_mut() {
+                    match classify_quic_packet(payload) {
+                        QuicPacketKind::Initial => {
+                            let header_version = read_quic_version(payload);
+                            v.quic_is_quic = true;
+                            v.quic_version = header_version;
+                            v.quic_is_0rtt = false;
+                            match ctx.ensure_quic_slot(pkt.flow_key, now_sec, report) {
+                                Ok((flow_idx, stage2_idx)) => {
+                                    quic_slot = Some((flow_idx, Some(stage2_idx)));
+                                    let mut ja4 = [0u8; 36];
+                                    let reasm = &mut ctx.quic_reasms[stage2_idx as usize];
+                                    match reasm.process_initial(payload, &mut ja4, tls_scratch) {
+                                        QuicInitialOutcome::Complete(quic) => {
+                                            v.quic_version = quic.version;
+                                            copy_tls_fields_to_view(
+                                                v,
+                                                quic.has_sni,
+                                                quic.has_ech,
+                                                quic.sni,
+                                                quic.alpn,
+                                                quic.ja4,
+                                            );
+                                            provided |= FACT_TLS | FACT_QUIC;
+                                        }
+                                        QuicInitialOutcome::NeedMore => {
+                                            need_more = true;
+                                            quic_need_more = true;
+                                            provided |= FACT_QUIC;
+                                        }
+                                        QuicInitialOutcome::ZeroRtt => {
+                                            v.quic_is_0rtt = true;
+                                            quic_zero_rtt = true;
+                                            need_more = true;
+                                            report.quic_0rtt_held += 1;
+                                            provided |= FACT_QUIC;
+                                        }
+                                        QuicInitialOutcome::OverlapDetected => {
+                                            v.tcp_overlap = true;
+                                            newly_flagged_overlap = true;
+                                            provided |= FACT_TCP_OVERLAP | FACT_TLS | FACT_QUIC;
+                                        }
+                                        QuicInitialOutcome::Truncated => {
+                                            v.dpi_truncated = true;
+                                            newly_flagged_truncated = true;
+                                            provided |= FACT_DPI_TRUNCATED | FACT_TLS | FACT_QUIC;
+                                        }
+                                        QuicInitialOutcome::DecryptFailed => {
+                                            // Keep waiting if an authenticated Initial fragment is
+                                            // already buffered so a spoofed bad-tag datagram cannot
+                                            // short-circuit an in-progress handshake.
+                                            if reasm.packet_count() > 0 {
+                                                need_more = true;
+                                                quic_need_more = true;
+                                            }
+                                            provided |= FACT_QUIC;
+                                        }
+                                        QuicInitialOutcome::NotQuic => {
+                                            v.quic_is_quic = false;
+                                            v.quic_version = 0;
+                                            provided |= FACT_QUIC;
+                                        }
+                                    }
+                                }
+                                Err(flow_idx) => {
+                                    quic_slot = Some((flow_idx, None));
+                                    v.dpi_truncated = true;
+                                    newly_flagged_truncated = true;
+                                    provided |= FACT_DPI_TRUNCATED | FACT_TLS | FACT_QUIC;
+                                }
+                            }
+                        }
+                        QuicPacketKind::ZeroRtt => {
+                            v.quic_is_quic = true;
+                            v.quic_version = read_quic_version(payload);
+                            v.quic_is_0rtt = true;
+                            quic_zero_rtt = true;
+                            need_more = true;
+                            report.quic_0rtt_held += 1;
+                            provided |= FACT_QUIC;
+                        }
+                        QuicPacketKind::Handshake | QuicPacketKind::Retry => {
+                            v.quic_is_quic = true;
+                            v.quic_version = read_quic_version(payload);
+                            v.quic_is_0rtt = false;
+                            provided |= FACT_QUIC;
+                        }
+                        QuicPacketKind::ShortOrOther | QuicPacketKind::NotQuic => {
+                            v.quic_is_quic = false;
+                            v.quic_version = 0;
+                            v.quic_is_0rtt = false;
+                            provided |= FACT_QUIC;
+                        }
+                    }
+                } else if (missing & FACT_QUIC) != 0 {
+                    v.quic_is_quic = false;
+                    v.quic_version = 0;
+                    v.quic_is_0rtt = false;
+                    provided |= FACT_QUIC;
+                }
+            }
+
+            if (missing & FACT_HTTP) != 0 {
+                match parse_http1_request(payload) {
+                    HttpParseStatus::Complete(http) => {
+                        v.http = Some(http);
+                        provided |= FACT_HTTP;
+                    }
+                    HttpParseStatus::NeedMore => {
+                        need_more = true;
+                    }
+                    HttpParseStatus::Truncated => {
+                        v.dpi_truncated = true;
+                        newly_flagged_truncated = true;
+                        provided |= FACT_DPI_TRUNCATED | FACT_HTTP;
+                    }
+                    HttpParseStatus::NotHttp => {}
+                }
+            }
+
+            if (missing & FACT_FET) != 0 {
+                v.fet_yes = classify_fet(payload).is_fully_encrypted;
+                provided |= FACT_FET;
+            }
+
+            if (missing & FACT_SSH) != 0 {
+                v.ssh = parse_ssh_banner(payload);
+                provided |= FACT_SSH;
+            }
+
+            if (missing & FACT_WIREGUARD) != 0 {
+                v.wg_kind = if is_tcp {
+                    None
+                } else {
+                    parse_wireguard_outer(payload)
+                };
+                provided |= FACT_WIREGUARD;
+            }
+
+            if (missing & FACT_OPENVPN) != 0 {
+                v.ovpn = parse_openvpn_outer(payload, is_tcp);
+                provided |= FACT_OPENVPN;
+            }
+
+            if (missing & (FACT_DNS_CACHE_HIT | FACT_DNS_MISMATCH)) != 0 {
+                if let Some(entry) = dns_cache.lookup(meta.src_ip, meta.dst_ip, now_sec) {
+                    v.dns_cache_hit = true;
+                    let domain = v.tls_sni().or_else(|| v.http.and_then(|h| h.host));
+                    if let Some(dom) = domain {
+                        let d_hash = fnv1a_64_ascii_lower(dom.as_bytes());
+                        let e_hash = fnv1a_64_ascii_lower(extract_etld1(dom).as_bytes());
+                        v.dns_mismatch = d_hash != entry.domain_hash && e_hash != entry.etld1_hash;
+                    }
+                } else {
+                    v.dns_cache_hit = false;
+                    v.dns_mismatch = false;
+                }
+                provided |= FACT_DNS_CACHE_HIT | FACT_DNS_MISMATCH;
+            }
+
+            pass_attempted |= missing | provided;
+            provided
+        });
+
+        total_facts_requested |= outcome.facts_requested;
+        initial_bits |= pass_attempted;
+
+        // If a lower-priority parser newly discovered overlap or truncation after a higher-priority
+        // rule already ran as false, re-evaluate once iteratively so First-Match stays exact.
+        if (newly_flagged_truncated && !cur_truncated) || (newly_flagged_overlap && !cur_overlap) {
+            if newly_flagged_truncated {
+                cur_truncated = true;
+                initial_bits |= FACT_DPI_TRUNCATED;
+            }
+            if newly_flagged_overlap {
+                cur_overlap = true;
+                initial_bits |= FACT_TCP_OVERLAP;
+            }
+            continue;
+        }
+        break (outcome, need_more);
+    };
+
+    let mut explicit_zero_rtt_drop = false;
+    if quic_zero_rtt {
+        let is_explicit_drop = outcome.action == RuleAction::Drop
+            && outcome
+                .matched_rule_id
+                .is_some_and(|id| (policy.rules()[id].needed_facts & FACT_QUIC) != 0);
+        if !is_explicit_drop {
+            return EvalResult::Pending {
+                quic_buffered: false,
             };
-            v.dns = Some(dns);
-            provided |= FACT_DNS;
         }
-
-        if (missing & FACT_TLS) != 0 {
-            let mut ja4 = [0u8; 36];
-            match parse_tls_client_hello_buffered(payload, &mut ja4, tls_scratch) {
-                TlsParseStatus::Complete(tls) => {
-                    v.tls_has_sni = tls.has_sni;
-                    v.tls_has_ech = tls.has_ech;
-                    if let Some(sni) = tls.sni {
-                        let bytes = sni.as_bytes();
-                        let n = bytes.len().min(v.tls_sni_buf.len());
-                        v.tls_sni_buf[..n].copy_from_slice(&bytes[..n]);
-                        v.tls_sni_len = n;
-                    }
-                    if let Some(alpn) = tls.alpn {
-                        let bytes = alpn.as_bytes();
-                        let n = bytes.len().min(v.tls_alpn_buf.len());
-                        v.tls_alpn_buf[..n].copy_from_slice(&bytes[..n]);
-                        v.tls_alpn_len = n;
-                    }
-                    v.tls_ja4_buf = tls.ja4;
-                    v.has_ja4 = true;
-                    provided |= FACT_TLS;
-                }
-                TlsParseStatus::NeedMore => {
-                    need_more = true;
-                }
-                TlsParseStatus::Truncated => {
-                    v.dpi_truncated = true;
-                    newly_flagged_truncated = true;
-                    provided |= FACT_DPI_TRUNCATED | FACT_TLS;
-                }
-                TlsParseStatus::NotTls => {}
-            }
+        explicit_zero_rtt_drop = true;
+    } else if (need_more || quic_need_more) && !cur_overlap && !cur_truncated {
+        let should_hold = outcome.matched_rule_id.is_none()
+            || (quic_need_more
+                && outcome
+                    .matched_rule_id
+                    .is_some_and(|id| (policy.rules()[id].needed_facts & FACT_TLS) != 0));
+        if should_hold {
+            return EvalResult::Pending {
+                quic_buffered: matches!(quic_slot, Some((_, Some(_)))),
+            };
         }
-
-        if (missing & FACT_HTTP) != 0 {
-            match parse_http1_request(payload) {
-                HttpParseStatus::Complete(http) => {
-                    v.http = Some(http);
-                    provided |= FACT_HTTP;
-                }
-                HttpParseStatus::NeedMore => {
-                    need_more = true;
-                }
-                HttpParseStatus::Truncated => {
-                    v.dpi_truncated = true;
-                    newly_flagged_truncated = true;
-                    provided |= FACT_DPI_TRUNCATED | FACT_HTTP;
-                }
-                HttpParseStatus::NotHttp => {}
-            }
-        }
-
-        if (missing & FACT_FET) != 0 {
-            v.fet_yes = classify_fet(payload).is_fully_encrypted;
-            provided |= FACT_FET;
-        }
-
-        if (missing & (FACT_DNS_CACHE_HIT | FACT_DNS_MISMATCH)) != 0 {
-            if let Some(entry) = dns_cache.lookup(meta.src_ip, meta.dst_ip, now_sec) {
-                v.dns_cache_hit = true;
-                let domain = v.tls_sni().or_else(|| v.http.and_then(|h| h.host));
-                if let Some(dom) = domain {
-                    let d_hash = fnv1a_64_ascii_lower(dom.as_bytes());
-                    let e_hash = fnv1a_64_ascii_lower(extract_etld1(dom).as_bytes());
-                    v.dns_mismatch = d_hash != entry.domain_hash && e_hash != entry.etld1_hash;
-                }
-            } else {
-                v.dns_cache_hit = false;
-                v.dns_mismatch = false;
-            }
-            provided |= FACT_DNS_CACHE_HIT | FACT_DNS_MISMATCH;
-        }
-
-        provided
-    });
-
-    // If a lower-priority parser newly discovered truncation after a higher-priority
-    // `dpi.truncated` rule already ran as false, re-evaluate once so First-Match stays exact.
-    if newly_flagged_truncated && !truncated {
-        return evaluate_packet(
-            policy,
-            dns_cache,
-            tls_scratch,
-            pkt,
-            meta,
-            payload,
-            is_tcp,
-            overlap,
-            true,
-            view.dns.as_ref(),
-            now_sec,
-            report,
-        );
-    }
-
-    if need_more && outcome.matched_rule_id.is_none() && !overlap && !truncated {
-        return None;
     }
 
     let (sni_hash, etld1_hash) = view.tls_sni().map_or((0, 0), |sni| {
@@ -737,7 +1402,7 @@ fn evaluate_packet<'a>(
         action: outcome.action,
         mode: outcome.mode,
         matched_rule_id: outcome.matched_rule_id,
-        facts_requested: outcome.facts_requested,
+        facts_requested: total_facts_requested,
         tls_has_ech: view.tls_has_ech,
         dns_valid_proto: view.dns.is_some_and(|d| d.valid_proto),
         fet_yes: view.fet_yes,
@@ -748,7 +1413,11 @@ fn evaluate_packet<'a>(
         ja4_hash,
     };
     report.decisions.push(decision);
-    Some(decision)
+    EvalResult::Decided {
+        decision,
+        quic_slot,
+        explicit_zero_rtt_drop,
+    }
 }
 
 fn packet_meta_from_parsed(pkt: &ParsedIp<'_>) -> PacketMeta {

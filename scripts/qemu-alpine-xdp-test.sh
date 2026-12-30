@@ -44,6 +44,12 @@ Boot options:
   --tap-b <IFNAME>    Host tap interface for data-plane NIC B in tap mode (default: ${DEFAULT_TAP_B}).
   --disk <PATH>       Optional persistent qcow2 disk attached when booting an ISO.
   -h, --help          Show this help text.
+
+Notes:
+  - aya-ebpf 0.3 emits a legacy 'maps' ELF section rejected by 'bpftool prog load'
+    (libbpf v1.0+); load/pin thunderwall_xdp with an aya Rust loader (e.g. aya 0.16).
+  - For 'bpftool prog run' with ctx_in, write data.len() as u32 at offset 4 (data_end)
+    and use a real netdev ingress_ifindex at offset 12 (e.g. lo=1, enp0s3=3).
 EOF
 }
 
@@ -192,6 +198,15 @@ test "\$MTU_A" -eq "\$MTU_B" && test "\$MTU_A" -le 1500
 # 7. Confirm virtio-net queue layout (multi-queue enabled when host booted with --net-mode tap)
 ethtool -l "\$DP_A"
 ethtool -l "\$DP_B"
+
+# 8. Loader & bpftool prog run notes (see docs/qemu-alpine-testing.md §7):
+#    - On Debian 13 (trixie) nocloud, install via:
+#      apt-get update && apt-get install -y openssh-server ethtool bpftool iputils-ping tcpdump iperf3
+#    - aya-ebpf 0.3 emits the legacy 'maps' ELF section rejected by 'bpftool prog load' (libbpf v1.0+);
+#      load and pin thunderwall_xdp using an aya Rust loader (verified with aya 0.16).
+#    - When calling 'bpftool prog run' with ctx_in, bpf_prog_test_run_xdp does NOT auto-populate
+#      xdp_md.data_end: write data.len() as u32 at offset 4, and set ingress_ifindex (offset 12)
+#      to a real netdev index (e.g., lo=1, enp0s3=3).
 EOF
 }
 
