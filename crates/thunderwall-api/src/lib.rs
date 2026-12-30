@@ -7,6 +7,12 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+pub mod auth;
+pub mod file_watch;
+
+pub use auth::{AuthError, ControlMethod, Scope, TokenAuthorizer, TokenEntry, constant_time_eq};
+pub use file_watch::{DirSnapshot, FileChangeSet, FileStamp, FileWatchConfig};
+
 /// Selectable RPC transport and authentication mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransportAuthMode {

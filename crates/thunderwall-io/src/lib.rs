@@ -4,11 +4,22 @@
 use std::fmt;
 use std::io;
 
+pub mod afxdp_abi;
 pub mod parse;
 pub mod pcap;
+pub mod poller;
+pub mod ring;
+pub mod umem;
 
+pub use afxdp_abi::{
+    AfXdpConfig, AfXdpConfigError, SockaddrXdp, XdpBindMode, XdpDesc, XdpMmapOffsets,
+    XdpRingOffset, XdpUmemReg,
+};
 pub use parse::{ArpInfo, ParseError, ParsedFrame, ParsedIp, parse_frame};
 pub use pcap::{PcapByteOrder, PcapIo, PcapTimestampUnit, PcapWriter, write_pcap};
+pub use poller::{AdaptivePoller, PollAction};
+pub use ring::{DescRing, RingError};
+pub use umem::{FramePool, FramePoolError};
 
 /// Borrowed single-packet view valid only within the current processing call stack.
 ///

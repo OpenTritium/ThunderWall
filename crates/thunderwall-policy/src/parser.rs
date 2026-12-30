@@ -521,6 +521,9 @@ impl Parser<'_> {
         loop {
             match self.next() {
                 Some(Token::Int(v)) => values.push(*v),
+                Some(Token::Str(s)) if is_symbolic_dns_field(field) => {
+                    values.push(parse_dns_symbol(field, s)?);
+                }
                 Some(tok) => {
                     return Err(ParseError::new(
                         ParseErrorKind::TypeMismatch,
@@ -690,6 +693,9 @@ impl Parser<'_> {
                 }
             },
             (FieldType::U64, Operand::U64Lit(value)) => ExprNode::CmpU64 { field, op, value },
+            (FieldType::U64, Operand::StrLit(value)) if is_symbolic_dns_field(field) => {
+                compile_dns_symbol_cmp(field, op, &value)?
+            }
             (FieldType::Str, Operand::StrLit(value)) => {
                 let str_op = match op {
                     CmpOp::Eq => StrOp::Eq,
@@ -814,6 +820,65 @@ const fn flip_cmp(op: CmpOp) -> CmpOp {
         CmpOp::Gt => CmpOp::Lt,
         CmpOp::Ge => CmpOp::Le,
     }
+}
+
+const fn is_symbolic_dns_field(field: FieldId) -> bool {
+    matches!(field, FieldId::DnsQtype | FieldId::DnsRcode)
+}
+
+fn compile_dns_symbol_cmp(field: FieldId, op: CmpOp, value: &str) -> Result<ExprNode, ParseError> {
+    if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+        return Err(ParseError::new(
+            ParseErrorKind::TypeMismatch,
+            format!(
+                "ordering operator {op:?} invalid for symbolic '{}' value {value:?}",
+                field.name()
+            ),
+        ));
+    }
+    let code = parse_dns_symbol(field, value)?;
+    Ok(ExprNode::CmpU64 {
+        field,
+        op,
+        value: code,
+    })
+}
+
+fn parse_dns_symbol(field: FieldId, symbol: &str) -> Result<u64, ParseError> {
+    let upper = symbol.to_ascii_uppercase();
+    let code = match field {
+        FieldId::DnsQtype => match upper.as_str() {
+            "A" => Some(1),
+            "NS" => Some(2),
+            "CNAME" => Some(5),
+            "SOA" => Some(6),
+            "NULL" => Some(10),
+            "PTR" => Some(12),
+            "MX" => Some(15),
+            "TXT" => Some(16),
+            "AAAA" => Some(28),
+            "SRV" => Some(33),
+            "HTTPS" => Some(65),
+            "ANY" => Some(255),
+            _ => None,
+        },
+        FieldId::DnsRcode => match upper.as_str() {
+            "NOERROR" => Some(0),
+            "FORMERR" => Some(1),
+            "SERVFAIL" => Some(2),
+            "NXDOMAIN" => Some(3),
+            "NOTIMP" => Some(4),
+            "REFUSED" => Some(5),
+            _ => None,
+        },
+        _ => None,
+    };
+    code.ok_or_else(|| {
+        ParseError::new(
+            ParseErrorKind::InvalidLiteral,
+            format!("unknown symbolic {} value {symbol:?}", field.name()),
+        )
+    })
 }
 
 const fn cmp_u64(lhs: u64, op: CmpOp, rhs: u64) -> bool {

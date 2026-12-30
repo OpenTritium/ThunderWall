@@ -7,15 +7,22 @@
 pub mod cidr;
 pub mod compiler;
 pub mod eval;
+pub mod evict;
 pub mod index;
 pub mod ir;
+pub mod lkg;
 pub mod parser;
 
 pub use cidr::{Cidr, CidrParseError};
 pub use compiler::{CompileError, CompileErrorCode, PolicyCompiler, PolicySnapshot, RuleSpec};
 pub use eval::EvalOutcome;
+pub use evict::{EstablishedFingerprint, EvictionIndex, fnv1a_64, fnv1a_64_ascii_lower};
 pub use index::{BitVectorIndex, PacketMeta};
 pub use ir::{CmpOp, CompiledRule, ExprArena, ExprNode, FactView, FieldId, FieldType, StrOp};
+pub use lkg::{
+    LKG_FORMAT_VERSION, LKG_MAGIC, LkgError, LkgRuleSet, decode_lkg, encode_lkg, load_lkg_file,
+    save_lkg_atomic,
+};
 pub use parser::{
     MAX_EXPR_DEPTH, MAX_EXPR_NODES, ParseError, ParseErrorKind, ParsedExpr, parse_expr,
 };

@@ -1,0 +1,549 @@
+//! Pure-Rust deterministic Last-Known-Good (LKG) snapshot persistence.
+//!
+//! Format layout (all integers little-endian):
+//! - Header (24 bytes):
+//!   - `magic`: `[u8; 8]` = `b"TWLKG001"`
+//!   - `format_version`: `u32` = `1`
+//!   - `body_len`: `u32` (exact byte length of the body section)
+//!   - `default_action`: `u8` (`0` = `Allow`, `1` = `Drop`, `2` = `ShadowLog`)
+//!   - `reserved`: `[u8; 3]` = `[0, 0, 0]`
+//!   - `rule_count`: `u32` (`<= CandidateMask2048::MAX_RULES`)
+//! - Body (`body_len` bytes):
+//!   - `version`: length-prefixed UTF-8 string (`u32` byte length + bytes)
+//!   - `rule_count` × encoded [`RuleSpec`]
+//! - Trailer (8 bytes):
+//!   - `checksum`: `u64` FNV-1a 64-bit digest over `header || body`
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::evict::fnv1a_64;
+use crate::{CandidateMask2048, RuleAction, RuleMode, RuleSpec};
+
+/// Binary magic header identifying a Thunderwall LKG snapshot.
+pub const LKG_MAGIC: &[u8; 8] = b"TWLKG001";
+
+/// Current binary LKG format version.
+pub const LKG_FORMAT_VERSION: u32 = 1;
+
+/// Fixed byte length of the LKG header.
+const HEADER_LEN: usize = 24;
+
+/// Fixed byte length of the trailing FNV-1a 64-bit checksum.
+const CHECKSUM_LEN: usize = 8;
+
+/// Maximum permitted rule count in an LKG snapshot.
+pub const MAX_LKG_RULES: usize = CandidateMask2048::MAX_RULES;
+
+/// Maximum permitted serialized LKG file size (16 MiB).
+pub const MAX_LKG_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum permitted byte length for any single encoded string field (64 KiB).
+pub const MAX_LKG_STRING_BYTES: usize = 64 * 1024;
+
+/// Maximum permitted element count for any single encoded list field.
+pub const MAX_LKG_LIST_ITEMS: usize = 4096;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Decoded Last-Known-Good policy ruleset loaded from bytes or disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LkgRuleSet {
+    pub version: String,
+    pub default_action: RuleAction,
+    pub rules: Vec<RuleSpec>,
+}
+
+/// Errors produced during LKG decoding or atomic file persistence.
+#[derive(Debug)]
+pub enum LkgError {
+    Truncated { expected_min: usize, actual: usize },
+    LengthMismatch { expected: usize, actual: usize },
+    BadMagic([u8; 8]),
+    UnsupportedVersion(u32),
+    ChecksumMismatch { expected: u64, actual: u64 },
+    InvalidFormat(String),
+    LimitExceeded(String),
+    InvalidUtf8,
+    InvalidPath,
+    Io(io::Error),
+}
+
+impl fmt::Display for LkgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated {
+                expected_min,
+                actual,
+            } => write!(
+                f,
+                "LKG snapshot truncated: expected at least {expected_min} bytes, got {actual}"
+            ),
+            Self::LengthMismatch { expected, actual } => write!(
+                f,
+                "LKG snapshot length mismatch: expected {expected} bytes, got {actual}"
+            ),
+            Self::BadMagic(magic) => write!(f, "LKG snapshot invalid magic {magic:?}"),
+            Self::UnsupportedVersion(ver) => {
+                write!(f, "LKG snapshot unsupported format version {ver}")
+            }
+            Self::ChecksumMismatch { expected, actual } => write!(
+                f,
+                "LKG snapshot checksum mismatch: expected {expected:#018x}, got {actual:#018x}"
+            ),
+            Self::InvalidFormat(msg) => write!(f, "LKG snapshot invalid format: {msg}"),
+            Self::LimitExceeded(msg) => write!(f, "LKG snapshot limit exceeded: {msg}"),
+            Self::InvalidUtf8 => f.write_str("LKG snapshot contains invalid UTF-8"),
+            Self::InvalidPath => f.write_str("LKG snapshot path must include a file name"),
+            Self::Io(err) => write!(f, "LKG I/O error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for LkgError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for LkgError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Deterministically encodes a policy version, default action, and rule list into an
+/// integrity-protected LKG binary snapshot.
+///
+/// # Panics
+/// Panics if any length or count exceeds `u32::MAX`.
+pub fn encode_lkg(version: &str, default_action: RuleAction, rules: &[RuleSpec]) -> Vec<u8> {
+    let mut body = Vec::new();
+    write_str(&mut body, version);
+    for rule in rules {
+        write_u32(&mut body, rule.priority);
+        write_str(&mut body, &rule.id);
+        write_str_list(&mut body, &rule.src_cidrs);
+        write_str_list(&mut body, &rule.dst_cidrs);
+        write_u32(
+            &mut body,
+            u32::try_from(rule.ip_protos.len()).expect("ip_protos len fits in u32"),
+        );
+        body.extend_from_slice(&rule.ip_protos);
+        write_u32(
+            &mut body,
+            u32::try_from(rule.dst_ports.len()).expect("dst_ports len fits in u32"),
+        );
+        for &(start, end) in &rule.dst_ports {
+            body.extend_from_slice(&start.to_le_bytes());
+            body.extend_from_slice(&end.to_le_bytes());
+        }
+        write_str(&mut body, &rule.cel_expr);
+        body.push(encode_action(rule.action));
+        body.push(encode_mode(rule.mode));
+        write_u32(&mut body, rule.max_packets);
+        write_u32(&mut body, rule.max_bytes);
+    }
+
+    let body_len = u32::try_from(body.len()).expect("LKG body length fits in u32");
+    let rule_count = u32::try_from(rules.len()).expect("LKG rule count fits in u32");
+
+    let mut out = Vec::with_capacity(HEADER_LEN + body.len() + CHECKSUM_LEN);
+    out.extend_from_slice(LKG_MAGIC);
+    out.extend_from_slice(&LKG_FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&body_len.to_le_bytes());
+    out.push(encode_action(default_action));
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&rule_count.to_le_bytes());
+    out.extend_from_slice(&body);
+
+    let checksum = fnv1a_64(&out);
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out
+}
+
+/// Decodes and strictly validates an LKG binary snapshot produced by [`encode_lkg`].
+///
+/// Verifies magic bytes, format version, exact length bounds, FNV-1a 64-bit checksum over
+/// header + body, reserved header bytes, UTF-8 validity, enum tags, and hard anti-OOM limits.
+///
+/// # Errors
+/// Returns [`LkgError`] if the snapshot is truncated, corrupted, oversized, or malformed.
+pub fn decode_lkg(bytes: &[u8]) -> Result<LkgRuleSet, LkgError> {
+    let (default_action, rule_count, payload_end) = validate_and_parse_header(bytes)?;
+
+    let mut reader = Reader {
+        buf: &bytes[HEADER_LEN..payload_end],
+        pos: 0,
+    };
+
+    let version = reader.read_str()?;
+    // Minimum encoded size per rule is 4+4+4+4+4+4+4+1+1+4+4 = 38 bytes.
+    if rule_count > reader.remaining() / 38 {
+        return Err(LkgError::InvalidFormat(format!(
+            "rule count {rule_count} exceeds remaining payload bytes ({})",
+            reader.remaining()
+        )));
+    }
+
+    let mut rules = Vec::with_capacity(rule_count);
+    for _ in 0..rule_count {
+        rules.push(reader.read_rule()?);
+    }
+
+    if reader.remaining() != 0 {
+        return Err(LkgError::InvalidFormat(format!(
+            "{} unexpected trailing bytes inside LKG body",
+            reader.remaining()
+        )));
+    }
+
+    Ok(LkgRuleSet {
+        version,
+        default_action,
+        rules,
+    })
+}
+
+fn validate_and_parse_header(bytes: &[u8]) -> Result<(RuleAction, usize, usize), LkgError> {
+    if bytes.len() > MAX_LKG_FILE_BYTES {
+        return Err(LkgError::LimitExceeded(format!(
+            "snapshot size {} exceeds maximum {MAX_LKG_FILE_BYTES}",
+            bytes.len()
+        )));
+    }
+    let min_len = HEADER_LEN + CHECKSUM_LEN;
+    if bytes.len() < min_len {
+        return Err(LkgError::Truncated {
+            expected_min: min_len,
+            actual: bytes.len(),
+        });
+    }
+
+    let mut header = Reader {
+        buf: &bytes[..HEADER_LEN],
+        pos: 0,
+    };
+    let magic = header.read_array::<8>()?;
+    if &magic != LKG_MAGIC {
+        return Err(LkgError::BadMagic(magic));
+    }
+
+    let format_version = header.read_u32()?;
+    if format_version != LKG_FORMAT_VERSION {
+        return Err(LkgError::UnsupportedVersion(format_version));
+    }
+
+    let body_len = header.read_u32()? as usize;
+    let expected_total = HEADER_LEN
+        .checked_add(body_len)
+        .and_then(|v| v.checked_add(CHECKSUM_LEN))
+        .ok_or_else(|| LkgError::LimitExceeded("LKG body length overflow".to_string()))?;
+    if bytes.len() < expected_total {
+        return Err(LkgError::Truncated {
+            expected_min: expected_total,
+            actual: bytes.len(),
+        });
+    }
+    if bytes.len() != expected_total {
+        return Err(LkgError::LengthMismatch {
+            expected: expected_total,
+            actual: bytes.len(),
+        });
+    }
+
+    let payload_end = HEADER_LEN + body_len;
+    let expected_checksum = fnv1a_64(&bytes[..payload_end]);
+    let mut trailer = Reader {
+        buf: &bytes[payload_end..payload_end + CHECKSUM_LEN],
+        pos: 0,
+    };
+    let actual_checksum = u64::from_le_bytes(trailer.read_array::<8>()?);
+    if actual_checksum != expected_checksum {
+        return Err(LkgError::ChecksumMismatch {
+            expected: expected_checksum,
+            actual: actual_checksum,
+        });
+    }
+
+    let default_action = decode_action(header.read_u8()?)?;
+    if header.read_array::<3>()? != [0, 0, 0] {
+        return Err(LkgError::InvalidFormat(
+            "non-zero reserved header bytes".to_string(),
+        ));
+    }
+    let rule_count = header.read_u32()? as usize;
+    if rule_count > MAX_LKG_RULES {
+        return Err(LkgError::LimitExceeded(format!(
+            "rule count {rule_count} exceeds maximum {MAX_LKG_RULES}"
+        )));
+    }
+
+    Ok((default_action, rule_count, payload_end))
+}
+
+/// Atomically writes an LKG snapshot to `path` via a unique sibling temp file, `sync_all()`,
+/// `rename()`, and a parent directory `sync_all()`.
+///
+/// On failure before rename completes, the temporary sibling file is removed best-effort.
+///
+/// # Errors
+/// Returns [`LkgError`] if `path` lacks a file name, limits are exceeded, or any filesystem
+/// operation fails.
+pub fn save_lkg_atomic(
+    path: &Path,
+    version: &str,
+    default_action: RuleAction,
+    rules: &[RuleSpec],
+) -> Result<(), LkgError> {
+    if rules.len() > MAX_LKG_RULES {
+        return Err(LkgError::LimitExceeded(format!(
+            "rule count {} exceeds maximum {MAX_LKG_RULES}",
+            rules.len()
+        )));
+    }
+    let bytes = encode_lkg(version, default_action, rules);
+    if bytes.len() > MAX_LKG_FILE_BYTES {
+        return Err(LkgError::LimitExceeded(format!(
+            "snapshot size {} exceeds maximum {MAX_LKG_FILE_BYTES}",
+            bytes.len()
+        )));
+    }
+
+    let tmp_path = temp_sibling_path(path)?;
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        let parent = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(LkgError::Io(err));
+    }
+    Ok(())
+}
+
+/// Reads an LKG snapshot from `path` (bounded by [`MAX_LKG_FILE_BYTES`]) and validates it via
+/// [`decode_lkg`].
+///
+/// # Errors
+/// Returns [`LkgError`] on I/O errors, oversized files, or invalid/corrupted contents.
+pub fn load_lkg_file(path: &Path) -> Result<LkgRuleSet, LkgError> {
+    let file = File::open(path)?;
+    let limit = (MAX_LKG_FILE_BYTES as u64) + 1;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    decode_lkg(&bytes)
+}
+
+fn temp_sibling_path(path: &Path) -> Result<PathBuf, LkgError> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(LkgError::InvalidPath)?;
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_name = format!(".{file_name}.tmp.{pid}.{seq}");
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    Ok(parent.join(tmp_name))
+}
+
+const fn encode_action(action: RuleAction) -> u8 {
+    match action {
+        RuleAction::Allow => 0,
+        RuleAction::Drop => 1,
+        RuleAction::ShadowLog => 2,
+    }
+}
+
+fn decode_action(tag: u8) -> Result<RuleAction, LkgError> {
+    match tag {
+        0 => Ok(RuleAction::Allow),
+        1 => Ok(RuleAction::Drop),
+        2 => Ok(RuleAction::ShadowLog),
+        other => Err(LkgError::InvalidFormat(format!(
+            "invalid RuleAction tag {other}"
+        ))),
+    }
+}
+
+const fn encode_mode(mode: RuleMode) -> u8 {
+    match mode {
+        RuleMode::Enforce => 0,
+        RuleMode::Shadow => 1,
+    }
+}
+
+fn decode_mode(tag: u8) -> Result<RuleMode, LkgError> {
+    match tag {
+        0 => Ok(RuleMode::Enforce),
+        1 => Ok(RuleMode::Shadow),
+        other => Err(LkgError::InvalidFormat(format!(
+            "invalid RuleMode tag {other}"
+        ))),
+    }
+}
+
+fn write_u32(out: &mut Vec<u8>, val: u32) {
+    out.extend_from_slice(&val.to_le_bytes());
+}
+
+fn write_str(out: &mut Vec<u8>, s: &str) {
+    let len = u32::try_from(s.len()).expect("string length fits in u32");
+    write_u32(out, len);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn write_str_list(out: &mut Vec<u8>, items: &[String]) {
+    let count = u32::try_from(items.len()).expect("list length fits in u32");
+    write_u32(out, count);
+    for item in items {
+        write_str(out, item);
+    }
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], LkgError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| LkgError::InvalidFormat("reader offset overflow".to_string()))?;
+        if end > self.buf.len() {
+            return Err(LkgError::Truncated {
+                expected_min: end,
+                actual: self.buf.len(),
+            });
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], LkgError> {
+        self.read_bytes(N)?
+            .try_into()
+            .map_err(|_| LkgError::InvalidFormat("unexpected slice length".to_string()))
+    }
+
+    fn read_u8(&mut self) -> Result<u8, LkgError> {
+        Ok(self.read_array::<1>()?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16, LkgError> {
+        Ok(u16::from_le_bytes(self.read_array::<2>()?))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, LkgError> {
+        Ok(u32::from_le_bytes(self.read_array::<4>()?))
+    }
+
+    fn read_rule(&mut self) -> Result<RuleSpec, LkgError> {
+        let priority = self.read_u32()?;
+        let id = self.read_str()?;
+        let src_cidrs = self.read_str_list()?;
+        let dst_cidrs = self.read_str_list()?;
+        let ip_protos = self.read_u8_list()?;
+        let dst_ports = self.read_port_ranges()?;
+        let cel_expr = self.read_str()?;
+        let action = decode_action(self.read_u8()?)?;
+        let mode = decode_mode(self.read_u8()?)?;
+        let max_packets = self.read_u32()?;
+        let max_bytes = self.read_u32()?;
+        Ok(RuleSpec {
+            priority,
+            id,
+            src_cidrs,
+            dst_cidrs,
+            ip_protos,
+            dst_ports,
+            cel_expr,
+            action,
+            mode,
+            max_packets,
+            max_bytes,
+        })
+    }
+
+    fn read_str(&mut self) -> Result<String, LkgError> {
+        let len = self.read_u32()? as usize;
+        if len > MAX_LKG_STRING_BYTES {
+            return Err(LkgError::LimitExceeded(format!(
+                "string length {len} exceeds maximum {MAX_LKG_STRING_BYTES}"
+            )));
+        }
+        let raw = self.read_bytes(len)?;
+        let s = std::str::from_utf8(raw).map_err(|_| LkgError::InvalidUtf8)?;
+        Ok(s.to_owned())
+    }
+
+    fn read_list_len(&mut self, min_elem_bytes: usize, label: &str) -> Result<usize, LkgError> {
+        let count = self.read_u32()? as usize;
+        if count > MAX_LKG_LIST_ITEMS {
+            return Err(LkgError::LimitExceeded(format!(
+                "{label} count {count} exceeds maximum {MAX_LKG_LIST_ITEMS}"
+            )));
+        }
+        if count > self.remaining() / min_elem_bytes {
+            return Err(LkgError::InvalidFormat(format!(
+                "{label} count {count} exceeds remaining payload bytes ({})",
+                self.remaining()
+            )));
+        }
+        Ok(count)
+    }
+
+    fn read_str_list(&mut self) -> Result<Vec<String>, LkgError> {
+        let count = self.read_list_len(4, "string list")?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.read_str()?);
+        }
+        Ok(out)
+    }
+
+    fn read_u8_list(&mut self) -> Result<Vec<u8>, LkgError> {
+        let count = self.read_list_len(1, "ip_protos")?;
+        Ok(self.read_bytes(count)?.to_vec())
+    }
+
+    fn read_port_ranges(&mut self) -> Result<Vec<(u16, u16)>, LkgError> {
+        let count = self.read_list_len(4, "dst_ports")?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let start = self.read_u16()?;
+            let end = self.read_u16()?;
+            out.push((start, end));
+        }
+        Ok(out)
+    }
+}
