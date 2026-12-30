@@ -48,6 +48,10 @@ const LABEL_V2_KEY: &[u8] = b"quicv2 key";
 const LABEL_V2_IV: &[u8] = b"quicv2 iv";
 const LABEL_V2_HP: &[u8] = b"quicv2 hp";
 
+/// Minimum length of a QUIC 1-RTT short-header packet carrying a full header-protection sample
+/// (`1` header byte + `0`-byte DCID + `4`-byte offset + `16`-byte sample).
+pub const MIN_QUIC_SHORT_HEADER_BYTES: usize = 21;
+
 /// Wire classification of a UDP payload as a QUIC packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuicPacketKind {
@@ -200,6 +204,62 @@ pub fn classify_quic_packet(packet: &[u8]) -> QuicPacketKind {
         },
         _ => QuicPacketKind::ShortOrOther,
     }
+}
+
+/// Parsed unencrypted prefix of a QUIC v1/v2 long-header packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuicLongHeader<'a> {
+    pub kind: QuicPacketKind,
+    pub version: u32,
+    pub dcid: &'a [u8],
+    pub scid: &'a [u8],
+}
+
+/// Returns `true` when `packet` matches the QUIC 1-RTT short-header framing (`form=0, fixed=1`)
+/// and is long enough to hold a header-protection sample.
+#[inline]
+pub fn is_quic_short_header(packet: &[u8]) -> bool {
+    packet.len() >= MIN_QUIC_SHORT_HEADER_BYTES && (packet[0] & 0xc0) == 0x40
+}
+
+/// Parses the unencrypted long-header prefix (`kind`, `version`, `dcid`, `scid`) for QUIC v1/v2
+/// `Initial`, `ZeroRtt`, `Handshake`, and `Retry` packets.
+pub fn parse_quic_long_header(packet: &[u8]) -> Option<QuicLongHeader<'_>> {
+    let kind = classify_quic_packet(packet);
+    if !matches!(
+        kind,
+        QuicPacketKind::Initial
+            | QuicPacketKind::ZeroRtt
+            | QuicPacketKind::Handshake
+            | QuicPacketKind::Retry
+    ) {
+        return None;
+    }
+    let version = u32::from_be_bytes([
+        *packet.get(1)?,
+        *packet.get(2)?,
+        *packet.get(3)?,
+        *packet.get(4)?,
+    ]);
+    let dcid_len = usize::from(*packet.get(5)?);
+    if dcid_len > MAX_CID_LEN {
+        return None;
+    }
+    let scid_len_off = 6usize.checked_add(dcid_len)?;
+    let dcid = packet.get(6..scid_len_off)?;
+    let scid_len = usize::from(*packet.get(scid_len_off)?);
+    if scid_len > MAX_CID_LEN {
+        return None;
+    }
+    let scid_start = scid_len_off.checked_add(1)?;
+    let scid_end = scid_start.checked_add(scid_len)?;
+    let scid = packet.get(scid_start..scid_end)?;
+    Some(QuicLongHeader {
+        kind,
+        version,
+        dcid,
+        scid,
+    })
 }
 
 /// Decodes a QUIC variable-length integer (RFC 9000 §16), returning `(value, bytes_consumed)`.
@@ -1281,5 +1341,86 @@ mod tests {
         };
         assert_eq!(rfacts.sni, Some("retry.example.com"));
         assert_eq!(rfacts.etld1, Some("example.com"));
+    }
+
+    #[test]
+    fn short_header_and_long_header_prefix_validation() {
+        // Short header requires form=0, fixed=1 (0x40..=0x7f) and >= 21 bytes.
+        let mut short_ok = vec![0x40u8; MIN_QUIC_SHORT_HEADER_BYTES];
+        short_ok[0] = 0x5f;
+        assert!(is_quic_short_header(&short_ok));
+        assert!(!is_quic_short_header(
+            &short_ok[..MIN_QUIC_SHORT_HEADER_BYTES - 1]
+        ));
+
+        let mut bad_fixed = vec![0x00u8; MIN_QUIC_SHORT_HEADER_BYTES];
+        assert!(!is_quic_short_header(&bad_fixed));
+        bad_fixed[0] = 0xc0; // long header form=1
+        assert!(!is_quic_short_header(&bad_fixed));
+
+        // Long header v1 Initial with DCID and SCID.
+        let mut pkt = vec![0xc0];
+        pkt.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+        pkt.push(4);
+        pkt.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        pkt.push(6);
+        pkt.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+        pkt.extend_from_slice(&[0x00, 0x00]); // trailing bytes ignored
+        let hdr = parse_quic_long_header(&pkt).expect("v1 Initial header");
+        assert_eq!(hdr.kind, QuicPacketKind::Initial);
+        assert_eq!(hdr.version, QUIC_VERSION_1);
+        assert_eq!(hdr.dcid, &[0xaa, 0xbb, 0xcc, 0xdd]);
+        assert_eq!(hdr.scid, &[1, 2, 3, 4, 5, 6]);
+
+        // v2 Handshake (type=3).
+        let mut v2_hs = vec![0xf0];
+        v2_hs.extend_from_slice(&QUIC_VERSION_2.to_be_bytes());
+        v2_hs.push(0);
+        v2_hs.push(8);
+        v2_hs.extend_from_slice(&[0x11; 8]);
+        let hs = parse_quic_long_header(&v2_hs).expect("v2 Handshake header");
+        assert_eq!(hs.kind, QuicPacketKind::Handshake);
+        assert_eq!(hs.version, QUIC_VERSION_2);
+        assert_eq!(hs.dcid, []);
+        assert_eq!(hs.scid, &[0x11; 8]);
+
+        // v1 Retry (type=3) and ZeroRtt (type=1) parse cleanly.
+        let mut v1_retry = vec![0xf0];
+        v1_retry.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+        v1_retry.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            parse_quic_long_header(&v1_retry).expect("v1 Retry").kind,
+            QuicPacketKind::Retry
+        );
+        let mut v1_0rtt = vec![0xd0];
+        v1_0rtt.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+        v1_0rtt.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            parse_quic_long_header(&v1_0rtt).expect("v1 0-RTT").kind,
+            QuicPacketKind::ZeroRtt
+        );
+
+        // Negative cases: unknown version, version negotiation (0), CID len > 20, truncated.
+        let mut unknown_ver = vec![0xc0, 0xde, 0xad, 0xbe, 0xef, 0, 0];
+        assert_eq!(parse_quic_long_header(&unknown_ver), None);
+        unknown_ver[1..5].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(parse_quic_long_header(&unknown_ver), None);
+
+        let mut dcid_too_long = vec![0xc0];
+        dcid_too_long.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+        dcid_too_long.push(21);
+        dcid_too_long.extend_from_slice(&[0; 22]);
+        assert_eq!(parse_quic_long_header(&dcid_too_long), None);
+
+        let mut scid_too_long = vec![0xc0];
+        scid_too_long.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+        scid_too_long.push(0);
+        scid_too_long.push(21);
+        scid_too_long.extend_from_slice(&[0; 21]);
+        assert_eq!(parse_quic_long_header(&scid_too_long), None);
+
+        assert_eq!(parse_quic_long_header(&pkt[..pkt.len() - 3]), None);
+        assert_eq!(parse_quic_long_header(&short_ok), None);
+        assert_eq!(parse_quic_long_header(&[]), None);
     }
 }

@@ -3,7 +3,7 @@
 //! - P0.2: never offload plaintext `http.*` flows to L0 `ALLOW_FLOW_MAP` (keep-alive inspection)
 
 use thunderwall_common::CanonicalFlowKey;
-use thunderwall_dpi::{Aes128, QUIC_VERSION_1, QuicInitialKeys};
+use thunderwall_dpi::{Aes128, QUIC_VERSION_1, QUIC_VERSION_2, QuicInitialKeys};
 use thunderwall_engine::{PacketVerdict, Phase0Pipeline, PipelineConfig, PipelineReport};
 use thunderwall_io::parse::{TCP_ACK, TCP_PSH, TCP_RST};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
@@ -237,26 +237,24 @@ fn encode_varint(val: u64, out: &mut Vec<u8>) {
     }
 }
 
-fn seal_quic_initial(sni: &str) -> Vec<u8> {
-    let hs = client_hello_handshake(sni);
-    let mut frames = vec![0x06];
-    encode_varint(0, &mut frames);
-    encode_varint(hs.len() as u64, &mut frames);
-    frames.extend_from_slice(&hs);
-
-    let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
-    let scid = [0x01, 0x02, 0x03, 0x04];
-    let keys = QuicInitialKeys::derive(QUIC_VERSION_1, &dcid).expect("valid version");
+fn seal_quic_initial_custom(
+    version: u32,
+    dcid: &[u8],
+    scid: &[u8],
+    frames: &[u8],
+    pkt_type_bits: u8,
+) -> Vec<u8> {
+    let keys = QuicInitialKeys::derive(version, dcid).expect("valid version");
     let pn_len = 2usize;
     let pn = 1u64;
 
-    let mut payload = frames;
-    let mut hdr_prefix = vec![0xc0 | ((pn_len as u8) - 1)];
-    hdr_prefix.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+    let mut payload = frames.to_vec();
+    let mut hdr_prefix = vec![0xc0 | (pkt_type_bits << 4) | ((pn_len as u8) - 1)];
+    hdr_prefix.extend_from_slice(&version.to_be_bytes());
     hdr_prefix.push(dcid.len() as u8);
-    hdr_prefix.extend_from_slice(&dcid);
+    hdr_prefix.extend_from_slice(dcid);
     hdr_prefix.push(scid.len() as u8);
-    hdr_prefix.extend_from_slice(&scid);
+    hdr_prefix.extend_from_slice(scid);
     encode_varint(0, &mut hdr_prefix);
 
     let min_pkt = hdr_prefix.len() + 2 + pn_len + payload.len() + AEAD_TAG_LEN;
@@ -288,6 +286,18 @@ fn seal_quic_initial(sni: &str) -> Vec<u8> {
         packet[pn_offset + i] ^= mask[1 + i];
     }
     packet
+}
+
+fn seal_quic_initial(sni: &str) -> Vec<u8> {
+    let hs = client_hello_handshake(sni);
+    let mut frames = vec![0x06];
+    encode_varint(0, &mut frames);
+    encode_varint(hs.len() as u64, &mut frames);
+    frames.extend_from_slice(&hs);
+
+    let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+    let scid = [0x01, 0x02, 0x03, 0x04];
+    seal_quic_initial_custom(QUIC_VERSION_1, &dcid, &scid, &frames, 0)
 }
 
 fn rule(id: &str, dst_port: u16, proto: u8, cel: &str) -> RuleSpec {
@@ -932,7 +942,7 @@ fn reset_flow_and_lru_eviction_clear_pending_allow_state() {
 }
 
 #[test]
-fn quic_initial_offloads_allow_immediately_and_pure_l4_udp_stays_stateless() {
+fn quic_initial_requires_server_confirmation_and_pure_l4_udp_stays_stateless() {
     let mut p = pipeline(
         &[rule("deny-quic", 443, 17, "tls.sni == 'blocked.example'")],
         &PipelineConfig::default(),
@@ -948,8 +958,11 @@ fn quic_initial_offloads_allow_immediately_and_pure_l4_udp_stays_stateless() {
     assert_eq!(udp_out.verdict, PacketVerdict::Forward);
     assert!(udp_out.offload.is_none());
     assert_eq!(p.active_flows(), 0);
+    let decisions_before_quic = rep.decisions.len();
 
-    // QUIC v1 Initial (AEAD-authenticated) offloads ALLOW immediately once complete.
+    // Unilateral QUIC v1 Client Initial must forward without offloading until server confirms.
+    let client_scid = [0x01, 0x02, 0x03, 0x04];
+    let server_scid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
     let quic_pkt = seal_quic_initial("allowed.example");
     let quic_out = p.inspect_frame(
         &udp_frame(CLIENT, SERVER, 54002, 443, &quic_pkt),
@@ -957,8 +970,81 @@ fn quic_initial_offloads_allow_immediately_and_pure_l4_udp_stays_stateless() {
         &mut rep,
     );
     assert_eq!(quic_out.verdict, PacketVerdict::Forward);
-    assert_eq!(
-        quic_out.offload.expect("QUIC allow offload").action,
-        RuleAction::Allow
+    assert!(quic_out.offload.is_none());
+    assert_eq!(rep.decisions.len(), decisions_before_quic + 1);
+
+    // Duplicate Client Initial must never self-confirm.
+    let dup = p.inspect_frame(
+        &udp_frame(CLIENT, SERVER, 54002, 443, &quic_pkt),
+        70,
+        &mut rep,
     );
+    assert_eq!(dup.verdict, PacketVerdict::Forward);
+    assert!(dup.offload.is_none());
+
+    // Server Retry must not confirm.
+    let mut retry = vec![0xf0];
+    retry.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+    retry.push(client_scid.len() as u8);
+    retry.extend_from_slice(&client_scid);
+    retry.push(server_scid.len() as u8);
+    retry.extend_from_slice(&server_scid);
+    retry.resize(retry.len() + 16, 0xaa);
+    assert!(
+        p.inspect_frame(&udp_frame(SERVER, CLIENT, 443, 54002, &retry), 70, &mut rep)
+            .offload
+            .is_none()
+    );
+
+    // Server Initial with wrong version or wrong DCID must not confirm.
+    let wrong_ver =
+        seal_quic_initial_custom(QUIC_VERSION_2, &client_scid, &server_scid, &[0x01], 1);
+    assert!(
+        p.inspect_frame(
+            &udp_frame(SERVER, CLIENT, 443, 54002, &wrong_ver),
+            70,
+            &mut rep
+        )
+        .offload
+        .is_none()
+    );
+    let wrong_dcid = seal_quic_initial_custom(
+        QUIC_VERSION_1,
+        &[0x99, 0x99, 0x99, 0x99],
+        &server_scid,
+        &[0x01],
+        0,
+    );
+    assert!(
+        p.inspect_frame(
+            &udp_frame(SERVER, CLIENT, 443, 54002, &wrong_dcid),
+            70,
+            &mut rep
+        )
+        .offload
+        .is_none()
+    );
+
+    // Matching Server Initial confirms and offloads ALLOW exactly once.
+    let server_init =
+        seal_quic_initial_custom(QUIC_VERSION_1, &client_scid, &server_scid, &[0x01], 0);
+    let confirm = p.inspect_frame(
+        &udp_frame(SERVER, CLIENT, 443, 54002, &server_init),
+        70,
+        &mut rep,
+    );
+    assert_eq!(confirm.verdict, PacketVerdict::Forward);
+    let off = confirm.offload.expect("QUIC server confirm offload");
+    assert_eq!(off.action, RuleAction::Allow);
+    assert_ne!(off.decision.sni_hash, 0);
+    assert_eq!(rep.decisions.len(), decisions_before_quic + 1);
+
+    // Subsequent packet emits no second offload.
+    let after = p.inspect_frame(
+        &udp_frame(SERVER, CLIENT, 443, 54002, &server_init),
+        70,
+        &mut rep,
+    );
+    assert_eq!(after.verdict, PacketVerdict::Forward);
+    assert!(after.offload.is_none());
 }

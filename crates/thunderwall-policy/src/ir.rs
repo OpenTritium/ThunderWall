@@ -63,6 +63,8 @@ pub enum FieldId {
     QuicIsQuic,
     QuicVersion,
     QuicIs0Rtt,
+    QuicIsShortHeader,
+    QuicMigrated,
     SshPresent,
     SshVersion,
     SshSoftware,
@@ -144,6 +146,8 @@ impl FieldId {
             "quic.is_quic" => Some(Self::QuicIsQuic),
             "quic.version" => Some(Self::QuicVersion),
             "quic.is_0rtt" => Some(Self::QuicIs0Rtt),
+            "quic.is_short_header" => Some(Self::QuicIsShortHeader),
+            "quic.migrated" => Some(Self::QuicMigrated),
             "ssh.present" => Some(Self::SshPresent),
             "ssh.version" => Some(Self::SshVersion),
             "ssh.software" => Some(Self::SshSoftware),
@@ -227,6 +231,8 @@ impl FieldId {
             Self::QuicIsQuic => "quic.is_quic",
             Self::QuicVersion => "quic.version",
             Self::QuicIs0Rtt => "quic.is_0rtt",
+            Self::QuicIsShortHeader => "quic.is_short_header",
+            Self::QuicMigrated => "quic.migrated",
             Self::SshPresent => "ssh.present",
             Self::SshVersion => "ssh.version",
             Self::SshSoftware => "ssh.software",
@@ -333,6 +339,8 @@ impl FieldId {
             | Self::DnsMismatch
             | Self::QuicIsQuic
             | Self::QuicIs0Rtt
+            | Self::QuicIsShortHeader
+            | Self::QuicMigrated
             | Self::SshPresent
             | Self::WgPresent
             | Self::OvpnPresent
@@ -391,7 +399,11 @@ impl FieldId {
             Self::DpiTruncated => FACT_DPI_TRUNCATED,
             Self::DnsCacheHit => FACT_DNS_CACHE_HIT,
             Self::DnsMismatch => FACT_DNS_MISMATCH,
-            Self::QuicIsQuic | Self::QuicVersion | Self::QuicIs0Rtt => FACT_QUIC,
+            Self::QuicIsQuic
+            | Self::QuicVersion
+            | Self::QuicIs0Rtt
+            | Self::QuicIsShortHeader
+            | Self::QuicMigrated => FACT_QUIC,
             Self::SshPresent | Self::SshVersion | Self::SshSoftware => FACT_SSH,
             Self::WgPresent | Self::WgKind => FACT_WIREGUARD,
             Self::OvpnPresent | Self::OvpnOpcode | Self::OvpnIsControlReset => FACT_OPENVPN,

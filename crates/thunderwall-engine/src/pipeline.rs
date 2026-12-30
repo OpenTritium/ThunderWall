@@ -20,12 +20,17 @@ use thunderwall_dpi::parsers::http::{HttpFacts, HttpParseStatus, parse_http1_req
 use thunderwall_dpi::parsers::ja4t::{Ja4tFacts, parse_ja4t};
 use thunderwall_dpi::parsers::ndp::{NdpFacts, parse_ndp};
 use thunderwall_dpi::parsers::quic::{
-    QuicCryptoReasm, QuicInitialOutcome, QuicPacketKind, classify_quic_packet,
+    QuicCryptoReasm, QuicInitialOutcome, QuicLongHeader, QuicPacketKind, classify_quic_packet,
+    is_quic_short_header, parse_quic_long_header,
 };
 use thunderwall_dpi::parsers::tls::{TlsParseStatus, TlsScratch, parse_tls_client_hello_buffered};
 use thunderwall_dpi::parsers::tunnels::{
     OpenVpnFacts, SshFacts, WireGuardKind, parse_openvpn_outer, parse_ssh_banner,
     parse_wireguard_outer,
+};
+use thunderwall_dpi::quic_cid::{
+    DEFAULT_QUIC_CID_CAPACITY, DEFAULT_QUIC_CID_TTL_SEC, QUIC_MAX_CID_LEN, QuicCidEntry,
+    QuicCidKey, QuicCidTable,
 };
 use thunderwall_dpi::reasm::{DEFAULT_MAX_FLOW_BYTES, ReasmError, ReasmSlab, ReasmStream};
 use thunderwall_dpi::{
@@ -74,6 +79,10 @@ pub struct PipelineConfig {
     /// when no policy rule requests `FACT_TLS`, enabling retroactive SNI/JA4 eviction after hot
     /// policy swaps. Defaults to `false` to preserve strict lazy-DPI behavior.
     pub eager_tls_fingerprints: bool,
+    /// Fixed capacity of the L1 QUIC Server CID (and blocked ODCID) cache.
+    pub quic_cid_capacity: usize,
+    /// Lazy expiry TTL (seconds) for entries stored in `QuicCidTable`.
+    pub quic_cid_ttl_sec: u32,
 }
 
 impl Default for PipelineConfig {
@@ -88,6 +97,8 @@ impl Default for PipelineConfig {
             pending_dns_capacity: 4_096,
             trusted_dns_servers: HashSet::new(),
             eager_tls_fingerprints: false,
+            quic_cid_capacity: DEFAULT_QUIC_CID_CAPACITY,
+            quic_cid_ttl_sec: DEFAULT_QUIC_CID_TTL_SEC,
         }
     }
 }
@@ -164,9 +175,10 @@ pub struct FlowOffload {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketOutcome {
     pub verdict: PacketVerdict,
-    /// `Some` only once per tracked flow: immediately on enforced `Drop` or QUIC `Allow`,
-    /// on the peer-confirming frame for non-HTTP TCP `Allow`, and never on `Shadow` or
-    /// HTTP/1.x keep-alive `Allow` flows.
+    /// `Some` only once per tracked flow: immediately on enforced `Drop` (except stateless
+    /// orphan QUIC 1-RTT drops) or migrated QUIC `Allow`, on the peer-confirming frame for
+    /// non-HTTP TCP and QUIC Initial `Allow`, and never on `Shadow` or HTTP/1.x keep-alive `Allow`
+    /// flows.
     pub offload: Option<FlowOffload>,
 }
 
@@ -455,6 +467,8 @@ struct LiveFactView<'a, 'd> {
     quic_is_quic: bool,
     quic_version: u32,
     quic_is_0rtt: bool,
+    quic_is_short_header: bool,
+    quic_migrated: bool,
     ssh: Option<SshFacts<'a>>,
     wg_kind: Option<WireGuardKind>,
     ovpn: Option<OpenVpnFacts>,
@@ -486,6 +500,8 @@ impl Default for LiveFactView<'_, '_> {
             quic_is_quic: false,
             quic_version: 0,
             quic_is_0rtt: false,
+            quic_is_short_header: false,
+            quic_migrated: false,
             ssh: None,
             wg_kind: None,
             ovpn: None,
@@ -536,6 +552,8 @@ impl FactView for LiveFactView<'_, '_> {
             FieldId::DnsMismatch => self.dns_mismatch,
             FieldId::QuicIsQuic => self.quic_is_quic,
             FieldId::QuicIs0Rtt => self.quic_is_0rtt,
+            FieldId::QuicIsShortHeader => self.quic_is_short_header,
+            FieldId::QuicMigrated => self.quic_migrated,
             FieldId::SshPresent => self.ssh.is_some(),
             FieldId::WgPresent => self.wg_kind.is_some(),
             FieldId::OvpnPresent => self.ovpn.is_some(),
@@ -638,10 +656,57 @@ impl FactView for LiveFactView<'_, '_> {
 }
 
 #[derive(Clone, Copy)]
-struct PendingAllow {
+#[expect(
+    clippy::large_enum_variant,
+    reason = "kept inline in pre-allocated slab slice to guarantee zero heap allocation on the hot path"
+)]
+enum PendingAllow {
+    Tcp(PendingTcpAllow),
+    Quic(PendingQuicAllow),
+}
+
+impl PendingAllow {
+    const fn decision(&self) -> &FlowDecision {
+        match self {
+            Self::Tcp(pending) => &pending.decision,
+            Self::Quic(pending) => &pending.decision,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingTcpAllow {
     decision: FlowDecision,
     expected_ack: u32,
     initiator_is_forward: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PendingQuicAllow {
+    decision: FlowDecision,
+    initiator_is_forward: bool,
+    version: u32,
+    server_ip: [u8; 16],
+    server_port: u16,
+    ip_version: u8,
+    client_scid: [u8; QUIC_MAX_CID_LEN],
+    client_scid_len: u8,
+    saved: QuicCidEntry,
+}
+
+#[derive(Clone, Copy)]
+struct UdpOutcome {
+    confirmed_allow: Option<FlowOffload>,
+    stateless_drop: bool,
+}
+
+impl UdpOutcome {
+    const fn none() -> Self {
+        Self {
+            confirmed_allow: None,
+            stateless_drop: false,
+        }
+    }
 }
 
 /// Offline single-worker Phase 0 replay engine.
@@ -650,6 +715,7 @@ pub struct Phase0Pipeline {
     datasets: Arc<LiveDataSetStore>,
     eager_tls_fingerprints: bool,
     eager_quic: QuicCryptoReasm,
+    quic_cids: QuicCidTable,
     flows: FlowSlab,
     pending_allows: Box<[Option<PendingAllow>]>,
     flow_ja4t: Box<[Option<Ja4tFacts>]>,
@@ -703,6 +769,7 @@ impl Phase0Pipeline {
             datasets: Arc::new(LiveDataSetStore::default()),
             eager_tls_fingerprints: config.eager_tls_fingerprints,
             eager_quic: QuicCryptoReasm::new(),
+            quic_cids: QuicCidTable::new(config.quic_cid_capacity, config.quic_cid_ttl_sec),
             flows,
             pending_allows,
             flow_ja4t,
@@ -745,7 +812,7 @@ impl Phase0Pipeline {
             for slot in &mut *self.pending_allows {
                 if slot
                     .as_ref()
-                    .is_some_and(|pending| pending.decision.flow_key == *key)
+                    .is_some_and(|pending| pending.decision().flow_key == *key)
                 {
                     *slot = None;
                     break;
@@ -786,24 +853,27 @@ impl Phase0Pipeline {
             let Some(pending) = slot.take() else {
                 continue;
             };
-            let stage2_to_release = self.flows.get_mut(&pending.decision.flow_key).map(|entry| {
-                if (entry.hot.flags & FLOW_ALLOW_PENDING) == 0 {
-                    return NONE_IDX;
-                }
-                // Clear FLOW_DECIDED and decision metadata alongside FLOW_ALLOW_PENDING so
-                // subsequent packets re-evaluate under the new snapshot instead of inheriting
-                // the superseded ALLOW decision.
-                entry.hot.flags &= !(FLOW_ALLOW_PENDING
-                    | FLOW_DECIDED
-                    | FLOW_ACTION_ALLOW
-                    | FLOW_ACTION_DROP
-                    | FLOW_MODE_SHADOW);
-                entry.hot.eval_cursor = 0;
-                entry.meta.sni_hash = 0;
-                entry.meta.etld1_hash = 0;
-                entry.meta.ja4_hash = 0;
-                std::mem::replace(&mut entry.hot.stage2_idx, NONE_IDX)
-            });
+            let stage2_to_release = self
+                .flows
+                .get_mut(&pending.decision().flow_key)
+                .map(|entry| {
+                    if (entry.hot.flags & FLOW_ALLOW_PENDING) == 0 {
+                        return NONE_IDX;
+                    }
+                    // Clear FLOW_DECIDED and decision metadata alongside FLOW_ALLOW_PENDING so
+                    // subsequent packets re-evaluate under the new snapshot instead of inheriting
+                    // the superseded ALLOW decision.
+                    entry.hot.flags &= !(FLOW_ALLOW_PENDING
+                        | FLOW_DECIDED
+                        | FLOW_ACTION_ALLOW
+                        | FLOW_ACTION_DROP
+                        | FLOW_MODE_SHADOW);
+                    entry.hot.eval_cursor = 0;
+                    entry.meta.sni_hash = 0;
+                    entry.meta.etld1_hash = 0;
+                    entry.meta.ja4_hash = 0;
+                    std::mem::replace(&mut entry.hot.stage2_idx, NONE_IDX)
+                });
             if let Some(stage2_idx) = stage2_to_release {
                 release_stage2_slot_parts(
                     stage2_idx,
@@ -955,6 +1025,7 @@ impl Phase0Pipeline {
                 is_syn_no_payload,
                 None,
                 pre_ja4t,
+                None,
                 now_sec,
                 report,
             );
@@ -976,11 +1047,14 @@ impl Phase0Pipeline {
             0
         };
 
-        let confirmed_allow = if pkt.ip_proto == IP_PROTO_UDP {
-            self.process_udp(&pkt, &meta, cur_tunnel_hash, now_sec, report);
-            None
+        let (confirmed_allow, stateless_drop) = if pkt.ip_proto == IP_PROTO_UDP {
+            let udp = self.process_udp(&pkt, &meta, cur_tunnel_hash, now_sec, report);
+            (udp.confirmed_allow, udp.stateless_drop)
         } else if pkt.ip_proto == IP_PROTO_TCP {
-            self.process_tcp(&pkt, &meta, cur_tunnel_hash, now_sec, report)
+            (
+                self.process_tcp(&pkt, &meta, cur_tunnel_hash, now_sec, report),
+                false,
+            )
         } else {
             let _ = evaluate_packet(
                 &self.policy,
@@ -1001,10 +1075,11 @@ impl Phase0Pipeline {
                 false,
                 None,
                 None,
+                None,
                 now_sec,
                 report,
             );
-            None
+            (None, false)
         };
 
         if tracked {
@@ -1013,6 +1088,7 @@ impl Phase0Pipeline {
                 flags_before,
                 flags_after,
                 confirmed_allow,
+                stateless_drop,
                 decisions_before,
                 zero_rtt_before,
                 report,
@@ -1044,23 +1120,52 @@ impl Phase0Pipeline {
         cur_tunnel_hash: u64,
         now_sec: u32,
         report: &mut PipelineReport,
-    ) {
+    ) -> UdpOutcome {
         if pkt.dst_port == 53 || pkt.src_port == 53 {
             self.process_udp_dns(pkt, meta, now_sec, report);
-            return;
+            return UdpOutcome::none();
         }
 
-        if let Some(existing) = self.flows.get(&pkt.flow_key)
-            && (existing.hot.flags & FLOW_DECIDED) != 0
-        {
-            return;
+        if let Some(flow_idx) = self.flows.index_of(&pkt.flow_key) {
+            let flags = self
+                .flows
+                .get_by_idx(flow_idx)
+                .expect("indexed flow slot must remain live")
+                .hot
+                .flags;
+            if (flags & FLOW_ALLOW_PENDING) != 0 {
+                return UdpOutcome {
+                    confirmed_allow: self.try_confirm_pending_quic_allow(flow_idx, pkt, now_sec),
+                    stateless_drop: false,
+                };
+            }
+            if (flags & FLOW_DECIDED) != 0 {
+                return UdpOutcome::none();
+            }
         }
+
+        let short_hdr = is_quic_short_header(pkt.l4_payload);
+        let migrated_entry = if short_hdr && pkt.tunnel.depth == 0 {
+            self.quic_cids.lookup_short_header(
+                meta.dst_ip,
+                meta.dst_port,
+                meta.ip_version,
+                pkt.l4_payload,
+                now_sec,
+            )
+        } else {
+            None
+        };
 
         let mut quic_ctx = UdpQuicCtx {
             flows: &mut self.flows,
             pending_allows: &mut self.pending_allows,
             flow_ja4t: &mut self.flow_ja4t,
             flow_tunnel_hash: &mut self.flow_tunnel_hash,
+            quic_cids: &mut self.quic_cids,
+            meta: *meta,
+            tunnel_depth: pkt.tunnel.depth,
+            initiator_is_forward: pkt.is_forward,
             cur_tunnel_hash,
             stage2: &mut self.stage2,
             reasm: &mut self.reasm,
@@ -1089,16 +1194,21 @@ impl Phase0Pipeline {
             false,
             None,
             None,
+            Some((short_hdr, migrated_entry.as_ref())),
             now_sec,
             report,
         );
-        quic_ctx.apply_eval(pkt.flow_key, now_sec, &eval, report);
+        let stateless_drop = quic_ctx.apply_eval(pkt.flow_key, now_sec, &eval, report);
         let evicted_slots = quic_ctx.evicted_slots;
         let evicted_len = quic_ctx.evicted_len;
         if let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() {
             for slot in evicted_slots.into_iter().take(evicted_len).flatten() {
                 dispatcher.reset_flow(slot as usize);
             }
+        }
+        UdpOutcome {
+            confirmed_allow: None,
+            stateless_drop,
         }
     }
 
@@ -1143,6 +1253,7 @@ impl Phase0Pipeline {
             false,
             false,
             Some(&dns),
+            None,
             None,
             now_sec,
             report,
@@ -1264,11 +1375,11 @@ impl Phase0Pipeline {
             // Iron rule #1: defer TCP ALLOW offload until a valid opposite-direction segment
             // acknowledges this deciding packet (or sends reverse payload) without RST.
             entry.hot.flags |= FLOW_ALLOW_PENDING;
-            self.pending_allows[flow_idx as usize] = Some(PendingAllow {
+            self.pending_allows[flow_idx as usize] = Some(PendingAllow::Tcp(PendingTcpAllow {
                 decision: *decision,
                 expected_ack: expected_ack_for(pkt),
                 initiator_is_forward: pkt.is_forward,
-            });
+            }));
         } else {
             self.pending_allows[flow_idx as usize] = None;
         }
@@ -1279,7 +1390,9 @@ impl Phase0Pipeline {
         flow_idx: u32,
         pkt: &ParsedIp<'_>,
     ) -> Option<FlowOffload> {
-        let pending = self.pending_allows[flow_idx as usize]?;
+        let Some(PendingAllow::Tcp(pending)) = self.pending_allows[flow_idx as usize] else {
+            return None;
+        };
         debug_assert_eq!(pending.decision.flow_key, pkt.flow_key);
         if pending.decision.flow_key != pkt.flow_key || !peer_confirms_allow(pkt, &pending) {
             return None;
@@ -1290,6 +1403,45 @@ impl Phase0Pipeline {
             .get_by_idx_mut(flow_idx)
             .expect("pending allow flow slot must remain live");
         entry.hot.flags &= !FLOW_ALLOW_PENDING;
+        Some(FlowOffload {
+            flow_key: pending.decision.flow_key,
+            action: RuleAction::Allow,
+            decision: pending.decision,
+        })
+    }
+
+    fn try_confirm_pending_quic_allow(
+        &mut self,
+        flow_idx: u32,
+        pkt: &ParsedIp<'_>,
+        now_sec: u32,
+    ) -> Option<FlowOffload> {
+        let Some(PendingAllow::Quic(pending)) = self.pending_allows[flow_idx as usize] else {
+            return None;
+        };
+        debug_assert_eq!(pending.decision.flow_key, pkt.flow_key);
+        if pending.decision.flow_key != pkt.flow_key || !peer_confirms_quic_allow(pkt, &pending) {
+            return None;
+        }
+        self.pending_allows[flow_idx as usize] = None;
+        let entry = self
+            .flows
+            .get_by_idx_mut(flow_idx)
+            .expect("pending QUIC allow flow slot must remain live");
+        entry.hot.flags &= !FLOW_ALLOW_PENDING;
+        if let Some(hdr) = parse_quic_long_header(pkt.l4_payload)
+            && let Some(key) = QuicCidKey::new(
+                pending.server_ip,
+                pending.server_port,
+                pending.ip_version,
+                hdr.scid,
+            )
+        {
+            let mut saved = pending.saved;
+            saved.blocked = false;
+            saved.last_seen_sec = now_sec;
+            let _ = self.quic_cids.insert(key, saved);
+        }
         Some(FlowOffload {
             flow_key: pending.decision.flow_key,
             action: RuleAction::Allow,
@@ -1331,6 +1483,7 @@ impl Phase0Pipeline {
                 false,
                 None,
                 self.flow_ja4t[flow_idx as usize],
+                None,
                 now_sec,
                 report,
             ) else {
@@ -1423,6 +1576,7 @@ impl Phase0Pipeline {
                     true,
                     None,
                     ja4t,
+                    None,
                     now_sec,
                     report,
                 );
@@ -1523,6 +1677,7 @@ impl Phase0Pipeline {
             false,
             None,
             self.flow_ja4t[flow_idx as usize],
+            None,
             now_sec,
             report,
         );
@@ -1567,6 +1722,10 @@ struct UdpQuicCtx<'a> {
     pending_allows: &'a mut [Option<PendingAllow>],
     flow_ja4t: &'a mut [Option<Ja4tFacts>],
     flow_tunnel_hash: &'a mut [u64],
+    quic_cids: &'a mut QuicCidTable,
+    meta: PacketMeta,
+    tunnel_depth: u8,
+    initiator_is_forward: bool,
     cur_tunnel_hash: u64,
     stage2: &'a mut Stage2Slab,
     reasm: &'a mut ReasmSlab,
@@ -1647,19 +1806,92 @@ impl UdpQuicCtx<'_> {
         Ok((flow_idx, new_idx))
     }
 
+    fn finish_quic_flow_decision(
+        &mut self,
+        flow_idx: u32,
+        now_sec: u32,
+        decision: &FlowDecision,
+        quic_meta: Option<&QuicEvalMeta>,
+    ) {
+        let Some(meta) = quic_meta else {
+            return;
+        };
+        if !meta.is_client_initial {
+            return;
+        }
+        let mut saved = meta.saved;
+        saved.sni_hash = decision.sni_hash;
+        saved.etld1_hash = decision.etld1_hash;
+        saved.ja4_hash = decision.ja4_hash;
+        saved.last_seen_sec = now_sec;
+
+        if decision.mode == RuleMode::Enforce
+            && decision.action == RuleAction::Allow
+            && self.tunnel_depth == 0
+        {
+            saved.blocked = false;
+            let entry = self
+                .flows
+                .get_by_idx_mut(flow_idx)
+                .expect("QUIC flow slot must remain live");
+            entry.hot.flags |= FLOW_ALLOW_PENDING;
+            self.pending_allows[flow_idx as usize] = Some(PendingAllow::Quic(PendingQuicAllow {
+                decision: *decision,
+                initiator_is_forward: self.initiator_is_forward,
+                version: meta.version,
+                server_ip: self.meta.dst_ip,
+                server_port: self.meta.dst_port,
+                ip_version: self.meta.ip_version,
+                client_scid: meta.client_scid,
+                client_scid_len: meta.client_scid_len,
+                saved,
+            }));
+        } else if decision.mode == RuleMode::Enforce
+            && decision.action == RuleAction::Drop
+            && self.tunnel_depth == 0
+        {
+            self.pending_allows[flow_idx as usize] = None;
+            saved.blocked = true;
+            let odcid_len = usize::from(meta.odcid_len);
+            if let Some(key) = QuicCidKey::new(
+                self.meta.dst_ip,
+                self.meta.dst_port,
+                self.meta.ip_version,
+                &meta.odcid[..odcid_len],
+            ) {
+                let _ = self.quic_cids.insert(key, saved);
+            }
+        }
+    }
+
     fn apply_eval(
         &mut self,
         flow_key: CanonicalFlowKey,
         now_sec: u32,
         eval: &EvalResult,
         report: &mut PipelineReport,
-    ) {
+    ) -> bool {
         match eval {
             EvalResult::Decided {
                 decision,
                 quic_slot,
+                quic_meta,
                 explicit_zero_rtt_drop,
+                stateless_drop,
             } => {
+                if *stateless_drop {
+                    if let Some((_, Some(idx))) = *quic_slot {
+                        self.release_stage2_slot(idx);
+                    }
+                    return true;
+                }
+                let is_migrated = quic_meta.as_ref().is_some_and(|m| m.is_migrated);
+                let is_enforced_initial = quic_meta.as_ref().is_some_and(|m| {
+                    m.is_client_initial
+                        && decision.mode == RuleMode::Enforce
+                        && ((decision.action == RuleAction::Allow && self.tunnel_depth == 0)
+                            || decision.action == RuleAction::Drop)
+                });
                 if let Some((flow_idx, stage2_idx)) = *quic_slot {
                     if let Some(idx) = stage2_idx {
                         self.release_stage2_slot(idx);
@@ -1669,7 +1901,10 @@ impl UdpQuicCtx<'_> {
                         .get_by_idx_mut(flow_idx)
                         .expect("QUIC flow slot must remain live");
                     record_flow_decision(entry, decision);
+                    self.finish_quic_flow_decision(flow_idx, now_sec, decision, quic_meta.as_ref());
                 } else if *explicit_zero_rtt_drop
+                    || is_migrated
+                    || is_enforced_initial
                     || (decision.mode == RuleMode::Enforce
                         && decision.action == RuleAction::Drop
                         && decision.facts_requested != 0)
@@ -1701,22 +1936,87 @@ impl UdpQuicCtx<'_> {
                         .get_by_idx_mut(flow_idx)
                         .expect("flow slot must remain live");
                     record_flow_decision(entry, decision);
+                    self.finish_quic_flow_decision(flow_idx, now_sec, decision, quic_meta.as_ref());
                 }
+                false
             }
             EvalResult::Pending { quic_buffered } => {
                 if *quic_buffered {
                     report.pending_segments += 1;
                 }
+                false
             }
         }
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct QuicEvalMeta {
+    version: u32,
+    odcid: [u8; QUIC_MAX_CID_LEN],
+    odcid_len: u8,
+    client_scid: [u8; QUIC_MAX_CID_LEN],
+    client_scid_len: u8,
+    saved: QuicCidEntry,
+    is_client_initial: bool,
+    is_migrated: bool,
+}
+
+fn capture_client_initial_meta(
+    hdr: QuicLongHeader<'_>,
+    view: &LiveFactView<'_, '_>,
+) -> QuicEvalMeta {
+    let mut odcid = [0u8; QUIC_MAX_CID_LEN];
+    let odcid_len = hdr.dcid.len().min(QUIC_MAX_CID_LEN);
+    odcid[..odcid_len].copy_from_slice(&hdr.dcid[..odcid_len]);
+    let mut client_scid = [0u8; QUIC_MAX_CID_LEN];
+    let client_scid_len = hdr.scid.len().min(QUIC_MAX_CID_LEN);
+    client_scid[..client_scid_len].copy_from_slice(&hdr.scid[..client_scid_len]);
+    let mut saved = QuicCidEntry {
+        version: hdr.version,
+        has_sni: view.tls_has_sni,
+        has_ech: view.tls_has_ech,
+        has_ja4: view.has_ja4,
+        ja4: view.tls_ja4_buf,
+        ..QuicCidEntry::default()
+    };
+    let sni_len = view.tls_sni_len.min(saved.sni_buf.len());
+    saved.sni_buf[..sni_len].copy_from_slice(&view.tls_sni_buf[..sni_len]);
+    #[expect(clippy::cast_possible_truncation)]
+    {
+        saved.sni_len = sni_len as u8;
+    }
+    let alpn_len = view.tls_alpn_len.min(saved.alpn_buf.len());
+    saved.alpn_buf[..alpn_len].copy_from_slice(&view.tls_alpn_buf[..alpn_len]);
+    #[expect(clippy::cast_possible_truncation)]
+    {
+        saved.alpn_len = alpn_len as u8;
+    }
+    #[expect(clippy::cast_possible_truncation)]
+    let (odcid_len_u8, client_scid_len_u8) = (odcid_len as u8, client_scid_len as u8);
+    QuicEvalMeta {
+        version: hdr.version,
+        odcid,
+        odcid_len: odcid_len_u8,
+        client_scid,
+        client_scid_len: client_scid_len_u8,
+        saved,
+        is_client_initial: true,
+        is_migrated: false,
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stack-only return value avoids per-packet heap allocation on QUIC Initial completion"
+)]
 enum EvalResult {
     Decided {
         decision: FlowDecision,
         quic_slot: Option<(u32, Option<u32>)>,
+        quic_meta: Option<QuicEvalMeta>,
         explicit_zero_rtt_drop: bool,
+        stateless_drop: bool,
     },
     Pending {
         quic_buffered: bool,
@@ -1769,7 +2069,7 @@ fn expected_ack_for(pkt: &ParsedIp<'_>) -> u32 {
 }
 
 #[inline]
-const fn peer_confirms_allow(pkt: &ParsedIp<'_>, pending: &PendingAllow) -> bool {
+const fn peer_confirms_allow(pkt: &ParsedIp<'_>, pending: &PendingTcpAllow) -> bool {
     if !pkt.csum_valid || pkt.is_forward == pending.initiator_is_forward {
         return false;
     }
@@ -1781,14 +2081,39 @@ const fn peer_confirms_allow(pkt: &ParsedIp<'_>, pending: &PendingAllow) -> bool
     ack_covers || !pkt.l4_payload.is_empty()
 }
 
+#[inline]
+fn peer_confirms_quic_allow(pkt: &ParsedIp<'_>, pending: &PendingQuicAllow) -> bool {
+    if !pkt.csum_valid || pkt.is_forward == pending.initiator_is_forward {
+        return false;
+    }
+    let Some(hdr) = parse_quic_long_header(pkt.l4_payload) else {
+        return false;
+    };
+    if !matches!(
+        hdr.kind,
+        QuicPacketKind::Initial | QuicPacketKind::Handshake
+    ) {
+        return false;
+    }
+    if hdr.version != pending.version {
+        return false;
+    }
+    let scid_len = usize::from(pending.client_scid_len);
+    scid_len == 0 || hdr.dcid == &pending.client_scid[..scid_len]
+}
+
 fn tracked_outcome(
     before: u32,
     after: u32,
     confirmed_allow: Option<FlowOffload>,
+    stateless_drop: bool,
     decisions_before: usize,
     zero_rtt_before: u64,
     report: &PipelineReport,
 ) -> PacketOutcome {
+    if stateless_drop {
+        return PacketOutcome::drop();
+    }
     if after & FLOW_DECIDED == 0 {
         if let Some(decision) = report
             .decisions
@@ -1818,8 +2143,8 @@ fn tracked_outcome(
     }
     let enforce = after & FLOW_MODE_SHADOW == 0;
     let drop = enforce && after & FLOW_ACTION_DROP != 0;
-    // Non-HTTP UDP/QUIC ALLOW decisions never set FLOW_ALLOW_PENDING because QUIC Initial is
-    // AEAD-authenticated with dcid and UDP lacks TCP SEQ/ACK for peer confirmation.
+    // TCP and QUIC Initial ALLOW decisions set FLOW_ALLOW_PENDING until confirmed by the peer;
+    // migrated QUIC short headers (whose CID was previously confirmed) offload immediately.
     let offload = if let Some(off) = confirmed_allow {
         Some(off)
     } else if enforce && before & FLOW_DECIDED == 0 && after & FLOW_ALLOW_PENDING == 0 {
@@ -1895,17 +2220,21 @@ fn evaluate_packet<'a>(
     is_syn_no_payload: bool,
     pre_dns: Option<&DnsFacts<'a>>,
     pre_ja4t: Option<Ja4tFacts>,
+    quic_short_hint: Option<(bool, Option<&QuicCidEntry>)>,
     now_sec: u32,
     report: &mut PipelineReport,
 ) -> EvalResult {
     const SYN_ALLOWED_FACTS: u32 = FACT_L3_L4 | FACT_JA4T | FACT_TUNNEL;
 
+    let (is_short_hint, migrated_entry) = quic_short_hint.unwrap_or((false, None));
     let mut view = LiveFactView {
         datasets: Some(datasets),
         tcp_overlap: overlap,
         dpi_truncated: truncated,
         ja4t: pre_ja4t,
         tunnel: pkt.tunnel,
+        quic_is_short_header: is_short_hint,
+        quic_migrated: migrated_entry.is_some(),
         ..LiveFactView::default()
     };
     let mut initial_bits = FACT_L3_L4 | FACT_TUNNEL;
@@ -1931,6 +2260,33 @@ fn evaluate_packet<'a>(
     let mut quic_zero_rtt = false;
     let mut quic_need_more = false;
     let mut quic_slot: Option<(u32, Option<u32>)> = None;
+    let mut quic_meta: Option<QuicEvalMeta> = None;
+    if let Some(entry) = migrated_entry {
+        view.quic_is_quic = true;
+        view.quic_version = entry.version;
+        view.quic_is_short_header = true;
+        view.quic_migrated = true;
+        view.tls_has_sni = entry.has_sni;
+        view.tls_has_ech = entry.has_ech;
+        let sni_n = usize::from(entry.sni_len).min(view.tls_sni_buf.len());
+        view.tls_sni_buf[..sni_n].copy_from_slice(&entry.sni_buf[..sni_n]);
+        view.tls_sni_len = sni_n;
+        let alpn_n = usize::from(entry.alpn_len).min(view.tls_alpn_buf.len());
+        view.tls_alpn_buf[..alpn_n].copy_from_slice(&entry.alpn_buf[..alpn_n]);
+        view.tls_alpn_len = alpn_n;
+        if entry.has_ja4 {
+            view.tls_ja4_buf = entry.ja4;
+            view.has_ja4 = true;
+        }
+        initial_bits |= FACT_TLS | FACT_QUIC;
+        quic_attempted = true;
+        quic_meta = Some(QuicEvalMeta {
+            version: entry.version,
+            saved: *entry,
+            is_migrated: true,
+            ..QuicEvalMeta::default()
+        });
+    }
     let mut total_facts_requested = 0u32;
 
     let (outcome, need_more) = loop {
@@ -2053,6 +2409,10 @@ fn evaluate_packet<'a>(
                                                 quic.alpn,
                                                 quic.ja4,
                                             );
+                                            if let Some(hdr) = parse_quic_long_header(payload) {
+                                                quic_meta =
+                                                    Some(capture_client_initial_meta(hdr, v));
+                                            }
                                             provided |= FACT_TLS | FACT_QUIC;
                                         }
                                         QuicInitialOutcome::NeedMore => {
@@ -2070,11 +2430,19 @@ fn evaluate_packet<'a>(
                                         QuicInitialOutcome::OverlapDetected => {
                                             v.tcp_overlap = true;
                                             newly_flagged_overlap = true;
+                                            if let Some(hdr) = parse_quic_long_header(payload) {
+                                                quic_meta =
+                                                    Some(capture_client_initial_meta(hdr, v));
+                                            }
                                             provided |= FACT_TCP_OVERLAP | FACT_TLS | FACT_QUIC;
                                         }
                                         QuicInitialOutcome::Truncated => {
                                             v.dpi_truncated = true;
                                             newly_flagged_truncated = true;
+                                            if let Some(hdr) = parse_quic_long_header(payload) {
+                                                quic_meta =
+                                                    Some(capture_client_initial_meta(hdr, v));
+                                            }
                                             provided |= FACT_DPI_TRUNCATED | FACT_TLS | FACT_QUIC;
                                         }
                                         QuicInitialOutcome::DecryptFailed => {
@@ -2319,6 +2687,9 @@ fn evaluate_packet<'a>(
                             quic.alpn,
                             quic.ja4,
                         );
+                        if let Some(hdr) = parse_quic_long_header(payload) {
+                            quic_meta = Some(capture_client_initial_meta(hdr, &view));
+                        }
                     }
                     QuicInitialOutcome::NeedMore => {
                         need_more = true;
@@ -2342,6 +2713,9 @@ fn evaluate_packet<'a>(
                         quic.alpn,
                         quic.ja4,
                     );
+                    if let Some(hdr) = parse_quic_long_header(payload) {
+                        quic_meta = Some(capture_client_initial_meta(hdr, &view));
+                    }
                 }
             }
         }
@@ -2362,6 +2736,13 @@ fn evaluate_packet<'a>(
                 core::str::from_utf8(&view.tls_ja4_buf).unwrap_or(""),
             ));
     if dataset_hit && outcome.action != RuleAction::Drop {
+        outcome.action = RuleAction::Drop;
+        outcome.mode = RuleMode::Enforce;
+    }
+    if let Some(entry) = migrated_entry
+        && entry.blocked
+        && outcome.action != RuleAction::Drop
+    {
         outcome.action = RuleAction::Drop;
         outcome.mode = RuleMode::Enforce;
     }
@@ -2452,11 +2833,19 @@ fn evaluate_packet<'a>(
         src_is_ep0: pkt.is_forward,
         evasion_signals,
     };
+    let stateless_drop = !is_tcp
+        && is_short_hint
+        && migrated_entry.is_none()
+        && outcome.mode == RuleMode::Enforce
+        && outcome.action == RuleAction::Drop
+        && (total_facts_requested & FACT_QUIC) != 0;
     report.decisions.push(decision);
     EvalResult::Decided {
         decision,
         quic_slot,
+        quic_meta,
         explicit_zero_rtt_drop,
+        stateless_drop,
     }
 }
 

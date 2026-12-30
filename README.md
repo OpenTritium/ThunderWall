@@ -33,7 +33,7 @@ thunderwall/
 ├── deploy/docker/              # Multi-stage Dockerfile & minimal-cap docker-compose.yml
 ├── examples/presets/           # Low-FP Shadow/Enforce baseline rules.conf templates & rollout checklist
 ├── docs/
-│   ├── architecture.md         # Finalized architecture design, honest boundaries & Waves 1–15 status
+│   ├── architecture.md         # Finalized architecture design, honest boundaries & Waves 1–16 status
 │   ├── deployment-runbook.md   # PVE VM (preferred), Docker/Compose rolling upgrade & ops runbook
 │   └── todo.md                 # Prioritized roadmap backlog (SafeLine-inspired capabilities, QUIC migration, Tier B/C & ops)
 └── tests/pcap-corpus/          # Offline regression corpus directory
@@ -43,7 +43,7 @@ thunderwall/
 
 ## Status
 
-Verified milestones across Waves 1–15:
+Verified milestones across Waves 1–16:
 - **L0 eBPF XDP (`thunderwall-ebpf`)**: 23-map `aya-ebpf 0.3` XDP program verified on Linux `6.12.122+deb13-amd64` (verifier PASS: `xlated 27664B`, `jited 16777B`, max stack `248B`, zero `UND` symbols), **42/42 `bpftool prog run`** tests, pinned links/maps surviving `SIGABRT`/`SIGKILL`, bidirectional `FIN`/`FIN-ACK` closing TTL, and `SYN`/`SYN-ACK` 5-tuple reuse reset.
 - **`AF_XDP` I/O (`thunderwall-io`, `thunderwall-loader`)**: `XDP_COPY`, `XDP_SHARED_UMEM`, `PromiscGuard` (`IFF_PROMISC` auto-management), checked `UmemRegion::write_chunk` TX, atomic `AfXdpSocket::tx_enqueue_batch`, and `--cpu` L1 thread pinning (`taskset -cp` verified `cpu=1`, applied after spawning Core 0 `tw-core0-rpc`).
 - **IP fragment reassembly & egress re-fragmentation**: IPv4/IPv6 `IpFragReasm` + `FragBridge` + zero-heap `fragment_egress_frame` (`DEFAULT_EGRESS_L3_MTU = 1500`, `MAX_EGRESS_FRAGS = 16`, atomic batch TX preserving iron rule #1). Verified live on KVM with `2042B` allowed UDP (`frags=2`, byte-exact reassembly on peer) and `>1600B` blocked TLS ClientHello drop.
@@ -64,6 +64,9 @@ Verified milestones across Waves 1–15:
   - **Directional telemetry & `EVASION_SIGNAL_*` masks (`thunderwall-common`, `thunderwall-api`, `thunderwall-loader`)**: `FlowDecision.directional_endpoints()` and `TelemetryFlowKey` wire real packet-direction `FlowVerdict.key` (IPv4 4B / IPv6 16B) and `evasion_signals` over `StreamFlowEvents` with zero `proto/` or `thunderwall-ebpf` changes.
   - **Low-FP baseline presets (`examples/presets/`)**: paired `baseline-shadow.conf` and `baseline-enforce.conf` templates for Day-1 observation to one-step enforcement via `--watch-dir`.
   - **Tier C sidecar & external WAF webhook bridge (`crates/thunderwall-l2`)**: standalone out-of-process daemon (`4.2 MiB` release) auto-escalating repeat offenders to L0 TTL `OVERRIDE_*` bans (`ShadowLog` defaults to weight `0`, CIDR allowlist protected) and exposing bounded `GET /healthz` + `POST /v1/ban` for SafeLine/Nginx/Caddy integration. Verified `0` new `L1_PKT` during L0 ban, allowlist `403`, `SIGKILL` isolation, and automatic TTL recovery.
+- **Wave 16 QUIC connection migration & flow-tracking hardening (`TRACK2_WAVE16_ALL_PASS` on Debian 13 KVM)**:
+  - **Bidirectional confirmation & passive CID cache (`thunderwall-dpi`, `thunderwall-engine`)**: `PendingAllow::{Tcp,Quic}` defers QUIC `ALLOW_FLOW_MAP` offload until a matching peer Server `Initial`/`Handshake` confirms `version` and `client_scid` (including default `eager_tls_fingerprints = true` flows), registers `server_scid` in fixed-capacity zero-heap `QuicCidTable`, caches blocked Client Initial `odcid` to stop port-hop bypass, and isolates tunneled traffic (`tunnel.depth > 0`).
+  - **Short-header policy fields (`thunderwall-policy`, `thunderwall-engine`)**: exposes `quic.is_short_header` and `quic.migrated` (`Bool` / `FACT_QUIC`, mapped to `Unknown` in `evict.rs`); drops matching orphan unknown 1-RTT short headers statelessly (`stateless_drop = true`, no `BLOCK_FLOW_MAP` poison) so same-port re-handshakes succeed. Verified 5/5 live KVM cases (0 extra `L1_PKT` on offloaded migrated allow & hot-swap block flows) with zero `proto/`, `thunderwall-common`, or `thunderwall-ebpf` changes.
 
 ## Build & Test
 
@@ -90,3 +93,4 @@ cargo test --manifest-path crates/thunderwall-loader/Cargo.toml --features rpc
 - **Kernel `AF_XDP` queue binding (`net/xdp/xsk.c:xsk_rcv_check`)**: Linux requires `XSKMAP` redirects to match `(dev, rx_queue_index)`. Cross-queue IP fragment convergence therefore uses the userspace `tw-frag` worker (`--frag-worker`) with `frag_xsk_slot = FRAG_SLOT_INGRESS`, rather than redirecting fragments from multiple hardware queues into a single kernel `XSKMAP` slot.
 - **Active `send_rst` scope**: best-effort TCP disruption (ineffective against QUIC/UDP and subject to SEQ races or endpoints ignoring RST); reliable blocking requires Tier 1B inline deployment or upstream ACL/FlowSpec.
 - **Stage 0 vs Stage 1 datasets**: `DOMAIN` and `JA4` live datasets run on Stage 1 (L1 workers, zero-heap matching) rather than eBPF L0 maps; L0 `ip_tag_v4`, `stage0_deny`, and `stage0_bypass` continue to enforce stateless CIDR/IP filtering.
+- **QUIC active `NEW_CONNECTION_ID` rotation (RFC 9000 §9.5)**: alternate CIDs negotiated inside encrypted 1-RTT frames are invisible without MITM decryption. Passive same-CID NAT rebinding is tracked via `QuicCidTable`; high-sensitivity segments can drop unknown orphan 1-RTT short headers statelessly via `quic.is_short_header && !quic.migrated`.

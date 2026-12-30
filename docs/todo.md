@@ -45,16 +45,19 @@
 
 ## 二、QUIC 连接迁移与流跟踪加固
 
-- [ ] **被动 NAT 重绑定 / 同 CID 迁移无损跟踪**
+- [x] **被动 NAT 重绑定 / 同 CID 迁移无损跟踪** *(Wave 16 已验证：`thunderwall-dpi` / `thunderwall-policy` / `thunderwall-engine` + `TRACK2_WAVE16_ALL_PASS`)*
   - **所属层级**：L1 `thunderwall-dpi` / `thunderwall-engine`
-  - **切入点与设计**：将 QUIC 确认从单向 Client Initial 升级为双向 Server Initial / Handshake 确认，并在 L1 引入固定容量零堆分配 `QuicCidTable[(dst_ip, dst_port, server_scid)]`。当客户端出口 IP / Port 变化但沿用相同 Server CID 时无缝继承既有 `FlowEntry`，保留 SNI / JA4 指纹与阻断状态，防止通过更换源端口绕过已生效封禁。
-  - **约束与验收**：固定内存上限且零热路径堆分配；模拟客户端 NAT 端口/IP 切换后的同 CID 1-RTT 流量仍维持原有放行/拦截决策与指纹归属。
+  - **已落地实现**：
+    - `thunderwall-dpi::parsers::quic` 新增 `MIN_QUIC_SHORT_HEADER_BYTES = 21`、`is_quic_short_header` 与 `parse_quic_long_header`（支持 v1/v2 `Initial`/`ZeroRtt`/`Handshake`/`Retry`）；新增 `quic_cid.rs` 实现固定容量、零热路径堆分配开放寻址 + 侵入式 LRU 缓存 `QuicCidTable[(server_ip, server_port, ip_version, server_scid)]`（维护 `len_counts` / `active_len_mask` 按活跃长度从长到短探测，懒 TTL 过期）。
+    - `thunderwall-engine::pipeline` 将 `PendingAllow` 升级为 `Tcp | Quic`（均内联于预分配数组，零堆分配），对 QUIC Client Initial（含默认 `eager_tls_fingerprints = true` 路径）推迟 `FlowOffload::Allow` 至收到对端匹配 `version` 与 `client_scid` 的 `Initial`/`Handshake` 确认后才登记 `server_scid` 并卸载；`replace_policy` / `reset_flow` / LRU 淘汰同步清理挂起态。
+    - 对 `Enforce Drop` 的 Client Initial 缓存 `client_odcid`（`blocked = true`）防止换端口短包绕过；隧道流（`tunnel.depth > 0`）隔离不读写 `QuicCidTable`。
+  - **实机结果**：Debian 13 KVM Case 1–4 实测单向 Client Initial 不提前卸载、双向确认后写入 `ALLOW_FLOW_MAP`，客户端更换 NAT IP 与源端口发送同 `server_scid` 1-RTT 短包后无损继承 `sni_hash`/`etld1_hash`/`ja4_hash` 且后续包 `0` 新增 `L1_PKT`，热更新策略可立即将迁移短包打入 `BLOCK_FLOW_MAP`，被阻断 Client Initial 的 `odcid` 换端口短包仍被拦截。
 
-- [ ] **主动 `NEW_CONNECTION_ID` 迁移高敏策略字段**
-  - **所属层级**：`thunderwall-dpi` / `thunderwall-policy`
-  - **切入点与设计**：暴露 `quic.is_short_header`（及 `quic.migrated`）CEL 字段，允许高敏网段按策略丢弃无前置 Initial 记录的孤立 UDP/443 1-RTT 短包，迫使端点重新握手或回退 HTTPS。
+- [x] **主动 `NEW_CONNECTION_ID` 迁移高敏策略字段** *(Wave 16 已验证：`thunderwall-dpi` / `thunderwall-policy` / `thunderwall-engine` + `TRACK2_WAVE16_ALL_PASS`)*
+  - **所属层级**：`thunderwall-dpi` / `thunderwall-policy` / `thunderwall-engine`
+  - **已落地实现**：`thunderwall-policy::ir` 暴露 `quic.is_short_header` 与 `quic.migrated`（均为 `Bool` / `FACT_QUIC`，在 `evict.rs` 中映射为 `Unknown` 不误驱逐存量流）。命中文明/高敏规则（如 `quic.is_short_header && !quic.migrated`）丢弃孤立未知 1-RTT 短包时走**无状态丢弃**（`stateless_drop = true`，不入 `FlowSlab` 也不写入 `BLOCK_FLOW_MAP`），确保同端口重新发起握手不被误封。
   - **诚实边界**：非 MITM 防火墙无法透视加密 1-RTT 帧内协商的备用 CID（RFC 9000 §9.5）；该策略字段用于在无需解密的前提下收敛盲区。
-  - **约束与验收**：合法已握手短包与孤立未知短包正反向用例均准确判决，且不影响未引用该字段的默认策略性能。
+  - **实机结果**：Debian 13 KVM Case 5 实测孤立未知 UDP/443 1-RTT 短包被无状态丢弃且 `BLOCK_FLOW_MAP` 无记录，随后同端口重握手 Client/Server Initial 正常放行并写入 `ALLOW_FLOW_MAP`，迁移后的合法 `quic.migrated == true` 短包正常放行并卸载。
 
 ---
 
@@ -101,3 +104,4 @@
 - **Tier B 可选 `Wasmtime` 运行时**：独立 `crates/thunderwall-wasm`（零导入、Fuel、内存上限、`.cwasm` 支持）及全链路接入（KVM `--features rpc,wasm` 实机 4/4 验证）。
 - **Wave 14 核心 L3/L4 协议补齐**：`JA4T` TCP SYN 指纹、`NDP` Rogue RA 与 `mac_mismatch` 防护、有界 `GRE`/`IPIP`/`6in4`/`6in6` 解封装（最多 2 层、超限 Fail-Closed），以及 `flow_tunnel_hash` 跨隧道防碰撞隔离（KVM 实机验证通过）。
 - **Wave 15 安全联动与开箱体验闭环**：零分配明文 HTTP 结构走私信号（`http.{host_conflict,cl_te_conflict,invalid_ctl,path_traversal}`）、定向 `TelemetryFlowKey` 与 `EVASION_SIGNAL_*` 遥测闭环、低误报开箱基线规则包（`examples/presets/`），以及独立 Tier C 旁路进程 `crates/thunderwall-l2`（自动升级 L0 TTL 封禁 + 外部雷池/反代 Webhook 桥接；Debian 13 KVM `TRACK2_WAVE15_ALL_PASS`）。
+- **Wave 16 QUIC 连接迁移与流跟踪加固**：双向 Server Initial/Handshake 确认后卸载 `ALLOW_FLOW_MAP`、固定容量零堆分配 `QuicCidTable`（被动 NAT IP/端口迁移继承 `sni_hash`/`etld1_hash`/`ja4_hash` 与热更新策略阻断、被拒 `odcid` 防换端口绕过）、`quic.is_short_header`/`quic.migrated` CEL 字段与孤立 1-RTT 短包无状态丢弃（不污染 `BLOCK_FLOW_MAP`、支持同端口重握手）；Debian 13 KVM `TRACK2_WAVE16_ALL_PASS`。

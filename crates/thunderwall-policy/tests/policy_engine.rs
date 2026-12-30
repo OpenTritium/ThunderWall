@@ -1575,3 +1575,100 @@ fn http_smuggling_fields_compile_evaluate_and_never_evict_established_flows() {
     };
     assert_eq!(policy.should_evict_established(&fp), None);
 }
+
+#[test]
+fn quic_short_header_and_migrated_fields_compile_eval_and_never_evict() {
+    #[derive(Default)]
+    struct QuicBoolFacts {
+        is_short_header: bool,
+        migrated: bool,
+    }
+    impl FactView for QuicBoolFacts {
+        fn get_bool(&self, field: FieldId) -> bool {
+            match field {
+                FieldId::QuicIsShortHeader => self.is_short_header,
+                FieldId::QuicMigrated => self.migrated,
+                _ => false,
+            }
+        }
+        fn get_u64(&self, _field: FieldId) -> u64 {
+            0
+        }
+        fn get_str(&self, _field: FieldId) -> &'static str {
+            ""
+        }
+    }
+
+    assert_eq!(
+        FieldId::from_name("quic.is_short_header"),
+        Some(FieldId::QuicIsShortHeader)
+    );
+    assert_eq!(
+        FieldId::from_name("quic.migrated"),
+        Some(FieldId::QuicMigrated)
+    );
+    assert_eq!(FieldId::QuicIsShortHeader.name(), "quic.is_short_header");
+    assert_eq!(FieldId::QuicMigrated.name(), "quic.migrated");
+    assert_eq!(FieldId::QuicIsShortHeader.field_type(), FieldType::Bool);
+    assert_eq!(FieldId::QuicMigrated.field_type(), FieldType::Bool);
+    assert_eq!(FieldId::QuicIsShortHeader.required_fact_bit(), FACT_QUIC);
+    assert_eq!(FieldId::QuicMigrated.required_fact_bit(), FACT_QUIC);
+
+    let policy = PolicyCompiler::compile(
+        &[rule(
+            "drop-orphan-short",
+            10,
+            "quic.is_short_header && !quic.migrated",
+            RuleAction::Drop,
+        )],
+        RuleAction::Allow,
+    )
+    .expect("quic short-header policy compiles");
+    assert_eq!(policy.all_needed_facts(), FACT_QUIC);
+
+    let meta = PacketMeta::from_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 17, 50_000, 443, 0);
+
+    let mut orphan = QuicBoolFacts {
+        is_short_header: true,
+        migrated: false,
+    };
+    assert_eq!(
+        policy
+            .eval_lazy(&meta, &mut orphan, FACT_L3_L4, |m, _| m)
+            .matched_rule_id,
+        Some(0)
+    );
+
+    let mut migrated = QuicBoolFacts {
+        is_short_header: true,
+        migrated: true,
+    };
+    assert_eq!(
+        policy
+            .eval_lazy(&meta, &mut migrated, FACT_L3_L4, |m, _| m)
+            .matched_rule_id,
+        None
+    );
+
+    let mut non_short = QuicBoolFacts::default();
+    assert_eq!(
+        policy
+            .eval_lazy(&meta, &mut non_short, FACT_L3_L4, |m, _| m)
+            .matched_rule_id,
+        None
+    );
+
+    for bad in ["quic.is_short_header == 1", "quic.migrated == 'true'"] {
+        let err = parse_expr(bad).expect_err(&format!("expected type error for {bad}"));
+        assert_eq!(err.kind, ParseErrorKind::TypeMismatch, "expr={bad}: {err}");
+    }
+
+    let fp = EstablishedFingerprint {
+        ip_version: 4,
+        ip_proto: 17,
+        src_port: 50_000,
+        dst_port: 443,
+        ..EstablishedFingerprint::default()
+    };
+    assert_eq!(policy.should_evict_established(&fp), None);
+}

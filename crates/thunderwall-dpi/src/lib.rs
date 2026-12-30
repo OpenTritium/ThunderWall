@@ -20,6 +20,7 @@ pub mod frag;
 pub mod hash;
 pub mod parsers;
 pub mod plugin;
+pub mod quic_cid;
 pub mod reasm;
 
 pub use crypto::{
@@ -49,9 +50,10 @@ pub use parsers::ndp::{
     MAX_NDP_OPTIONS, NdpFacts, parse_ndp,
 };
 pub use parsers::quic::{
-    MAX_QUIC_CRYPTO_BYTES, MAX_QUIC_INITIAL_PACKETS, QUIC_V1_INITIAL_SALT, QUIC_V2_INITIAL_SALT,
-    QUIC_VERSION_1, QUIC_VERSION_2, QuicCryptoReasm, QuicError, QuicFacts, QuicInitialKeys,
-    QuicInitialOutcome, QuicPacketKind, classify_quic_packet, decode_varint,
+    MAX_QUIC_CRYPTO_BYTES, MAX_QUIC_INITIAL_PACKETS, MIN_QUIC_SHORT_HEADER_BYTES,
+    QUIC_V1_INITIAL_SALT, QUIC_V2_INITIAL_SALT, QUIC_VERSION_1, QUIC_VERSION_2, QuicCryptoReasm,
+    QuicError, QuicFacts, QuicInitialKeys, QuicInitialOutcome, QuicLongHeader, QuicPacketKind,
+    classify_quic_packet, decode_varint, is_quic_short_header, parse_quic_long_header,
 };
 pub use parsers::tls::{
     MAX_TLS_HANDSHAKE_BYTES, TlsFacts, TlsParseStatus, TlsScratch, parse_tls_client_hello,
@@ -64,6 +66,10 @@ pub use parsers::tunnels::{
 pub use plugin::{
     AppPluginDispatcher, AppPluginFacts, AppPluginInput, AppPluginStatus, MAX_PLUGIN_DETAIL_LEN,
     MAX_PLUGIN_PROTO_LEN,
+};
+pub use quic_cid::{
+    DEFAULT_QUIC_CID_CAPACITY, DEFAULT_QUIC_CID_TTL_SEC, QUIC_MAX_CID_LEN,
+    QUIC_MIN_TRACKED_CID_LEN, QuicCidEntry, QuicCidKey, QuicCidTable,
 };
 pub use reasm::{
     DEFAULT_MAX_FLOW_BYTES, MAX_PAGES_PER_FLOW, PAGE_SIZE, ReasmError, ReasmSlab, ReasmStream,
