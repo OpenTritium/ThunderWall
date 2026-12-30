@@ -1,0 +1,12 @@
+[package]
+name = "thunderwall-dpi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thunderwall-common = { path = "../thunderwall-common" }
+
+[lints]
+workspace = true

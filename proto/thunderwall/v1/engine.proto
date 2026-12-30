@@ -1,0 +1,223 @@
+syntax = "proto3";
+package thunderwall.engine.v1;
+
+// Pure data-plane control contract.
+// Policy authoring, RBAC, asset sync, threat-intel ingestion, and cross-flow
+// Sonata/Sketch aggregation live outside thunderwall-engine.
+service FirewallControl {
+  // Atomic rule snapshot replacement with compile-time validation receipt (ACK/NACK).
+  rpc ApplyRuleSet(RuleSetSnapshot) returns (ApplyReceipt);
+
+  // High-frequency in-place delta update for DataSets and EntityTags (never recompiles rules).
+  rpc PatchDataSet(DataSetDelta) returns (PatchReceipt);
+
+  // Emergency TTL override written directly to L0 OverrideMap (zero policy_epoch thundering herd).
+  rpc UpsertFlowOverride(FlowOverrideRequest) returns (OverrideReceipt);
+
+  // Read-only engine health, per-worker heartbeat, and telemetry drop counters.
+  rpc GetEngineStatus(StatusRequest) returns (EngineStatus);
+}
+
+service FirewallTelemetry {
+  // Asynchronous batched flow lifecycle events (semantics aligned with OCSF Network Activity).
+  rpc StreamFlowEvents(TelemetrySubscribe) returns (stream FlowEventBatch);
+}
+
+enum Action {
+  ACTION_UNSPECIFIED = 0;
+  ACTION_ALLOW = 1;
+  ACTION_DROP = 2;
+  ACTION_SHADOW_LOG = 3;
+}
+
+enum RuleMode {
+  RULE_MODE_UNSPECIFIED = 0;
+  RULE_MODE_ENFORCE = 1;
+  RULE_MODE_SHADOW = 2;
+}
+
+enum FailMode {
+  FAIL_MODE_UNSPECIFIED = 0;
+  FAIL_MODE_OPEN = 1;
+  FAIL_MODE_CLOSED = 2;
+}
+
+message Rule {
+  uint32 priority = 1;
+  string id = 2;
+  // Structured L3/L4 pre-filter fields feeding the Bit-Vector index.
+  repeated string src_cidrs = 3;
+  repeated string dst_cidrs = 4;
+  repeated uint32 ip_protos = 5;
+  repeated PortRange dst_ports = 6;
+  // Optional CEL predicate compiled on Core 0 to zero-allocation Typed IR.
+  string cel_expr = 7;
+  Action action = 8;
+  RuleMode mode = 9;
+  // Optional per-rule observation cap for non-core protocol analyzers.
+  uint32 max_packets = 10;
+  uint32 max_bytes = 11;
+}
+
+message PortRange {
+  uint32 start = 1;
+  uint32 end = 2;
+}
+
+message RuleSetSnapshot {
+  string version = 1;
+  repeated Rule rules = 2;
+  // When true, Core 0 scans L0 AllowFlowMap in background batches and blocks matching
+  // established flows without kicking non-matching flows back to L1.
+  bool evict_existing = 3;
+  FailMode default_fail_mode = 4;
+}
+
+message ApplyReceipt {
+  bool accepted = 1;
+  string active_version = 2;
+  uint32 generation = 3;
+  string error_code = 4;
+  string error_detail = 5;
+  uint32 evicted_flows = 6;
+}
+
+enum DataSetKind {
+  DATA_SET_KIND_UNSPECIFIED = 0;
+  DATA_SET_KIND_CIDR = 1;
+  DATA_SET_KIND_DOMAIN = 2;
+  DATA_SET_KIND_JA4 = 3;
+  DATA_SET_KIND_ENTITY_TAG = 4;
+}
+
+message DataSetEntry {
+  string key = 1;
+  // Bitmask used for EntityTags; ignored for plain membership sets.
+  uint64 tag_bits = 2;
+  uint32 ttl_sec = 3;
+}
+
+message DataSetDelta {
+  string set_id = 1;
+  DataSetKind kind = 2;
+  repeated DataSetEntry upserts = 3;
+  repeated string deletes = 4;
+  bool replace_all = 5;
+}
+
+message PatchReceipt {
+  bool accepted = 1;
+  uint64 revision = 2;
+  uint32 applied_upserts = 3;
+  uint32 applied_deletes = 4;
+  string error_detail = 5;
+}
+
+message FlowKey {
+  bytes src_ip = 1; // 4 bytes IPv4 or 16 bytes IPv6
+  bytes dst_ip = 2;
+  uint32 src_port = 3;
+  uint32 dst_port = 4;
+  uint32 ip_proto = 5;
+  uint32 vlan_id = 6;
+}
+
+message FlowOverrideRequest {
+  oneof target {
+    FlowKey flow = 1;
+    string ip = 2;
+    string cidr = 3;
+  }
+  Action action = 4;
+  uint32 ttl_sec = 5;
+  bool send_rst = 6;
+  string reason = 7;
+}
+
+message OverrideReceipt {
+  bool accepted = 1;
+  uint64 override_id = 2;
+  uint64 expire_unix_sec = 3;
+  string error_detail = 4;
+}
+
+message StatusRequest {}
+
+message WorkerStatus {
+  uint32 worker_id = 1;
+  uint64 last_heartbeat_age_ms = 2;
+  bool overloaded = 3;
+  uint64 rx_packets = 4;
+  uint64 active_flows = 5;
+  uint64 stage2_flows = 6;
+  uint64 dropped_low_prio_events = 7;
+  uint64 dropped_high_prio_events = 8;
+}
+
+message EngineStatus {
+  string engine_version = 1;
+  string active_policy_version = 2;
+  uint32 policy_generation = 3;
+  bool degraded = 4;
+  uint64 rss_bytes = 5;
+  repeated WorkerStatus workers = 6;
+}
+
+message TelemetrySubscribe {
+  bool include_allow_verdicts = 1;
+  bool include_interim_updates = 2;
+  bool include_summaries = 3;
+  uint32 max_batch_size = 4;
+}
+
+message FlowVerdict {
+  FlowKey key = 1;
+  Action action = 2;
+  uint32 rule_id = 3;
+  string app_proto = 4;
+  string tls_sni = 5;
+  string tls_ja4 = 6;
+  bool tls_has_ech = 7;
+  bool dns_valid_proto = 8;
+  string dns_qname = 9;
+  string dns_etld1 = 10;
+  uint32 dns_qtype = 11;
+  uint32 dns_label_max_len = 12;
+  uint32 dns_rcode = 13;
+  bool fet_yes = 14;
+  float evasion_confidence = 15;
+  uint32 evasion_signals = 16;
+}
+
+message FlowInterimUpdate {
+  FlowKey key = 1;
+  uint64 total_packets = 2;
+  uint64 total_bytes = 3;
+  uint32 duration_sec = 4;
+}
+
+message FlowSummary {
+  FlowKey key = 1;
+  Action final_action = 2;
+  uint64 total_packets = 3;
+  uint64 total_bytes = 4;
+  uint32 duration_sec = 5;
+  string close_reason = 6;
+}
+
+message FlowEvent {
+  uint64 flow_id = 1;
+  uint64 timestamp_unix_ms = 2;
+  oneof payload {
+    FlowVerdict verdict = 3;
+    FlowInterimUpdate interim_update = 4;
+    FlowSummary summary = 5;
+  }
+}
+
+message FlowEventBatch {
+  uint64 sequence = 1;
+  repeated FlowEvent events = 2;
+  uint64 dropped_low_prio_since_last = 3;
+  uint64 dropped_high_prio_since_last = 4;
+}
