@@ -440,9 +440,9 @@ flowchart LR
 
 ---
 
-## 10. 当前实现状态（Waves 1–13 已验证）
+## 10. 当前实现状态（Waves 1–14 已验证）
 
-本节仅记录截至 Wave 13 已验证落地的事实状态，不改变上文设计契约；生产部署与容器化运维说明见 [docs/deployment-runbook.md](deployment-runbook.md) 与 [deploy/docker/](../deploy/docker/)：
+本节仅记录截至 Wave 14 已验证落地的事实状态，不改变上文设计契约；生产部署与容器化运维说明见 [docs/deployment-runbook.md](deployment-runbook.md) 与 [deploy/docker/](../deploy/docker/)，后续待办路线图见 [docs/todo.md](todo.md)：
 
 - **Workspace 结构**：核心 6 个 crate 保留在根 workspace（`common`/`io`/`dpi`/`policy`/`api`/`engine`）；`thunderwall-ebpf`（`aya-ebpf 0.3`）、`thunderwall-loader`（`aya 0.16` + `AF_XDP`）与 `thunderwall-rpc`（`connectrpc 0.10` + `buffa 0.9`）作为独立 `exclude` crate 单独构建。默认 `thunderwall-loader`（不启用 `--features rpc`）经 `cargo tree` 核实不含 `tokio`/`connectrpc`/`buffa`/`thunderwall-rpc`。
 - **L0 eBPF 快路径**：`thunderwall-ebpf` 已实现 23 张 map 的 `thunderwall_xdp`，在 Debian 13（Linux `6.12.122+deb13-amd64`）KVM 上通过 verifier（`xlated 27664B`、`jited 16777B`、栈 `248B`、零 `UND`）、**42/42 `bpftool prog run`**、`bpffs` pin 抗 `SIGABRT`/`SIGKILL`、双向 `FIN`/`FIN-ACK` 缩 TTL 与 `SYN`/`SYN-ACK` 五元组复用重置。

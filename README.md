@@ -30,8 +30,9 @@ thunderwall/
 │   └── thunderwall-rpc/        # Standalone excluded crate: ConnectRPC 0.10 + buffa 0.9 server for engine.proto
 ├── deploy/docker/              # Multi-stage Dockerfile & minimal-cap docker-compose.yml
 ├── docs/
-│   ├── architecture.md         # Finalized architecture design, honest boundaries & Waves 1–13 status
-│   └── deployment-runbook.md   # PVE VM (preferred), Docker/Compose rolling upgrade & ops runbook
+│   ├── architecture.md         # Finalized architecture design, honest boundaries & Waves 1–14 status
+│   ├── deployment-runbook.md   # PVE VM (preferred), Docker/Compose rolling upgrade & ops runbook
+│   └── todo.md                 # Prioritized roadmap backlog (SafeLine-inspired capabilities, QUIC migration, Tier B/C & ops)
 └── tests/pcap-corpus/          # Offline regression corpus directory
 ```
 
