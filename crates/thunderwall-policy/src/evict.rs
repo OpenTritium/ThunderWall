@@ -37,51 +37,19 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use thunderwall_common::hash::{extract_etld1, fnv1a_64_ascii_lower, is_two_part_suffix};
+
 use crate::cidr::Cidr;
 use crate::compiler::PolicySnapshot;
 use crate::index::PacketMeta;
 use crate::ir::{CmpOp, CompiledRule, ExprArena, ExprNode, FieldId, StrOp};
 use crate::{CandidateMask2048, RuleAction, RuleMode};
 
-/// Standard FNV-1a 64-bit offset basis (matches `thunderwall-dpi::hash`).
-const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-/// Standard FNV-1a 64-bit prime (matches `thunderwall-dpi::hash`).
-const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
-
-/// Common two-part public suffixes matching `thunderwall-dpi::hash::extract_etld1`.
-const TWO_PART_SUFFIXES: [&str; 16] = [
-    "co.uk", "org.uk", "gov.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
-    "com.au", "co.jp", "co.kr", "com.br", "com.hk", "com.tw", "com.sg",
-];
-
 /// Fixed evaluation stack capacity (zero recursion, zero heap allocation on lookup).
 const EVAL_STACK_CAP: usize = 128;
 
 /// Sentinel stored for rules that cannot match any established fingerprint.
 const NO_ROOT: u32 = u32::MAX;
-
-/// Computes the 64-bit FNV-1a hash of `bytes` (byte-identical to `thunderwall-dpi::fnv1a_64`).
-#[inline]
-pub fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash = FNV1A_64_OFFSET;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV1A_64_PRIME);
-    }
-    hash
-}
-
-/// Computes the 64-bit FNV-1a hash over ASCII-lowercased `bytes` (byte-identical to
-/// `thunderwall-dpi::fnv1a_64_ascii_lower`).
-#[inline]
-pub fn fnv1a_64_ascii_lower(bytes: &[u8]) -> u64 {
-    let mut hash = FNV1A_64_OFFSET;
-    for &byte in bytes {
-        hash ^= u64::from(byte.to_ascii_lowercase());
-        hash = hash.wrapping_mul(FNV1A_64_PRIME);
-    }
-    hash
-}
 
 /// Compact established-flow fingerprint derived from an L0 `AllowFlowMap` entry and its
 /// canonical tuple.
@@ -936,35 +904,6 @@ const fn cmp_u64(lhs: u64, op: CmpOp, rhs: u64) -> bool {
         CmpOp::Gt => lhs > rhs,
         CmpOp::Ge => lhs >= rhs,
     }
-}
-
-#[inline]
-fn is_two_part_suffix(suffix: &str) -> bool {
-    TWO_PART_SUFFIXES
-        .iter()
-        .any(|candidate| suffix.eq_ignore_ascii_case(candidate))
-}
-
-fn extract_etld1(domain: &str) -> &str {
-    let trimmed = domain.trim_end_matches('.');
-    if trimmed.is_empty() {
-        return "";
-    }
-    let bytes = trimmed.as_bytes();
-    let Some(dot1) = bytes.iter().rposition(|&b| b == b'.') else {
-        return trimmed;
-    };
-    let Some(dot2) = bytes[..dot1].iter().rposition(|&b| b == b'.') else {
-        return trimmed;
-    };
-    let last_two = &trimmed[dot2 + 1..];
-    if is_two_part_suffix(last_two) {
-        if let Some(dot3) = bytes[..dot2].iter().rposition(|&b| b == b'.') {
-            return &trimmed[dot3 + 1..];
-        }
-        return trimmed;
-    }
-    last_two
 }
 
 fn is_registrable_etld1(domain: &str) -> bool {

@@ -1,5 +1,5 @@
 //! Packet I/O abstraction separating offline deterministic PCAP replay (`PcapIo`)
-//! from the Phase 1 native `AF_XDP` (`XDP_SHARED_UMEM` + `poll()`) backend.
+//! from the native Linux `AF_XDP` (`XDP_SHARED_UMEM` + `poll()`) backend.
 
 use std::fmt;
 use std::io;

@@ -1,7 +1,7 @@
-//! Live-path contract of `Phase0Pipeline::inspect_frame`: per-frame verdict + L0 offload hint.
+//! Live-path contract of `InspectionPipeline::inspect_frame`: per-frame verdict + L0 offload hint.
 
 use thunderwall_common::CanonicalFlowKey;
-use thunderwall_engine::{PacketVerdict, Phase0Pipeline, PipelineConfig, PipelineReport};
+use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
 fn internet_checksum(bytes: &[u8]) -> u16 {
@@ -138,9 +138,9 @@ fn spec(id: &str, dst_port: u16, proto: u8, cel: &str, mode: RuleMode) -> RuleSp
     }
 }
 
-fn pipeline(rules: &[RuleSpec]) -> Phase0Pipeline {
+fn pipeline(rules: &[RuleSpec]) -> InspectionPipeline {
     let policy = PolicyCompiler::compile(rules, RuleAction::Allow).expect("compile");
-    Phase0Pipeline::new(policy, &PipelineConfig::default())
+    InspectionPipeline::new(policy, &PipelineConfig::default())
 }
 
 fn key(sp: u16, dp: u16) -> CanonicalFlowKey {

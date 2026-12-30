@@ -5,12 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[[bin]]
-name = "thunderwall"
-path = "src/main.rs"
-
 [dependencies]
-thunderwall-api = { path = "../thunderwall-api" }
 thunderwall-common = { path = "../thunderwall-common" }
 thunderwall-dpi = { path = "../thunderwall-dpi" }
 thunderwall-io = { path = "../thunderwall-io" }

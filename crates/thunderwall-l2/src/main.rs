@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use thunderwall_l2::{
     AutoEscalator, ConnectRpcClient, ControlClient, EscalatorConfig, HeuristicConfig,
-    HeuristicEngine, IpAllowlist, RpcClientConfig, RpcEndpoint, WebhookConfig,
-    run_telemetry_loop_with_heuristics, serve_webhook,
+    HeuristicEngine, IpAllowlist, RpcClientConfig, RpcEndpoint, WebhookConfig, run_telemetry_loop,
+    serve_webhook,
 };
 use tokio::sync::watch;
 
@@ -303,7 +303,7 @@ async fn run() -> Result<(), String> {
             .then(|| HeuristicEngine::new(args.heuristics.clone(), (*allowlist).clone()));
         let tel_client = Arc::clone(&client);
         let tel_rx = shutdown_rx.clone();
-        tasks.push(tokio::spawn(run_telemetry_loop_with_heuristics(
+        tasks.push(tokio::spawn(run_telemetry_loop(
             tel_client, escalator, heuristics, tel_rx,
         )));
     }

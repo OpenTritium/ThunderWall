@@ -4,7 +4,7 @@
 
 use thunderwall_common::CanonicalFlowKey;
 use thunderwall_dpi::{Aes128, QUIC_VERSION_1, QUIC_VERSION_2, QuicInitialKeys};
-use thunderwall_engine::{PacketVerdict, Phase0Pipeline, PipelineConfig, PipelineReport};
+use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_io::parse::{TCP_ACK, TCP_PSH, TCP_RST};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
@@ -316,9 +316,9 @@ fn rule(id: &str, dst_port: u16, proto: u8, cel: &str) -> RuleSpec {
     }
 }
 
-fn pipeline(rules: &[RuleSpec], config: &PipelineConfig) -> Phase0Pipeline {
+fn pipeline(rules: &[RuleSpec], config: &PipelineConfig) -> InspectionPipeline {
     let policy = PolicyCompiler::compile(rules, RuleAction::Allow).expect("compile");
-    Phase0Pipeline::new(policy, config)
+    InspectionPipeline::new(policy, config)
 }
 
 #[test]

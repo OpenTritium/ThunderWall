@@ -1,4 +1,4 @@
-//! Deterministic offline PCAP replay pipeline for Phase 0 verification.
+//! Deterministic L1 packet inspection pipeline shared by offline replay and live workers.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -56,7 +56,7 @@ const FLOW_ALLOW_PENDING: u32 = 1 << 4;
 const FLOW_KEEPALIVE_HTTP: u32 = 1 << 5;
 const FLOW_HTTP_INIT_FWD: u32 = 1 << 6;
 
-/// Configuration for [`Phase0Pipeline`].
+/// Configuration for [`InspectionPipeline`].
 #[derive(Clone, Debug)]
 pub struct PipelineConfig {
     /// Fixed capacity of `FlowSlab` (128B `FlowEntry` records).
@@ -182,7 +182,7 @@ pub struct FlowOffload {
     pub decision: FlowDecision,
 }
 
-/// Result of [`Phase0Pipeline::inspect_frame`].
+/// Result of [`InspectionPipeline::inspect_frame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketOutcome {
     pub verdict: PacketVerdict,
@@ -209,7 +209,7 @@ impl PacketOutcome {
     }
 }
 
-/// Summary counters produced by [`Phase0Pipeline::run_io`].
+/// Summary counters produced by [`InspectionPipeline::run_io`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PipelineReport {
     pub total_packets: u64,
@@ -720,8 +720,8 @@ impl UdpOutcome {
     }
 }
 
-/// Offline single-worker Phase 0 replay engine.
-pub struct Phase0Pipeline {
+/// Single-worker L1 packet inspection pipeline.
+pub struct InspectionPipeline {
     policy: PolicySnapshot,
     datasets: Arc<LiveDataSetStore>,
     eager_tls_fingerprints: bool,
@@ -745,9 +745,9 @@ pub struct Phase0Pipeline {
     plugin_dispatcher: Option<Box<dyn AppPluginDispatcher>>,
 }
 
-impl std::fmt::Debug for Phase0Pipeline {
+impl std::fmt::Debug for InspectionPipeline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Phase0Pipeline")
+        f.debug_struct("InspectionPipeline")
             .field("rules", &self.policy.rule_count())
             .field("active_flows", &self.flows.len())
             .field("free_stage2_slots", &self.stage2.free_count())
@@ -758,7 +758,7 @@ impl std::fmt::Debug for Phase0Pipeline {
     }
 }
 
-impl Phase0Pipeline {
+impl InspectionPipeline {
     /// Creates a new offline pipeline backed by `policy` and `config`.
     pub fn new(policy: PolicySnapshot, config: &PipelineConfig) -> Self {
         let flows = FlowSlab::new(config.flow_capacity);
@@ -3032,7 +3032,7 @@ mod tests {
             RuleAction::Allow,
         )
         .expect("policy compiles");
-        let mut pipeline = Phase0Pipeline::new(policy, &PipelineConfig::default());
+        let mut pipeline = InspectionPipeline::new(policy, &PipelineConfig::default());
         let (idx, _) = pipeline.flows.insert_or_evict(key, 1);
         let s2 = pipeline.stage2.alloc().expect("stage2 slot");
         pipeline.flows.get_by_idx_mut(idx).unwrap().hot.stage2_idx = s2;

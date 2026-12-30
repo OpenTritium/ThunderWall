@@ -10,8 +10,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+use thunderwall_common::hash::{FNV1A_64_OFFSET, fnv1a_64_update};
+
 const READ_BUF_LEN: usize = 8192;
 
 /// Configuration for polling one or more flat control-plane config directories.
@@ -174,24 +174,16 @@ fn capture_file_stamp(path: &Path) -> io::Result<Option<FileStamp>> {
 }
 
 fn hash_reader_fnv1a64(reader: &mut impl Read) -> io::Result<u64> {
-    let mut hash = FNV1A_OFFSET_BASIS;
+    let mut hash = FNV1A_64_OFFSET;
     let mut buf = [0u8; READ_BUF_LEN];
     loop {
         let read = reader.read(&mut buf)?;
         if read == 0 {
             break;
         }
-        hash = fnv1a64_update(hash, &buf[..read]);
+        hash = fnv1a_64_update(hash, &buf[..read]);
     }
     Ok(hash)
-}
-
-fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV1A_PRIME);
-    }
-    hash
 }
 
 #[cfg(test)]
@@ -228,16 +220,13 @@ mod tests {
 
     #[test]
     fn fnv1a64_matches_standard_test_vectors() {
+        assert_eq!(fnv1a_64_update(FNV1A_64_OFFSET, b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(
-            fnv1a64_update(FNV1A_OFFSET_BASIS, b""),
-            0xcbf2_9ce4_8422_2325
-        );
-        assert_eq!(
-            fnv1a64_update(FNV1A_OFFSET_BASIS, b"a"),
+            fnv1a_64_update(FNV1A_64_OFFSET, b"a"),
             0xaf63_dc4c_8601_ec8c
         );
         assert_eq!(
-            fnv1a64_update(FNV1A_OFFSET_BASIS, b"foobar"),
+            fnv1a_64_update(FNV1A_64_OFFSET, b"foobar"),
             0x8594_4171_f739_67e8
         );
     }

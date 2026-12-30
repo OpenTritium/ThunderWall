@@ -42,8 +42,8 @@ impl PolicySnapshot {
     /// Callers that already populated `meta` from L3/L4 headers should include
     /// `thunderwall_common::FACT_L3_L4` in `current_facts`.
     ///
-    /// For Phase 0 First-Match equivalence, matching a [`RuleMode::Shadow`] rule returns its
-    /// [`EvalOutcome`] directly so callers decide whether to enforce or log-and-continue.
+    /// Matching a [`RuleMode::Shadow`] rule returns its [`EvalOutcome`] directly so callers
+    /// decide whether to enforce or log-and-continue.
     pub fn eval_lazy<V, F>(
         &self,
         meta: &PacketMeta,

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use thunderwall_engine::{PacketVerdict, Phase0Pipeline, PipelineConfig, PipelineReport};
+use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 use thunderwall_wasm::{
     PluginFilter, PluginInputMeta, PluginInstance, PluginRegistry, PluginStatus, SandboxConfig,
@@ -661,7 +661,7 @@ fn hostile_fuel_and_trap_plugins_never_crash_or_block_sibling_official_plugins()
     )
     .expect("policy");
     let cfg = PipelineConfig::default();
-    let mut pipeline = Phase0Pipeline::new(policy, &cfg);
+    let mut pipeline = InspectionPipeline::new(policy, &cfg);
     pipeline.set_plugin_dispatcher(Some(Box::new(WasmPluginDispatcher::new(
         reg,
         cfg.flow_capacity,

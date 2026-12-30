@@ -5,6 +5,13 @@
 
 use core::mem::{align_of, size_of};
 
+pub mod hash;
+
+pub use hash::{
+    FNV1A_32_OFFSET, FNV1A_32_PRIME, FNV1A_64_OFFSET, FNV1A_64_PRIME, extract_etld1, fnv1a_32,
+    fnv1a_64, fnv1a_64_ascii_lower, fnv1a_64_update,
+};
+
 /// Override map activity bitmask flags stored in L0 global config.
 pub const OVERRIDE_MASK_FLOW: u32 = 1 << 0;
 pub const OVERRIDE_MASK_IPV4: u32 = 1 << 1;

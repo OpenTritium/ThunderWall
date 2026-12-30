@@ -13,7 +13,7 @@ pub mod webhook;
 pub use allowlist::IpAllowlist;
 pub use client::{
     ConnectRpcClient, ControlClient, OverrideResult, OverrideTargetKind, RpcClientConfig,
-    RpcEndpoint, run_telemetry_loop, run_telemetry_loop_with_heuristics,
+    RpcEndpoint, run_telemetry_loop,
 };
 pub use escalator::{
     AutoEscalator, EscalationAction, EscalatorConfig, VerdictSignal, extract_verdict_signal,

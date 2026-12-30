@@ -1,7 +1,7 @@
 //! Linux `AF_XDP` live socket backend (`XDP_COPY` + `XDP_SHARED_UMEM` + `poll(2)`).
 //!
-//! Gated behind `#[cfg(all(target_os = "linux", feature = "afxdp"))]` so offline
-//! Phase 0 builds stay zero-dependency and 100% safe Rust.
+//! Gated behind `#[cfg(all(target_os = "linux", feature = "afxdp"))]` so default
+//! host builds stay zero-dependency and 100% safe Rust.
 
 use std::collections::BTreeSet;
 use std::ffi::CString;

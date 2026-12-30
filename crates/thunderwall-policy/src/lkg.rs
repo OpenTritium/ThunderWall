@@ -20,7 +20,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::evict::fnv1a_64;
+use thunderwall_common::hash::fnv1a_64;
+
 use crate::{CandidateMask2048, RuleAction, RuleMode, RuleSpec};
 
 /// Binary magic header identifying a Thunderwall LKG snapshot.

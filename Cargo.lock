@@ -11,6 +11,9 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 [[package]]
 name = "thunderwall-api"
 version = "0.1.0"
+dependencies = [
+ "thunderwall-common",
+]
 
 [[package]]
 name = "thunderwall-common"
@@ -27,7 +30,6 @@ dependencies = [
 name = "thunderwall-engine"
 version = "0.1.0"
 dependencies = [
- "thunderwall-api",
  "thunderwall-common",
  "thunderwall-dpi",
  "thunderwall-io",

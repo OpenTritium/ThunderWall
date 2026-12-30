@@ -57,14 +57,9 @@ struct FileFingerprint {
 }
 
 fn fingerprint_bytes(bytes: &[u8]) -> FileFingerprint {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
     FileFingerprint {
         len: bytes.len() as u64,
-        hash,
+        hash: thunderwall_common::hash::fnv1a_64(bytes),
     }
 }
 

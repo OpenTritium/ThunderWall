@@ -9,7 +9,7 @@ use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
 use thunderwall_l2::heuristics::{HeuristicConfig, HeuristicEngine, HeuristicKind, Hll64};
 use thunderwall_l2::{
     AutoEscalator, ConnectRpcClient, EscalatorConfig, IpAllowlist, RpcClientConfig, RpcEndpoint,
-    run_telemetry_loop_with_heuristics,
+    run_telemetry_loop,
 };
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
@@ -421,7 +421,7 @@ async fn end_to_end_heuristics_subscribe_allow_verdicts_and_respect_shadow_mode(
         },
         IpAllowlist::default(),
     );
-    let sh_task = tokio::spawn(run_telemetry_loop_with_heuristics(
+    let sh_task = tokio::spawn(run_telemetry_loop(
         Arc::clone(&client),
         AutoEscalator::new(EscalatorConfig::default(), IpAllowlist::default()),
         Some(sh_engine),
@@ -467,7 +467,7 @@ async fn end_to_end_heuristics_subscribe_allow_verdicts_and_respect_shadow_mode(
         },
         IpAllowlist::default(),
     );
-    let en_task = tokio::spawn(run_telemetry_loop_with_heuristics(
+    let en_task = tokio::spawn(run_telemetry_loop(
         Arc::clone(&client),
         AutoEscalator::new(EscalatorConfig::default(), IpAllowlist::default()),
         Some(en_engine),

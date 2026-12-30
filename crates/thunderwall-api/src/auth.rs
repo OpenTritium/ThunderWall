@@ -1,6 +1,6 @@
 //! Bearer token authentication and least-privilege scope authorization for `thunderwall.engine.v1`.
 //!
-//! Pure-Rust foundation shared by Phase 1 `ConnectRPC` handlers. Token matching avoids
+//! Pure-Rust foundation shared by `ConnectRPC` handlers in `thunderwall-rpc`. Token matching avoids
 //! early-exit byte comparisons and scans all configured entries without leaking secrets
 //! through [`fmt::Debug`] or [`fmt::Display`].
 

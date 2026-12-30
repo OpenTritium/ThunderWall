@@ -1,9 +1,9 @@
 //! Integration tests for fixed-capacity `FlowSlab`, `Stage2Slab`, and `ReasmSlab` wiring in
-//! [`Phase0Pipeline`].
+//! [`InspectionPipeline`].
 
 use std::io::Cursor;
 
-use thunderwall_engine::{Phase0Pipeline, PipelineConfig};
+use thunderwall_engine::{InspectionPipeline, PipelineConfig};
 use thunderwall_io::{PcapIo, write_pcap};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
@@ -134,7 +134,7 @@ fn rule(priority: u32, id: &str, cel: &str, action: RuleAction) -> RuleSpec {
 }
 
 fn run_batch(
-    pipeline: &mut Phase0Pipeline,
+    pipeline: &mut InspectionPipeline,
     packets: &[(u64, Vec<u8>)],
 ) -> thunderwall_engine::PipelineReport {
     let mut pcap_bytes = Vec::new();
@@ -163,7 +163,7 @@ fn flow_slab_flood_lru_eviction_releases_stage2_and_reasm_without_leaks() {
         max_pages_per_source: Some(4),
         ..PipelineConfig::default()
     };
-    let mut pipeline = Phase0Pipeline::new(snapshot, &config);
+    let mut pipeline = InspectionPipeline::new(snapshot, &config);
 
     let ch = build_tls_client_hello("allowed.example.com");
     let split = 24;
@@ -239,7 +239,7 @@ fn stage2_slab_exhaustion_fails_closed_with_truncated_drop() {
         reasm_pages: 8,
         ..PipelineConfig::default()
     };
-    let mut pipeline = Phase0Pipeline::new(snapshot, &config);
+    let mut pipeline = InspectionPipeline::new(snapshot, &config);
 
     let ch = build_tls_client_hello("pending.example.com");
     let split = 24;
@@ -324,7 +324,7 @@ fn reasm_pool_exhaustion_fails_closed_and_frees_stage2() {
         max_pages_per_source: None,
         ..PipelineConfig::default()
     };
-    let mut pool_pipe = Phase0Pipeline::new(
+    let mut pool_pipe = InspectionPipeline::new(
         PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
         &pool_cfg,
     );
@@ -381,7 +381,7 @@ fn reasm_source_quota_exhaustion_fails_closed_and_frees_stage2() {
         max_pages_per_source: Some(1),
         ..PipelineConfig::default()
     };
-    let mut quota_pipe = Phase0Pipeline::new(
+    let mut quota_pipe = InspectionPipeline::new(
         PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
         &quota_cfg,
     );
@@ -440,7 +440,7 @@ fn decided_benign_tls_flow_releases_stage2_and_reasm_with_zero_leak() {
         reasm_pages: 16,
         ..PipelineConfig::default()
     };
-    let mut pipeline = Phase0Pipeline::new(snapshot, &config);
+    let mut pipeline = InspectionPipeline::new(snapshot, &config);
 
     let ch = build_tls_client_hello("benign.example.com");
     let pkt1 = build_eth_ipv4_tcp([10, 0, 4, 1], [93, 184, 216, 34], 53_001, 443, 1, 0x18, &ch);

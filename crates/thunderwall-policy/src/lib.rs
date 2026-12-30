@@ -18,7 +18,7 @@ pub use cidr::{Cidr, CidrParseError};
 pub use compiler::{CompileError, CompileErrorCode, PolicyCompiler, PolicySnapshot, RuleSpec};
 pub use dataset::{LiveDataSetKind, LiveDataSetStore};
 pub use eval::EvalOutcome;
-pub use evict::{EstablishedFingerprint, EvictionIndex, fnv1a_64, fnv1a_64_ascii_lower};
+pub use evict::{EstablishedFingerprint, EvictionIndex};
 pub use index::{BitVectorIndex, PacketMeta};
 pub use ir::{CmpOp, CompiledRule, ExprArena, ExprNode, FactView, FieldId, FieldType, StrOp};
 pub use lkg::{

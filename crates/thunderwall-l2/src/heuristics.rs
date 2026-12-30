@@ -158,7 +158,9 @@ impl Hll64 {
 
     /// Inserts an ASCII-lowercased string element into the sketch.
     pub fn add_str(&mut self, value: &str) {
-        self.add_hash(fnv1a_64_lower(value.as_bytes()));
+        self.add_hash(thunderwall_common::hash::fnv1a_64_ascii_lower(
+            value.as_bytes(),
+        ));
     }
 
     /// Inserts a pre-hashed 64-bit value after `SplitMix64` avalanche mixing.
@@ -227,15 +229,6 @@ fn parse_ip(bytes: &[u8]) -> Option<IpAddr> {
         }
         _ => None,
     }
-}
-
-fn fnv1a_64_lower(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b.to_ascii_lowercase());
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
 }
 
 const fn splitmix64(mut x: u64) -> u64 {
@@ -604,7 +597,7 @@ impl HeuristicEngine {
             return None;
         }
 
-        let etld1_hash = fnv1a_64_lower(sig.dns_etld1.as_bytes());
+        let etld1_hash = thunderwall_common::hash::fnv1a_64_ascii_lower(sig.dns_etld1.as_bytes());
         let key = (client_ip, etld1_hash);
         let bucket = now_sec / self.config.window_sec;
         evict_oldest_by(&mut self.dns_entries, self.config.max_entries, key, |e| {

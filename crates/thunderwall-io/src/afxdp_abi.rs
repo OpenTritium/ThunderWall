@@ -37,7 +37,7 @@ pub const XDP_PGOFF_TX_RING: u64 = 0x8000_0000;
 pub const XDP_UMEM_PGOFF_FILL_RING: u64 = 0x1_0000_0000;
 pub const XDP_UMEM_PGOFF_COMPLETION_RING: u64 = 0x1_8000_0000;
 
-/// Phase 1/2 maximum supported MTU before `xdp_frags` multi-buffer support.
+/// Maximum supported standard MTU before `xdp_frags` multi-buffer support.
 pub const MAX_MTU: u16 = 1500;
 /// Default UMEM chunk size in bytes.
 pub const DEFAULT_CHUNK_SIZE: u32 = 4096;
@@ -215,7 +215,7 @@ impl Default for AfXdpConfig {
 }
 
 impl AfXdpConfig {
-    /// Validates Phase 1/2 `AF_XDP` invariants before creating sockets or allocating UMEM.
+    /// Validates `AF_XDP` invariants before creating sockets or allocating UMEM.
     ///
     /// # Errors
     /// Returns [`AfXdpConfigError`] if MTUs mismatch or exceed [`MAX_MTU`],
@@ -273,7 +273,7 @@ pub enum AfXdpConfigError {
     MtuMismatch { mtu_a: u16, mtu_b: u16 },
     /// MTU must be non-zero.
     ZeroMtu,
-    /// MTU exceeds the Phase 1/2 limit (before `xdp_frags`).
+    /// MTU exceeds the standard limit (before `xdp_frags`).
     MtuExceedsLimit { mtu: u16, max: u16 },
     /// `chunk_size` is not a power of two or is below the minimum.
     InvalidChunkSize { chunk_size: u32, min: u32 },
@@ -293,7 +293,7 @@ impl fmt::Display for AfXdpConfigError {
             }
             Self::ZeroMtu => f.write_str("interface MTU must be non-zero"),
             Self::MtuExceedsLimit { mtu, max } => {
-                write!(f, "interface MTU {mtu} exceeds Phase 1/2 limit {max}")
+                write!(f, "interface MTU {mtu} exceeds supported limit {max}")
             }
             Self::InvalidChunkSize { chunk_size, min } => {
                 write!(f, "chunk_size {chunk_size} must be a power of two >= {min}")

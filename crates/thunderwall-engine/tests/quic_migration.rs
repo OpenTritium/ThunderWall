@@ -12,7 +12,7 @@ use std::sync::Arc;
 use thunderwall_common::CanonicalFlowKey;
 use thunderwall_dpi::hash::{extract_etld1, fnv1a_64_ascii_lower};
 use thunderwall_dpi::{Aes128, QUIC_VERSION_1, QUIC_VERSION_2, QuicInitialKeys};
-use thunderwall_engine::{PacketVerdict, Phase0Pipeline, PipelineConfig, PipelineReport};
+use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{
     LiveDataSetKind, LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec,
 };
@@ -285,9 +285,9 @@ fn rule(id: &str, cel: &str, action: RuleAction) -> RuleSpec {
     }
 }
 
-fn pipeline(rules: &[RuleSpec], cfg: &PipelineConfig) -> Phase0Pipeline {
+fn pipeline(rules: &[RuleSpec], cfg: &PipelineConfig) -> InspectionPipeline {
     let policy = PolicyCompiler::compile(rules, RuleAction::Allow).expect("compile");
-    Phase0Pipeline::new(policy, cfg)
+    InspectionPipeline::new(policy, cfg)
 }
 
 #[test]

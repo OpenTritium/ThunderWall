@@ -1313,6 +1313,9 @@ dependencies = [
 [[package]]
 name = "thunderwall-api"
 version = "0.1.0"
+dependencies = [
+ "thunderwall-common",
+]
 
 [[package]]
 name = "thunderwall-common"
@@ -1329,7 +1332,6 @@ dependencies = [
 name = "thunderwall-engine"
 version = "0.1.0"
 dependencies = [
- "thunderwall-api",
  "thunderwall-common",
  "thunderwall-dpi",
  "thunderwall-io",
@@ -1383,6 +1385,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "thunderwall-api",
+ "thunderwall-common",
  "thunderwall-policy",
  "tokio",
  "tokio-rustls",

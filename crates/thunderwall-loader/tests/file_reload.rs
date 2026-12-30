@@ -510,7 +510,7 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
         EVASION_SIGNAL_DNS_INVALID_PROTO, EVASION_SIGNAL_HTTP_CL_TE_CONFLICT,
         EVASION_SIGNAL_HTTP_PATH_TRAVERSAL, EVASION_SIGNAL_NDP_MAC_MISMATCH,
     };
-    use thunderwall_engine::{PacketVerdict, Phase0Pipeline, PipelineConfig, PipelineReport};
+    use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 
     let shadow_src = fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -595,8 +595,8 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
     gre_payload.extend_from_slice(&gre_inner[14..]);
     let attack_gre = build_ipv4_l4([172, 16, 0, 1], [172, 16, 0, 2], 47, &mut gre_payload);
 
-    let mut p_shadow = Phase0Pipeline::new(shadow.snapshot, &PipelineConfig::default());
-    let mut p_enforce = Phase0Pipeline::new(enforce.snapshot, &PipelineConfig::default());
+    let mut p_shadow = InspectionPipeline::new(shadow.snapshot, &PipelineConfig::default());
+    let mut p_enforce = InspectionPipeline::new(enforce.snapshot, &PipelineConfig::default());
     let mut rep = PipelineReport::default();
 
     for benign in [&benign_http, &benign_dns, &benign_ndp, &benign_tls] {

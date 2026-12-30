@@ -1,5 +1,5 @@
-//! `ThunderWall` Phase 0 offline replay pipeline wiring together `thunderwall-io`,
-//! `thunderwall-dpi`, `thunderwall-policy`, and `thunderwall-common`.
+//! `ThunderWall` L1 inspection pipeline wiring together `thunderwall-io`, `thunderwall-dpi`,
+//! `thunderwall-policy`, and `thunderwall-common`.
 
 pub mod evict_batch;
 pub mod pipeline;
@@ -9,7 +9,7 @@ pub use evict_batch::{
     AllowEntry, EvictMapOps, EvictionReport, fingerprint_from_allow, run_eviction_scan,
 };
 pub use pipeline::{
-    FlowDecision, FlowOffload, PacketOutcome, PacketVerdict, Phase0Pipeline, PipelineConfig,
+    FlowDecision, FlowOffload, InspectionPipeline, PacketOutcome, PacketVerdict, PipelineConfig,
     PipelineReport,
 };
 pub use watermarks::{

@@ -1,7 +1,7 @@
 //! Multi-queue thread-per-core L1 `AF_XDP` workers and dedicated cross-queue fragment worker.
 //!
 //! Each L1 worker owns its own `UmemRegion`, `FramePool`, `sock_a`/`sock_b` pair,
-//! `Phase0Pipeline`, `LifecycleTracker`, `RstMetaCache`, and pinned eBPF map handles — zero
+//! `InspectionPipeline`, `LifecycleTracker`, `RstMetaCache`, and pinned eBPF map handles — zero
 //! cross-worker locks on the packet hot path. When `--frag-worker` is enabled, fragmented IPv4/IPv6
 //! frames from all queues are routed to the dedicated `"tw-frag"` thread so cross-queue fragment
 //! pairs reassemble cleanly despite `net/xdp/xsk.c:xsk_rcv_check` requiring per-queue sockets.
@@ -21,8 +21,8 @@ use thunderwall_common::{
     AllowFlowVal, BlockFlowVal, FLOW_STATE_ALLOW, FLOW_STATE_CLOSING, WorkerState,
 };
 use thunderwall_engine::{
-    BackpressureMonitor, FlowDecision, FlowOffload, Occupancy, PacketOutcome, PacketVerdict,
-    Phase0Pipeline, PipelineConfig, PipelineReport,
+    BackpressureMonitor, FlowDecision, FlowOffload, InspectionPipeline, Occupancy, PacketOutcome,
+    PacketVerdict, PipelineConfig, PipelineReport,
 };
 use thunderwall_io::afxdp_abi::XdpDesc;
 use thunderwall_io::afxdp_linux::{AfXdpSocket, clock_monotonic_ns, pin_current_thread, poll_fds};
@@ -465,7 +465,7 @@ fn handle_lifecycle_ctrl(
     frame: &[u8],
     was_offloaded_before: bool,
     tracker: &mut LifecycleTracker,
-    pipeline: &mut Phase0Pipeline,
+    pipeline: &mut InspectionPipeline,
     allow_map: &mut HashMap<MapData, PodKey, PodAllow>,
     now_sec: u32,
 ) {
@@ -575,9 +575,6 @@ fn run_l1_worker(
     if let Some(cpu_id) = params.cpu_id {
         pin_current_thread(cpu_id).map_err(|e| format!("pin worker {}: {e}", params.worker_id))?;
         println!("CPU_PIN worker={} cpu={cpu_id}", params.worker_id);
-        if params.worker_id == 0 {
-            println!("CPU_PIN cpu={cpu_id}");
-        }
         let _ = std::io::stdout().flush();
     }
 
@@ -593,7 +590,7 @@ fn run_l1_worker(
     #[cfg(not(feature = "rpc"))]
     let eager_fet = false;
     let pipe_cfg = pipeline_config(params.eager_tls_fingerprints, eager_fet);
-    let mut pipeline = Phase0Pipeline::new((*params.initial_policy).clone(), &pipe_cfg);
+    let mut pipeline = InspectionPipeline::new((*params.initial_policy).clone(), &pipe_cfg);
     pipeline.replace_datasets(Arc::clone(&params.initial_datasets));
     #[cfg(feature = "wasm-aot")]
     if let Some(bundle) = params.wasm_plugins.as_ref() {
@@ -1042,7 +1039,7 @@ fn run_frag_worker(
     #[cfg(not(feature = "rpc"))]
     let eager_fet = false;
     let pipe_cfg = pipeline_config(params.eager_tls_fingerprints, eager_fet);
-    let mut pipeline = Phase0Pipeline::new((*params.initial_policy).clone(), &pipe_cfg);
+    let mut pipeline = InspectionPipeline::new((*params.initial_policy).clone(), &pipe_cfg);
     pipeline.replace_datasets(Arc::clone(&params.initial_datasets));
     #[cfg(feature = "wasm-aot")]
     if let Some(bundle) = params.wasm_plugins.as_ref() {

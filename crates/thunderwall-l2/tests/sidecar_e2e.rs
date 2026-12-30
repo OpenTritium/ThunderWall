@@ -314,6 +314,7 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
     let tel_task = tokio::spawn(run_telemetry_loop(
         Arc::clone(&client),
         esc,
+        None,
         l2_sd_rx.clone(),
     ));
 

@@ -1,6 +1,6 @@
 //! Control-plane transport/auth configuration matching `proto/thunderwall/v1/engine.proto`.
 //!
-//! `ConnectRPC` + `buffa` server wiring lands in Phase 1. mTLS is intentionally optional;
+//! `ConnectRPC` + `buffa` server wiring lives in `thunderwall-rpc`. mTLS is intentionally optional;
 //! non-loopback `plaintext` binds are rejected at startup unless explicitly opted in.
 
 use std::fmt;

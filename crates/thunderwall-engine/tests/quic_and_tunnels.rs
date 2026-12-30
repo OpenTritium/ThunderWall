@@ -13,7 +13,7 @@ use std::io::Cursor;
 use thunderwall_common::{FACT_OPENVPN, FACT_QUIC, FACT_SSH, FACT_WIREGUARD};
 use thunderwall_dpi::hash::{extract_etld1, fnv1a_64_ascii_lower};
 use thunderwall_dpi::{Aes128, QUIC_VERSION_1, QUIC_VERSION_2, QuicInitialKeys};
-use thunderwall_engine::{Phase0Pipeline, PipelineConfig, PipelineReport};
+use thunderwall_engine::{InspectionPipeline, PipelineConfig, PipelineReport};
 use thunderwall_io::{PcapIo, write_pcap};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
@@ -400,7 +400,7 @@ fn rule(
     }
 }
 
-fn run_batch(pipeline: &mut Phase0Pipeline, packets: &[(u64, Vec<u8>)]) -> PipelineReport {
+fn run_batch(pipeline: &mut InspectionPipeline, packets: &[(u64, Vec<u8>)]) -> PipelineReport {
     let mut pcap_bytes = Vec::new();
     let refs: Vec<(u64, &[u8])> = packets.iter().map(|(ts, b)| (*ts, b.as_slice())).collect();
     write_pcap(&mut pcap_bytes, &refs).expect("write pcap");
@@ -435,7 +435,7 @@ fn multi_packet_pq_quic_v1_initial_blocked_by_sni_and_ja4_and_persists_hashes() 
         stage2_capacity: 4,
         ..PipelineConfig::default()
     };
-    let mut pipeline = Phase0Pipeline::new(snapshot, &config);
+    let mut pipeline = InspectionPipeline::new(snapshot, &config);
 
     let dcid = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11];
     let hs = build_client_hello("pq.blocked.example", 1800, true);
@@ -555,7 +555,7 @@ fn quic_0rtt_held_before_initial_and_explicitly_dropped_by_policy() {
         stage2_capacity: 4,
         ..PipelineConfig::default()
     };
-    let mut hold_pipe = Phase0Pipeline::new(
+    let mut hold_pipe = InspectionPipeline::new(
         PolicyCompiler::compile(&hold_rules, RuleAction::Allow).expect("compile"),
         &cfg,
     );
@@ -622,7 +622,7 @@ fn quic_0rtt_held_before_initial_and_explicitly_dropped_by_policy() {
         "quic.is_0rtt == true",
         RuleAction::Drop,
     )];
-    let mut drop_pipe = Phase0Pipeline::new(
+    let mut drop_pipe = InspectionPipeline::new(
         PolicyCompiler::compile(&drop_0rtt_rules, RuleAction::Allow).expect("compile"),
         &cfg,
     );
@@ -656,7 +656,7 @@ fn quic_0rtt_held_before_initial_and_explicitly_dropped_by_policy() {
         "quic.is_0rtt == true",
         RuleAction::Allow,
     )];
-    let mut allow_pipe = Phase0Pipeline::new(
+    let mut allow_pipe = InspectionPipeline::new(
         PolicyCompiler::compile(&allow_0rtt_rules, RuleAction::Allow).expect("compile"),
         &cfg,
     );
@@ -696,7 +696,7 @@ fn quic_conflicting_crypto_overlap_sets_tcp_overlap_and_drops() {
         stage2_capacity: 4,
         ..PipelineConfig::default()
     };
-    let mut pipeline = Phase0Pipeline::new(
+    let mut pipeline = InspectionPipeline::new(
         PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
         &cfg,
     );
@@ -753,7 +753,7 @@ fn quic_dns_mismatch_uses_sni_from_quic_initial() {
         "dns.mismatch && tls.has_sni",
         RuleAction::Drop,
     )];
-    let mut pipeline = Phase0Pipeline::new(
+    let mut pipeline = InspectionPipeline::new(
         PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
         &PipelineConfig::default(),
     );
@@ -832,7 +832,7 @@ fn pure_l3_l4_rule_on_quic_skips_decryption() {
         stage2_capacity: 4,
         ..PipelineConfig::default()
     };
-    let mut pipeline = Phase0Pipeline::new(
+    let mut pipeline = InspectionPipeline::new(
         PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
         &cfg,
     );
@@ -906,7 +906,7 @@ fn tunnel_rules_ssh_wireguard_and_openvpn_lazy_eval() {
             RuleAction::Drop,
         ),
     ];
-    let mut pipeline = Phase0Pipeline::new(
+    let mut pipeline = InspectionPipeline::new(
         PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
         &PipelineConfig::default(),
     );
@@ -1011,7 +1011,7 @@ fn pending_dns_table_bounds_flood_evicts_oldest_and_resolves_recent() {
         pending_dns_capacity: 4,
         ..PipelineConfig::default()
     };
-    let mut pipeline = Phase0Pipeline::new(
+    let mut pipeline = InspectionPipeline::new(
         PolicyCompiler::compile(&[], RuleAction::Allow).expect("compile"),
         &cfg,
     );
@@ -1143,7 +1143,7 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
         stage2_capacity: 4,
         ..PipelineConfig::default()
     };
-    let mut lru_pipe = Phase0Pipeline::new(
+    let mut lru_pipe = InspectionPipeline::new(
         PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
         &lru_cfg,
     );
@@ -1218,7 +1218,7 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
         stage2_capacity: 1,
         ..PipelineConfig::default()
     };
-    let mut exh_pipe = Phase0Pipeline::new(
+    let mut exh_pipe = InspectionPipeline::new(
         PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
         &exh_cfg,
     );

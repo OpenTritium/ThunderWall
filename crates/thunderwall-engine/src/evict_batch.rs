@@ -199,10 +199,9 @@ pub fn run_eviction_scan(
 mod tests {
     use std::collections::HashMap;
 
+    use thunderwall_common::hash::fnv1a_64_ascii_lower;
     use thunderwall_common::{FLOW_STATE_CLOSING, FLOW_STATE_PROBING};
-    use thunderwall_policy::{
-        PolicyCompiler, RuleAction, RuleMode, RuleSpec, fnv1a_64_ascii_lower,
-    };
+    use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
     use super::*;
 

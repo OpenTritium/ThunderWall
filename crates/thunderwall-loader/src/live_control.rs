@@ -2,7 +2,7 @@
 //!
 //! Keeps all mutable eBPF map handles (`GLOBAL_CFG`, `OVERRIDE_*`, `IP_TAG_V4_MAP`,
 //! `STAGE0_DENY_*`, `STAGE0_BYPASS_*`, `ALLOW_FLOW_MAP`, `BLOCK_FLOW_MAP`) and
-//! `Phase0Pipeline` owned strictly by the single L1 thread, eliminating concurrent
+//! `InspectionPipeline` owned strictly by the single L1 thread, eliminating concurrent
 //! map-eviction races against L1 packet processing while keeping Core 0 RPC serving
 //! (`--features rpc`) responsive on its own Tokio runtime thread.
 
@@ -656,7 +656,7 @@ pub fn apply_file_reload_event(
         *evict_policy = parsed.snapshot;
         worker::broadcast_policy(workers, &snap_arc, WORKER_ACK_TIMEOUT);
         let evicted = if parsed.evict_existing {
-            let mut evict_ops = EbpfEvictOps::with_syscall_prog(allow_map, block_map, syscall_prog);
+            let mut evict_ops = EbpfEvictOps::new(allow_map, block_map, syscall_prog);
             run_eviction_scan(
                 evict_policy,
                 &mut evict_ops,
@@ -848,8 +848,7 @@ pub fn drain_control_cmds(
                 *evict_policy = (*snapshot).clone();
                 worker::broadcast_policy(workers, &snapshot, WORKER_ACK_TIMEOUT);
                 let evicted = if evict_existing {
-                    let mut evict_ops =
-                        EbpfEvictOps::with_syscall_prog(allow_map, block_map, syscall_prog);
+                    let mut evict_ops = EbpfEvictOps::new(allow_map, block_map, syscall_prog);
                     run_eviction_scan(
                         evict_policy,
                         &mut evict_ops,

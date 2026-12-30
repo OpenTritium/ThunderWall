@@ -1,6 +1,6 @@
 //! Zero-dependency application-layer plugin contract shared with optional Tier B runtimes.
 //!
-//! Implementations (such as `thunderwall-wasm`) attach to `Phase0Pipeline` via
+//! Implementations (such as `thunderwall-wasm`) attach to `InspectionPipeline` via
 //! [`AppPluginDispatcher`] and populate objective [`AppPluginFacts`] only when policy
 //! rules request `thunderwall_common::FACT_PLUGIN`.
 
@@ -75,7 +75,7 @@ impl AppPluginFacts {
     }
 }
 
-/// Zero-dependency hook invoked lazily by `Phase0Pipeline` when `FACT_PLUGIN` is requested.
+/// Zero-dependency hook invoked lazily by `InspectionPipeline` when `FACT_PLUGIN` is requested.
 pub trait AppPluginDispatcher: fmt::Debug {
     /// Inspects one packet or contiguous TCP prefix for optional plugin facts.
     fn inspect_packet(

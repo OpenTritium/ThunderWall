@@ -4,7 +4,7 @@
 use std::io::Cursor;
 
 use thunderwall_common::{FACT_DNS, FACT_FET, FACT_TLS};
-use thunderwall_engine::{Phase0Pipeline, PipelineConfig};
+use thunderwall_engine::{InspectionPipeline, PipelineConfig};
 use thunderwall_io::{PcapIo, write_pcap};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
@@ -254,7 +254,7 @@ fn replay(rules: &[RuleSpec], packets: &[(u64, Vec<u8>)]) -> thunderwall_engine:
     let refs: Vec<(u64, &[u8])> = packets.iter().map(|(ts, b)| (*ts, b.as_slice())).collect();
     write_pcap(&mut pcap_bytes, &refs).expect("write pcap");
     let mut io = PcapIo::from_reader(Cursor::new(pcap_bytes)).expect("open pcap");
-    let mut pipeline = Phase0Pipeline::new(snapshot, &PipelineConfig::default());
+    let mut pipeline = InspectionPipeline::new(snapshot, &PipelineConfig::default());
     pipeline.run_io(&mut io).expect("run pipeline")
 }
 

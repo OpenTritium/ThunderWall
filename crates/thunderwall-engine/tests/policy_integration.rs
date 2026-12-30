@@ -6,7 +6,7 @@
 
 use std::io::Cursor;
 
-use thunderwall_engine::{Phase0Pipeline, PipelineConfig};
+use thunderwall_engine::{InspectionPipeline, PipelineConfig};
 use thunderwall_io::{PcapIo, write_pcap};
 use thunderwall_policy::{
     EstablishedFingerprint, PolicyCompiler, RuleAction, RuleMode, RuleSpec, decode_lkg, encode_lkg,
@@ -258,7 +258,7 @@ fn split_sni_symbolic_dns_lkg_and_eviction_hash_parity() {
     write_pcap(&mut pcap, &pkts).expect("write pcap");
 
     let mut io = PcapIo::from_reader(Cursor::new(pcap)).expect("open pcap");
-    let mut pipeline = Phase0Pipeline::new(snapshot, &PipelineConfig::default());
+    let mut pipeline = InspectionPipeline::new(snapshot, &PipelineConfig::default());
     let report = pipeline.run_io(&mut io).expect("run pipeline");
 
     let by_port = |port: u16| {

@@ -3,15 +3,15 @@
 
 use std::sync::Arc;
 
+use thunderwall_common::hash::fnv1a_64_ascii_lower;
 use thunderwall_common::{AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FLOW_STATE_ALLOW};
 use thunderwall_engine::{
-    AllowEntry, EvictMapOps, PacketVerdict, Phase0Pipeline, PipelineConfig, PipelineReport,
+    AllowEntry, EvictMapOps, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport,
     run_eviction_scan,
 };
 use thunderwall_io::parse::{TCP_ACK, TCP_PSH};
 use thunderwall_policy::{
     LiveDataSetKind, LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec,
-    fnv1a_64_ascii_lower,
 };
 
 const CLIENT: [u8; 4] = [10, 0, 0, 10];
@@ -167,7 +167,7 @@ fn eager_tls_fingerprints_enable_retroactive_sni_eviction_on_empty_policy() {
     );
 
     // Default lazy mode leaves sni_hash == 0 on an empty policy.
-    let mut lazy = Phase0Pipeline::new(empty_policy.clone(), &PipelineConfig::default());
+    let mut lazy = InspectionPipeline::new(empty_policy.clone(), &PipelineConfig::default());
     let mut report = PipelineReport::default();
     assert_eq!(
         lazy.inspect_frame(&pkt1, 1, &mut report).verdict,
@@ -184,7 +184,7 @@ fn eager_tls_fingerprints_enable_retroactive_sni_eviction_on_empty_policy() {
         eager_tls_fingerprints: true,
         ..PipelineConfig::default()
     };
-    let mut eager = Phase0Pipeline::new(empty_policy, &cfg);
+    let mut eager = InspectionPipeline::new(empty_policy, &cfg);
     let mut report = PipelineReport::default();
     assert_eq!(
         eager.inspect_frame(&pkt1, 1, &mut report).verdict,
@@ -242,7 +242,7 @@ fn eager_tls_fingerprints_enable_retroactive_sni_eviction_on_empty_policy() {
 #[expect(clippy::too_many_lines)]
 fn live_domain_and_ja4_datasets_enforce_and_hot_swap_without_recompiling_rules() {
     let empty_policy = PolicyCompiler::compile(&[], RuleAction::Allow).expect("empty");
-    let mut pipeline = Phase0Pipeline::new(empty_policy, &PipelineConfig::default());
+    let mut pipeline = InspectionPipeline::new(empty_policy, &PipelineConfig::default());
 
     let mut ds = LiveDataSetStore::new();
     ds.apply_patch(

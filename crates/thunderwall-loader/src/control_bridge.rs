@@ -1065,17 +1065,8 @@ impl fmt::Debug for EbpfEvictOps<'_> {
 }
 
 impl<'a> EbpfEvictOps<'a> {
-    /// Creates an eviction adapter borrowing live `ALLOW_FLOW_MAP` and `BLOCK_FLOW_MAP` handles.
-    #[allow(dead_code)]
-    pub fn new(
-        allow_map: &'a mut HashMap<MapData, PodKey, PodAllow>,
-        block_map: &'a mut HashMap<MapData, PodKey, PodBlock>,
-    ) -> Self {
-        Self::with_syscall_prog(allow_map, block_map, None)
-    }
-
     /// Creates an eviction adapter backed optionally by a loaded `BPF_PROG_TYPE_SYSCALL` helper.
-    pub fn with_syscall_prog(
+    pub fn new(
         allow_map: &'a mut HashMap<MapData, PodKey, PodAllow>,
         block_map: &'a mut HashMap<MapData, PodKey, PodBlock>,
         syscall_prog: Option<&'a crate::syscall_evict::SyscallEvictProg>,

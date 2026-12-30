@@ -1,8 +1,8 @@
-//! Wave 9 Slice A tests: atomic policy swap on `Phase0Pipeline` and invalidation of
+//! Wave 9 Slice A tests: atomic policy swap on `InspectionPipeline` and invalidation of
 //! in-flight pre-ACK `pending_allows` decisions.
 
 use thunderwall_common::CanonicalFlowKey;
-use thunderwall_engine::{PacketVerdict, Phase0Pipeline, PipelineConfig, PipelineReport};
+use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_io::parse::{TCP_ACK, TCP_PSH};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
@@ -171,7 +171,7 @@ fn policy_v2() -> thunderwall_policy::PolicySnapshot {
 fn replace_policy_invalidates_stale_pending_allows_and_enforces_new_snapshot() {
     let config = PipelineConfig::default();
     let initial_stage2 = config.stage2_capacity;
-    let mut pipeline = Phase0Pipeline::new(policy_v1(), &config);
+    let mut pipeline = InspectionPipeline::new(policy_v1(), &config);
     assert_eq!(pipeline.policy().rule_count(), 1);
     let mut rep = PipelineReport::default();
 
@@ -332,7 +332,7 @@ fn replace_policy_invalidates_stale_pending_allows_and_enforces_new_snapshot() {
 fn replace_policy_with_no_pending_allows_preserves_existing_flows() {
     let config = PipelineConfig::default();
     let initial_stage2 = config.stage2_capacity;
-    let mut pipeline = Phase0Pipeline::new(policy_v1(), &config);
+    let mut pipeline = InspectionPipeline::new(policy_v1(), &config);
     let mut rep = PipelineReport::default();
 
     // Flow A: confirmed ALLOW flow (not in pending_allows).
@@ -456,7 +456,7 @@ fn replace_policy_with_no_pending_allows_preserves_existing_flows() {
 #[test]
 #[expect(clippy::too_many_lines)]
 fn replace_policy_invalidates_multiple_pending_allows() {
-    let mut pipeline = Phase0Pipeline::new(policy_v1(), &PipelineConfig::default());
+    let mut pipeline = InspectionPipeline::new(policy_v1(), &PipelineConfig::default());
     let mut rep = PipelineReport::default();
 
     let flow_deny_key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, 54001, 443, 6, 0).0;

@@ -18,7 +18,7 @@ pub const TCP_SYN: u8 = 0x02;
 pub const TCP_RST: u8 = 0x04;
 pub const TCP_ACK: u8 = 0x10;
 
-/// Action requested for L0 `ALLOW_FLOW_MAP` and L1 `Phase0Pipeline`.
+/// Action requested for L0 `ALLOW_FLOW_MAP` and L1 `InspectionPipeline`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LifecycleAction {
     /// Wait for the opposite peer to confirm.

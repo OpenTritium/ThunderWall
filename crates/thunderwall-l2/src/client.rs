@@ -244,23 +244,14 @@ fn now_unix_sec() -> u64 {
         .as_secs()
 }
 
-/// Continuously consumes `StreamFlowEvents` and escalates qualifying offenders to L0 overrides.
+/// Continuously consumes `StreamFlowEvents`, escalates qualifying offenders to L0 overrides,
+/// and optionally runs Tier C cross-flow heuristics (subscribing with `include_allow_verdicts`
+/// when `heuristics` is enabled).
 ///
 /// Reconnects with bounded exponential backoff (`250ms -> 5s`) so loader hot restarts never kill
 /// the sidecar loop.
-pub async fn run_telemetry_loop(
-    client: Arc<ConnectRpcClient>,
-    escalator: AutoEscalator,
-    shutdown: watch::Receiver<bool>,
-) {
-    run_telemetry_loop_with_heuristics(client, escalator, None, shutdown).await;
-}
-
-/// Like [`run_telemetry_loop`], optionally enabling Tier C cross-flow heuristics.
-///
-/// When `heuristics` is enabled, subscribes with `include_allow_verdicts: true`.
 #[expect(clippy::too_many_lines)]
-pub async fn run_telemetry_loop_with_heuristics(
+pub async fn run_telemetry_loop(
     client: Arc<ConnectRpcClient>,
     mut escalator: AutoEscalator,
     mut heuristics: Option<HeuristicEngine>,

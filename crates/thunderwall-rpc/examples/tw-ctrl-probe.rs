@@ -24,16 +24,12 @@ fn next_val(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String,
     it.next().ok_or_else(|| format!("missing value for {flag}"))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    // Use tiny pure-Rust SHA-256 via ring? Wait: avoid extra direct deps; fingerprint via
-    // thunderwall_api or FNV/full hex? Actually print exact DER length + FNV-1a-64 hex + prefix
-    // unless ring is direct; let's stick to zero extra deps: FNV-1a-64 + len!
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{:016x}:{}", hash, bytes.len())
+fn cert_fingerprint(bytes: &[u8]) -> String {
+    format!(
+        "{:016x}:{}",
+        thunderwall_common::hash::fnv1a_64(bytes),
+        bytes.len()
+    )
 }
 
 #[expect(clippy::too_many_lines)]
@@ -93,7 +89,7 @@ async fn run_mtls_probe(args: Vec<String>) -> Result<(), String> {
         .1
         .peer_certificates()
         .and_then(|c| c.first())
-        .map_or_else(|| "none".to_owned(), |c| sha256_hex(c.as_ref()));
+        .map_or_else(|| "none".to_owned(), |c| cert_fingerprint(c.as_ref()));
     drop(tls_stream);
 
     let conn = connect_h2_tls(addr, &sni, tls.current(), authority.clone()).await?;

@@ -769,7 +769,7 @@ fn eth_ipv4_tcp_frame(
 #[test]
 #[expect(clippy::too_many_lines)]
 fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
-    use thunderwall_engine::{PacketVerdict, Phase0Pipeline, PipelineConfig, PipelineReport};
+    use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
     use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
     use thunderwall_wasm::WasmPluginDispatcher;
 
@@ -858,7 +858,7 @@ fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
     ];
     let policy = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
     let cfg = PipelineConfig::default();
-    let mut pipeline = Phase0Pipeline::new(policy, &cfg);
+    let mut pipeline = InspectionPipeline::new(policy, &cfg);
     pipeline.set_plugin_dispatcher(Some(Box::new(WasmPluginDispatcher::new(
         reg,
         cfg.flow_capacity,

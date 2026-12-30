@@ -3,10 +3,11 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use thunderwall_common::FACT_L3_L4;
+use thunderwall_common::hash::{fnv1a_64, fnv1a_64_ascii_lower};
 use thunderwall_policy::{
     EstablishedFingerprint, FactView, FieldId, LKG_FORMAT_VERSION, LKG_MAGIC, LkgError, PacketMeta,
     ParseErrorKind, PolicyCompiler, RuleAction, RuleMode, RuleSpec, decode_lkg, encode_lkg,
-    fnv1a_64, fnv1a_64_ascii_lower, load_lkg_file, parse_expr, save_lkg_atomic,
+    load_lkg_file, parse_expr, save_lkg_atomic,
 };
 
 #[derive(Clone, Copy, Debug, Default)]

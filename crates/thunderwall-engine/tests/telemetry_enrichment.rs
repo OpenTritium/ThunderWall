@@ -2,7 +2,7 @@
 //! `is_flow_allow_pending`, and opt-in `eager_fet_telemetry`).
 
 use thunderwall_dpi::hash::fnv1a_64_ascii_lower;
-use thunderwall_engine::{Phase0Pipeline, PipelineConfig, PipelineReport};
+use thunderwall_engine::{InspectionPipeline, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
 fn ipv4_checksum(hdr: &[u8]) -> u16 {
@@ -145,7 +145,7 @@ fn dns_query_and_nxdomain_response_enrich_decision_telemetry() {
         eager_fet_telemetry: true,
         ..PipelineConfig::default()
     };
-    let mut pipe = Phase0Pipeline::new(policy, &cfg);
+    let mut pipe = InspectionPipeline::new(policy, &cfg);
     let mut report = PipelineReport::default();
 
     let sub = "0123456789abcdef0123456789abcdef";
@@ -190,14 +190,14 @@ fn dns_query_and_nxdomain_response_enrich_decision_telemetry() {
 #[test]
 fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_allow() {
     let policy = PolicyCompiler::compile(&[], RuleAction::Allow).expect("empty policy compiles");
-    let mut eager_pipe = Phase0Pipeline::new(
+    let mut eager_pipe = InspectionPipeline::new(
         policy.clone(),
         &PipelineConfig {
             eager_fet_telemetry: true,
             ..PipelineConfig::default()
         },
     );
-    let mut lazy_pipe = Phase0Pipeline::new(policy, &PipelineConfig::default());
+    let mut lazy_pipe = InspectionPipeline::new(policy, &PipelineConfig::default());
     let mut report = PipelineReport::default();
 
     let rand_payload = pseudo_random(180);
@@ -265,7 +265,7 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
         RuleAction::Allow,
     )
     .expect("shadow policy compiles");
-    let mut shadow_pipe = Phase0Pipeline::new(
+    let mut shadow_pipe = InspectionPipeline::new(
         drop_policy,
         &PipelineConfig {
             eager_fet_telemetry: true,
