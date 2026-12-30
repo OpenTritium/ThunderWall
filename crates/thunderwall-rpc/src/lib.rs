@@ -116,6 +116,87 @@ impl BindMode {
     }
 }
 
+/// Error returned by a [`ControlPlaneHook`] when a data-plane update fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookError {
+    /// Machine-readable error code (should be non-empty, for example `"DATA_PLANE_ERROR"`).
+    pub code: String,
+    /// Human-readable error detail explaining the failure.
+    pub detail: String,
+}
+
+impl HookError {
+    /// Creates a new hook error from a machine-readable code and detail message.
+    pub fn new(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for HookError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.code.is_empty() {
+            f.write_str(&self.detail)
+        } else if self.detail.is_empty() {
+            f.write_str(&self.code)
+        } else {
+            write!(f, "{}: {}", self.code, self.detail)
+        }
+    }
+}
+
+impl std::error::Error for HookError {}
+
+/// Synchronous hook invoked when [`EngineState`] applies control-plane mutations.
+///
+/// The internal state mutex is never held while a hook method runs, so hooks may safely call
+/// [`EngineState`] getters and status setters (such as [`EngineState::set_rss_bytes`],
+/// [`EngineState::set_workers`], or [`EngineState::set_degraded`]) without deadlocking.
+///
+/// Hooks must **not** re-entrantly call mutating control-plane RPCs on the same [`EngineState`],
+/// because mutations are serialized behind an internal operation lock to preserve monotonic
+/// generations, dataset revisions, and override IDs.
+pub trait ControlPlaneHook: Send + Sync + fmt::Debug {
+    /// Propagates a newly compiled policy snapshot to the backing data plane.
+    ///
+    /// Returns the number of existing flows evicted during activation. Values exceeding
+    /// `u32::MAX` are saturatingly clamped when written to `ApplyReceipt::evicted_flows`.
+    ///
+    /// # Errors
+    /// Returns [`HookError`] to reject the update and keep the last-known-good snapshot active.
+    fn on_apply_policy(
+        &self,
+        version: &str,
+        generation: u32,
+        snapshot: &Arc<PolicySnapshot>,
+        evict_existing: bool,
+    ) -> Result<u64, HookError>;
+
+    /// Propagates an emergency flow override to the backing data plane.
+    ///
+    /// # Errors
+    /// Returns [`HookError`] to reject the override without modifying stored overrides.
+    fn on_upsert_override(
+        &self,
+        override_id: u64,
+        req: &FlowOverrideRequest,
+    ) -> Result<(), HookError>;
+
+    /// Propagates a dataset delta to the backing data plane.
+    ///
+    /// Returns `(applied_upserts, applied_deletes)` reported by the data plane.
+    ///
+    /// # Errors
+    /// Returns [`HookError`] to reject the patch without modifying stored datasets or revision.
+    fn on_patch_dataset(
+        &self,
+        req: &DataSetDelta,
+        next_revision: u64,
+    ) -> Result<(u32, u32), HookError>;
+}
+
 #[derive(Debug)]
 struct DataSetState {
     kind: DataSetKind,
@@ -140,7 +221,10 @@ struct InnerState {
 /// Shared in-memory control-plane and telemetry state backing the RPC services.
 #[derive(Debug)]
 pub struct EngineState {
+    /// Serializes mutating control RPCs across hook invocations without blocking readers.
+    control_op_lock: Mutex<()>,
     inner: Mutex<InnerState>,
+    hook: Option<Arc<dyn ControlPlaneHook>>,
     event_tx: broadcast::Sender<FlowEventBatch>,
     next_batch_sequence: AtomicU64,
 }
@@ -170,6 +254,7 @@ impl EngineState {
             ..WorkerStatus::default()
         };
         Self {
+            control_op_lock: Mutex::new(()),
             inner: Mutex::new(InnerState {
                 engine_version: engine_version.into(),
                 active_policy_version: String::new(),
@@ -183,13 +268,27 @@ impl EngineState {
                 next_override_id: 1,
                 overrides: HashMap::new(),
             }),
+            hook: None,
             event_tx,
             next_batch_sequence: AtomicU64::new(1),
         }
     }
 
+    /// Attaches a [`ControlPlaneHook`] invoked outside the internal state lock on mutations.
+    #[must_use]
+    pub fn with_hook(mut self, hook: Arc<dyn ControlPlaneHook>) -> Self {
+        self.hook = Some(hook);
+        self
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, InnerState> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_control_op(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.control_op_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Publishes a flow event batch to all active telemetry subscribers without blocking.
@@ -234,6 +333,16 @@ impl EngineState {
         self.lock().overrides.len()
     }
 
+    /// Returns the currently active policy version string (empty before the first apply).
+    pub fn active_policy_version(&self) -> String {
+        self.lock().active_policy_version.clone()
+    }
+
+    /// Returns the generation of the currently active policy snapshot (0 before the first apply).
+    pub fn policy_generation(&self) -> u32 {
+        self.lock().policy_generation
+    }
+
     /// Replaces the worker status list reported by `GetEngineStatus`.
     pub fn set_workers(&self, workers: Vec<WorkerStatus>) {
         self.lock().workers = workers;
@@ -244,65 +353,82 @@ impl EngineState {
         self.lock().degraded = degraded;
     }
 
+    /// Updates the resident set size (in bytes) reported by `GetEngineStatus`.
+    pub fn set_rss_bytes(&self, rss_bytes: u64) {
+        self.lock().rss_bytes = rss_bytes;
+    }
+
+    fn apply_rule_set_nack(&self, error_code: &str, error_detail: String) -> ApplyReceipt {
+        let state = self.lock();
+        ApplyReceipt {
+            accepted: false,
+            active_version: state.active_policy_version.clone(),
+            generation: state.policy_generation,
+            error_code: error_code.to_owned(),
+            error_detail,
+            evicted_flows: 0,
+            ..ApplyReceipt::default()
+        }
+    }
+
     fn apply_rule_set(&self, req: RuleSetSnapshot) -> ApplyReceipt {
         if req.version.trim().is_empty() {
-            let state = self.lock();
-            return ApplyReceipt {
-                accepted: false,
-                active_version: state.active_policy_version.clone(),
-                generation: state.policy_generation,
-                error_code: "INVALID_ARGUMENT".to_owned(),
-                error_detail: "version must not be empty".to_owned(),
-                evicted_flows: 0,
-                ..ApplyReceipt::default()
-            };
+            return self
+                .apply_rule_set_nack("INVALID_ARGUMENT", "version must not be empty".to_owned());
         }
 
         let specs = match convert_rules(&req.rules) {
             Ok(specs) => specs,
-            Err(detail) => {
-                let state = self.lock();
-                return ApplyReceipt {
-                    accepted: false,
-                    active_version: state.active_policy_version.clone(),
-                    generation: state.policy_generation,
-                    error_code: "INVALID_ARGUMENT".to_owned(),
-                    error_detail: detail,
-                    evicted_flows: 0,
-                    ..ApplyReceipt::default()
-                };
-            }
+            Err(detail) => return self.apply_rule_set_nack("INVALID_ARGUMENT", detail),
         };
 
         let compiled = match PolicyCompiler::compile(&specs, RuleAction::Allow) {
             Ok(snapshot) => Arc::new(snapshot),
-            Err(err) => {
-                let state = self.lock();
+            Err(err) => return self.apply_rule_set_nack("INVALID_CEL", err.to_string()),
+        };
+
+        let _op_guard = self.lock_control_op();
+        let (active_version, active_generation, next_generation) = {
+            let state = self.lock();
+            let Some(next_generation) = state.policy_generation.checked_add(1) else {
                 return ApplyReceipt {
                     accepted: false,
                     active_version: state.active_policy_version.clone(),
                     generation: state.policy_generation,
-                    error_code: "INVALID_CEL".to_owned(),
-                    error_detail: err.to_string(),
+                    error_code: "RESOURCE_EXHAUSTED".to_owned(),
+                    error_detail: "policy generation exhausted".to_owned(),
                     evicted_flows: 0,
                     ..ApplyReceipt::default()
                 };
+            };
+            (
+                state.active_policy_version.clone(),
+                state.policy_generation,
+                next_generation,
+            )
+        };
+
+        let evicted_flows = if let Some(hook) = &self.hook {
+            match hook.on_apply_policy(&req.version, next_generation, &compiled, req.evict_existing)
+            {
+                Ok(evicted) => u32::try_from(evicted).unwrap_or(u32::MAX),
+                Err(err) => {
+                    return ApplyReceipt {
+                        accepted: false,
+                        active_version,
+                        generation: active_generation,
+                        error_code: err.code,
+                        error_detail: err.detail,
+                        evicted_flows: 0,
+                        ..ApplyReceipt::default()
+                    };
+                }
             }
+        } else {
+            0
         };
 
         let mut state = self.lock();
-        let Some(next_generation) = state.policy_generation.checked_add(1) else {
-            return ApplyReceipt {
-                accepted: false,
-                active_version: state.active_policy_version.clone(),
-                generation: state.policy_generation,
-                error_code: "RESOURCE_EXHAUSTED".to_owned(),
-                error_detail: "policy generation exhausted".to_owned(),
-                evicted_flows: 0,
-                ..ApplyReceipt::default()
-            };
-        };
-
         state.policy_generation = next_generation;
         state.active_policy_version = req.version;
         state.active_policy = Some(compiled);
@@ -313,75 +439,80 @@ impl EngineState {
             generation: state.policy_generation,
             error_code: String::new(),
             error_detail: String::new(),
-            evicted_flows: 0,
+            evicted_flows,
             ..ApplyReceipt::default()
+        }
+    }
+
+    fn patch_data_set_nack(revision: u64, error_detail: String) -> PatchReceipt {
+        PatchReceipt {
+            accepted: false,
+            revision,
+            applied_upserts: 0,
+            applied_deletes: 0,
+            error_detail,
+            ..PatchReceipt::default()
         }
     }
 
     fn patch_data_set(&self, req: DataSetDelta) -> PatchReceipt {
         if req.set_id.trim().is_empty() {
-            return PatchReceipt {
-                accepted: false,
-                revision: self.lock().dataset_revision,
-                applied_upserts: 0,
-                applied_deletes: 0,
-                error_detail: "set_id must not be empty".to_owned(),
-                ..PatchReceipt::default()
-            };
+            return Self::patch_data_set_nack(
+                self.lock().dataset_revision,
+                "set_id must not be empty".to_owned(),
+            );
         }
 
         let kind = match req.kind {
             EnumValue::Known(DataSetKind::DATA_SET_KIND_UNSPECIFIED) => {
-                return PatchReceipt {
-                    accepted: false,
-                    revision: self.lock().dataset_revision,
-                    applied_upserts: 0,
-                    applied_deletes: 0,
-                    error_detail: "kind must be specified".to_owned(),
-                    ..PatchReceipt::default()
-                };
+                return Self::patch_data_set_nack(
+                    self.lock().dataset_revision,
+                    "kind must be specified".to_owned(),
+                );
             }
             EnumValue::Unknown(raw) => {
-                return PatchReceipt {
-                    accepted: false,
-                    revision: self.lock().dataset_revision,
-                    applied_upserts: 0,
-                    applied_deletes: 0,
-                    error_detail: format!("unknown DataSetKind value {raw}"),
-                    ..PatchReceipt::default()
-                };
+                return Self::patch_data_set_nack(
+                    self.lock().dataset_revision,
+                    format!("unknown DataSetKind value {raw}"),
+                );
             }
             EnumValue::Known(k) => k,
         };
 
-        let mut state = self.lock();
-        if let Some(existing) = state.datasets.get(&req.set_id)
-            && existing.kind != kind
-        {
-            return PatchReceipt {
-                accepted: false,
-                revision: state.dataset_revision,
-                applied_upserts: 0,
-                applied_deletes: 0,
-                error_detail: format!(
-                    "dataset {:?} already exists with kind {:?}, cannot patch as {:?}",
-                    req.set_id, existing.kind, kind
-                ),
-                ..PatchReceipt::default()
-            };
-        }
+        let _op_guard = self.lock_control_op();
+        let (current_revision, next_revision) = {
+            let state = self.lock();
+            if let Some(existing) = state.datasets.get(&req.set_id)
+                && existing.kind != kind
+            {
+                return Self::patch_data_set_nack(
+                    state.dataset_revision,
+                    format!(
+                        "dataset {:?} already exists with kind {:?}, cannot patch as {:?}",
+                        req.set_id, existing.kind, kind
+                    ),
+                );
+            }
 
-        let Some(next_revision) = state.dataset_revision.checked_add(1) else {
-            return PatchReceipt {
-                accepted: false,
-                revision: state.dataset_revision,
-                applied_upserts: 0,
-                applied_deletes: 0,
-                error_detail: "dataset revision exhausted".to_owned(),
-                ..PatchReceipt::default()
+            let Some(next_revision) = state.dataset_revision.checked_add(1) else {
+                return Self::patch_data_set_nack(
+                    state.dataset_revision,
+                    "dataset revision exhausted".to_owned(),
+                );
             };
+            (state.dataset_revision, next_revision)
         };
 
+        let hook_counts = if let Some(hook) = &self.hook {
+            match hook.on_patch_dataset(&req, next_revision) {
+                Ok(counts) => Some(counts),
+                Err(err) => return Self::patch_data_set_nack(current_revision, err.to_string()),
+            }
+        } else {
+            None
+        };
+
+        let mut state = self.lock();
         let dataset = state
             .datasets
             .entry(req.set_id)
@@ -394,20 +525,22 @@ impl EngineState {
             dataset.entries.clear();
         }
 
-        let mut applied_upserts: u32 = 0;
+        let mut in_memory_upserts: u32 = 0;
         for entry in req.upserts {
             dataset.entries.insert(entry.key.clone(), entry);
-            applied_upserts = applied_upserts.saturating_add(1);
+            in_memory_upserts = in_memory_upserts.saturating_add(1);
         }
 
-        let mut applied_deletes: u32 = 0;
+        let mut in_memory_deletes: u32 = 0;
         for key in req.deletes {
             if dataset.entries.remove(&key).is_some() {
-                applied_deletes = applied_deletes.saturating_add(1);
+                in_memory_deletes = in_memory_deletes.saturating_add(1);
             }
         }
 
         state.dataset_revision = next_revision;
+        let (applied_upserts, applied_deletes) =
+            hook_counts.unwrap_or((in_memory_upserts, in_memory_deletes));
 
         PatchReceipt {
             accepted: true,
@@ -440,17 +573,33 @@ impl EngineState {
             };
         }
 
-        let mut state = self.lock();
-        let override_id = state.next_override_id;
-        let Some(next_id) = override_id.checked_add(1) else {
+        let _op_guard = self.lock_control_op();
+        let (override_id, next_id) = {
+            let state = self.lock();
+            let override_id = state.next_override_id;
+            let Some(next_id) = override_id.checked_add(1) else {
+                return OverrideReceipt {
+                    accepted: false,
+                    override_id: 0,
+                    expire_unix_sec: 0,
+                    error_detail: "override id exhausted".to_owned(),
+                    ..OverrideReceipt::default()
+                };
+            };
+            (override_id, next_id)
+        };
+
+        if let Some(hook) = &self.hook
+            && let Err(err) = hook.on_upsert_override(override_id, &req)
+        {
             return OverrideReceipt {
                 accepted: false,
                 override_id: 0,
                 expire_unix_sec: 0,
-                error_detail: "override id exhausted".to_owned(),
+                error_detail: err.to_string(),
                 ..OverrideReceipt::default()
             };
-        };
+        }
 
         let now_unix_sec = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -458,6 +607,7 @@ impl EngineState {
             .as_secs();
         let expire_unix_sec = now_unix_sec.saturating_add(u64::from(req.ttl_sec));
 
+        let mut state = self.lock();
         state.next_override_id = next_id;
         state.overrides.insert(override_id, req);
 
@@ -839,6 +989,17 @@ impl ThunderwallRpcService {
     }
 }
 
+async fn run_control_op<T, F>(op: F) -> ServiceResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tokio::task::spawn_blocking(op)
+        .await
+        .map(Response::new)
+        .map_err(|err| ConnectError::new(ErrorCode::Internal, format!("control op failed: {err}")))
+}
+
 #[allow(refining_impl_trait)]
 impl FirewallControl for ThunderwallRpcService {
     fn apply_rule_set(
@@ -846,10 +1007,13 @@ impl FirewallControl for ThunderwallRpcService {
         ctx: RequestContext,
         request: ServiceRequest<'_, RuleSetSnapshot>,
     ) -> impl Future<Output = ServiceResult<ApplyReceipt>> + Send {
-        let result = self
+        let prepared = self
             .check_auth(&ctx, ControlMethod::ApplyRuleSet)
-            .map(|()| Response::new(self.state.apply_rule_set(request.to_owned_message())));
-        std::future::ready(result)
+            .map(|()| (Arc::clone(&self.state), request.to_owned_message()));
+        async move {
+            let (state, req) = prepared?;
+            run_control_op(move || state.apply_rule_set(req)).await
+        }
     }
 
     fn patch_data_set(
@@ -857,10 +1021,13 @@ impl FirewallControl for ThunderwallRpcService {
         ctx: RequestContext,
         request: ServiceRequest<'_, DataSetDelta>,
     ) -> impl Future<Output = ServiceResult<PatchReceipt>> + Send {
-        let result = self
+        let prepared = self
             .check_auth(&ctx, ControlMethod::PatchDataSet)
-            .map(|()| Response::new(self.state.patch_data_set(request.to_owned_message())));
-        std::future::ready(result)
+            .map(|()| (Arc::clone(&self.state), request.to_owned_message()));
+        async move {
+            let (state, req) = prepared?;
+            run_control_op(move || state.patch_data_set(req)).await
+        }
     }
 
     fn upsert_flow_override(
@@ -868,10 +1035,13 @@ impl FirewallControl for ThunderwallRpcService {
         ctx: RequestContext,
         request: ServiceRequest<'_, FlowOverrideRequest>,
     ) -> impl Future<Output = ServiceResult<OverrideReceipt>> + Send {
-        let result = self
+        let prepared = self
             .check_auth(&ctx, ControlMethod::UpsertFlowOverride)
-            .map(|()| Response::new(self.state.upsert_flow_override(request.to_owned_message())));
-        std::future::ready(result)
+            .map(|()| (Arc::clone(&self.state), request.to_owned_message()));
+        async move {
+            let (state, req) = prepared?;
+            run_control_op(move || state.upsert_flow_override(req)).await
+        }
     }
 
     fn get_engine_status(
