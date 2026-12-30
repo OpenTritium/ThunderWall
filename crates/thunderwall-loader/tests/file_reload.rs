@@ -626,3 +626,215 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
         assert_eq!(o_e.verdict, PacketVerdict::Drop, "enforce must drop");
     }
 }
+
+fn build_tcp_syn_eth(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16) -> Vec<u8> {
+    let mut tcp = vec![0u8; 20];
+    tcp[0..2].copy_from_slice(&sp.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dp.to_be_bytes());
+    tcp[4..8].copy_from_slice(&1u32.to_be_bytes());
+    tcp[12] = 0x50;
+    tcp[13] = 0x02; // SYN
+    tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+    build_ipv4_l4(src, dst, 6, &mut tcp)
+}
+
+fn build_icmp_eth(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
+    let mut icmp = vec![8u8, 0, 0, 0, 0, 1, 0, 1];
+    let sum = csum16(&icmp);
+    icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+    build_ipv4_l4(src, dst, 1, &mut icmp)
+}
+
+#[test]
+fn parse_rules_file_supports_and_validates_default_action_and_duplicate_directives() {
+    let omitted = parse_rules_file("10 r1 drop enforce tcp 443\n").expect("omitted default");
+    assert_eq!(omitted.default_action, RuleAction::Allow);
+    assert_eq!(omitted.snapshot.default_action(), RuleAction::Allow);
+
+    for (raw, expected) in [
+        ("allow", RuleAction::Allow),
+        ("drop", RuleAction::Drop),
+        ("shadow", RuleAction::ShadowLog),
+    ] {
+        let parsed = parse_rules_file(&format!("@default_action {raw}\n")).expect("valid directive");
+        assert_eq!(parsed.default_action, expected);
+        assert_eq!(parsed.snapshot.default_action(), expected);
+    }
+
+    for bad in [
+        "@default_action\n",
+        "@default_action reject\n",
+        "@default_action drop extra\n",
+        "@default_action allow\n@default_action drop\n",
+        "@evict_existing true\n@evict_existing false\n",
+    ] {
+        assert!(
+            parse_rules_file(bad).is_err(),
+            "expected parse_rules_file to reject {bad:?}"
+        );
+    }
+}
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and_attacks() {
+    use thunderwall_common::{
+        EVASION_SIGNAL_DNS_INVALID_PROTO, EVASION_SIGNAL_HTTP_CL_TE_CONFLICT,
+        EVASION_SIGNAL_HTTP_PATH_TRAVERSAL, EVASION_SIGNAL_NDP_MAC_MISMATCH,
+    };
+    use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
+
+    let shadow_src = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/presets/strict-allowlist-shadow.conf"
+    ))
+    .expect("read strict-allowlist-shadow.conf");
+    let enforce_src = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/presets/strict-allowlist-enforce.conf"
+    ))
+    .expect("read strict-allowlist-enforce.conf");
+
+    let shadow = parse_rules_file(&shadow_src).expect("compile strict-allowlist-shadow.conf");
+    let enforce = parse_rules_file(&enforce_src).expect("compile strict-allowlist-enforce.conf");
+    assert_eq!(shadow.default_action, RuleAction::ShadowLog);
+    assert_eq!(enforce.default_action, RuleAction::Drop);
+    assert_eq!(shadow.snapshot.rule_count(), 15);
+    assert_eq!(enforce.snapshot.rule_count(), 15);
+    let shadow_ids: Vec<&str> = shadow.snapshot.rules().iter().map(|r| r.id.as_str()).collect();
+    let enforce_ids: Vec<&str> = enforce.snapshot.rules().iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(shadow_ids, enforce_ids);
+
+    let client = [10, 1, 0, 10];
+    let server = [10, 1, 0, 2];
+
+    let benign_dns = build_udp_eth(
+        client,
+        [8, 8, 8, 8],
+        50002,
+        53,
+        b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01",
+    );
+    let benign_tls = build_tcp_eth(
+        client,
+        server,
+        50003,
+        443,
+        b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00",
+    );
+    let benign_ntp = build_udp_eth(client, [129, 6, 15, 28], 50004, 123, &[0x1b; 48]);
+    let benign_icmp = build_icmp_eth(client, server);
+    let benign_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
+    let mut benign_ra = vec![
+        134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+    ];
+    benign_ra.extend_from_slice(&benign_mac);
+    let benign_ndp = build_ipv6_ndp_eth(benign_mac, 255, &benign_ra);
+
+    let mut p_shadow = InspectionPipeline::new(shadow.snapshot, &PipelineConfig::default());
+    let mut p_enforce = InspectionPipeline::new(enforce.snapshot, &PipelineConfig::default());
+    let mut rep = PipelineReport::default();
+
+    // Allowed baseline services pass in both shadow and enforce presets.
+    for benign in [
+        &benign_dns,
+        &benign_tls,
+        &benign_ntp,
+        &benign_icmp,
+        &benign_ndp,
+    ] {
+        assert_eq!(
+            p_shadow.inspect_frame(benign, 10, &mut rep).verdict,
+            PacketVerdict::Forward
+        );
+        assert_eq!(
+            p_enforce.inspect_frame(benign, 10, &mut rep).verdict,
+            PacketVerdict::Forward
+        );
+    }
+
+    // Unauthorized TCP/23 SYN: shadow forwards+logs without offload; enforce drops with 0 FlowSlab slots.
+    let flows_before = p_enforce.active_flows();
+    let unauth_syn = build_tcp_syn_eth(client, server, 52001, 23);
+    rep.decisions.clear();
+    let o_unauth_s = p_shadow.inspect_frame(&unauth_syn, 10, &mut rep);
+    assert_eq!(o_unauth_s.verdict, PacketVerdict::Forward);
+    assert!(o_unauth_s.offload.is_none());
+
+    rep.decisions.clear();
+    let o_unauth_e = p_enforce.inspect_frame(&unauth_syn, 10, &mut rep);
+    assert_eq!(o_unauth_e.verdict, PacketVerdict::Drop);
+    assert!(o_unauth_e.offload.is_none());
+    assert_eq!(p_enforce.active_flows(), flows_before);
+
+    // Unauthorized UDP/9999: shadow forwards with ShadowLog+Shadow; enforce drops.
+    let unauth_udp = build_udp_eth(client, server, 52002, 9999, b"hello");
+    rep.decisions.clear();
+    let o_udp_s = p_shadow.inspect_frame(&unauth_udp, 10, &mut rep);
+    assert_eq!(o_udp_s.verdict, PacketVerdict::Forward);
+    assert!(o_udp_s.offload.is_none());
+    let d_udp_s = rep.decisions.last().expect("udp shadow decision");
+    assert_eq!(d_udp_s.action, RuleAction::ShadowLog);
+    assert_eq!(d_udp_s.mode, RuleMode::Shadow);
+
+    rep.decisions.clear();
+    let o_udp_e = p_enforce.inspect_frame(&unauth_udp, 10, &mut rep);
+    assert_eq!(o_udp_e.verdict, PacketVerdict::Drop);
+
+    // Anti-evasion attacks trigger exact evasion signals in shadow and drop in enforce.
+    let attack_clte = build_tcp_eth(
+        client,
+        server,
+        51001,
+        80,
+        b"POST /x HTTP/1.1\r\nHost: app.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    );
+    let attack_trav = build_tcp_eth(
+        client,
+        server,
+        51002,
+        80,
+        b"GET /api/%2e%2e/%2e%2e/etc/passwd HTTP/1.1\r\nHost: app.test\r\n\r\n",
+    );
+    let attack_dns = build_udp_eth(
+        client,
+        [8, 8, 8, 8],
+        51003,
+        53,
+        b"\xde\xad\xbe\xef\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x01\x02\x03\x04",
+    );
+    let attack_ndp_spoof =
+        build_ipv6_ndp_eth([0xde, 0xad, 0xbe, 0xef, 0x00, 0x99], 255, &benign_ra);
+    let gre_inner = build_tcp_eth(
+        client,
+        server,
+        51004,
+        80,
+        b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n",
+    );
+    let mut gre_payload = vec![0x00, 0x00, 0x08, 0x00];
+    gre_payload.extend_from_slice(&gre_inner[14..]);
+    let attack_gre = build_ipv4_l4([172, 16, 0, 1], [172, 16, 0, 2], 47, &mut gre_payload);
+
+    for (attack, expected_sig) in [
+        (&attack_clte, EVASION_SIGNAL_HTTP_CL_TE_CONFLICT),
+        (&attack_trav, EVASION_SIGNAL_HTTP_PATH_TRAVERSAL),
+        (&attack_dns, EVASION_SIGNAL_DNS_INVALID_PROTO),
+        (&attack_ndp_spoof, EVASION_SIGNAL_NDP_MAC_MISMATCH),
+        (&attack_gre, 0),
+    ] {
+        rep.decisions.clear();
+        let o_s = p_shadow.inspect_frame(attack, 10, &mut rep);
+        assert_eq!(o_s.verdict, PacketVerdict::Forward, "shadow must not drop");
+        let d_s = rep.decisions.last().expect("shadow decision");
+        assert_eq!(d_s.mode, RuleMode::Shadow);
+        assert_eq!(d_s.action, RuleAction::Drop);
+        if expected_sig != 0 {
+            assert_ne!(d_s.evasion_signals & expected_sig, 0);
+        }
+
+        rep.decisions.clear();
+        let o_e = p_enforce.inspect_frame(attack, 10, &mut rep);
+        assert_eq!(o_e.verdict, PacketVerdict::Drop, "enforce must drop");
+    }
+}

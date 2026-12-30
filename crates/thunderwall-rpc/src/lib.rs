@@ -234,6 +234,7 @@ pub struct EngineState {
     control_op_lock: Mutex<()>,
     inner: Mutex<InnerState>,
     hook: Option<Arc<dyn ControlPlaneHook>>,
+    default_action: RuleAction,
     event_tx: broadcast::Sender<FlowEventBatch>,
     next_batch_sequence: AtomicU64,
     tls_cert_generation: AtomicU64,
@@ -282,6 +283,7 @@ impl EngineState {
                 overrides: HashMap::new(),
             }),
             hook: None,
+            default_action: RuleAction::Allow,
             event_tx,
             next_batch_sequence: AtomicU64::new(1),
             tls_cert_generation: AtomicU64::new(0),
@@ -295,6 +297,13 @@ impl EngineState {
     #[must_use]
     pub fn with_hook(mut self, hook: Arc<dyn ControlPlaneHook>) -> Self {
         self.hook = Some(hook);
+        self
+    }
+
+    /// Sets the fallback [`RuleAction`] used when compiling snapshots received via `ApplyRuleSet`.
+    #[must_use]
+    pub const fn with_default_action(mut self, default_action: RuleAction) -> Self {
+        self.default_action = default_action;
         self
     }
 
@@ -445,7 +454,7 @@ impl EngineState {
             Err(detail) => return self.apply_rule_set_nack("INVALID_ARGUMENT", detail),
         };
 
-        let compiled = match PolicyCompiler::compile(&specs, RuleAction::Allow) {
+        let compiled = match PolicyCompiler::compile(&specs, self.default_action) {
             Ok(snapshot) => Arc::new(snapshot),
             Err(err) => return self.apply_rule_set_nack("INVALID_CEL", err.to_string()),
         };

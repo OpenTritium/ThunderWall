@@ -86,9 +86,14 @@ impl PolicySnapshot {
             }
         }
 
+        let mode = if self.default_action == RuleAction::ShadowLog {
+            RuleMode::Shadow
+        } else {
+            RuleMode::Enforce
+        };
         EvalOutcome {
             action: self.default_action,
-            mode: RuleMode::Enforce,
+            mode,
             matched_rule_id: None,
             matched_rule_priority: None,
             candidates_checked,

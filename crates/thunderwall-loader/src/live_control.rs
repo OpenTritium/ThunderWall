@@ -30,9 +30,9 @@ use thunderwall_common::{BlockFlowVal, CanonicalFlowKey};
 use thunderwall_engine::run_eviction_scan;
 #[cfg(feature = "rpc")]
 use thunderwall_engine::{FlowDecision, FlowOffload};
-use thunderwall_policy::PolicySnapshot;
+use thunderwall_policy::{PolicySnapshot, RuleAction};
 #[cfg(feature = "rpc")]
-use thunderwall_policy::{LiveDataSetKind, LiveDataSetStore, RuleAction, RuleMode};
+use thunderwall_policy::{LiveDataSetKind, LiveDataSetStore, RuleMode};
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::HookError;
 
@@ -702,8 +702,13 @@ pub fn apply_file_reload_event(
         } else {
             0
         };
+        let default_label = match evict_policy.default_action() {
+            RuleAction::Allow => "allow",
+            RuleAction::Drop => "drop",
+            RuleAction::ShadowLog => "shadow",
+        };
         println!(
-            "WATCH_POLICY rules={rule_count} evict={} evicted={evicted}",
+            "WATCH_POLICY rules={rule_count} default={default_label} evict={} evicted={evicted}",
             parsed.evict_existing
         );
         let _ = std::io::Write::flush(&mut std::io::stdout());

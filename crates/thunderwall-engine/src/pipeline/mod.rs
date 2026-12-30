@@ -396,10 +396,7 @@ impl InspectionPipeline {
             let udp = self.process_udp(&pkt, &meta, cur_tunnel_hash, now_sec, report);
             (udp.confirmed_allow, udp.stateless_drop)
         } else if pkt.ip_proto == IP_PROTO_TCP {
-            (
-                self.process_tcp(&pkt, &meta, cur_tunnel_hash, now_sec, report),
-                false,
-            )
+            self.process_tcp(&pkt, &meta, cur_tunnel_hash, now_sec, report)
         } else {
             let _ = evaluate_packet(
                 &self.policy,
@@ -859,7 +856,7 @@ impl InspectionPipeline {
         cur_tunnel_hash: u64,
         now_sec: u32,
         report: &mut PipelineReport,
-    ) -> Option<FlowOffload> {
+    ) -> (Option<FlowOffload>, bool) {
         let is_pure_syn = (pkt.tcp_flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN;
         let wants_ja4t = (self.policy.all_needed_facts() & FACT_JA4T) != 0;
 
@@ -873,7 +870,13 @@ impl InspectionPipeline {
                 .is_some_and(|e| (e.hot.flags & FLOW_ALLOW_PENDING) != 0);
             if !is_pending_allow {
                 if !is_pure_syn || !wants_ja4t {
-                    return None;
+                    if is_pure_syn
+                        && !wants_ja4t
+                        && self.policy.default_action() == RuleAction::Drop
+                    {
+                        return self.eval_syn_default_deny(pkt, meta, now_sec, report);
+                    }
+                    return (None, false);
                 }
                 let ja4t = parse_ja4t(pkt.tcp_flags, pkt.tcp_window, pkt.tcp_options);
                 let (flow_idx, evicted) = self.flows.insert_or_evict(pkt.flow_key, now_sec);
@@ -897,10 +900,10 @@ impl InspectionPipeline {
                     self.flow_tunnel_hash[flow_idx as usize] = cur_tunnel_hash;
                 }
                 if (existing_flags & FLOW_ALLOW_PENDING) != 0 {
-                    return self.try_confirm_pending_allow(flow_idx, pkt);
+                    return (self.try_confirm_pending_allow(flow_idx, pkt), false);
                 }
                 if (existing_flags & FLOW_DECIDED) != 0 {
-                    return None;
+                    return (None, false);
                 }
                 self.flow_ja4t[flow_idx as usize] = ja4t;
                 if let Some(entry) = self.flows.get_by_idx_mut(flow_idx) {
@@ -933,7 +936,7 @@ impl InspectionPipeline {
                 if let EvalResult::Decided { decision, .. } = outcome {
                     self.apply_tcp_decision(flow_idx, pkt, &decision);
                 }
-                return None;
+                return (None, false);
             }
         }
 
@@ -960,17 +963,17 @@ impl InspectionPipeline {
             self.flow_tunnel_hash[flow_idx as usize] = cur_tunnel_hash;
         }
         if (existing_flags & FLOW_ALLOW_PENDING) != 0 {
-            return self.try_confirm_pending_allow(flow_idx, pkt);
+            return (self.try_confirm_pending_allow(flow_idx, pkt), false);
         }
         if (existing_flags & FLOW_DECIDED) != 0 {
-            return None;
+            return (None, false);
         }
         if (existing_flags & FLOW_KEEPALIVE_HTTP) != 0 {
             let init_fwd = (existing_flags & FLOW_HTTP_INIT_FWD) != 0;
             if pkt.is_forward != init_fwd {
                 // Skip reverse-direction server responses on HTTP keep-alive flows so they do
                 // not corrupt the client reassembly stream or trigger a non-HTTP ALLOW offload.
-                return None;
+                return (None, false);
             }
         }
         if is_pure_syn && wants_ja4t && self.flow_ja4t[flow_idx as usize].is_none() {
@@ -981,8 +984,11 @@ impl InspectionPipeline {
             }
         }
 
-        let stage2_idx =
-            self.ensure_tcp_stage2_slot(flow_idx, existing_stage2_idx, pkt, meta, now_sec, report)?;
+        let Some(stage2_idx) =
+            self.ensure_tcp_stage2_slot(flow_idx, existing_stage2_idx, pkt, meta, now_sec, report)
+        else {
+            return (None, false);
+        };
 
         let mut overlap = false;
         let mut truncated = false;
@@ -1039,6 +1045,85 @@ impl InspectionPipeline {
         } else {
             report.pending_segments += 1;
         }
-        None
+        (None, false)
+    }
+
+    fn eval_syn_default_deny(
+        &mut self,
+        pkt: &ParsedIp<'_>,
+        meta: &PacketMeta,
+        now_sec: u32,
+        report: &mut PipelineReport,
+    ) -> (Option<FlowOffload>, bool) {
+        let mut candidates = self.policy.index().candidates(meta);
+        let mut can_pass = false;
+        while let Some(idx) = candidates.pop_next() {
+            let rule = &self.policy.rules()[idx];
+            if rule.action != RuleAction::Drop || rule.mode == RuleMode::Shadow {
+                can_pass = true;
+                break;
+            }
+        }
+        if !can_pass {
+            report.decisions.push(FlowDecision {
+                flow_key: pkt.flow_key,
+                action: RuleAction::Drop,
+                mode: RuleMode::Enforce,
+                matched_rule_id: None,
+                facts_requested: 0,
+                tls_has_ech: false,
+                dns_valid_proto: false,
+                fet_yes: false,
+                tcp_overlap: false,
+                dpi_truncated: false,
+                sni_hash: 0,
+                etld1_hash: 0,
+                dns_qname_hash: 0,
+                dns_etld1_hash: 0,
+                ja4_hash: 0,
+                ja4t_hash: 0,
+                app_proto_id: 0,
+                dns_qtype: 0,
+                dns_label_max_len: 0,
+                dns_rcode: 0,
+                src_is_ep0: pkt.is_forward,
+                evasion_signals: 0,
+            });
+            return (None, true);
+        }
+        let decisions_before = report.decisions.len();
+        let eval = evaluate_packet(
+            &self.policy,
+            &self.datasets,
+            self.eager_tls_fingerprints,
+            self.eager_fet_telemetry,
+            &mut self.eager_quic,
+            &self.dns_cache,
+            &mut self.tls_scratch,
+            None,
+            self.plugin_dispatcher.as_deref_mut(),
+            None,
+            pkt,
+            meta,
+            pkt.l4_payload,
+            true,
+            false,
+            false,
+            true,
+            None,
+            None,
+            None,
+            now_sec,
+            report,
+        );
+        if matches!(
+            eval,
+            EvalResult::Decided { decision, .. }
+                if decision.mode == RuleMode::Enforce && decision.action == RuleAction::Drop
+        ) {
+            return (None, true);
+        }
+        report.decisions.truncate(decisions_before);
+        (None, false)
     }
 }

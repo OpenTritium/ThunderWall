@@ -1827,3 +1827,196 @@ fn http_smuggling_signals_keepalive_req2_and_directional_endpoints() {
         0
     );
 }
+
+fn icmpv4_echo_frame(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
+    let mut icmp = [8u8, 0, 0, 0, 0, 1, 0, 1];
+    let csum = internet_checksum(&icmp);
+    icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+    let ip_len = 20 + icmp.len();
+    let mut ip = [0u8; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 1;
+    ip[12..16].copy_from_slice(&src);
+    ip[16..20].copy_from_slice(&dst);
+    let ip_sum = internet_checksum(&ip);
+    ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+    let mut f = Vec::with_capacity(14 + ip_len);
+    f.extend_from_slice(&[0xaa; 6]);
+    f.extend_from_slice(&[0xbb; 6]);
+    f.extend_from_slice(&0x0800u16.to_be_bytes());
+    f.extend_from_slice(&ip);
+    f.extend_from_slice(&icmp);
+    f
+}
+
+#[test]
+fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_contracts() {
+    let allow_sni = RuleSpec {
+        priority: 10,
+        id: "allow-good-sni".to_string(),
+        src_cidrs: Vec::new(),
+        dst_cidrs: Vec::new(),
+        ip_protos: vec![6],
+        dst_ports: vec![(443, 443)],
+        cel_expr: "tls.sni == 'good.example'".to_string(),
+        action: RuleAction::Allow,
+        mode: RuleMode::Enforce,
+        max_packets: 16,
+        max_bytes: 16_384,
+    };
+    let allow_src_80 = RuleSpec {
+        priority: 15,
+        id: "allow-src-80".to_string(),
+        src_cidrs: Vec::new(),
+        dst_cidrs: Vec::new(),
+        ip_protos: vec![6],
+        dst_ports: vec![(80, 80)],
+        cel_expr: "src.ip == '10.0.0.10'".to_string(),
+        action: RuleAction::Allow,
+        mode: RuleMode::Enforce,
+        max_packets: 16,
+        max_bytes: 16_384,
+    };
+    let allow_dns = RuleSpec {
+        priority: 20,
+        id: "allow-dns".to_string(),
+        src_cidrs: Vec::new(),
+        dst_cidrs: Vec::new(),
+        ip_protos: vec![17],
+        dst_ports: vec![(53, 53)],
+        cel_expr: "dns.valid_proto == true".to_string(),
+        action: RuleAction::Allow,
+        mode: RuleMode::Enforce,
+        max_packets: 16,
+        max_bytes: 16_384,
+    };
+    let drop_pol =
+        PolicyCompiler::compile(&[allow_sni.clone(), allow_src_80, allow_dns.clone()], RuleAction::Drop)
+            .expect("compile default-deny");
+    let mut p_drop = InspectionPipeline::new(drop_pol, &PipelineConfig::default());
+    let mut rep = PipelineReport::default();
+
+    // 1. Bare SYN to disallowed port 23 drops immediately with zero FlowSlab allocation or offload.
+    let syn_23 = tcp_syn_frame_with_opts(CLIENT, SERVER, 50001, 23, 1, 64240, &[], &[]);
+    let out_23 = p_drop.inspect_frame(&syn_23, 10, &mut rep);
+    assert_eq!(out_23.verdict, PacketVerdict::Drop);
+    assert!(out_23.offload.is_none());
+    assert_eq!(p_drop.active_flows(), 0);
+    let d_23 = rep.decisions.last().expect("syn 23 decision");
+    assert_eq!(d_23.action, RuleAction::Drop);
+    assert_eq!(d_23.mode, RuleMode::Enforce);
+    assert_eq!(d_23.matched_rule_id, None);
+
+    // 2. Bare SYN to port 80 from unauthorized src.ip drops immediately on pure L3/L4 evaluation.
+    let syn_80_bad = tcp_syn_frame_with_opts([10, 0, 0, 99], SERVER, 50002, 80, 1, 64240, &[], &[]);
+    let out_80_bad = p_drop.inspect_frame(&syn_80_bad, 10, &mut rep);
+    assert_eq!(out_80_bad.verdict, PacketVerdict::Drop);
+    assert!(out_80_bad.offload.is_none());
+    assert_eq!(p_drop.active_flows(), 0);
+
+    // 3. Bare SYN to port 443 forwards without FlowSlab allocation; ClientHello decides allow/drop.
+    let syn_443 = tcp_syn_frame_with_opts(CLIENT, SERVER, 50003, 443, 1, 64240, &[], &[]);
+    let out_syn_443 = p_drop.inspect_frame(&syn_443, 10, &mut rep);
+    assert_eq!(out_syn_443.verdict, PacketVerdict::Forward);
+    assert_eq!(p_drop.active_flows(), 0);
+
+    let good_ch = client_hello_record("good.example");
+    let ch_good_f = tcp_frame(CLIENT, SERVER, 50003, 443, 2, &good_ch, false);
+    let o_good = p_drop.inspect_frame(&ch_good_f, 10, &mut rep);
+    assert_eq!(o_good.verdict, PacketVerdict::Forward);
+    assert!(o_good.offload.is_none()); // deferred until peer confirms
+    let confirm = tcp_ack_frame(
+        SERVER,
+        CLIENT,
+        443,
+        50003,
+        100,
+        2 + good_ch.len() as u32,
+        0x10,
+        &[],
+    );
+    let o_confirm = p_drop.inspect_frame(&confirm, 10, &mut rep);
+    assert_eq!(o_confirm.verdict, PacketVerdict::Forward);
+    assert_eq!(o_confirm.offload.unwrap().action, RuleAction::Allow);
+
+    let bad_ch = client_hello_record("bad.example");
+    let ch_bad_f = tcp_frame(CLIENT, SERVER, 50004, 443, 2, &bad_ch, false);
+    let o_bad = p_drop.inspect_frame(&ch_bad_f, 10, &mut rep);
+    assert_eq!(o_bad.verdict, PacketVerdict::Drop);
+    assert_eq!(o_bad.offload.unwrap().action, RuleAction::Drop);
+
+    // 4. Disallowed UDP/9999 and ICMP drop; valid UDP/53 DNS and ARP forward.
+    assert_eq!(
+        p_drop
+            .inspect_frame(&udp_frame(CLIENT, SERVER, 50005, 9999, b"hi"), 10, &mut rep)
+            .verdict,
+        PacketVerdict::Drop
+    );
+    assert_eq!(
+        p_drop
+            .inspect_frame(&icmpv4_echo_frame(CLIENT, SERVER), 10, &mut rep)
+            .verdict,
+        PacketVerdict::Drop
+    );
+    let dns_q = build_dns_query(0x1234, "example.com");
+    assert_eq!(
+        p_drop
+            .inspect_frame(&udp_frame(CLIENT, [8, 8, 8, 8], 50006, 53, &dns_q), 10, &mut rep)
+            .verdict,
+        PacketVerdict::Forward
+    );
+    assert_eq!(
+        p_drop.inspect_frame(&arp_frame(), 10, &mut rep).verdict,
+        PacketVerdict::Forward
+    );
+
+    // 5. Default-shadow forwards unmatched traffic with ShadowLog+Shadow and never offloads.
+    let shadow_pol = PolicyCompiler::compile(&[allow_sni, allow_dns], RuleAction::ShadowLog)
+        .expect("compile default-shadow");
+    let mut p_shadow = InspectionPipeline::new(shadow_pol, &PipelineConfig::default());
+    rep.decisions.clear();
+    let o_sh_tcp = p_shadow.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 51001, 23, 1, b"USER root\r\n", false),
+        10,
+        &mut rep,
+    );
+    assert_eq!(o_sh_tcp.verdict, PacketVerdict::Forward);
+    assert!(o_sh_tcp.offload.is_none());
+    let d_sh = rep.decisions.last().expect("shadow decision");
+    assert_eq!(d_sh.action, RuleAction::ShadowLog);
+    assert_eq!(d_sh.mode, RuleMode::Shadow);
+    assert_eq!(d_sh.matched_rule_id, None);
+
+    rep.decisions.clear();
+    let o_sh_udp = p_shadow.inspect_frame(&udp_frame(CLIENT, SERVER, 51002, 9999, b"hi"), 10, &mut rep);
+    assert_eq!(o_sh_udp.verdict, PacketVerdict::Forward);
+    assert!(o_sh_udp.offload.is_none());
+    let d_sh_u = rep.decisions.last().expect("shadow udp decision");
+    assert_eq!(d_sh_u.action, RuleAction::ShadowLog);
+    assert_eq!(d_sh_u.mode, RuleMode::Shadow);
+
+    // Explicitly allowed rule under default-shadow still offloads after peer confirmation.
+    let o_sh_good = p_shadow.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 51003, 443, 2, &good_ch, false),
+        10,
+        &mut rep,
+    );
+    assert_eq!(o_sh_good.verdict, PacketVerdict::Forward);
+    let o_sh_conf = p_shadow.inspect_frame(
+        &tcp_ack_frame(
+            SERVER,
+            CLIENT,
+            443,
+            51003,
+            100,
+            2 + good_ch.len() as u32,
+            0x10,
+            &[],
+        ),
+        10,
+        &mut rep,
+    );
+    assert_eq!(o_sh_conf.offload.unwrap().action, RuleAction::Allow);
+}

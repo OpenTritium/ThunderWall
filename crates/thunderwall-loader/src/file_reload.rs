@@ -27,6 +27,7 @@ const DEFAULT_MAX_BYTES: u32 = 16_384;
 #[derive(Debug)]
 pub struct ParsedRulesFile {
     pub evict_existing: bool,
+    pub default_action: RuleAction,
     pub snapshot: PolicySnapshot,
 }
 
@@ -205,14 +206,16 @@ impl DirReloader {
 ///
 /// Format:
 /// - Blank lines and `#` comments are ignored.
-/// - `@evict_existing true|false` toggles existing-flow eviction on reload.
+/// - `@evict_existing true|false` toggles existing-flow eviction on reload (default `false`).
+/// - `@default_action allow|drop|shadow` sets the unmatched-flow fallback action (default `allow`).
 /// - Rule lines: `<priority:u32> <id> <allow|drop|shadow> <enforce|shadow> <protos> <ports> [cel_expr...]`
 ///
 /// # Errors
 /// Returns an error if any directive, field, port range, protocol, duplicate rule ID, or CEL
 /// expression is invalid.
 pub fn parse_rules_file(contents: &str) -> Result<ParsedRulesFile, String> {
-    let mut evict_existing = false;
+    let mut evict_existing: Option<bool> = None;
+    let mut default_action: Option<RuleAction> = None;
     let mut specs = Vec::new();
     let mut seen_ids = BTreeSet::new();
 
@@ -223,7 +226,7 @@ pub fn parse_rules_file(contents: &str) -> Result<ParsedRulesFile, String> {
             continue;
         }
         if line.starts_with('@') {
-            evict_existing = parse_evict_directive(line, line_no)?;
+            parse_directive(line, line_no, &mut evict_existing, &mut default_action)?;
             continue;
         }
 
@@ -254,10 +257,13 @@ pub fn parse_rules_file(contents: &str) -> Result<ParsedRulesFile, String> {
         });
     }
 
-    let snapshot = PolicyCompiler::compile(&specs, RuleAction::Allow)
+    let evict_existing = evict_existing.unwrap_or(false);
+    let default_action = default_action.unwrap_or(RuleAction::Allow);
+    let snapshot = PolicyCompiler::compile(&specs, default_action)
         .map_err(|err| format!("policy compile error: {err}"))?;
     Ok(ParsedRulesFile {
         evict_existing,
+        default_action,
         snapshot,
     })
 }
@@ -341,26 +347,47 @@ pub fn parse_cidr_list_file(contents: &str) -> Result<BTreeSet<String>, String> 
     Ok(cidrs)
 }
 
-fn parse_evict_directive(line: &str, line_no: usize) -> Result<bool, String> {
+fn parse_directive(
+    line: &str,
+    line_no: usize,
+    evict_existing: &mut Option<bool>,
+    default_action: &mut Option<RuleAction>,
+) -> Result<(), String> {
     let mut parts = line.split_whitespace();
     let name = parts.next().unwrap_or_default();
-    if name != "@evict_existing" {
-        return Err(format!("line {line_no}: unknown directive '{name}'"));
-    }
     let val = parts
         .next()
-        .ok_or_else(|| format!("line {line_no}: missing value for @evict_existing"))?;
+        .ok_or_else(|| format!("line {line_no}: missing value for {name}"))?;
     if let Some(extra) = parts.next() {
         return Err(format!(
-            "line {line_no}: unexpected extra token '{extra}' in @evict_existing directive"
+            "line {line_no}: unexpected extra token '{extra}' in {name} directive"
         ));
     }
-    match val {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(format!(
-            "line {line_no}: invalid @evict_existing value '{val}', expected 'true' or 'false'"
-        )),
+    match name {
+        "@evict_existing" => {
+            if evict_existing.is_some() {
+                return Err(format!("line {line_no}: duplicate @evict_existing directive"));
+            }
+            let parsed = match val {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(format!(
+                        "line {line_no}: invalid @evict_existing value '{val}', expected 'true' or 'false'"
+                    ));
+                }
+            };
+            *evict_existing = Some(parsed);
+            Ok(())
+        }
+        "@default_action" => {
+            if default_action.is_some() {
+                return Err(format!("line {line_no}: duplicate @default_action directive"));
+            }
+            *default_action = Some(parse_action(val, line_no)?);
+            Ok(())
+        }
+        _ => Err(format!("line {line_no}: unknown directive '{name}'")),
     }
 }
 

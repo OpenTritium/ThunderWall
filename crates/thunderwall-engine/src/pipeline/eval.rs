@@ -162,7 +162,7 @@ pub(super) fn tracked_outcome(
 
 pub(super) fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecision) {
     let mut flags = FLOW_DECIDED;
-    if decision.mode == RuleMode::Shadow {
+    if decision.mode == RuleMode::Shadow || decision.action == RuleAction::ShadowLog {
         flags |= FLOW_MODE_SHADOW;
     }
     match decision.action {

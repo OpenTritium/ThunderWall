@@ -11,6 +11,7 @@ use aya::programs::XdpMode;
 use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
 use thunderwall_common::FailMode;
 use thunderwall_io::afxdp_linux::parse_cpu_list;
+use thunderwall_policy::RuleAction;
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::BindMode;
 #[cfg(feature = "rpc")]
@@ -38,6 +39,7 @@ pub struct Config {
     pub pin_dir: PathBuf,
     pub xdp_mode: XdpMode,
     pub fail_mode: FailMode,
+    pub default_action: RuleAction,
     pub deploy_mode: u32,
     pub queues: u32,
     pub cpus: Option<Vec<usize>>,
@@ -377,6 +379,21 @@ pub fn parse_xdp_mode(raw: &str) -> Result<XdpMode, String> {
     }
 }
 
+/// Parses a `--default-action` CLI value (`allow`, `drop`, or `shadow`).
+///
+/// # Errors
+/// Returns an error if `raw` is not `"allow"`, `"drop"`, or `"shadow"`.
+pub fn parse_default_action(raw: &str) -> Result<RuleAction, String> {
+    match raw {
+        "allow" => Ok(RuleAction::Allow),
+        "drop" => Ok(RuleAction::Drop),
+        "shadow" => Ok(RuleAction::ShadowLog),
+        other => Err(format!(
+            "invalid --default-action: {other} (expected allow, drop, or shadow)"
+        )),
+    }
+}
+
 fn parse_cpu_assignment(
     single_cpu: Option<usize>,
     cpus_list: Option<Vec<usize>>,
@@ -415,6 +432,7 @@ struct RawCoreArgs {
     pin_dir: PathBuf,
     xdp_mode: XdpMode,
     fail_mode: FailMode,
+    default_action: RuleAction,
     deploy_mode: u32,
     queues: u32,
     single_cpu: Option<usize>,
@@ -449,6 +467,7 @@ impl RawCoreArgs {
             pin_dir: PathBuf::from("/sys/fs/bpf/thunderwall"),
             xdp_mode: XdpMode::Driver,
             fail_mode: FailMode::Open,
+            default_action: RuleAction::Allow,
             deploy_mode: 0,
             queues: 1,
             single_cpu: None,
@@ -492,6 +511,10 @@ impl RawCoreArgs {
                     "closed" => FailMode::Closed,
                     other => return Err(format!("invalid --fail-mode: {other}")),
                 };
+            }
+            "--default-action" => {
+                self.default_action =
+                    parse_default_action(&next_value(it, "--default-action")?)?;
             }
             "--span" => self.deploy_mode = 1,
             "--queues" => {
@@ -599,6 +622,7 @@ pub fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Config,
         pin_dir: core.pin_dir,
         xdp_mode: core.xdp_mode,
         fail_mode: core.fail_mode,
+        default_action: core.default_action,
         deploy_mode: core.deploy_mode,
         queues: core.queues,
         cpus,
@@ -643,5 +667,40 @@ mod tests {
         assert!(parse_cpu_assignment(Some(1), Some(vec![1, 2]), 1).is_err());
         assert!(parse_cpu_assignment(None, Some(vec![1]), 2).is_err());
         assert_eq!(parse_cpu_assignment(Some(1), None, 1), Ok(Some(vec![1])));
+    }
+
+    #[test]
+    fn parse_default_action_accepts_allow_drop_shadow_and_rejects_unknown() {
+        assert_eq!(parse_default_action("allow"), Ok(RuleAction::Allow));
+        assert_eq!(parse_default_action("drop"), Ok(RuleAction::Drop));
+        assert_eq!(parse_default_action("shadow"), Ok(RuleAction::ShadowLog));
+        assert!(parse_default_action("deny").is_err());
+        assert!(parse_default_action("").is_err());
+
+        let base = [
+            "--bpf-obj",
+            "/tmp/x.o",
+            "--iface-a",
+            "eth1",
+            "--iface-b",
+            "eth2",
+        ];
+        let default_cfg = parse_args_from(base.into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(default_cfg.default_action, RuleAction::Allow);
+
+        let drop_cfg = parse_args_from(
+            base.into_iter()
+                .chain(["--default-action", "drop"])
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(drop_cfg.default_action, RuleAction::Drop);
+
+        let bad_cfg = parse_args_from(
+            base.into_iter()
+                .chain(["--default-action", "reject"])
+                .map(str::to_owned),
+        );
+        assert!(bad_cfg.is_err());
     }
 }

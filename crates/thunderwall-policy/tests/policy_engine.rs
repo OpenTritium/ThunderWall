@@ -1672,3 +1672,26 @@ fn quic_short_header_and_migrated_fields_compile_eval_and_never_evict() {
     };
     assert_eq!(policy.should_evict_established(&fp), None);
 }
+
+#[test]
+fn eval_lazy_default_action_shadow_log_uses_shadow_mode() {
+    let meta = PacketMeta::from_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 6, 50_000, 1234, 0);
+    let mut view = MockFacts::default();
+
+    let shadow_policy = PolicyCompiler::compile(&[], RuleAction::ShadowLog).expect("compile");
+    let shadow_out = shadow_policy.eval_lazy(&meta, &mut view, FACT_L3_L4, |_, _| 0);
+    assert_eq!(shadow_out.action, RuleAction::ShadowLog);
+    assert_eq!(shadow_out.mode, RuleMode::Shadow);
+    assert_eq!(shadow_out.matched_rule_id, None);
+
+    for (default_action, expected_mode) in [
+        (RuleAction::Allow, RuleMode::Enforce),
+        (RuleAction::Drop, RuleMode::Enforce),
+    ] {
+        let pol = PolicyCompiler::compile(&[], default_action).expect("compile");
+        let out = pol.eval_lazy(&meta, &mut view, FACT_L3_L4, |_, _| 0);
+        assert_eq!(out.action, default_action);
+        assert_eq!(out.mode, expected_mode);
+        assert_eq!(out.matched_rule_id, None);
+    }
+}

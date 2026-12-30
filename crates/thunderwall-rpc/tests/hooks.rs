@@ -791,3 +791,27 @@ async fn concurrent_apply_rule_set_calls_serialize_with_monotonic_generations() 
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn apply_rule_set_honors_engine_state_default_action() {
+    use thunderwall_policy::RuleAction;
+
+    let state = Arc::new(EngineState::default().with_default_action(RuleAction::Drop));
+    let server = RunningServer::start(Arc::clone(&state)).await;
+    let control = server.client().await;
+
+    let ack = control
+        .apply_rule_set(RuleSetSnapshot {
+            version: "v-deny".to_owned(),
+            rules: vec![sample_rule("deny-23", 23)],
+            ..RuleSetSnapshot::default()
+        })
+        .await
+        .expect("apply_rule_set")
+        .into_owned();
+    assert!(ack.accepted);
+    let snap = state.active_policy().expect("active policy");
+    assert_eq!(snap.default_action(), RuleAction::Drop);
+
+    server.shutdown().await;
+}

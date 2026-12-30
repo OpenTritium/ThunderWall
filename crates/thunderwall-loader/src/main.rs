@@ -115,6 +115,7 @@ fn deny_rule(
 fn compile_policy(
     deny_snis: &[String],
     deny_ssh: bool,
+    default_action: RuleAction,
 ) -> Result<PolicySnapshot, Box<dyn std::error::Error>> {
     let mut rules = Vec::with_capacity(deny_snis.len() + 1);
     for (idx, sni) in deny_snis.iter().enumerate() {
@@ -135,7 +136,7 @@ fn compile_policy(
             "ssh.present".to_string(),
         ));
     }
-    Ok(PolicyCompiler::compile(&rules, RuleAction::Allow)?)
+    Ok(PolicyCompiler::compile(&rules, default_action)?)
 }
 
 fn enable_promisc_guard(iface: &str, no_promisc: bool) -> std::io::Result<Option<PromiscGuard>> {
@@ -297,14 +298,21 @@ struct RpcSession {
 }
 
 #[cfg(feature = "rpc")]
-fn start_rpc_session(rpc_cfg: RpcRuntimeConfig) -> Result<RpcSession, Box<dyn std::error::Error>> {
+fn start_rpc_session(
+    rpc_cfg: RpcRuntimeConfig,
+    default_action: RuleAction,
+) -> Result<RpcSession, Box<dyn std::error::Error>> {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel(DEFAULT_CMD_QUEUE_CAPACITY);
     let hook = Arc::new(ChannelControlHook::new(cmd_tx, DEFAULT_CMD_TIMEOUT));
     let ring = Arc::new(DualTelemetryRing::new(
         TELEMETRY_RING_CAPACITY,
         TELEMETRY_RING_CAPACITY,
     ));
-    let state = Arc::new(EngineState::default().with_hook(hook));
+    let state = Arc::new(
+        EngineState::default()
+            .with_default_action(default_action)
+            .with_hook(hook),
+    );
     let bind_label = rpc_cfg.bind_mode.as_ref().map(|bm| match bm {
         BindMode::Uds { socket_path } => format!("unix://{}", socket_path.display()),
         BindMode::TcpPlaintext { bind, .. } => format!("http://{bind}"),
@@ -824,10 +832,11 @@ fn print_ready(cfg: &Config, ifindex_a: u32, ifindex_b: u32, pin_a: &Path, pin_b
         "inline"
     };
     println!(
-        "READY iface_a={}({ifindex_a}) iface_b={}({ifindex_b}) mode={mode} fail_mode={:?} queues={} frag_worker={} pin_a={} pin_b={}",
+        "READY iface_a={}({ifindex_a}) iface_b={}({ifindex_b}) mode={mode} fail_mode={:?} default_action={:?} queues={} frag_worker={} pin_a={} pin_b={}",
         cfg.iface_a,
         cfg.iface_b,
         cfg.fail_mode,
+        cfg.default_action,
         cfg.queues,
         cfg.frag_worker,
         pin_a.display(),
@@ -842,7 +851,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "rpc"))]
     let cfg = cli::parse_args()?;
     install_shutdown_handlers()?;
-    let initial_policy = compile_policy(&cfg.deny_snis, cfg.deny_ssh)?;
+    let initial_policy = compile_policy(&cfg.deny_snis, cfg.deny_ssh, cfg.default_action)?;
     let mut evict_policy = initial_policy.clone();
     let policy_arc = Arc::new(initial_policy);
     #[cfg(feature = "rpc")]
@@ -872,7 +881,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         load_and_attach_xdp(&mut loaded.bpf, &cfg, &mut promisc_a, &mut promisc_b)?;
 
     #[cfg(feature = "rpc")]
-    let rpc_session = cfg.rpc.take().map(start_rpc_session).transpose()?;
+    let rpc_session = cfg
+        .rpc
+        .take()
+        .map(|rpc_cfg| start_rpc_session(rpc_cfg, cfg.default_action))
+        .transpose()?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let workers = spawn_all_workers(
         &cfg,

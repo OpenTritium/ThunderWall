@@ -61,7 +61,7 @@ echo 'bpffs /sys/fs/bpf bpf defaults 0 0' | sudo tee -a /etc/fstab
 | `/sys/fs/bpf/thunderwall/` | Pinned `bpf_link`s（`links/xdp_<ifname>`）与全部 23 张 eBPF Maps（`maps/<MAP_NAME>`） |
 
 文件格式（源自 `crates/thunderwall-loader/src/file_reload.rs`）：
-- `rules.conf`：支持注释 `#`、`@evict_existing true|false`，规则行格式为 `<priority:u32> <id> <allow|drop|shadow> <enforce|shadow> <protos> <ports> [cel_expr...]`。开箱基线模板见 [examples/presets/](../examples/presets/)。
+- `rules.conf`：支持注释 `#`、`@evict_existing true|false`、`@default_action allow|drop|shadow`（默认 `allow`；`drop` 为严格默认拒绝，`shadow` 仅记录告警且不下沉 L0 `ALLOW_FLOW_MAP`），规则行格式为 `<priority:u32> <id> <allow|drop|shadow> <enforce|shadow> <protos> <ports> [cel_expr...]`。开箱基线与严格白名单模板见 [examples/presets/](../examples/presets/)。
 - `ip_tag_v4.list`：每行 `<ipv4>`（默认 tag `1`）或 `<ipv4> <tag:u32>`（非零）。
 - `stage0_deny.list`：每行一个 IPv4/IPv6 CIDR（主机位自动掩码清零）。
 - **原子更新**：`DirSnapshot` 忽略隐藏文件与 `*.tmp` 后缀，更新时**必须先写临时文件再 `mv` 覆盖**：
@@ -137,6 +137,7 @@ sudo systemctl enable --now thunderwall.service
 |  | `--frag-worker` | 启用独立 `tw-frag` 线程收敛跨队列 IP 分片（受 Linux `xsk_rcv_check` 限制不在内核重定向跨队列分片） |
 |  | `--send-rst` | 对策略阻断 TCP 流主动注入双向 `TCP RST\|ACK`（亦支持 Tier 1A `--span --send-rst`；RPC `UpsertFlowOverride(send_rst=true)` 无需此参数） |
 |  | `--no-eager-tls` | 关闭默认开启的空策略 TLS/QUIC 指纹预采集（关闭后空策略存量流无法按 SNI/JA4 回溯驱逐） |
+|  | `--default-action allow\|drop\|shadow` | 设置启动初始策略与 RPC `ApplyRuleSet` 的默认动作（默认 `allow`；`rules.conf` 中的 `@default_action` 会覆盖文件热加载快照） |
 | **Wasm AOT 插件（`--features wasm-aot`）** | `--wasm-plugin <path>` / `--wasm-fuel <n>` / `--wasm-max-mem-kib <n>` | 仅加载由 `tw-wasm-pack` 预编译的信任 `.cwasm` 制品（拒绝原始 `.wasm`），官方 10 插件包见 [plugins/tier-b/](../plugins/tier-b/) |
 | **Prometheus 指标（`--features rpc`）** | `--metrics-bind <addr>` / `--unsafe-allow-metrics-non-loopback` | 默认仅允许 loopback；暴露 `GET /metrics`（`0.0.4` 文本格式）与 `GET /healthz`（`405`/`404`、头上限 `8 KiB`、超时 `5s`、并发 `32`） |
 | **mTLS 热轮换（`--features rpc`）** | `--rpc-tls-cert` / `--rpc-tls-key` / `--rpc-tls-client-ca` / `--rpc-tls-reload-ms` | 纯 `rustls`+`ring`，定时检测内容指纹变更并响应 **`SIGHUP`** 即时原子热轮换；PEM 损坏保留 LKG 且存量 HTTP/2 流零中断 |
@@ -213,7 +214,7 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 | `TLS_RELOAD generation=<n> mtls=<bool>` | 服务端 TLS/mTLS 凭证原子热轮换成功（失败打 `WARN TLS_RELOAD ... keeping LKG`） |
 | `REVERSE_READY addr=<addr> agent=<id> tls=<bool>` | 反向出站 ConnectRPC 纳管任务已启动 |
 | `REVERSE_TUNNEL state=<connected\|disconnected> agent=<id> addr=<addr>` | 反向出站隧道连接状态迁移（重连失败打 `WARN REVERSE_TUNNEL ... retry_ms=<n>`） |
-| `WATCH_POLICY rules=<n> evict=<bool> evicted=<m>` | `--watch-dir` 原子热加载 `rules.conf` 成功（失败打 `WARN WATCH_RELOAD ... keeping LKG policy`） |
+| `WATCH_POLICY rules=<n> default=<allow\|drop\|shadow> evict=<bool> evicted=<m>` | `--watch-dir` 原子热加载 `rules.conf` 成功（失败打 `WARN WATCH_RELOAD ... keeping LKG policy`） |
 | `WATCH_DATASET kind=<IpTagV4\|Stage0DenyCidr> ...` | `--watch-dir` 增量更新 Stage 0 map 成功 |
 | `RPC_DATASET kind=<...> replace_all=<bool> ...` | ConnectRPC `PatchDataSet` 增量或零盲区全量替换成功 |
 | `RPC_OVERRIDE_REAP count=<n> mask=0x<hex>` | `OverrideTracker` 回收过期急刹并更新/清零 `override_active_mask` |
