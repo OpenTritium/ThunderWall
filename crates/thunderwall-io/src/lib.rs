@@ -2,6 +2,13 @@
 //! from the Phase 1 native `AF_XDP` (`XDP_SHARED_UMEM` + `poll()`) backend.
 
 use std::fmt;
+use std::io;
+
+pub mod parse;
+pub mod pcap;
+
+pub use parse::{ArpInfo, ParseError, ParsedFrame, ParsedIp, parse_frame};
+pub use pcap::{PcapByteOrder, PcapIo, PcapTimestampUnit, PcapWriter, write_pcap};
 
 /// Borrowed single-packet view valid only within the current processing call stack.
 ///
@@ -21,12 +28,49 @@ pub struct PacketView<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoError {
     NotImplemented,
+    /// Underlying reader or file failed with the given [`io::ErrorKind`].
+    Io(io::ErrorKind),
+    /// Global header, record header, or packet body ended before the expected byte count.
+    Truncated,
+    /// Unrecognized libpcap magic number (stored in big-endian byte order for stable diagnostics).
+    InvalidMagic(u32),
+    /// Unsupported libpcap format version (only classic v2.4 is supported).
+    UnsupportedVersion {
+        major: u16,
+        minor: u16,
+    },
+    /// Unsupported libpcap link-layer header type (only Ethernet `1` is supported).
+    UnsupportedLinkType(u32),
+    /// Record `incl_len` exceeds [`pcap::MAX_PACKET_LEN`].
+    InvalidPacketLen(u32),
 }
 
 impl fmt::Display for IoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotImplemented => f.write_str("packet I/O backend not yet implemented"),
+            Self::Io(kind) => write!(f, "packet I/O error: {kind:?}"),
+            Self::Truncated => f.write_str("truncated pcap stream"),
+            Self::InvalidMagic(magic) => write!(f, "invalid pcap magic: 0x{magic:08x}"),
+            Self::UnsupportedVersion { major, minor } => {
+                write!(
+                    f,
+                    "unsupported pcap version: {major}.{minor} (expected 2.4)"
+                )
+            }
+            Self::UnsupportedLinkType(linktype) => {
+                write!(
+                    f,
+                    "unsupported pcap linktype: {linktype} (expected 1 for Ethernet)"
+                )
+            }
+            Self::InvalidPacketLen(len) => {
+                write!(
+                    f,
+                    "invalid pcap packet length: {len} (max {})",
+                    pcap::MAX_PACKET_LEN
+                )
+            }
         }
     }
 }
@@ -40,25 +84,4 @@ pub trait PacketIo {
     /// # Errors
     /// Returns [`IoError`] when the backend cannot produce a frame.
     fn next_packet(&mut self) -> Result<Option<PacketView<'_>>, IoError>;
-}
-
-/// Phase 0 offline PCAP replay backend stub.
-#[derive(Debug, Default)]
-pub struct PcapIo;
-
-impl PacketIo for PcapIo {
-    fn next_packet(&mut self) -> Result<Option<PacketView<'_>>, IoError> {
-        Ok(None)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pcap_io_stub_returns_eof() {
-        let mut io = PcapIo;
-        assert!(io.next_packet().unwrap().is_none());
-    }
 }
