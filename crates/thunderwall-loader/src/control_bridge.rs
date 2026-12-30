@@ -369,6 +369,7 @@ impl OverrideTracker {
     }
 
     /// Returns the total number of tracked override entries across all target maps.
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.flows.len()
             + self.ipv4.len()
@@ -378,6 +379,7 @@ impl OverrideTracker {
     }
 
     /// Returns `true` when no override entries are tracked.
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.flows.is_empty()
             && self.ipv4.is_empty()

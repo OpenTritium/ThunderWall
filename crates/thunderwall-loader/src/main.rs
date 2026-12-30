@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
 mod control_bridge;
+mod file_reload;
 mod frag_bridge;
 mod lifecycle;
-#[cfg(feature = "rpc")]
 mod live_control;
 #[cfg(feature = "rpc")]
 mod rpc_runtime;
@@ -26,7 +26,8 @@ use aya::maps::lpm_trie::Key as LpmKey;
 use aya::maps::{Array, DevMap, HashMap, LpmTrie, RingBuf, XskMap};
 use aya::programs::links::FdLink;
 use aya::programs::{Xdp, XdpMode};
-use control_bridge::{PodAllow, PodBlock, PodGlobalCfg, PodKey};
+use control_bridge::{OverrideTracker, PodAllow, PodBlock, PodGlobalCfg, PodKey};
+use file_reload::DirReloader;
 use frag_bridge::{FragBridge, FragBridgeResult};
 use lifecycle::{LifecycleAction, LifecycleTracker, TCP_FIN, TCP_RST, TCP_SYN};
 #[cfg(feature = "rpc")]
@@ -47,7 +48,8 @@ use thunderwall_engine::{
 };
 use thunderwall_io::afxdp_abi::{AfXdpConfig, XdpBindMode, XdpDesc};
 use thunderwall_io::afxdp_linux::{
-    AfXdpSocket, PromiscGuard, UmemRegion, clock_monotonic_ns, if_nametoindex, poll_fds,
+    AfXdpSocket, PromiscGuard, UmemRegion, clock_monotonic_ns, if_nametoindex, pin_current_thread,
+    poll_fds,
 };
 use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, parse_frame};
 use thunderwall_io::poller::{AdaptivePoller, POLLIN_BIT, PollAction};
@@ -62,8 +64,8 @@ const UMEM_FRAMES: u32 = 2048; // 4 * 2 * 256
 const FILL_TARGET: usize = 128;
 const BURST: usize = 32;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(25);
-#[cfg(feature = "rpc")]
-const TELEMETRY_STATUS_INTERVAL: Duration = Duration::from_millis(250);
+const CONTROL_TICK_INTERVAL: Duration = Duration::from_millis(250);
+const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(500);
 #[cfg(feature = "rpc")]
 const TELEMETRY_RING_CAPACITY: usize = 1024;
 #[cfg(feature = "rpc")]
@@ -94,6 +96,8 @@ struct Config {
     max_seconds: Option<u64>,
     unpin_on_exit: bool,
     no_promisc: bool,
+    cpu: Option<usize>,
+    watch_dir: Option<PathBuf>,
     #[cfg(feature = "rpc")]
     rpc: Option<RpcRuntimeConfig>,
 }
@@ -126,6 +130,8 @@ fn parse_args() -> Result<Config, String> {
     let mut max_seconds = None;
     let mut unpin_on_exit = false;
     let mut no_promisc = false;
+    let mut cpu = None;
+    let mut watch_dir = None;
     #[cfg(feature = "rpc")]
     let mut rpc_bind: Option<std::net::SocketAddr> = None;
     #[cfg(feature = "rpc")]
@@ -168,6 +174,13 @@ fn parse_args() -> Result<Config, String> {
             }
             "--unpin-on-exit" => unpin_on_exit = true,
             "--no-promisc" => no_promisc = true,
+            "--cpu" => {
+                let s = it.next().ok_or("missing --cpu")?;
+                cpu = Some(s.parse::<usize>().map_err(|e| format!("bad --cpu: {e}"))?);
+            }
+            "--watch-dir" => {
+                watch_dir = Some(PathBuf::from(it.next().ok_or("missing --watch-dir")?));
+            }
             #[cfg(feature = "rpc")]
             "--rpc-bind" => {
                 let s = it.next().ok_or("missing --rpc-bind")?;
@@ -244,6 +257,8 @@ fn parse_args() -> Result<Config, String> {
         max_seconds,
         unpin_on_exit,
         no_promisc,
+        cpu,
+        watch_dir,
         #[cfg(feature = "rpc")]
         rpc,
     })
@@ -828,8 +843,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arp_rb = RingBuf::try_from(bpf.take_map("ARP_RINGBUF").unwrap())?;
 
     #[cfg(feature = "rpc")]
+    let need_control_maps = cfg.watch_dir.is_some() || cfg.rpc.is_some();
+    #[cfg(not(feature = "rpc"))]
+    let need_control_maps = cfg.watch_dir.is_some();
+    let mut control_maps = if need_control_maps {
+        Some(live_control::LiveControlMaps::take_from(
+            &mut bpf,
+            &cfg.deny_tag_ips,
+        )?)
+    } else {
+        None
+    };
+
+    #[cfg(feature = "rpc")]
     let mut rpc_session = if let Some(rpc_cfg) = cfg.rpc {
-        let maps = live_control::LiveControlMaps::take_from(&mut bpf, &cfg.deny_tag_ips)?;
         let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(DEFAULT_CMD_QUEUE_CAPACITY);
         let hook = Arc::new(ChannelControlHook::new(cmd_tx, DEFAULT_CMD_TIMEOUT));
         let ring = Arc::new(DualTelemetryRing::new(
@@ -849,13 +876,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             state,
             ring,
             cmd_rx,
-            maps,
             StatsDeltaTracker::new(STATS_TRACKER_CAPACITY),
-            Instant::now(),
         ))
     } else {
         None
     };
+
+    // Pin the L1 worker thread AFTER spawning Core 0 `tw-core0-rpc` so the control plane thread
+    // does not inherit the L1 worker's CPU affinity.
+    if let Some(cpu_id) = cfg.cpu {
+        pin_current_thread(cpu_id)?;
+        println!("CPU_PIN cpu={cpu_id}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
 
     let mut inflight_a = 0usize;
     let mut inflight_b = 0usize;
@@ -894,11 +927,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut poller = AdaptivePoller::new(256, 10);
     let mut frag_bridge = FragBridge::new();
     let mut pipeline = Phase0Pipeline::new(policy, &pipeline_cfg);
+    let mut override_tracker = OverrideTracker::new();
+    let mut dir_reloader = match cfg.watch_dir {
+        Some(dir) => {
+            let mut reloader = DirReloader::new(dir, WATCH_POLL_INTERVAL)?;
+            if let Some(maps) = control_maps.as_mut()
+                && let Some(event) = reloader.poll()?
+            {
+                let init_sec = (now_ns / 1_000_000_000) as u32;
+                live_control::apply_file_reload_event(
+                    event,
+                    maps,
+                    &mut pipeline,
+                    &mut allow_map,
+                    &mut block_map,
+                    init_sec,
+                    FLOW_IDLE_TIMEOUT_SEC,
+                );
+            }
+            Some(reloader)
+        }
+        None => None,
+    };
     let mut bp_monitor = BackpressureMonitor::new();
     let mut lifecycle = LifecycleTracker::new(LIFECYCLE_CAPACITY);
     let mut report = PipelineReport::default();
     let start = Instant::now();
     let mut last_hb = Instant::now();
+    let mut last_ctrl_tick = Instant::now();
+    let mut last_watch_poll = Instant::now();
     let mut rx_buf = [XdpDesc::default(); BURST];
     let mut rx_total = 0u64;
     let mut tx_total = 0u64;
@@ -950,35 +1007,75 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tick_ns = clock_monotonic_ns()?;
         let now_sec = (tick_ns / 1_000_000_000) as u32;
         #[cfg(feature = "rpc")]
-        if let Some((_, state, ring, cmd_rx, maps, stats_tracker, last_stats)) =
-            rpc_session.as_mut()
+        if let (Some((_, _, _, cmd_rx, _)), Some(maps)) =
+            (rpc_session.as_mut(), control_maps.as_mut())
         {
             work += live_control::drain_control_cmds(
                 cmd_rx,
                 maps,
+                &mut override_tracker,
                 &mut pipeline,
                 &mut allow_map,
                 &mut block_map,
                 now_sec,
                 FLOW_IDLE_TIMEOUT_SEC,
             );
-            if last_stats.elapsed() >= TELEMETRY_STATUS_INTERVAL {
-                let _ = maps.poll_stats(stats_tracker, ring, now_sec);
-                state.set_rss_bytes(live_control::read_rss_bytes());
-                state.set_workers(vec![WorkerStatus {
-                    worker_id: 0,
-                    last_heartbeat_age_ms: u64::try_from(last_hb.elapsed().as_millis())
-                        .unwrap_or(u64::MAX),
-                    overloaded: bp_monitor.is_overloaded(),
-                    rx_packets: rx_total,
-                    active_flows: pipeline.active_flows() as u64,
-                    stage2_flows: 0,
-                    dropped_low_prio_events: ring.dropped_low_total(),
-                    dropped_high_prio_events: ring.dropped_high_total(),
-                    ..WorkerStatus::default()
-                }]);
-                *last_stats = Instant::now();
+        }
+        if let Some(reloader) = dir_reloader.as_mut()
+            && last_watch_poll.elapsed() >= reloader.poll_interval()
+        {
+            match reloader.poll() {
+                Ok(Some(event)) => {
+                    if let Some(maps) = control_maps.as_mut() {
+                        live_control::apply_file_reload_event(
+                            event,
+                            maps,
+                            &mut pipeline,
+                            &mut allow_map,
+                            &mut block_map,
+                            now_sec,
+                            FLOW_IDLE_TIMEOUT_SEC,
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("WARN WATCH_POLL err={err}");
+                }
             }
+            last_watch_poll = Instant::now();
+        }
+        if last_ctrl_tick.elapsed() >= CONTROL_TICK_INTERVAL {
+            if let Some(maps) = control_maps.as_mut() {
+                match override_tracker.reap_expired(maps, now_sec) {
+                    Ok((reaped, mask)) if reaped > 0 => {
+                        println!("RPC_OVERRIDE_REAP count={reaped} mask=0x{mask:x}");
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        eprintln!("WARN RPC_OVERRIDE_REAP err={err}");
+                    }
+                }
+                #[cfg(feature = "rpc")]
+                if let Some((_, state, ring, _, stats_tracker)) = rpc_session.as_mut() {
+                    let _ = maps.poll_stats(stats_tracker, ring, now_sec);
+                    state.set_rss_bytes(live_control::read_rss_bytes());
+                    state.set_workers(vec![WorkerStatus {
+                        worker_id: 0,
+                        last_heartbeat_age_ms: u64::try_from(last_hb.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        overloaded: bp_monitor.is_overloaded(),
+                        rx_packets: rx_total,
+                        active_flows: pipeline.active_flows() as u64,
+                        stage2_flows: 0,
+                        dropped_low_prio_events: ring.dropped_low_total(),
+                        dropped_high_prio_events: ring.dropped_high_total(),
+                        ..WorkerStatus::default()
+                    }]);
+                }
+            }
+            last_ctrl_tick = Instant::now();
         }
         let reaped = frag_bridge.reap_expired(tick_ns / 1_000_000);
         if reaped > 0 {
@@ -1070,7 +1167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     #[cfg(feature = "rpc")]
-    if let Some((handle, _, _, _, _, _, _)) = rpc_session {
+    if let Some((handle, _, _, _, _)) = rpc_session {
         handle.shutdown();
     }
 
