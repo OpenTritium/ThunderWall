@@ -14,19 +14,27 @@ pub const ETH_TYPE_VLAN: u16 = 0x8100;
 pub const ETH_TYPE_IPV6: u16 = 0x86DD;
 /// `EtherType` for IEEE `802.1ad` `QinQ` service VLAN tag.
 pub const ETH_TYPE_QINQ: u16 = 0x88A8;
+/// `EtherType` for `GRE` Transparent Ethernet Bridging (`GRETAP`).
+pub const ETH_TYPE_TEB: u16 = 0x6558;
 
 /// `IPv6` Hop-by-Hop Options extension header.
 pub const IP_PROTO_HOPOPT: u8 = 0;
 /// `ICMP` protocol number.
 pub const IP_PROTO_ICMP: u8 = 1;
+/// `IPv4`-in-`IP` (`IPIP`) encapsulation protocol number.
+pub const IP_PROTO_IPIP: u8 = 4;
 /// `TCP` protocol number.
 pub const IP_PROTO_TCP: u8 = 6;
 /// `UDP` protocol number.
 pub const IP_PROTO_UDP: u8 = 17;
+/// `IPv6` encapsulation (`6in4` / `6in6`) protocol number.
+pub const IP_PROTO_IPV6_ENCAP: u8 = 41;
 /// `IPv6` Routing extension header.
 pub const IP_PROTO_ROUTING: u8 = 43;
 /// `IPv6` Fragment extension header.
 pub const IP_PROTO_FRAGMENT: u8 = 44;
+/// Generic Routing Encapsulation (`GRE`) protocol number.
+pub const IP_PROTO_GRE: u8 = 47;
 /// Authentication Header (`AH`).
 pub const IP_PROTO_AH: u8 = 51;
 /// `ICMPv6` protocol number.
@@ -38,6 +46,8 @@ pub const IP_PROTO_DSTOPT: u8 = 60;
 pub const MAX_VLAN_TAGS: usize = 2;
 /// Maximum `IPv6` extension headers walked per packet.
 pub const MAX_IPV6_EXT_HEADERS: usize = 4;
+/// Maximum nested L3 tunnel encapsulations (`GRE` / `IPIP` / `IPv6-in-IP`) allowed per frame.
+pub const MAX_TUNNEL_LAYERS: usize = 2;
 
 /// `TCP` FIN flag.
 pub const TCP_FIN: u8 = 0x01;
@@ -57,19 +67,37 @@ pub enum ParsedFrame<'a> {
     Arp(ArpInfo),
 }
 
+/// Outer tunnel metadata captured from layer 1 when decapsulating `GRE` / `IPIP` / `IPv6-in-IP`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TunnelMeta {
+    pub depth: u8,
+    pub outer_proto: u8,
+    pub outer_ip_version: u8,
+    pub outer_src_ip: [u8; 16],
+    pub outer_dst_ip: [u8; 16],
+    pub gre_key: u32,
+    pub has_gre_key: bool,
+}
+
 /// Decoded `IPv4` or `IPv6` packet with zero-copy L4 payload slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(clippy::struct_excessive_bools)]
 pub struct ParsedIp<'a> {
     pub flow_key: CanonicalFlowKey,
     pub is_forward: bool,
+    /// Source MAC from outer Ethernet II (or inner Ethernet II for `GRETAP`).
+    pub src_mac: [u8; 6],
     /// Outermost VLAN ID (`0` when untagged).
     pub vlan_id: u16,
     pub ip_version: u8,
     pub ip_proto: u8,
+    /// `IPv4` TTL or `IPv6` Hop Limit.
+    pub hop_limit: u8,
     pub src_port: u16,
     pub dst_port: u16,
     pub tcp_flags: u8,
+    pub tcp_window: u16,
+    pub tcp_options: &'a [u8],
     pub seq: u32,
     pub ack: u32,
     /// `true` when `TCP` `SYN` is set and the segment carries non-empty payload (e.g., TFO).
@@ -77,11 +105,12 @@ pub struct ParsedIp<'a> {
     pub is_fragment: bool,
     pub frag_offset: u16,
     pub more_fragments: bool,
-    /// Strict L3 (`IPv4` header) and L4 (`TCP`/`UDP` pseudo-header) checksum validity.
+    /// Strict L3 (`IPv4` header), optional `GRE`, and L4 (`TCP`/`UDP` pseudo-header) checksum validity.
     ///
     /// For fragmented packets with `MF == 1` or `frag_offset > 0`, L4 checksum cannot be
     /// verified per fragment so `csum_valid` reflects the L3 header check only.
     pub csum_valid: bool,
+    pub tunnel: TunnelMeta,
     pub l4_payload: &'a [u8],
 }
 
@@ -127,6 +156,10 @@ pub enum ParseError {
         udp_len: u16,
         available: usize,
     },
+    TooManyTunnels,
+    TruncatedGre,
+    MalformedGre,
+    UnsupportedGreProtocol(u16),
 }
 
 impl fmt::Display for ParseError {
@@ -167,6 +200,14 @@ impl fmt::Display for ParseError {
             Self::InvalidUdpLen { udp_len, available } => {
                 write!(f, "invalid UDP length {udp_len} (available={available})")
             }
+            Self::TooManyTunnels => {
+                write!(f, "more than {MAX_TUNNEL_LAYERS} nested L3 tunnel layers")
+            }
+            Self::TruncatedGre => f.write_str("truncated GRE header"),
+            Self::MalformedGre => f.write_str("malformed GRE header"),
+            Self::UnsupportedGreProtocol(proto) => {
+                write!(f, "unsupported GRE protocol type: 0x{proto:04x}")
+            }
         }
     }
 }
@@ -183,10 +224,31 @@ impl std::error::Error for ParseError {}
 /// more than [`MAX_VLAN_TAGS`] VLAN tags, more than [`MAX_IPV6_EXT_HEADERS`] `IPv6`
 /// extension headers, or malformed L3/L4 lengths.
 pub fn parse_frame(frame: &[u8]) -> Result<ParsedFrame<'_>, ParseError> {
+    let eth = parse_eth_header(frame)?;
+    match eth.ethertype {
+        ETH_TYPE_IPV4 | ETH_TYPE_IPV6 => {
+            parse_ip_bounded(eth.src_mac, eth.vlan_id, eth.ethertype, eth.payload)
+                .map(ParsedFrame::Ip)
+        }
+        ETH_TYPE_ARP => parse_arp(eth.payload, eth.vlan_id).map(ParsedFrame::Arp),
+        other => Err(ParseError::UnsupportedEtherType(other)),
+    }
+}
+
+struct EthHeader<'a> {
+    src_mac: [u8; 6],
+    vlan_id: u16,
+    ethertype: u16,
+    payload: &'a [u8],
+}
+
+fn parse_eth_header(frame: &[u8]) -> Result<EthHeader<'_>, ParseError> {
     if frame.len() < 14 {
         return Err(ParseError::TruncatedEthernet);
     }
 
+    let mut src_mac = [0u8; 6];
+    src_mac.copy_from_slice(&frame[6..12]);
     let mut ethertype = u16::from_be_bytes([frame[12], frame[13]]);
     let mut offset = 14usize;
     let mut vlan_id = 0u16;
@@ -208,19 +270,225 @@ pub fn parse_frame(frame: &[u8]) -> Result<ParsedFrame<'_>, ParseError> {
         vlan_count += 1;
     }
 
-    let payload = &frame[offset..];
-    match ethertype {
-        ETH_TYPE_IPV4 => parse_ipv4(payload, vlan_id).map(ParsedFrame::Ip),
-        ETH_TYPE_IPV6 => parse_ipv6(payload, vlan_id).map(ParsedFrame::Ip),
-        ETH_TYPE_ARP => parse_arp(payload, vlan_id).map(ParsedFrame::Arp),
-        other => Err(ParseError::UnsupportedEtherType(other)),
+    Ok(EthHeader {
+        src_mac,
+        vlan_id,
+        ethertype,
+        payload: &frame[offset..],
+    })
+}
+
+struct IpLayer<'a> {
+    ip_version: u8,
+    ip_proto: u8,
+    hop_limit: u8,
+    addrs: IpAddrPair,
+    is_fragment: bool,
+    frag_offset: u16,
+    more_fragments: bool,
+    hdr_csum_valid: bool,
+    payload: &'a [u8],
+}
+
+#[expect(clippy::too_many_lines)]
+fn parse_ip_bounded(
+    mut src_mac: [u8; 6],
+    mut vlan_id: u16,
+    mut ethertype: u16,
+    mut payload: &[u8],
+) -> Result<ParsedIp<'_>, ParseError> {
+    let mut tunnel = TunnelMeta::default();
+    let mut outer_csum_valid = true;
+
+    loop {
+        let layer = match ethertype {
+            ETH_TYPE_IPV4 => parse_ipv4_layer(payload)?,
+            ETH_TYPE_IPV6 => parse_ipv6_layer(payload)?,
+            other => return Err(ParseError::UnsupportedEtherType(other)),
+        };
+
+        let is_tunnel = matches!(
+            layer.ip_proto,
+            IP_PROTO_IPIP | IP_PROTO_IPV6_ENCAP | IP_PROTO_GRE
+        );
+        if !layer.is_fragment && is_tunnel {
+            let next_depth = tunnel.depth.saturating_add(1);
+            if usize::from(next_depth) > MAX_TUNNEL_LAYERS {
+                return Err(ParseError::TooManyTunnels);
+            }
+            outer_csum_valid &= layer.hdr_csum_valid;
+            let (outer_src_ip, outer_dst_ip) = layer.addrs.as_ipv6_bytes();
+            let (next_mac, next_vlan, next_et, next_payload, gre_key, has_gre_key) = match layer
+                .ip_proto
+            {
+                IP_PROTO_IPIP => (src_mac, vlan_id, ETH_TYPE_IPV4, layer.payload, 0, false),
+                IP_PROTO_IPV6_ENCAP => (src_mac, vlan_id, ETH_TYPE_IPV6, layer.payload, 0, false),
+                IP_PROTO_GRE => {
+                    let gre = parse_gre(layer.payload)?;
+                    outer_csum_valid &= gre.csum_valid;
+                    match gre.proto_type {
+                        ETH_TYPE_IPV4 | ETH_TYPE_IPV6 => (
+                            src_mac,
+                            vlan_id,
+                            gre.proto_type,
+                            gre.payload,
+                            gre.key,
+                            gre.has_key,
+                        ),
+                        ETH_TYPE_TEB => {
+                            let inner = parse_eth_header(gre.payload)?;
+                            if inner.ethertype != ETH_TYPE_IPV4 && inner.ethertype != ETH_TYPE_IPV6
+                            {
+                                return Err(ParseError::UnsupportedGreProtocol(inner.ethertype));
+                            }
+                            (
+                                inner.src_mac,
+                                inner.vlan_id,
+                                inner.ethertype,
+                                inner.payload,
+                                gre.key,
+                                gre.has_key,
+                            )
+                        }
+                        other => return Err(ParseError::UnsupportedGreProtocol(other)),
+                    }
+                }
+                _ => unreachable!(),
+            };
+
+            if tunnel.depth == 0 {
+                tunnel = TunnelMeta {
+                    depth: next_depth,
+                    outer_proto: layer.ip_proto,
+                    outer_ip_version: layer.ip_version,
+                    outer_src_ip,
+                    outer_dst_ip,
+                    gre_key,
+                    has_gre_key,
+                };
+            } else {
+                tunnel.depth = next_depth;
+            }
+            src_mac = next_mac;
+            vlan_id = next_vlan;
+            ethertype = next_et;
+            payload = next_payload;
+            continue;
+        }
+
+        let l4 = if layer.is_fragment && layer.frag_offset > 0 {
+            L4Info {
+                src_port: 0,
+                dst_port: 0,
+                tcp_flags: 0,
+                tcp_window: 0,
+                tcp_options: &[],
+                seq: 0,
+                ack: 0,
+                syn_with_payload: false,
+                csum_valid: true,
+                l4_payload: layer.payload,
+            }
+        } else {
+            parse_l4(
+                layer.ip_proto,
+                layer.payload,
+                &layer.addrs,
+                layer.is_fragment,
+            )?
+        };
+
+        let (src_ip, dst_ip) = layer.addrs.as_ipv6_bytes();
+        let (flow_key, is_forward) = CanonicalFlowKey::from_endpoints(
+            src_ip,
+            dst_ip,
+            l4.src_port,
+            l4.dst_port,
+            layer.ip_proto,
+            layer.ip_version,
+            vlan_id,
+        );
+
+        return Ok(ParsedIp {
+            flow_key,
+            is_forward,
+            src_mac,
+            vlan_id,
+            ip_version: layer.ip_version,
+            ip_proto: layer.ip_proto,
+            hop_limit: layer.hop_limit,
+            src_port: l4.src_port,
+            dst_port: l4.dst_port,
+            tcp_flags: l4.tcp_flags,
+            tcp_window: l4.tcp_window,
+            tcp_options: l4.tcp_options,
+            seq: l4.seq,
+            ack: l4.ack,
+            syn_with_payload: l4.syn_with_payload,
+            is_fragment: layer.is_fragment,
+            frag_offset: layer.frag_offset,
+            more_fragments: layer.more_fragments,
+            csum_valid: outer_csum_valid && layer.hdr_csum_valid && l4.csum_valid,
+            tunnel,
+            l4_payload: l4.l4_payload,
+        });
     }
+}
+
+struct GreInfo<'a> {
+    proto_type: u16,
+    key: u32,
+    has_key: bool,
+    csum_valid: bool,
+    payload: &'a [u8],
+}
+
+fn parse_gre(payload: &[u8]) -> Result<GreInfo<'_>, ParseError> {
+    if payload.len() < 4 {
+        return Err(ParseError::TruncatedGre);
+    }
+    let flags0 = payload[0];
+    let flags1 = payload[1];
+    // RFC 2784 / RFC 2890: version must be 0; reject routing (0x40) and reserved bits.
+    if (flags0 & 0x4F) != 0 || flags1 != 0 {
+        return Err(ParseError::MalformedGre);
+    }
+    let has_csum = (flags0 & 0x80) != 0;
+    let has_key = (flags0 & 0x20) != 0;
+    let has_seq = (flags0 & 0x10) != 0;
+    let hdr_len =
+        4 + usize::from(has_csum) * 4 + usize::from(has_key) * 4 + usize::from(has_seq) * 4;
+    if payload.len() < hdr_len {
+        return Err(ParseError::TruncatedGre);
+    }
+    let csum_valid = !has_csum || ones_complement_valid(0, payload);
+    let key = if has_key {
+        let off = if has_csum { 8 } else { 4 };
+        u32::from_be_bytes([
+            payload[off],
+            payload[off + 1],
+            payload[off + 2],
+            payload[off + 3],
+        ])
+    } else {
+        0
+    };
+    let proto_type = u16::from_be_bytes([payload[2], payload[3]]);
+    Ok(GreInfo {
+        proto_type,
+        key,
+        has_key,
+        csum_valid,
+        payload: &payload[hdr_len..],
+    })
 }
 
 struct L4Info<'a> {
     src_port: u16,
     dst_port: u16,
     tcp_flags: u8,
+    tcp_window: u16,
+    tcp_options: &'a [u8],
     seq: u32,
     ack: u32,
     syn_with_payload: bool,
@@ -236,6 +504,19 @@ enum IpAddrPair {
 impl IpAddrPair {
     fn is_ipv4(&self) -> bool {
         matches!(self, Self::V4(_, _))
+    }
+
+    fn as_ipv6_bytes(&self) -> ([u8; 16], [u8; 16]) {
+        match *self {
+            Self::V4(src, dst) => {
+                let mut s = [0u8; 16];
+                let mut d = [0u8; 16];
+                s[..4].copy_from_slice(&src);
+                d[..4].copy_from_slice(&dst);
+                (s, d)
+            }
+            Self::V6(src, dst) => (src, dst),
+        }
     }
 
     fn pseudo_sum(&self, proto: u8, len: u32) -> u32 {
@@ -277,7 +558,7 @@ fn parse_arp(payload: &[u8], vlan_id: u16) -> Result<ArpInfo, ParseError> {
     })
 }
 
-fn parse_ipv4(ip: &[u8], vlan_id: u16) -> Result<ParsedIp<'_>, ParseError> {
+fn parse_ipv4_layer(ip: &[u8]) -> Result<IpLayer<'_>, ParseError> {
     if ip.len() < 20 {
         return Err(ParseError::TruncatedIpv4);
     }
@@ -304,61 +585,31 @@ fn parse_ipv4(ip: &[u8], vlan_id: u16) -> Result<ParsedIp<'_>, ParseError> {
         });
     }
 
-    let ip_csum_valid = ones_complement_valid(0, &ip[..ihl_len]);
+    let hdr_csum_valid = ones_complement_valid(0, &ip[..ihl_len]);
     let flags_frag = u16::from_be_bytes([ip[6], ip[7]]);
     let more_fragments = (flags_frag & 0x2000) != 0;
     let frag_offset = (flags_frag & 0x1FFF) * 8;
     let is_fragment = more_fragments || frag_offset > 0;
 
-    let proto = ip[9];
+    let hop_limit = ip[8];
+    let ip_proto = ip[9];
     let src_ip = [ip[12], ip[13], ip[14], ip[15]];
     let dst_ip = [ip[16], ip[17], ip[18], ip[19]];
-    let ip_payload = &ip[ihl_len..total_len_usize];
 
-    let l4 = if is_fragment && frag_offset > 0 {
-        L4Info {
-            src_port: 0,
-            dst_port: 0,
-            tcp_flags: 0,
-            seq: 0,
-            ack: 0,
-            syn_with_payload: false,
-            csum_valid: true,
-            l4_payload: ip_payload,
-        }
-    } else {
-        parse_l4(
-            proto,
-            ip_payload,
-            &IpAddrPair::V4(src_ip, dst_ip),
-            is_fragment,
-        )?
-    };
-
-    let (flow_key, is_forward) =
-        CanonicalFlowKey::from_ipv4(src_ip, dst_ip, l4.src_port, l4.dst_port, proto, vlan_id);
-
-    Ok(ParsedIp {
-        flow_key,
-        is_forward,
-        vlan_id,
+    Ok(IpLayer {
         ip_version: 4,
-        ip_proto: proto,
-        src_port: l4.src_port,
-        dst_port: l4.dst_port,
-        tcp_flags: l4.tcp_flags,
-        seq: l4.seq,
-        ack: l4.ack,
-        syn_with_payload: l4.syn_with_payload,
+        ip_proto,
+        hop_limit,
+        addrs: IpAddrPair::V4(src_ip, dst_ip),
         is_fragment,
         frag_offset,
         more_fragments,
-        csum_valid: ip_csum_valid && l4.csum_valid,
-        l4_payload: l4.l4_payload,
+        hdr_csum_valid,
+        payload: &ip[ihl_len..total_len_usize],
     })
 }
 
-fn parse_ipv6(ip: &[u8], vlan_id: u16) -> Result<ParsedIp<'_>, ParseError> {
+fn parse_ipv6_layer(ip: &[u8]) -> Result<IpLayer<'_>, ParseError> {
     if ip.len() < 40 {
         return Err(ParseError::TruncatedIpv6);
     }
@@ -377,59 +628,23 @@ fn parse_ipv6(ip: &[u8], vlan_id: u16) -> Result<ParsedIp<'_>, ParseError> {
         });
     }
 
+    let hop_limit = ip[7];
     let mut src_ip = [0u8; 16];
     let mut dst_ip = [0u8; 16];
     src_ip.copy_from_slice(&ip[8..24]);
     dst_ip.copy_from_slice(&ip[24..40]);
 
     let ext = walk_ipv6_ext_headers(ip[6], &ip[40..40 + payload_len_usize])?;
-    let l4 = if ext.frag_offset > 0 {
-        L4Info {
-            src_port: 0,
-            dst_port: 0,
-            tcp_flags: 0,
-            seq: 0,
-            ack: 0,
-            syn_with_payload: false,
-            csum_valid: true,
-            l4_payload: ext.rest,
-        }
-    } else {
-        parse_l4(
-            ext.next_header,
-            ext.rest,
-            &IpAddrPair::V6(src_ip, dst_ip),
-            ext.more_fragments,
-        )?
-    };
-
-    let (flow_key, is_forward) = CanonicalFlowKey::from_endpoints(
-        src_ip,
-        dst_ip,
-        l4.src_port,
-        l4.dst_port,
-        ext.next_header,
-        6,
-        vlan_id,
-    );
-
-    Ok(ParsedIp {
-        flow_key,
-        is_forward,
-        vlan_id,
+    Ok(IpLayer {
         ip_version: 6,
         ip_proto: ext.next_header,
-        src_port: l4.src_port,
-        dst_port: l4.dst_port,
-        tcp_flags: l4.tcp_flags,
-        seq: l4.seq,
-        ack: l4.ack,
-        syn_with_payload: l4.syn_with_payload,
+        hop_limit,
+        addrs: IpAddrPair::V6(src_ip, dst_ip),
         is_fragment: ext.is_fragment,
         frag_offset: ext.frag_offset,
         more_fragments: ext.more_fragments,
-        csum_valid: l4.csum_valid,
-        l4_payload: l4.l4_payload,
+        hdr_csum_valid: true,
+        payload: ext.rest,
     })
 }
 
@@ -519,6 +734,8 @@ fn parse_l4<'a>(
             src_port: 0,
             dst_port: 0,
             tcp_flags: 0,
+            tcp_window: 0,
+            tcp_options: &[],
             seq: 0,
             ack: 0,
             syn_with_payload: false,
@@ -550,6 +767,8 @@ fn parse_tcp<'a>(
     let seq = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
     let ack = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]);
     let tcp_flags = payload[13];
+    let tcp_window = u16::from_be_bytes([payload[14], payload[15]]);
+    let tcp_options = &payload[20..data_offset];
     let l4_payload = &payload[data_offset..];
     let syn_with_payload = (tcp_flags & TCP_SYN) != 0 && !l4_payload.is_empty();
 
@@ -564,6 +783,8 @@ fn parse_tcp<'a>(
         src_port,
         dst_port,
         tcp_flags,
+        tcp_window,
+        tcp_options,
         seq,
         ack,
         syn_with_payload,
@@ -606,6 +827,8 @@ fn parse_udp<'a>(
         src_port,
         dst_port,
         tcp_flags: 0,
+        tcp_window: 0,
+        tcp_options: &[],
         seq: 0,
         ack: 0,
         syn_with_payload: false,
@@ -1527,5 +1750,478 @@ mod tests {
         );
         frame[14 + 20 + 12] = 6 << 4; // 24B, only 20B available
         assert_eq!(parse_frame(&frame).unwrap_err(), ParseError::TruncatedTcp);
+    }
+
+    fn build_ipv4_pkt(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> Vec<u8> {
+        let ip = build_ipv4_header(src, dst, proto, &[], 0, payload.len() as u16);
+        let mut out = Vec::with_capacity(ip.len() + payload.len());
+        out.extend_from_slice(&ip);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_ipv6_pkt(src: [u8; 16], dst: [u8; 16], proto: u8, payload: &[u8]) -> Vec<u8> {
+        let ip = build_ipv6_header(src, dst, proto, payload.len() as u16);
+        let mut out = Vec::with_capacity(ip.len() + payload.len());
+        out.extend_from_slice(&ip);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn build_gre_packet(
+        flags0: u8,
+        flags1: u8,
+        proto: u16,
+        key: Option<u32>,
+        seq: Option<u32>,
+        include_csum: bool,
+        bad_csum: bool,
+        inner: &[u8],
+    ) -> Vec<u8> {
+        let mut b0 = flags0;
+        if include_csum {
+            b0 |= 0x80;
+        }
+        if key.is_some() {
+            b0 |= 0x20;
+        }
+        if seq.is_some() {
+            b0 |= 0x10;
+        }
+        let mut out = Vec::with_capacity(16 + inner.len());
+        out.push(b0);
+        out.push(flags1);
+        out.extend_from_slice(&proto.to_be_bytes());
+        if include_csum {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        if let Some(k) = key {
+            out.extend_from_slice(&k.to_be_bytes());
+        }
+        if let Some(s) = seq {
+            out.extend_from_slice(&s.to_be_bytes());
+        }
+        out.extend_from_slice(inner);
+        if include_csum {
+            let mut csum = ones_complement_checksum(0, &out);
+            if bad_csum {
+                csum ^= 0x00FF;
+            }
+            out[4..6].copy_from_slice(&csum.to_be_bytes());
+        }
+        out
+    }
+
+    fn wrap_eth(src_mac: [u8; 6], vlans: &[(u16, u16)], ethertype: u16, payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        frame.extend_from_slice(&src_mac);
+        for &(tpid, vid) in vlans {
+            frame.extend_from_slice(&tpid.to_be_bytes());
+            frame.extend_from_slice(&vid.to_be_bytes());
+        }
+        frame.extend_from_slice(&ethertype.to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn ipv4_tcp_bytes(
+        src: [u8; 4],
+        dst: [u8; 4],
+        ports: (u16, u16),
+        flags: u8,
+        opts: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let tcp_len = (20 + opts.len() + payload.len()) as u16;
+        let pseudo = ipv4_pseudo_sum(src, dst, IP_PROTO_TCP, tcp_len);
+        let tcp = build_tcp_segment(pseudo, ports.0, ports.1, (10, 20), flags, opts, payload);
+        build_ipv4_pkt(src, dst, IP_PROTO_TCP, &tcp)
+    }
+
+    fn ipv6_tcp_bytes(
+        src: [u8; 16],
+        dst: [u8; 16],
+        ports: (u16, u16),
+        flags: u8,
+        opts: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let tcp_len = (20 + opts.len() + payload.len()) as u32;
+        let pseudo = ipv6_pseudo_sum(src, dst, IP_PROTO_TCP, tcp_len);
+        let tcp = build_tcp_segment(pseudo, ports.0, ports.1, (10, 20), flags, opts, payload);
+        build_ipv6_pkt(src, dst, IP_PROTO_TCP, &tcp)
+    }
+
+    #[test]
+    fn parses_src_mac_hop_limit_tcp_window_and_options() {
+        let opts = [2, 4, 0x05, 0xb4, 4, 2, 1, 3, 3, 7, 0, 0];
+        let v4_pkt = ipv4_tcp_bytes(
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            (55555, 443),
+            TCP_SYN,
+            &opts,
+            &[],
+        );
+        let f4 = wrap_eth(
+            [0x52, 0x54, 0x00, 0x00, 0x00, 0x01],
+            &[],
+            ETH_TYPE_IPV4,
+            &v4_pkt,
+        );
+        let ParsedFrame::Ip(p4) = parse_frame(&f4).unwrap() else {
+            panic!("expected IPv4");
+        };
+        assert_eq!(p4.src_mac, [0x52, 0x54, 0x00, 0x00, 0x00, 0x01]);
+        assert_eq!(p4.hop_limit, 64);
+        assert_eq!(p4.tcp_window, 65535);
+        assert_eq!(p4.tcp_options, &opts);
+        assert_eq!(p4.tunnel.depth, 0);
+
+        let src6 = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst6 = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let v6_pkt = ipv6_tcp_bytes(src6, dst6, (44444, 80), TCP_SYN, &opts, &[]);
+        let mut f6 = wrap_eth(
+            [0x52, 0x54, 0x00, 0x00, 0x00, 0x02],
+            &[],
+            ETH_TYPE_IPV6,
+            &v6_pkt,
+        );
+        f6[14 + 7] = 255;
+        let ParsedFrame::Ip(p6) = parse_frame(&f6).unwrap() else {
+            panic!("expected IPv6");
+        };
+        assert_eq!(p6.src_mac, [0x52, 0x54, 0x00, 0x00, 0x00, 0x02]);
+        assert_eq!(p6.hop_limit, 255);
+        assert_eq!(p6.tcp_window, 65535);
+        assert_eq!(p6.tcp_options, &opts);
+        assert_eq!(p6.tunnel.depth, 0);
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
+        let inner_v4 = ipv4_tcp_bytes(
+            [192, 168, 10, 1],
+            [192, 168, 20, 2],
+            (40000, 443),
+            TCP_ACK,
+            &[],
+            b"inner",
+        );
+        let outer_src = [10, 1, 1, 1];
+        let outer_dst = [10, 1, 1, 2];
+
+        // Plain GRE
+        let gre_plain = build_gre_packet(0, 0, ETH_TYPE_IPV4, None, None, false, false, &inner_v4);
+        let outer = build_ipv4_pkt(outer_src, outer_dst, IP_PROTO_GRE, &gre_plain);
+        let frame = wrap_eth([0xaa, 0, 0, 0, 0, 1], &[], ETH_TYPE_IPV4, &outer);
+        let ParsedFrame::Ip(p) = parse_frame(&frame).unwrap() else {
+            panic!("expected GRE inner IP");
+        };
+        assert!(p.csum_valid);
+        assert_eq!(p.tunnel.depth, 1);
+        assert_eq!(p.tunnel.outer_proto, IP_PROTO_GRE);
+        assert_eq!(p.tunnel.outer_ip_version, 4);
+        assert_eq!(&p.tunnel.outer_src_ip[..4], &outer_src);
+        assert_eq!(&p.tunnel.outer_dst_ip[..4], &outer_dst);
+        assert!(!p.tunnel.has_gre_key);
+        assert_eq!(p.dst_port, 443);
+        assert_eq!(p.l4_payload, b"inner");
+
+        // GRE with C+K+S (valid checksum) and bad checksum
+        let gre_cks = build_gre_packet(
+            0,
+            0,
+            ETH_TYPE_IPV4,
+            Some(42),
+            Some(7),
+            true,
+            false,
+            &inner_v4,
+        );
+        let f_cks = wrap_eth(
+            [0xaa, 0, 0, 0, 0, 1],
+            &[],
+            ETH_TYPE_IPV4,
+            &build_ipv4_pkt(outer_src, outer_dst, IP_PROTO_GRE, &gre_cks),
+        );
+        let ParsedFrame::Ip(p_cks) = parse_frame(&f_cks).unwrap() else {
+            panic!("expected GRE CKS inner IP");
+        };
+        assert!(p_cks.csum_valid);
+        assert!(p_cks.tunnel.has_gre_key);
+        assert_eq!(p_cks.tunnel.gre_key, 42);
+
+        let gre_bad = build_gre_packet(
+            0,
+            0,
+            ETH_TYPE_IPV4,
+            Some(42),
+            Some(7),
+            true,
+            true,
+            &inner_v4,
+        );
+        let f_bad = wrap_eth(
+            [0xaa, 0, 0, 0, 0, 1],
+            &[],
+            ETH_TYPE_IPV4,
+            &build_ipv4_pkt(outer_src, outer_dst, IP_PROTO_GRE, &gre_bad),
+        );
+        let ParsedFrame::Ip(p_bad) = parse_frame(&f_bad).unwrap() else {
+            panic!("expected GRE bad-csum inner IP");
+        };
+        assert!(!p_bad.csum_valid);
+
+        // GRETAP (0x6558) with inner VLAN updates src_mac
+        let inner_eth = wrap_eth(
+            [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02],
+            &[(ETH_TYPE_VLAN, 55)],
+            ETH_TYPE_IPV4,
+            &inner_v4,
+        );
+        let gre_teb = build_gre_packet(0, 0, ETH_TYPE_TEB, Some(9), None, false, false, &inner_eth);
+        let f_teb = wrap_eth(
+            [0xaa, 0, 0, 0, 0, 1],
+            &[],
+            ETH_TYPE_IPV4,
+            &build_ipv4_pkt(outer_src, outer_dst, IP_PROTO_GRE, &gre_teb),
+        );
+        let ParsedFrame::Ip(p_teb) = parse_frame(&f_teb).unwrap() else {
+            panic!("expected GRETAP inner IP");
+        };
+        assert!(p_teb.csum_valid);
+        assert_eq!(p_teb.src_mac, [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]);
+        assert_eq!(p_teb.vlan_id, 55);
+        assert_eq!(p_teb.tunnel.gre_key, 9);
+
+        // IPIP (4)
+        let f_ipip = wrap_eth(
+            [0xaa, 0, 0, 0, 0, 1],
+            &[],
+            ETH_TYPE_IPV4,
+            &build_ipv4_pkt(outer_src, outer_dst, IP_PROTO_IPIP, &inner_v4),
+        );
+        let ParsedFrame::Ip(p_ipip) = parse_frame(&f_ipip).unwrap() else {
+            panic!("expected IPIP inner IP");
+        };
+        assert!(p_ipip.csum_valid);
+        assert_eq!(p_ipip.tunnel.depth, 1);
+        assert_eq!(p_ipip.tunnel.outer_proto, IP_PROTO_IPIP);
+        assert_eq!(p_ipip.l4_payload, b"inner");
+
+        // Bad outer IPv4 header checksum propagates
+        let mut f_bad_outer = f_ipip;
+        f_bad_outer[14 + 8] ^= 0x01;
+        let ParsedFrame::Ip(p_bo) = parse_frame(&f_bad_outer).unwrap() else {
+            panic!("expected IPIP bad outer");
+        };
+        assert!(!p_bo.csum_valid);
+
+        // IPv6-in-IPv4 (6in4) and IPv6-in-IPv6 (6in6)
+        let src6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let inner_v6 = ipv6_tcp_bytes(src6, dst6, (12345, 443), TCP_ACK, &[], b"v6in");
+        let f_6in4 = wrap_eth(
+            [0xaa, 0, 0, 0, 0, 1],
+            &[],
+            ETH_TYPE_IPV4,
+            &build_ipv4_pkt(outer_src, outer_dst, IP_PROTO_IPV6_ENCAP, &inner_v6),
+        );
+        let ParsedFrame::Ip(p_6in4) = parse_frame(&f_6in4).unwrap() else {
+            panic!("expected 6in4");
+        };
+        assert!(p_6in4.csum_valid);
+        assert_eq!(p_6in4.ip_version, 6);
+        assert_eq!(p_6in4.tunnel.outer_ip_version, 4);
+        assert_eq!(p_6in4.tunnel.outer_proto, IP_PROTO_IPV6_ENCAP);
+        assert_eq!(p_6in4.l4_payload, b"v6in");
+
+        let outer_src6 = [0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let outer_dst6 = [0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let f_6in6 = wrap_eth(
+            [0xaa, 0, 0, 0, 0, 1],
+            &[],
+            ETH_TYPE_IPV6,
+            &build_ipv6_pkt(outer_src6, outer_dst6, IP_PROTO_IPV6_ENCAP, &inner_v6),
+        );
+        let ParsedFrame::Ip(p_6in6) = parse_frame(&f_6in6).unwrap() else {
+            panic!("expected 6in6");
+        };
+        assert!(p_6in6.csum_valid);
+        assert_eq!(p_6in6.tunnel.outer_ip_version, 6);
+        assert_eq!(p_6in6.tunnel.outer_src_ip, outer_src6);
+        assert_eq!(p_6in6.l4_payload, b"v6in");
+    }
+
+    #[test]
+    fn nested_tunnel_two_layers_allowed_three_rejected() {
+        let inner = ipv4_tcp_bytes(
+            [172, 16, 0, 1],
+            [172, 16, 0, 2],
+            (1111, 80),
+            TCP_ACK,
+            &[],
+            b"deep",
+        );
+        // Layer 2: GRE(key=77), Layer 1: IPIP
+        let gre = build_gre_packet(0, 0, ETH_TYPE_IPV4, Some(77), None, false, false, &inner);
+        let mid_ip = build_ipv4_pkt([10, 2, 0, 1], [10, 2, 0, 2], IP_PROTO_GRE, &gre);
+        let outer_ip = build_ipv4_pkt([10, 1, 0, 1], [10, 1, 0, 2], IP_PROTO_IPIP, &mid_ip);
+        let f2 = wrap_eth([0; 6], &[], ETH_TYPE_IPV4, &outer_ip);
+        let ParsedFrame::Ip(p2) = parse_frame(&f2).unwrap() else {
+            panic!("expected 2-layer tunnel");
+        };
+        assert_eq!(p2.tunnel.depth, 2);
+        assert_eq!(p2.tunnel.outer_proto, IP_PROTO_IPIP);
+        assert_eq!(&p2.tunnel.outer_src_ip[..4], &[10, 1, 0, 1]);
+        assert!(!p2.tunnel.has_gre_key);
+        assert_eq!(p2.l4_payload, b"deep");
+
+        // Layer 2: IPIP, Layer 1: GRE(key=88)
+        let mid_ipip = build_ipv4_pkt([10, 2, 0, 1], [10, 2, 0, 2], IP_PROTO_IPIP, &inner);
+        let outer_gre =
+            build_gre_packet(0, 0, ETH_TYPE_IPV4, Some(88), None, false, false, &mid_ipip);
+        let f2b = wrap_eth(
+            [0; 6],
+            &[],
+            ETH_TYPE_IPV4,
+            &build_ipv4_pkt([10, 1, 0, 1], [10, 1, 0, 2], IP_PROTO_GRE, &outer_gre),
+        );
+        let ParsedFrame::Ip(p2b) = parse_frame(&f2b).unwrap() else {
+            panic!("expected IPIP-in-GRE");
+        };
+        assert_eq!(p2b.tunnel.depth, 2);
+        assert_eq!(p2b.tunnel.outer_proto, IP_PROTO_GRE);
+        assert!(p2b.tunnel.has_gre_key);
+        assert_eq!(p2b.tunnel.gre_key, 88);
+
+        // 3-layer IPIP-in-IPIP-in-IPIP rejected fail-closed
+        let layer3 = build_ipv4_pkt([10, 3, 0, 1], [10, 3, 0, 2], IP_PROTO_IPIP, &inner);
+        let layer2 = build_ipv4_pkt([10, 2, 0, 1], [10, 2, 0, 2], IP_PROTO_IPIP, &layer3);
+        let layer1 = build_ipv4_pkt([10, 1, 0, 1], [10, 1, 0, 2], IP_PROTO_IPIP, &layer2);
+        assert_eq!(
+            parse_frame(&wrap_eth([0; 6], &[], ETH_TYPE_IPV4, &layer1)).unwrap_err(),
+            ParseError::TooManyTunnels
+        );
+
+        // 3-layer GRE-in-GRE-in-GRE rejected fail-closed
+        let g3 = build_gre_packet(0, 0, ETH_TYPE_IPV4, None, None, false, false, &inner);
+        let g2 = build_gre_packet(
+            0,
+            0,
+            ETH_TYPE_IPV4,
+            None,
+            None,
+            false,
+            false,
+            &build_ipv4_pkt([10, 3, 0, 1], [10, 3, 0, 2], IP_PROTO_GRE, &g3),
+        );
+        let g1 = build_gre_packet(
+            0,
+            0,
+            ETH_TYPE_IPV4,
+            None,
+            None,
+            false,
+            false,
+            &build_ipv4_pkt([10, 2, 0, 1], [10, 2, 0, 2], IP_PROTO_GRE, &g2),
+        );
+        let g_frame = wrap_eth(
+            [0; 6],
+            &[],
+            ETH_TYPE_IPV4,
+            &build_ipv4_pkt([10, 1, 0, 1], [10, 1, 0, 2], IP_PROTO_GRE, &g1),
+        );
+        assert_eq!(
+            parse_frame(&g_frame).unwrap_err(),
+            ParseError::TooManyTunnels
+        );
+    }
+
+    #[test]
+    fn malformed_gre_and_fragmented_outer_tunnel_handled() {
+        // Truncated GRE header (only 3 bytes)
+        let f_trunc = wrap_eth(
+            [0; 6],
+            &[],
+            ETH_TYPE_IPV4,
+            &build_ipv4_pkt([10, 0, 0, 1], [10, 0, 0, 2], IP_PROTO_GRE, &[0, 0, 0x08]),
+        );
+        assert_eq!(parse_frame(&f_trunc).unwrap_err(), ParseError::TruncatedGre);
+
+        // Non-zero version
+        let f_ver = wrap_eth(
+            [0; 6],
+            &[],
+            ETH_TYPE_IPV4,
+            &build_ipv4_pkt(
+                [10, 0, 0, 1],
+                [10, 0, 0, 2],
+                IP_PROTO_GRE,
+                &[0, 1, 0x08, 0x00],
+            ),
+        );
+        assert_eq!(parse_frame(&f_ver).unwrap_err(), ParseError::MalformedGre);
+
+        // Routing / reserved bit set
+        let f_r = wrap_eth(
+            [0; 6],
+            &[],
+            ETH_TYPE_IPV4,
+            &build_ipv4_pkt(
+                [10, 0, 0, 1],
+                [10, 0, 0, 2],
+                IP_PROTO_GRE,
+                &[0x40, 0, 0x08, 0x00],
+            ),
+        );
+        assert_eq!(parse_frame(&f_r).unwrap_err(), ParseError::MalformedGre);
+
+        // Unsupported GRE protocol type
+        let f_unsup = wrap_eth(
+            [0; 6],
+            &[],
+            ETH_TYPE_IPV4,
+            &build_ipv4_pkt(
+                [10, 0, 0, 1],
+                [10, 0, 0, 2],
+                IP_PROTO_GRE,
+                &[0, 0, 0x88, 0x47],
+            ),
+        );
+        assert_eq!(
+            parse_frame(&f_unsup).unwrap_err(),
+            ParseError::UnsupportedGreProtocol(0x8847)
+        );
+
+        // GRETAP carrying non-IP (ARP) rejected fail-closed
+        let inner_arp = wrap_eth([0; 6], &[], ETH_TYPE_ARP, &[0u8; 28]);
+        let gre_arp = build_gre_packet(0, 0, ETH_TYPE_TEB, None, None, false, false, &inner_arp);
+        let f_gre_arp = wrap_eth(
+            [0; 6],
+            &[],
+            ETH_TYPE_IPV4,
+            &build_ipv4_pkt([10, 0, 0, 1], [10, 0, 0, 2], IP_PROTO_GRE, &gre_arp),
+        );
+        assert_eq!(
+            parse_frame(&f_gre_arp).unwrap_err(),
+            ParseError::UnsupportedGreProtocol(ETH_TYPE_ARP)
+        );
+
+        // Fragmented outer GRE packet is NOT decapsulated yet (so tw-frag reassembles first)
+        let ip_frag = build_ipv4_header([10, 0, 0, 1], [10, 0, 0, 2], IP_PROTO_GRE, &[], 0x2000, 8);
+        let mut f_frag = build_eth_header(&[], ETH_TYPE_IPV4);
+        f_frag.extend_from_slice(&ip_frag);
+        f_frag.extend_from_slice(&[0u8; 8]);
+        let ParsedFrame::Ip(pf) = parse_frame(&f_frag).unwrap() else {
+            panic!("expected fragmented outer GRE");
+        };
+        assert!(pf.is_fragment);
+        assert_eq!(pf.ip_proto, IP_PROTO_GRE);
+        assert_eq!(pf.tunnel.depth, 0);
     }
 }

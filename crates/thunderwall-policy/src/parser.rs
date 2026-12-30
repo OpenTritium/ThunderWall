@@ -534,8 +534,8 @@ impl Parser<'_> {
         loop {
             match self.next() {
                 Some(Token::Int(v)) => values.push(*v),
-                Some(Token::Str(s)) if is_symbolic_dns_field(field) => {
-                    values.push(parse_dns_symbol(field, s)?);
+                Some(Token::Str(s)) if is_symbolic_u64_field(field) => {
+                    values.push(parse_symbolic_u64(field, s)?);
                 }
                 Some(tok) => {
                     return Err(ParseError::new(
@@ -706,8 +706,8 @@ impl Parser<'_> {
                 }
             },
             (FieldType::U64, Operand::U64Lit(value)) => ExprNode::CmpU64 { field, op, value },
-            (FieldType::U64, Operand::StrLit(value)) if is_symbolic_dns_field(field) => {
-                compile_dns_symbol_cmp(field, op, &value)?
+            (FieldType::U64, Operand::StrLit(value)) if is_symbolic_u64_field(field) => {
+                compile_symbolic_u64_cmp(field, op, &value)?
             }
             (FieldType::Str, Operand::StrLit(value)) => {
                 let str_op = match op {
@@ -835,11 +835,18 @@ const fn flip_cmp(op: CmpOp) -> CmpOp {
     }
 }
 
-const fn is_symbolic_dns_field(field: FieldId) -> bool {
-    matches!(field, FieldId::DnsQtype | FieldId::DnsRcode)
+const fn is_symbolic_u64_field(field: FieldId) -> bool {
+    matches!(
+        field,
+        FieldId::DnsQtype | FieldId::DnsRcode | FieldId::NdpType | FieldId::TunnelProto
+    )
 }
 
-fn compile_dns_symbol_cmp(field: FieldId, op: CmpOp, value: &str) -> Result<ExprNode, ParseError> {
+fn compile_symbolic_u64_cmp(
+    field: FieldId,
+    op: CmpOp,
+    value: &str,
+) -> Result<ExprNode, ParseError> {
     if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
         return Err(ParseError::new(
             ParseErrorKind::TypeMismatch,
@@ -849,7 +856,7 @@ fn compile_dns_symbol_cmp(field: FieldId, op: CmpOp, value: &str) -> Result<Expr
             ),
         ));
     }
-    let code = parse_dns_symbol(field, value)?;
+    let code = parse_symbolic_u64(field, value)?;
     Ok(ExprNode::CmpU64 {
         field,
         op,
@@ -857,7 +864,7 @@ fn compile_dns_symbol_cmp(field: FieldId, op: CmpOp, value: &str) -> Result<Expr
     })
 }
 
-fn parse_dns_symbol(field: FieldId, symbol: &str) -> Result<u64, ParseError> {
+fn parse_symbolic_u64(field: FieldId, symbol: &str) -> Result<u64, ParseError> {
     let upper = symbol.to_ascii_uppercase();
     let code = match field {
         FieldId::DnsQtype => match upper.as_str() {
@@ -888,6 +895,20 @@ fn parse_dns_symbol(field: FieldId, symbol: &str) -> Result<u64, ParseError> {
             "NXDOMAIN" => Some(3),
             "NOTIMP" => Some(4),
             "REFUSED" => Some(5),
+            _ => None,
+        },
+        FieldId::NdpType => match upper.as_str() {
+            "RS" => Some(133),
+            "RA" => Some(134),
+            "NS" => Some(135),
+            "NA" => Some(136),
+            "REDIRECT" => Some(137),
+            _ => None,
+        },
+        FieldId::TunnelProto => match upper.as_str() {
+            "IPIP" => Some(4),
+            "IPV6" | "IP6IP" | "IPV6_ENCAP" => Some(41),
+            "GRE" => Some(47),
             _ => None,
         },
         _ => None,

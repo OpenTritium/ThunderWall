@@ -2,6 +2,8 @@
 
 pub mod dns;
 pub mod http;
+pub mod ja4t;
+pub mod ndp;
 pub mod quic;
 pub mod tls;
 pub mod tunnels;

@@ -62,7 +62,11 @@ impl RstMetaCache {
         let ParsedFrame::Ip(pkt) = parse_frame(frame).ok()? else {
             return None;
         };
-        if pkt.ip_proto != IP_PROTO_TCP || pkt.is_fragment || !pkt.csum_valid {
+        if pkt.ip_proto != IP_PROTO_TCP
+            || pkt.is_fragment
+            || !pkt.csum_valid
+            || pkt.tunnel.depth > 0
+        {
             return None;
         }
 

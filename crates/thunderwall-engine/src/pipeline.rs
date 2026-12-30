@@ -5,14 +5,16 @@ use std::sync::Arc;
 
 use thunderwall_common::{
     CanonicalFlowKey, FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED,
-    FACT_FET, FACT_HTTP, FACT_L3_L4, FACT_OPENVPN, FACT_PLUGIN, FACT_QUIC, FACT_SSH,
-    FACT_TCP_OVERLAP, FACT_TLS, FACT_WIREGUARD,
+    FACT_FET, FACT_HTTP, FACT_JA4T, FACT_L3_L4, FACT_NDP, FACT_OPENVPN, FACT_PLUGIN, FACT_QUIC,
+    FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL, FACT_WIREGUARD,
 };
 use thunderwall_dpi::flow::FlowEntry;
 use thunderwall_dpi::flow_slab::{FlowSlab, Stage2Slab};
 use thunderwall_dpi::hash::{extract_etld1, fnv1a_64, fnv1a_64_ascii_lower};
 use thunderwall_dpi::parsers::dns::{DnsFacts, parse_dns, parse_dns_tcp};
 use thunderwall_dpi::parsers::http::{HttpFacts, HttpParseStatus, parse_http1_request};
+use thunderwall_dpi::parsers::ja4t::{Ja4tFacts, parse_ja4t};
+use thunderwall_dpi::parsers::ndp::{NdpFacts, parse_ndp};
 use thunderwall_dpi::parsers::quic::{
     QuicCryptoReasm, QuicInitialOutcome, QuicPacketKind, classify_quic_packet,
 };
@@ -28,7 +30,7 @@ use thunderwall_dpi::{
 };
 use thunderwall_io::parse::{
     IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, ParsedIp, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN,
-    parse_frame,
+    TunnelMeta, parse_frame,
 };
 use thunderwall_io::{IoError, PacketIo};
 use thunderwall_policy::{
@@ -103,6 +105,7 @@ pub struct FlowDecision {
     pub sni_hash: u64,
     pub etld1_hash: u64,
     pub ja4_hash: u64,
+    pub ja4t_hash: u32,
 }
 
 /// Forwarding verdict for one inspected frame on the live path.
@@ -426,6 +429,9 @@ struct LiveFactView<'a, 'd> {
     wg_kind: Option<WireGuardKind>,
     ovpn: Option<OpenVpnFacts>,
     plugin: Option<AppPluginFacts>,
+    ja4t: Option<Ja4tFacts>,
+    ndp: NdpFacts,
+    tunnel: TunnelMeta,
 }
 
 impl Default for LiveFactView<'_, '_> {
@@ -454,6 +460,9 @@ impl Default for LiveFactView<'_, '_> {
             wg_kind: None,
             ovpn: None,
             plugin: None,
+            ja4t: None,
+            ndp: NdpFacts::default(),
+            tunnel: TunnelMeta::default(),
         }
     }
 }
@@ -498,6 +507,17 @@ impl FactView for LiveFactView<'_, '_> {
             FieldId::OvpnPresent => self.ovpn.is_some(),
             FieldId::OvpnIsControlReset => self.ovpn.is_some_and(|o| o.is_control_reset),
             FieldId::PluginMatched => self.plugin.is_some_and(|p| p.matched),
+            FieldId::NdpPresent => self.ndp.present,
+            FieldId::NdpValidProto => self.ndp.valid_proto,
+            FieldId::NdpRaManaged => self.ndp.ra_managed,
+            FieldId::NdpRaOther => self.ndp.ra_other,
+            FieldId::NdpNaRouter => self.ndp.na_router,
+            FieldId::NdpNaOverride => self.ndp.na_override,
+            FieldId::NdpHasSlaac => self.ndp.has_slaac,
+            FieldId::NdpHasRdnss => self.ndp.has_rdnss,
+            FieldId::NdpMacMismatch => self.ndp.mac_mismatch,
+            FieldId::TunnelPresent => self.tunnel.depth > 0,
+            FieldId::TunnelHasGreKey => self.tunnel.has_gre_key,
             _ => false,
         }
     }
@@ -519,6 +539,14 @@ impl FactView for LiveFactView<'_, '_> {
             FieldId::OvpnOpcode => self.ovpn.map_or(0, |o| u64::from(o.opcode)),
             FieldId::PluginTag => self.plugin.map_or(0, |p| u64::from(p.tag_id)),
             FieldId::PluginAux => self.plugin.map_or(0, |p| u64::from(p.aux_u32)),
+            FieldId::TcpWindow => self.ja4t.map_or(0, |j| u64::from(j.window)),
+            FieldId::TcpMss => self.ja4t.map_or(0, |j| u64::from(j.mss)),
+            FieldId::TcpWscale => self.ja4t.map_or(0, |j| u64::from(j.wscale)),
+            FieldId::NdpType => u64::from(self.ndp.msg_type),
+            FieldId::NdpRouterLifetime => u64::from(self.ndp.router_lifetime),
+            FieldId::TunnelDepth => u64::from(self.tunnel.depth),
+            FieldId::TunnelProto => u64::from(self.tunnel.outer_proto),
+            FieldId::TunnelGreKey => u64::from(self.tunnel.gre_key),
             _ => 0,
         }
     }
@@ -540,7 +568,22 @@ impl FactView for LiveFactView<'_, '_> {
             FieldId::SshSoftware => self.ssh.map_or("", |s| s.software),
             FieldId::PluginProto => self.plugin.as_ref().map_or("", AppPluginFacts::proto_name),
             FieldId::PluginDetail => self.plugin.as_ref().map_or("", AppPluginFacts::detail),
+            FieldId::TcpJa4t => self.ja4t.as_ref().map_or("", Ja4tFacts::fingerprint),
+            FieldId::NdpLinkMac => self.ndp.link_mac_str(),
             _ => "",
+        }
+    }
+
+    fn get_ip(&self, field: FieldId) -> ([u8; 16], u8) {
+        match field {
+            FieldId::NdpTargetIp if self.ndp.has_target_ip => (self.ndp.target_ip, 6),
+            FieldId::TunnelOuterSrcIp if self.tunnel.depth > 0 => {
+                (self.tunnel.outer_src_ip, self.tunnel.outer_ip_version)
+            }
+            FieldId::TunnelOuterDstIp if self.tunnel.depth > 0 => {
+                (self.tunnel.outer_dst_ip, self.tunnel.outer_ip_version)
+            }
+            _ => ([0u8; 16], 0),
         }
     }
 
@@ -554,7 +597,7 @@ impl FactView for LiveFactView<'_, '_> {
             | FieldId::DnsQname
             | FieldId::DnsEtld1
             | FieldId::HttpHost => datasets.matches_domain(set_id, value),
-            FieldId::TlsJa4 => datasets.matches_ja4(set_id, value),
+            FieldId::TlsJa4 | FieldId::TcpJa4t => datasets.matches_ja4(set_id, value),
             _ => false,
         }
     }
@@ -575,6 +618,8 @@ pub struct Phase0Pipeline {
     eager_quic: QuicCryptoReasm,
     flows: FlowSlab,
     pending_allows: Box<[Option<PendingAllow>]>,
+    flow_ja4t: Box<[Option<Ja4tFacts>]>,
+    flow_tunnel_hash: Box<[u64]>,
     stage2: Stage2Slab,
     reasm: ReasmSlab,
     reasm_streams: Box<[ReasmStream]>,
@@ -606,6 +651,8 @@ impl Phase0Pipeline {
     pub fn new(policy: PolicySnapshot, config: &PipelineConfig) -> Self {
         let flows = FlowSlab::new(config.flow_capacity);
         let pending_allows = vec![None; config.flow_capacity].into_boxed_slice();
+        let flow_ja4t = vec![None; config.flow_capacity].into_boxed_slice();
+        let flow_tunnel_hash = vec![0u64; config.flow_capacity].into_boxed_slice();
         let stage2 = Stage2Slab::new(config.stage2_capacity);
         let reasm = ReasmSlab::with_limits(
             config.reasm_pages,
@@ -624,6 +671,8 @@ impl Phase0Pipeline {
             eager_quic: QuicCryptoReasm::new(),
             flows,
             pending_allows,
+            flow_ja4t,
+            flow_tunnel_hash,
             stage2,
             reasm,
             reasm_streams,
@@ -650,10 +699,12 @@ impl Phase0Pipeline {
         let Some(removed) = self.flows.remove(key) else {
             return false;
         };
-        if let (Some(slot), Some(dispatcher)) =
-            (removed_slot, self.plugin_dispatcher.as_deref_mut())
-        {
-            dispatcher.reset_flow(slot as usize);
+        if let Some(slot) = removed_slot {
+            self.flow_ja4t[slot as usize] = None;
+            self.flow_tunnel_hash[slot as usize] = 0;
+            if let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() {
+                dispatcher.reset_flow(slot as usize);
+            }
         }
         self.release_stage2_slot(removed.hot.stage2_idx);
         if (removed.hot.flags & FLOW_ALLOW_PENDING) != 0 {
@@ -796,6 +847,7 @@ impl Phase0Pipeline {
         self.flows.get(key).map_or(0, |e| e.hot.flags)
     }
 
+    #[expect(clippy::too_many_lines)]
     fn process_frame(
         &mut self,
         frame: &[u8],
@@ -828,19 +880,73 @@ impl Phase0Pipeline {
         let meta = packet_meta_from_parsed(&pkt);
         let is_dns = pkt.ip_proto == IP_PROTO_UDP && (pkt.dst_port == 53 || pkt.src_port == 53);
         let tracked = pkt.ip_proto == IP_PROTO_TCP || (pkt.ip_proto == IP_PROTO_UDP && !is_dns);
+        let cur_tunnel_hash = tunnel_identity_hash(&pkt.tunnel);
+        let decisions_before = report.decisions.len();
+        let zero_rtt_before = report.quic_0rtt_held;
+
+        let tunnel_collision = tracked
+            && self
+                .flows
+                .index_of(&pkt.flow_key)
+                .is_some_and(|idx| self.flow_tunnel_hash[idx as usize] != cur_tunnel_hash);
+        if tunnel_collision {
+            // Do not read or mutate the cached FlowSlab entry owned by a different outer tunnel
+            // context (or untunneled flow); evaluate this frame statelessly without L0 offload.
+            let is_tcp = pkt.ip_proto == IP_PROTO_TCP;
+            let is_syn_no_payload = is_tcp && pkt.l4_payload.is_empty();
+            let pre_ja4t = if is_tcp
+                && (pkt.tcp_flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN
+                && (self.policy.all_needed_facts() & FACT_JA4T) != 0
+            {
+                parse_ja4t(pkt.tcp_flags, pkt.tcp_window, pkt.tcp_options)
+            } else {
+                None
+            };
+            let _ = evaluate_packet(
+                &self.policy,
+                &self.datasets,
+                self.eager_tls_fingerprints,
+                &mut self.eager_quic,
+                &self.dns_cache,
+                &mut self.tls_scratch,
+                None,
+                self.plugin_dispatcher.as_deref_mut(),
+                None,
+                &pkt,
+                &meta,
+                pkt.l4_payload,
+                is_tcp,
+                false,
+                false,
+                is_syn_no_payload,
+                None,
+                pre_ja4t,
+                now_sec,
+                report,
+            );
+            let enforced_drop = report
+                .decisions
+                .get(decisions_before..)
+                .and_then(<[FlowDecision]>::last)
+                .is_some_and(|d| d.action == RuleAction::Drop && d.mode == RuleMode::Enforce);
+            return if enforced_drop {
+                PacketOutcome::drop()
+            } else {
+                PacketOutcome::forward()
+            };
+        }
+
         let flags_before = if tracked {
             self.flow_flags(&pkt.flow_key)
         } else {
             0
         };
-        let decisions_before = report.decisions.len();
-        let zero_rtt_before = report.quic_0rtt_held;
 
         let confirmed_allow = if pkt.ip_proto == IP_PROTO_UDP {
-            self.process_udp(&pkt, &meta, now_sec, report);
+            self.process_udp(&pkt, &meta, cur_tunnel_hash, now_sec, report);
             None
         } else if pkt.ip_proto == IP_PROTO_TCP {
-            self.process_tcp(&pkt, &meta, now_sec, report)
+            self.process_tcp(&pkt, &meta, cur_tunnel_hash, now_sec, report)
         } else {
             let _ = evaluate_packet(
                 &self.policy,
@@ -858,6 +964,8 @@ impl Phase0Pipeline {
                 false,
                 false,
                 false,
+                false,
+                None,
                 None,
                 now_sec,
                 report,
@@ -867,14 +975,20 @@ impl Phase0Pipeline {
 
         if tracked {
             let flags_after = self.flow_flags(&pkt.flow_key);
-            tracked_outcome(
+            let mut outcome = tracked_outcome(
                 flags_before,
                 flags_after,
                 confirmed_allow,
                 decisions_before,
                 zero_rtt_before,
                 report,
-            )
+            );
+            if pkt.tunnel.depth > 0 {
+                // Keep decapsulated L3 tunnel traffic in L1 so outer/inner flows cannot hijack
+                // or smuggle past L0 maps.
+                outcome.offload = None;
+            }
+            outcome
         } else {
             let enforced_drop = report
                 .decisions
@@ -893,6 +1007,7 @@ impl Phase0Pipeline {
         &mut self,
         pkt: &ParsedIp<'_>,
         meta: &PacketMeta,
+        cur_tunnel_hash: u64,
         now_sec: u32,
         report: &mut PipelineReport,
     ) {
@@ -910,6 +1025,9 @@ impl Phase0Pipeline {
         let mut quic_ctx = UdpQuicCtx {
             flows: &mut self.flows,
             pending_allows: &mut self.pending_allows,
+            flow_ja4t: &mut self.flow_ja4t,
+            flow_tunnel_hash: &mut self.flow_tunnel_hash,
+            cur_tunnel_hash,
             stage2: &mut self.stage2,
             reasm: &mut self.reasm,
             reasm_streams: &mut self.reasm_streams,
@@ -934,6 +1052,8 @@ impl Phase0Pipeline {
             false,
             false,
             false,
+            false,
+            None,
             None,
             now_sec,
             report,
@@ -987,7 +1107,9 @@ impl Phase0Pipeline {
             false,
             false,
             false,
+            false,
             Some(&dns),
+            None,
             now_sec,
             report,
         );
@@ -1101,7 +1223,10 @@ impl Phase0Pipeline {
             .expect("flow slot must remain live");
         record_flow_decision(entry, decision);
 
-        if decision.mode == RuleMode::Enforce && decision.action == RuleAction::Allow {
+        if decision.mode == RuleMode::Enforce
+            && decision.action == RuleAction::Allow
+            && pkt.tunnel.depth == 0
+        {
             // Iron rule #1: defer TCP ALLOW offload until a valid opposite-direction segment
             // acknowledges this deciding packet (or sends reverse payload) without RST.
             entry.hot.flags |= FLOW_ALLOW_PENDING;
@@ -1169,7 +1294,9 @@ impl Phase0Pipeline {
                 true,
                 false,
                 true,
+                false,
                 None,
+                self.flow_ja4t[flow_idx as usize],
                 now_sec,
                 report,
             ) else {
@@ -1188,21 +1315,86 @@ impl Phase0Pipeline {
         Some(new_idx)
     }
 
+    #[expect(clippy::too_many_lines)]
     fn process_tcp(
         &mut self,
         pkt: &ParsedIp<'_>,
         meta: &PacketMeta,
+        cur_tunnel_hash: u64,
         now_sec: u32,
         report: &mut PipelineReport,
     ) -> Option<FlowOffload> {
+        let is_pure_syn = (pkt.tcp_flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN;
+        let wants_ja4t = (self.policy.all_needed_facts() & FACT_JA4T) != 0;
+
         if pkt.l4_payload.is_empty() {
             // Empty ACKs may confirm an already-tracked pending ALLOW flow, but unknown empty
-            // segments (e.g., bare SYNs) must not allocate or evict FlowSlab entries.
+            // segments (e.g., bare SYNs) must not allocate or evict FlowSlab entries unless the
+            // active policy references FACT_JA4T.
             let is_pending_allow = self
                 .flows
                 .get(&pkt.flow_key)
                 .is_some_and(|e| (e.hot.flags & FLOW_ALLOW_PENDING) != 0);
             if !is_pending_allow {
+                if !is_pure_syn || !wants_ja4t {
+                    return None;
+                }
+                let ja4t = parse_ja4t(pkt.tcp_flags, pkt.tcp_window, pkt.tcp_options);
+                let (flow_idx, evicted) = self.flows.insert_or_evict(pkt.flow_key, now_sec);
+                if let Some(evicted) = evicted {
+                    report.flow_evictions += 1;
+                    self.release_stage2_slot(evicted.stage2_idx);
+                    self.pending_allows[flow_idx as usize] = None;
+                    self.flow_ja4t[flow_idx as usize] = None;
+                    self.flow_tunnel_hash[flow_idx as usize] = 0;
+                    if let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() {
+                        dispatcher.reset_flow(flow_idx as usize);
+                    }
+                }
+                let existing_flags = self
+                    .flows
+                    .get_by_idx(flow_idx)
+                    .expect("inserted flow slot must be live")
+                    .hot
+                    .flags;
+                if existing_flags == 0 && self.flow_tunnel_hash[flow_idx as usize] == 0 {
+                    self.flow_tunnel_hash[flow_idx as usize] = cur_tunnel_hash;
+                }
+                if (existing_flags & FLOW_ALLOW_PENDING) != 0 {
+                    return self.try_confirm_pending_allow(flow_idx, pkt);
+                }
+                if (existing_flags & FLOW_DECIDED) != 0 {
+                    return None;
+                }
+                self.flow_ja4t[flow_idx as usize] = ja4t;
+                if let Some(entry) = self.flows.get_by_idx_mut(flow_idx) {
+                    entry.meta.ja4t_hash = ja4t.map_or(0, |j| j.hash);
+                }
+                let outcome = evaluate_packet(
+                    &self.policy,
+                    &self.datasets,
+                    self.eager_tls_fingerprints,
+                    &mut self.eager_quic,
+                    &self.dns_cache,
+                    &mut self.tls_scratch,
+                    None,
+                    self.plugin_dispatcher.as_deref_mut(),
+                    Some(flow_idx as usize),
+                    pkt,
+                    meta,
+                    pkt.l4_payload,
+                    true,
+                    false,
+                    false,
+                    true,
+                    None,
+                    ja4t,
+                    now_sec,
+                    report,
+                );
+                if let EvalResult::Decided { decision, .. } = outcome {
+                    self.apply_tcp_decision(flow_idx, pkt, &decision);
+                }
                 return None;
             }
         }
@@ -1212,38 +1404,47 @@ impl Phase0Pipeline {
             report.flow_evictions += 1;
             self.release_stage2_slot(evicted.stage2_idx);
             self.pending_allows[flow_idx as usize] = None;
+            self.flow_ja4t[flow_idx as usize] = None;
+            self.flow_tunnel_hash[flow_idx as usize] = 0;
             if let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() {
                 dispatcher.reset_flow(flow_idx as usize);
             }
         }
 
-        let existing = self
-            .flows
-            .get_by_idx(flow_idx)
-            .expect("inserted flow slot must be live");
-        if (existing.hot.flags & FLOW_ALLOW_PENDING) != 0 {
+        let (existing_flags, existing_stage2_idx) = {
+            let existing = self
+                .flows
+                .get_by_idx(flow_idx)
+                .expect("inserted flow slot must be live");
+            (existing.hot.flags, existing.hot.stage2_idx)
+        };
+        if existing_flags == 0 && self.flow_tunnel_hash[flow_idx as usize] == 0 {
+            self.flow_tunnel_hash[flow_idx as usize] = cur_tunnel_hash;
+        }
+        if (existing_flags & FLOW_ALLOW_PENDING) != 0 {
             return self.try_confirm_pending_allow(flow_idx, pkt);
         }
-        if (existing.hot.flags & FLOW_DECIDED) != 0 {
+        if (existing_flags & FLOW_DECIDED) != 0 {
             return None;
         }
-        if (existing.hot.flags & FLOW_KEEPALIVE_HTTP) != 0 {
-            let init_fwd = (existing.hot.flags & FLOW_HTTP_INIT_FWD) != 0;
+        if (existing_flags & FLOW_KEEPALIVE_HTTP) != 0 {
+            let init_fwd = (existing_flags & FLOW_HTTP_INIT_FWD) != 0;
             if pkt.is_forward != init_fwd {
                 // Skip reverse-direction server responses on HTTP keep-alive flows so they do
                 // not corrupt the client reassembly stream or trigger a non-HTTP ALLOW offload.
                 return None;
             }
         }
+        if is_pure_syn && wants_ja4t && self.flow_ja4t[flow_idx as usize].is_none() {
+            let ja4t = parse_ja4t(pkt.tcp_flags, pkt.tcp_window, pkt.tcp_options);
+            self.flow_ja4t[flow_idx as usize] = ja4t;
+            if let Some(entry) = self.flows.get_by_idx_mut(flow_idx) {
+                entry.meta.ja4t_hash = ja4t.map_or(0, |j| j.hash);
+            }
+        }
 
-        let stage2_idx = self.ensure_tcp_stage2_slot(
-            flow_idx,
-            existing.hot.stage2_idx,
-            pkt,
-            meta,
-            now_sec,
-            report,
-        )?;
+        let stage2_idx =
+            self.ensure_tcp_stage2_slot(flow_idx, existing_stage2_idx, pkt, meta, now_sec, report)?;
 
         let mut overlap = false;
         let mut truncated = false;
@@ -1285,7 +1486,9 @@ impl Phase0Pipeline {
             true,
             overlap,
             truncated,
+            false,
             None,
+            self.flow_ja4t[flow_idx as usize],
             now_sec,
             report,
         );
@@ -1328,6 +1531,9 @@ fn release_stage2_slot_parts(
 struct UdpQuicCtx<'a> {
     flows: &'a mut FlowSlab,
     pending_allows: &'a mut [Option<PendingAllow>],
+    flow_ja4t: &'a mut [Option<Ja4tFacts>],
+    flow_tunnel_hash: &'a mut [u64],
+    cur_tunnel_hash: u64,
     stage2: &'a mut Stage2Slab,
     reasm: &'a mut ReasmSlab,
     reasm_streams: &'a mut [ReasmStream],
@@ -1366,14 +1572,20 @@ impl UdpQuicCtx<'_> {
             report.flow_evictions += 1;
             self.release_stage2_slot(evicted.stage2_idx);
             self.pending_allows[flow_idx as usize] = None;
+            self.flow_ja4t[flow_idx as usize] = None;
+            self.flow_tunnel_hash[flow_idx as usize] = 0;
             self.record_evicted(flow_idx);
         }
-        let existing_s2 = self
-            .flows
-            .get_by_idx(flow_idx)
-            .expect("inserted QUIC flow slot must be live")
-            .hot
-            .stage2_idx;
+        let (existing_flags, existing_s2) = {
+            let entry = self
+                .flows
+                .get_by_idx(flow_idx)
+                .expect("inserted QUIC flow slot must be live");
+            (entry.hot.flags, entry.hot.stage2_idx)
+        };
+        if existing_flags == 0 && self.flow_tunnel_hash[flow_idx as usize] == 0 {
+            self.flow_tunnel_hash[flow_idx as usize] = self.cur_tunnel_hash;
+        }
         if existing_s2 != NONE_IDX {
             if self
                 .quic_active
@@ -1433,14 +1645,20 @@ impl UdpQuicCtx<'_> {
                         report.flow_evictions += 1;
                         self.release_stage2_slot(evicted.stage2_idx);
                         self.pending_allows[flow_idx as usize] = None;
+                        self.flow_ja4t[flow_idx as usize] = None;
+                        self.flow_tunnel_hash[flow_idx as usize] = 0;
                         self.record_evicted(flow_idx);
                     }
-                    let existing_s2 = self
-                        .flows
-                        .get_by_idx(flow_idx)
-                        .expect("flow slot must remain live")
-                        .hot
-                        .stage2_idx;
+                    let (existing_flags, existing_s2) = {
+                        let entry = self
+                            .flows
+                            .get_by_idx(flow_idx)
+                            .expect("flow slot must remain live");
+                        (entry.hot.flags, entry.hot.stage2_idx)
+                    };
+                    if existing_flags == 0 && self.flow_tunnel_hash[flow_idx as usize] == 0 {
+                        self.flow_tunnel_hash[flow_idx as usize] = self.cur_tunnel_hash;
+                    }
                     if existing_s2 != NONE_IDX {
                         self.release_stage2_slot(existing_s2);
                     }
@@ -1616,6 +1834,7 @@ fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecision) {
     entry.meta.sni_hash = decision.sni_hash;
     entry.meta.etld1_hash = decision.etld1_hash;
     entry.meta.ja4_hash = decision.ja4_hash;
+    entry.meta.ja4t_hash = decision.ja4t_hash;
 }
 
 #[expect(
@@ -1639,17 +1858,23 @@ fn evaluate_packet<'a>(
     is_tcp: bool,
     overlap: bool,
     truncated: bool,
+    is_syn_no_payload: bool,
     pre_dns: Option<&DnsFacts<'a>>,
+    pre_ja4t: Option<Ja4tFacts>,
     now_sec: u32,
     report: &mut PipelineReport,
 ) -> EvalResult {
+    const SYN_ALLOWED_FACTS: u32 = FACT_L3_L4 | FACT_JA4T | FACT_TUNNEL;
+
     let mut view = LiveFactView {
         datasets: Some(datasets),
         tcp_overlap: overlap,
         dpi_truncated: truncated,
+        ja4t: pre_ja4t,
+        tunnel: pkt.tunnel,
         ..LiveFactView::default()
     };
-    let mut initial_bits = FACT_L3_L4;
+    let mut initial_bits = FACT_L3_L4 | FACT_TUNNEL;
     if is_tcp {
         // TCP reassembly has already run, so overlap/truncation booleans are ready at zero extra cost.
         initial_bits |= FACT_TCP_OVERLAP | FACT_DPI_TRUNCATED;
@@ -1682,6 +1907,33 @@ fn evaluate_packet<'a>(
 
         let outcome = policy.eval_lazy(meta, &mut view, initial_bits, |missing, v| {
             let mut provided = 0u32;
+            if is_syn_no_payload {
+                if (missing & FACT_JA4T) != 0 {
+                    v.ja4t = pre_ja4t;
+                    provided |= FACT_JA4T;
+                }
+                if (missing & !SYN_ALLOWED_FACTS) != 0 {
+                    need_more = true;
+                }
+                pass_attempted |= missing | provided;
+                return provided;
+            }
+            if (missing & FACT_JA4T) != 0 {
+                v.ja4t = pre_ja4t;
+                provided |= FACT_JA4T;
+            }
+            if (missing & FACT_NDP) != 0 {
+                v.ndp = parse_ndp(
+                    pkt.ip_version,
+                    pkt.ip_proto,
+                    meta.src_ip,
+                    meta.dst_ip,
+                    pkt.hop_limit,
+                    pkt.src_mac,
+                    pkt.l4_payload,
+                );
+                provided |= FACT_NDP;
+            }
             let dns_entry = if (missing & (FACT_DNS_CACHE_HIT | FACT_DNS_MISMATCH)) != 0 {
                 dns_cache.lookup(meta.src_ip, meta.dst_ip, now_sec)
             } else {
@@ -1968,15 +2220,28 @@ fn evaluate_packet<'a>(
     let mut outcome = outcome;
     let has_domain_deny = datasets.has_entries("domain_deny");
     let has_ja4_deny = datasets.has_entries("ja4_deny");
-    let need_dataset_tls = (has_domain_deny || has_ja4_deny) && !view.has_ja4 && pre_dns.is_none();
-    let want_eager_tls = eager_tls_fingerprints
+    let mut need_more = need_more;
+    if is_syn_no_payload {
+        if (has_domain_deny || has_ja4_deny) && outcome.action != RuleAction::Drop {
+            need_more = true;
+        }
+        if need_more {
+            return EvalResult::Pending {
+                quic_buffered: false,
+            };
+        }
+    }
+    let need_dataset_tls = !is_syn_no_payload
+        && (has_domain_deny || has_ja4_deny)
+        && !view.has_ja4
+        && pre_dns.is_none();
+    let want_eager_tls = !is_syn_no_payload
+        && eager_tls_fingerprints
         && !need_more
         && !quic_need_more
         && !quic_zero_rtt
         && !view.has_ja4
         && outcome.action != RuleAction::Drop;
-
-    let mut need_more = need_more;
     if (need_dataset_tls || want_eager_tls) && !view.has_ja4 {
         if is_tcp && payload.len() >= 5 && payload[0] == 0x16 && payload[1] == 0x03 {
             let mut ja4 = [0u8; 36];
@@ -2118,6 +2383,7 @@ fn evaluate_packet<'a>(
         sni_hash,
         etld1_hash,
         ja4_hash,
+        ja4t_hash: pre_ja4t.map_or(0, |j| j.hash),
     };
     report.decisions.push(decision);
     EvalResult::Decided {
@@ -2125,6 +2391,26 @@ fn evaluate_packet<'a>(
         quic_slot,
         explicit_zero_rtt_drop,
     }
+}
+
+fn tunnel_identity_hash(tunnel: &TunnelMeta) -> u64 {
+    if tunnel.depth == 0 {
+        return 0;
+    }
+    let (ep0, ep1) = if tunnel.outer_src_ip <= tunnel.outer_dst_ip {
+        (&tunnel.outer_src_ip, &tunnel.outer_dst_ip)
+    } else {
+        (&tunnel.outer_dst_ip, &tunnel.outer_src_ip)
+    };
+    let mut buf = [0u8; 40];
+    buf[0] = tunnel.depth;
+    buf[1] = tunnel.outer_proto;
+    buf[2] = tunnel.outer_ip_version;
+    buf[3] = u8::from(tunnel.has_gre_key);
+    buf[4..20].copy_from_slice(ep0);
+    buf[20..36].copy_from_slice(ep1);
+    buf[36..40].copy_from_slice(&tunnel.gre_key.to_be_bytes());
+    fnv1a_64(&buf) | 1
 }
 
 fn packet_meta_from_parsed(pkt: &ParsedIp<'_>) -> PacketMeta {
@@ -2199,6 +2485,7 @@ mod tests {
             sni_hash: 0x11,
             etld1_hash: 0x22,
             ja4_hash: 0x33,
+            ja4t_hash: 0x44,
         };
         pipeline.release_stage2_slot(s2);
         record_flow_decision(pipeline.flows.get_by_idx_mut(idx).unwrap(), &decision);

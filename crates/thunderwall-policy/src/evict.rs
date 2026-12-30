@@ -390,13 +390,15 @@ impl EvictionIndex {
                 eq,
                 addr,
                 ip_version,
-            } => EvictNode::CmpIp {
+            } if matches!(field, FieldId::SrcIp | FieldId::DstIp) => EvictNode::CmpIp {
                 field: *field,
                 eq: *eq,
                 addr: *addr,
                 ip_version: *ip_version,
             },
-            ExprNode::InCidrList { field, range } => {
+            ExprNode::InCidrList { field, range }
+                if matches!(field, FieldId::SrcIp | FieldId::DstIp) =>
+            {
                 let start = self.cidr_pool.len();
                 self.cidr_pool
                     .extend_from_slice(&arena.cidr_pool[range.clone()]);
@@ -430,7 +432,9 @@ impl EvictionIndex {
                     }
                 }
             }
-            ExprNode::CmpBool { .. }
+            ExprNode::CmpIp { .. }
+            | ExprNode::InCidrList { .. }
+            | ExprNode::CmpBool { .. }
             | ExprNode::CmpU64 { .. }
             | ExprNode::InU64List { .. }
             | ExprNode::InDataSet { .. }

@@ -1092,3 +1092,636 @@ fn plugin_dispatcher_is_lazy_supports_udp_drop_tcp_need_more_and_reset_flow() {
         RuleAction::Drop
     );
 }
+
+#[expect(clippy::too_many_arguments)]
+fn tcp_syn_frame_with_opts(
+    src: [u8; 4],
+    dst: [u8; 4],
+    sp: u16,
+    dp: u16,
+    seq: u32,
+    window: u16,
+    opts: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    assert_eq!(opts.len() % 4, 0);
+    let tcp_len = 20 + opts.len() + payload.len();
+    let ip_len = 20 + tcp_len;
+    let mut f = Vec::new();
+    f.extend_from_slice(&[0xaa; 6]);
+    f.extend_from_slice(&[0xbb; 6]);
+    f.extend_from_slice(&0x0800u16.to_be_bytes());
+    let mut ip = [0u8; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 6;
+    ip[12..16].copy_from_slice(&src);
+    ip[16..20].copy_from_slice(&dst);
+    let c = internet_checksum(&ip);
+    ip[10..12].copy_from_slice(&c.to_be_bytes());
+    f.extend_from_slice(&ip);
+    let mut tcp = vec![0u8; tcp_len];
+    tcp[0..2].copy_from_slice(&sp.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dp.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[12] = (((20 + opts.len()) / 4) as u8) << 4;
+    tcp[13] = 0x02; // SYN
+    tcp[14..16].copy_from_slice(&window.to_be_bytes());
+    tcp[20..20 + opts.len()].copy_from_slice(opts);
+    tcp[20 + opts.len()..].copy_from_slice(payload);
+    let mut pseudo = Vec::new();
+    pseudo.extend_from_slice(&src);
+    pseudo.extend_from_slice(&dst);
+    pseudo.push(0);
+    pseudo.push(6);
+    pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
+    pseudo.extend_from_slice(&tcp);
+    let csum = internet_checksum(&pseudo);
+    tcp[16..18].copy_from_slice(&csum.to_be_bytes());
+    f.extend_from_slice(&tcp);
+    f
+}
+
+fn ipv6_icmpv6_frame(
+    src_mac: [u8; 6],
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    hop_limit: u8,
+    mut icmp_msg: Vec<u8>,
+) -> Vec<u8> {
+    icmp_msg[2] = 0;
+    icmp_msg[3] = 0;
+    let len = icmp_msg.len() as u32;
+    let mut pseudo = Vec::new();
+    pseudo.extend_from_slice(&src_ip);
+    pseudo.extend_from_slice(&dst_ip);
+    pseudo.extend_from_slice(&len.to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, 58]);
+    pseudo.extend_from_slice(&icmp_msg);
+    let csum = internet_checksum(&pseudo);
+    icmp_msg[2..4].copy_from_slice(&csum.to_be_bytes());
+
+    let mut f = Vec::new();
+    f.extend_from_slice(&[0x33, 0x33, 0, 0, 0, 1]);
+    f.extend_from_slice(&src_mac);
+    f.extend_from_slice(&0x86DDu16.to_be_bytes());
+    f.extend_from_slice(&[0x60, 0, 0, 0]);
+    f.extend_from_slice(&(icmp_msg.len() as u16).to_be_bytes());
+    f.push(58);
+    f.push(hop_limit);
+    f.extend_from_slice(&src_ip);
+    f.extend_from_slice(&dst_ip);
+    f.extend_from_slice(&icmp_msg);
+    f
+}
+
+fn wrap_ipv4_tunnel(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> Vec<u8> {
+    let ip_len = 20 + payload.len();
+    let mut f = Vec::new();
+    f.extend_from_slice(&[0xaa; 6]);
+    f.extend_from_slice(&[0xbb; 6]);
+    f.extend_from_slice(&0x0800u16.to_be_bytes());
+    let mut ip = [0u8; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+    ip[8] = 64;
+    ip[9] = proto;
+    ip[12..16].copy_from_slice(&src);
+    ip[16..20].copy_from_slice(&dst);
+    let c = internet_checksum(&ip);
+    ip[10..12].copy_from_slice(&c.to_be_bytes());
+    f.extend_from_slice(&ip);
+    f.extend_from_slice(payload);
+    f
+}
+
+fn gre_wrap_ip(key: Option<u32>, inner_ip: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + inner_ip.len());
+    out.push(if key.is_some() { 0x20 } else { 0x00 });
+    out.push(0x00);
+    out.extend_from_slice(&0x0800u16.to_be_bytes());
+    if let Some(k) = key {
+        out.extend_from_slice(&k.to_be_bytes());
+    }
+    out.extend_from_slice(inner_ip);
+    out
+}
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
+    let linux_opts = [
+        2, 4, 0x05, 0xb4, 4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 7,
+    ];
+    let linux_fp = "64240_2-4-8-1-3_1460_7";
+    let mac_opts = [
+        2, 4, 0x05, 0xb4, 1, 3, 3, 6, 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 4, 2, 0, 0,
+    ];
+
+    // 1. Single-packet SYN drop + offload + ja4t_hash recorded; non-matching SYN passes.
+    let mut p = pipeline(&[spec(
+        "drop-linux-ja4t",
+        443,
+        6,
+        &format!("tcp.ja4t == '{linux_fp}'"),
+        RuleMode::Enforce,
+    )]);
+    let mut rep = PipelineReport::default();
+    let syn_bad = tcp_syn_frame_with_opts(CLIENT, SERVER, 51001, 443, 1, 64240, &linux_opts, &[]);
+    let out_bad = p.inspect_frame(&syn_bad, 10, &mut rep);
+    assert_eq!(out_bad.verdict, PacketVerdict::Drop);
+    let off = out_bad.offload.expect("SYN JA4T drop must offload");
+    assert_eq!(off.action, RuleAction::Drop);
+    assert_ne!(off.decision.ja4t_hash, 0);
+    assert_eq!(
+        p.flow_entry(&key(51001, 443)).unwrap().meta.ja4t_hash,
+        off.decision.ja4t_hash
+    );
+
+    let syn_good = tcp_syn_frame_with_opts(CLIENT, SERVER, 51002, 443, 1, 65535, &mac_opts, &[]);
+    let out_good = p.inspect_frame(&syn_good, 10, &mut rep);
+    assert_eq!(out_good.verdict, PacketVerdict::Forward);
+    assert!(out_good.offload.is_none());
+
+    // 2. Priority inversion guard: p10 allows vip.test (FACT_TLS), p20 drops linux JA4T.
+    // On bare SYN, p10 cannot be decided yet => MUST stay Pending instead of matching p20 DROP!
+    let mut p_prio = pipeline(&[
+        RuleSpec {
+            priority: 10,
+            id: "allow-vip".to_string(),
+            src_cidrs: Vec::new(),
+            dst_cidrs: Vec::new(),
+            ip_protos: vec![6],
+            dst_ports: vec![(443, 443)],
+            cel_expr: "tls.sni == 'vip.test'".to_string(),
+            action: RuleAction::Allow,
+            mode: RuleMode::Enforce,
+            max_packets: 16,
+            max_bytes: 16_384,
+        },
+        RuleSpec {
+            priority: 20,
+            id: "drop-linux".to_string(),
+            src_cidrs: Vec::new(),
+            dst_cidrs: Vec::new(),
+            ip_protos: vec![6],
+            dst_ports: vec![(443, 443)],
+            cel_expr: format!("tcp.ja4t == '{linux_fp}'"),
+            action: RuleAction::Drop,
+            mode: RuleMode::Enforce,
+            max_packets: 16,
+            max_bytes: 16_384,
+        },
+    ]);
+    let syn_vip = tcp_syn_frame_with_opts(CLIENT, SERVER, 51003, 443, 1, 64240, &linux_opts, &[]);
+    let o_syn_vip = p_prio.inspect_frame(&syn_vip, 10, &mut rep);
+    assert_eq!(o_syn_vip.verdict, PacketVerdict::Forward);
+    assert!(o_syn_vip.offload.is_none());
+
+    let vip_ch = client_hello_record("vip.test");
+    let o_vip_ch = p_prio.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 51003, 443, 2, &vip_ch, false),
+        10,
+        &mut rep,
+    );
+    assert_eq!(o_vip_ch.verdict, PacketVerdict::Forward);
+    // Confirm ACK triggers ALLOW offload
+    let o_vip_ack = p_prio.inspect_frame(
+        &tcp_ack_frame(
+            SERVER,
+            CLIENT,
+            443,
+            51003,
+            10,
+            2 + vip_ch.len() as u32,
+            0x10,
+            &[],
+        ),
+        10,
+        &mut rep,
+    );
+    assert_eq!(
+        o_vip_ack.offload.expect("vip allow offload").action,
+        RuleAction::Allow
+    );
+
+    // Non-VIP with linux JA4T still drops when ClientHello arrives.
+    let syn_nonvip =
+        tcp_syn_frame_with_opts(CLIENT, SERVER, 51004, 443, 1, 64240, &linux_opts, &[]);
+    assert_eq!(
+        p_prio.inspect_frame(&syn_nonvip, 10, &mut rep).verdict,
+        PacketVerdict::Forward
+    );
+    let other_ch = client_hello_record("other.test");
+    assert_eq!(
+        p_prio
+            .inspect_frame(
+                &tcp_frame(CLIENT, SERVER, 51004, 443, 2, &other_ch, false),
+                10,
+                &mut rep
+            )
+            .verdict,
+        PacketVerdict::Drop
+    );
+
+    // 3. Cached JA4T persists onto payload segment for negated rule + lower-priority TLS rule.
+    let mut p_neg = pipeline(&[
+        RuleSpec {
+            priority: 10,
+            id: "drop-not-mac".to_string(),
+            src_cidrs: Vec::new(),
+            dst_cidrs: Vec::new(),
+            ip_protos: vec![6],
+            dst_ports: vec![(443, 443)],
+            cel_expr: "tcp.ja4t != '65535_2-1-3-1-1-8-4_1460_6'".to_string(),
+            action: RuleAction::Drop,
+            mode: RuleMode::Enforce,
+            max_packets: 16,
+            max_bytes: 16_384,
+        },
+        RuleSpec {
+            priority: 20,
+            id: "drop-evil-sni".to_string(),
+            src_cidrs: Vec::new(),
+            dst_cidrs: Vec::new(),
+            ip_protos: vec![6],
+            dst_ports: vec![(443, 443)],
+            cel_expr: "tls.sni == 'evil.test'".to_string(),
+            action: RuleAction::Drop,
+            mode: RuleMode::Enforce,
+            max_packets: 16,
+            max_bytes: 16_384,
+        },
+    ]);
+    let syn_mac = tcp_syn_frame_with_opts(CLIENT, SERVER, 51005, 443, 1, 65535, &mac_opts, &[]);
+    assert_eq!(
+        p_neg.inspect_frame(&syn_mac, 10, &mut rep).verdict,
+        PacketVerdict::Forward
+    );
+    let good_ch = client_hello_record("good.test");
+    assert_eq!(
+        p_neg
+            .inspect_frame(
+                &tcp_frame(CLIENT, SERVER, 51005, 443, 2, &good_ch, false),
+                10,
+                &mut rep
+            )
+            .verdict,
+        PacketVerdict::Forward
+    );
+    let syn_mac2 = tcp_syn_frame_with_opts(CLIENT, SERVER, 51006, 443, 1, 65535, &mac_opts, &[]);
+    assert_eq!(
+        p_neg.inspect_frame(&syn_mac2, 10, &mut rep).verdict,
+        PacketVerdict::Forward
+    );
+    let evil_ch = client_hello_record("evil.test");
+    assert_eq!(
+        p_neg
+            .inspect_frame(
+                &tcp_frame(CLIENT, SERVER, 51006, 443, 2, &evil_ch, false),
+                10,
+                &mut rep
+            )
+            .verdict,
+        PacketVerdict::Drop
+    );
+
+    // 4. Live dataset tcp.ja4t.inDataSet("ja4t_deny")
+    let mut p_ds = pipeline(&[spec(
+        "drop-ja4t-ds",
+        443,
+        6,
+        "tcp.ja4t.inDataSet('ja4t_deny')",
+        RuleMode::Enforce,
+    )]);
+    let mut store = thunderwall_policy::LiveDataSetStore::new();
+    store
+        .apply_patch(
+            "ja4t_deny",
+            thunderwall_policy::LiveDataSetKind::Ja4,
+            &[linux_fp.to_string()],
+            &[],
+            true,
+        )
+        .expect("insert ja4t dataset");
+    p_ds.replace_datasets(std::sync::Arc::new(store));
+    assert_eq!(
+        p_ds.inspect_frame(&syn_bad, 10, &mut rep).verdict,
+        PacketVerdict::Drop
+    );
+    assert_eq!(
+        p_ds.inspect_frame(&syn_good, 10, &mut rep).verdict,
+        PacketVerdict::Forward
+    );
+
+    // 5. SYN flood skip when policy does NOT reference FACT_JA4T: 0 FlowSlab allocations.
+    let mut p_no_ja4t = pipeline(&[spec(
+        "deny-sni",
+        443,
+        6,
+        "tls.sni == 'blocked.example'",
+        RuleMode::Enforce,
+    )]);
+    for port in 52000u16..52100 {
+        let syn = tcp_syn_frame_with_opts(CLIENT, SERVER, port, 443, 1, 64240, &linux_opts, &[]);
+        assert_eq!(
+            p_no_ja4t.inspect_frame(&syn, 10, &mut rep).verdict,
+            PacketVerdict::Forward
+        );
+    }
+    assert_eq!(p_no_ja4t.active_flows(), 0);
+}
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn ndp_rogue_ra_mac_spoof_slaac_rdnss_target_ip_and_redirect() {
+    let auth_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
+    let rogue_mac = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x99];
+    let router_ip = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let all_nodes = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let target_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x55];
+    let dns_ip = [
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53,
+    ];
+
+    let rule_v6 = |prio: u32, id: &str, expr: &str| RuleSpec {
+        priority: prio,
+        id: id.to_string(),
+        src_cidrs: Vec::new(),
+        dst_cidrs: Vec::new(),
+        ip_protos: vec![58],
+        dst_ports: Vec::new(),
+        cel_expr: expr.to_string(),
+        action: RuleAction::Drop,
+        mode: RuleMode::Enforce,
+        max_packets: 16,
+        max_bytes: 16_384,
+    };
+    let mut p = pipeline(&[
+        rule_v6(10, "bad-ndp", "ndp.present && !ndp.valid_proto"),
+        rule_v6(20, "mac-spoof", "ndp.mac_mismatch"),
+        rule_v6(
+            30,
+            "rogue-ra",
+            "ndp.type == 'RA' && ndp.link_mac != '52:54:00:00:00:01'",
+        ),
+        rule_v6(
+            40,
+            "redir-ll",
+            "ndp.type == 'REDIRECT' && ndp.target_ip in ['fe80::/64']",
+        ),
+        rule_v6(50, "drop-rdnss", "ndp.has_slaac && ndp.has_rdnss"),
+    ]);
+    let mut rep = PipelineReport::default();
+
+    let mut auth_ra = vec![
+        134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+    ];
+    auth_ra.extend_from_slice(&auth_mac);
+    assert_eq!(
+        p.inspect_frame(
+            &ipv6_icmpv6_frame(auth_mac, router_ip, all_nodes, 255, auth_ra.clone()),
+            10,
+            &mut rep
+        )
+        .verdict,
+        PacketVerdict::Forward
+    );
+
+    // Rogue RA (different MAC)
+    let mut rogue_ra = vec![
+        134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+    ];
+    rogue_ra.extend_from_slice(&rogue_mac);
+    assert_eq!(
+        p.inspect_frame(
+            &ipv6_icmpv6_frame(rogue_mac, router_ip, all_nodes, 255, rogue_ra),
+            10,
+            &mut rep
+        )
+        .verdict,
+        PacketVerdict::Drop
+    );
+
+    // Spoofed hop_limit=64 RA caught by !ndp.valid_proto
+    assert_eq!(
+        p.inspect_frame(
+            &ipv6_icmpv6_frame(auth_mac, router_ip, all_nodes, 64, auth_ra.clone()),
+            10,
+            &mut rep
+        )
+        .verdict,
+        PacketVerdict::Drop
+    );
+
+    // Ethernet/SLLA mismatch caught by ndp.mac_mismatch
+    assert_eq!(
+        p.inspect_frame(
+            &ipv6_icmpv6_frame(rogue_mac, router_ip, all_nodes, 255, auth_ra),
+            10,
+            &mut rep
+        )
+        .verdict,
+        PacketVerdict::Drop
+    );
+
+    // Redirect targeting fe80::55 dropped
+    let mut redir = vec![137, 0, 0, 0, 0, 0, 0, 0];
+    redir.extend_from_slice(&target_ll);
+    redir.extend_from_slice(&dns_ip);
+    redir.extend_from_slice(&[2, 1]);
+    redir.extend_from_slice(&auth_mac);
+    assert_eq!(
+        p.inspect_frame(
+            &ipv6_icmpv6_frame(auth_mac, router_ip, all_nodes, 255, redir),
+            10,
+            &mut rep
+        )
+        .verdict,
+        PacketVerdict::Drop
+    );
+
+    // RA with SLAAC + RDNSS dropped
+    let mut slaac_rdnss = vec![
+        134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+    ];
+    slaac_rdnss.extend_from_slice(&auth_mac);
+    let mut pio = [0u8; 32];
+    pio[0] = 3;
+    pio[1] = 4;
+    pio[3] = 0xC0;
+    slaac_rdnss.extend_from_slice(&pio);
+    let mut rdnss = [0u8; 24];
+    rdnss[0] = 25;
+    rdnss[1] = 3;
+    rdnss[8..24].copy_from_slice(&dns_ip);
+    slaac_rdnss.extend_from_slice(&rdnss);
+    assert_eq!(
+        p.inspect_frame(
+            &ipv6_icmpv6_frame(auth_mac, router_ip, all_nodes, 255, slaac_rdnss),
+            10,
+            &mut rep
+        )
+        .verdict,
+        PacketVerdict::Drop
+    );
+}
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn gre_ipip_decapsulation_suppresses_l0_offload_and_drops_three_layer_tunnels() {
+    let outer_a = [172, 16, 0, 1];
+    let outer_b = [172, 16, 0, 2];
+    let rule_any = |prio: u32, id: &str, expr: &str| RuleSpec {
+        priority: prio,
+        id: id.to_string(),
+        src_cidrs: Vec::new(),
+        dst_cidrs: Vec::new(),
+        ip_protos: Vec::new(),
+        dst_ports: Vec::new(),
+        cel_expr: expr.to_string(),
+        action: RuleAction::Drop,
+        mode: RuleMode::Enforce,
+        max_packets: 16,
+        max_bytes: 16_384,
+    };
+    let mut p = pipeline(&[
+        rule_any(10, "drop-deep", "tunnel.depth > 1"),
+        rule_any(
+            20,
+            "drop-gre-key",
+            "tunnel.proto == 'GRE' && tunnel.gre_key == 42",
+        ),
+        rule_any(
+            30,
+            "drop-outer",
+            "tunnel.present && tunnel.outer_src_ip in ['198.51.100.0/24']",
+        ),
+        rule_any(40, "drop-evil-sni", "tls.sni == 'evil.test'"),
+    ]);
+    let mut rep = PipelineReport::default();
+
+    let evil_eth = tcp_frame(
+        CLIENT,
+        SERVER,
+        55001,
+        443,
+        1,
+        &client_hello_record("evil.test"),
+        false,
+    );
+    let good_eth = tcp_frame(
+        CLIENT,
+        SERVER,
+        55002,
+        443,
+        1,
+        &client_hello_record("good.test"),
+        false,
+    );
+    let evil_ip = &evil_eth[14..];
+    let good_ip = &good_eth[14..];
+
+    // Inner evil.test inside GRE dropped with offload == None
+    let gre_evil = wrap_ipv4_tunnel(outer_a, outer_b, 47, &gre_wrap_ip(None, evil_ip));
+    let o_evil = p.inspect_frame(&gre_evil, 10, &mut rep);
+    assert_eq!(o_evil.verdict, PacketVerdict::Drop);
+    assert!(o_evil.offload.is_none());
+
+    // Inner good.test inside same GRE passes with offload == None (even after peer ACK!)
+    let gre_good = wrap_ipv4_tunnel(outer_a, outer_b, 47, &gre_wrap_ip(None, good_ip));
+    let o_good = p.inspect_frame(&gre_good, 10, &mut rep);
+    assert_eq!(o_good.verdict, PacketVerdict::Forward);
+    assert!(o_good.offload.is_none());
+    let ack_eth = tcp_ack_frame(
+        SERVER,
+        CLIENT,
+        443,
+        55002,
+        1,
+        1 + client_hello_record("good.test").len() as u32,
+        0x10,
+        &[],
+    );
+    let gre_ack = wrap_ipv4_tunnel(outer_b, outer_a, 47, &gre_wrap_ip(None, &ack_eth[14..]));
+    let o_ack = p.inspect_frame(&gre_ack, 10, &mut rep);
+    assert_eq!(o_ack.verdict, PacketVerdict::Forward);
+    assert!(o_ack.offload.is_none());
+
+    // GRE with key == 42 dropped
+    let gre_k42 = wrap_ipv4_tunnel(outer_a, outer_b, 47, &gre_wrap_ip(Some(42), good_ip));
+    assert_eq!(
+        p.inspect_frame(&gre_k42, 10, &mut rep).verdict,
+        PacketVerdict::Drop
+    );
+
+    // Outer source CIDR match dropped
+    let ipip_bad_src = wrap_ipv4_tunnel([198, 51, 100, 9], outer_b, 4, good_ip);
+    assert_eq!(
+        p.inspect_frame(&ipip_bad_src, 10, &mut rep).verdict,
+        PacketVerdict::Drop
+    );
+
+    // 2-layer GRE-in-IPIP caught by tunnel.depth > 1
+    let inner_gre = gre_wrap_ip(None, good_ip);
+    let mid = wrap_ipv4_tunnel([10, 9, 0, 1], [10, 9, 0, 2], 47, &inner_gre);
+    let two_layer = wrap_ipv4_tunnel(outer_a, outer_b, 4, &mid[14..]);
+    assert_eq!(
+        p.inspect_frame(&two_layer, 10, &mut rep).verdict,
+        PacketVerdict::Drop
+    );
+
+    // 3-layer tunnel fails closed even under allow-all policy
+    let mut p_allow = pipeline(&[]);
+    let l2 = wrap_ipv4_tunnel([10, 8, 0, 1], [10, 8, 0, 2], 4, &mid[14..]);
+    let l3 = wrap_ipv4_tunnel(outer_a, outer_b, 4, &l2[14..]);
+    let o_l3 = p_allow.inspect_frame(&l3, 10, &mut rep);
+    assert_eq!(o_l3.verdict, PacketVerdict::Drop);
+    assert!(o_l3.offload.is_none());
+    assert_eq!(rep.dropped_malformed, 1);
+
+    // Untunneled allowed flow must NOT let a colliding inner 5-tuple in GRE(key=42) bypass,
+    // and the colliding tunnel packet must NOT corrupt the untunneled FlowSlab entry.
+    let untun_eth = tcp_frame(
+        CLIENT,
+        SERVER,
+        55009,
+        443,
+        1,
+        &client_hello_record("good.test"),
+        false,
+    );
+    let o_untun = p.inspect_frame(&untun_eth, 10, &mut rep);
+    assert_eq!(o_untun.verdict, PacketVerdict::Forward);
+    let untun_ack = tcp_ack_frame(
+        SERVER,
+        CLIENT,
+        443,
+        55009,
+        1,
+        1 + client_hello_record("good.test").len() as u32,
+        0x10,
+        &[],
+    );
+    let o_untun_ack = p.inspect_frame(&untun_ack, 10, &mut rep);
+    assert_eq!(
+        o_untun_ack
+            .offload
+            .expect("untunneled allow offload")
+            .action,
+        RuleAction::Allow
+    );
+    let colliding_gre_k42 = wrap_ipv4_tunnel(
+        outer_a,
+        outer_b,
+        47,
+        &gre_wrap_ip(Some(42), &untun_eth[14..]),
+    );
+    let o_col = p.inspect_frame(&colliding_gre_k42, 10, &mut rep);
+    assert_eq!(o_col.verdict, PacketVerdict::Drop);
+    assert!(o_col.offload.is_none());
+    let o_untun_after = p.inspect_frame(&untun_eth, 10, &mut rep);
+    assert_eq!(o_untun_after.verdict, PacketVerdict::Forward);
+    assert!(o_untun_after.offload.is_none());
+}

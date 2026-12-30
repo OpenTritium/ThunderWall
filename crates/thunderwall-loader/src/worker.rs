@@ -472,7 +472,7 @@ fn handle_lifecycle_ctrl(
     let Ok(ParsedFrame::Ip(pkt)) = parse_frame(frame) else {
         return;
     };
-    if pkt.ip_proto != IP_PROTO_TCP || !pkt.csum_valid {
+    if pkt.ip_proto != IP_PROTO_TCP || !pkt.csum_valid || pkt.tunnel.depth > 0 {
         return;
     }
     if (pkt.tcp_flags & (TCP_SYN | TCP_FIN | TCP_RST)) == 0 {

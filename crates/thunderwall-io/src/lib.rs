@@ -17,7 +17,7 @@ pub use afxdp_abi::{
     AfXdpConfig, AfXdpConfigError, SockaddrXdp, XdpBindMode, XdpDesc, XdpMmapOffsets,
     XdpRingOffset, XdpUmemReg,
 };
-pub use parse::{ArpInfo, ParseError, ParsedFrame, ParsedIp, parse_frame};
+pub use parse::{ArpInfo, ParseError, ParsedFrame, ParsedIp, TunnelMeta, parse_frame};
 pub use pcap::{PcapByteOrder, PcapIo, PcapTimestampUnit, PcapWriter, write_pcap};
 pub use poller::{AdaptivePoller, PollAction};
 pub use ring::{DescRing, RingError};

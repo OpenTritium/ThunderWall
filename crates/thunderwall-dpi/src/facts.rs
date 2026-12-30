@@ -2,7 +2,8 @@
 
 pub use thunderwall_common::{
     FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP,
-    FACT_IP_FRAG, FACT_L3_L4, FACT_PLUGIN, FACT_TCP_OVERLAP, FACT_TLS,
+    FACT_IP_FRAG, FACT_JA4T, FACT_L3_L4, FACT_NDP, FACT_PLUGIN, FACT_TCP_OVERLAP, FACT_TLS,
+    FACT_TUNNEL,
 };
 
 /// Objective atomic facts extracted from one direction of a flow.

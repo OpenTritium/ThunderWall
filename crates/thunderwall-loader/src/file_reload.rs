@@ -419,6 +419,10 @@ fn parse_protos(raw: &str, line_no: usize) -> Result<Vec<u8>, String> {
             "udp" => 17,
             "icmp" => 1,
             "icmpv6" => 58,
+            "ipip" => 4,
+            "ip6ip" | "ipv6_encap" => 41,
+            "gre" => 47,
+            "esp" => 50,
             "" => return Err(format!("line {line_no}: empty protocol in '{raw}'")),
             _ => parse_strict_u8(item)
                 .map_err(|err| format!("line {line_no}: invalid protocol '{item}': {err}"))?,

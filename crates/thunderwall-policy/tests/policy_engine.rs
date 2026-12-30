@@ -1,12 +1,12 @@
 use thunderwall_common::{
     FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP,
-    FACT_L3_L4, FACT_OPENVPN, FACT_PLUGIN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS,
-    FACT_WIREGUARD,
+    FACT_JA4T, FACT_L3_L4, FACT_NDP, FACT_OPENVPN, FACT_PLUGIN, FACT_QUIC, FACT_SSH,
+    FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL, FACT_WIREGUARD,
 };
 use thunderwall_policy::{
-    CandidateMask2048, Cidr, CompileErrorCode, ExprArena, FactView, FieldId, FieldType,
-    MAX_EXPR_DEPTH, PacketMeta, ParseErrorKind, PolicyCompiler, RuleAction, RuleMode, RuleSpec,
-    parse_expr, parser::parse_into_arena,
+    CandidateMask2048, Cidr, CompileErrorCode, EstablishedFingerprint, ExprArena, FactView,
+    FieldId, FieldType, MAX_EXPR_DEPTH, PacketMeta, ParseErrorKind, PolicyCompiler, RuleAction,
+    RuleMode, RuleSpec, parse_expr, parser::parse_into_arena,
 };
 
 #[allow(clippy::struct_excessive_bools)]
@@ -42,6 +42,30 @@ struct MockFacts {
     plugin_detail: &'static str,
     plugin_tag: u64,
     plugin_aux: u64,
+    tcp_ja4t: &'static str,
+    tcp_window: u64,
+    tcp_mss: u64,
+    tcp_wscale: u64,
+    ndp_present: bool,
+    ndp_valid_proto: bool,
+    ndp_type: u64,
+    ndp_router_lifetime: u64,
+    ndp_ra_managed: bool,
+    ndp_ra_other: bool,
+    ndp_na_router: bool,
+    ndp_na_override: bool,
+    ndp_has_slaac: bool,
+    ndp_has_rdnss: bool,
+    ndp_mac_mismatch: bool,
+    ndp_link_mac: &'static str,
+    ndp_target_ip: ([u8; 16], u8),
+    tunnel_present: bool,
+    tunnel_depth: u64,
+    tunnel_proto: u64,
+    tunnel_gre_key: u64,
+    tunnel_has_gre_key: bool,
+    tunnel_outer_src_ip: ([u8; 16], u8),
+    tunnel_outer_dst_ip: ([u8; 16], u8),
 }
 
 impl FactView for MockFacts {
@@ -60,6 +84,17 @@ impl FactView for MockFacts {
             FieldId::DnsCacheHit => self.dns_cache_hit,
             FieldId::DnsMismatch => self.dns_mismatch,
             FieldId::PluginMatched => self.plugin_matched,
+            FieldId::NdpPresent => self.ndp_present,
+            FieldId::NdpValidProto => self.ndp_valid_proto,
+            FieldId::NdpRaManaged => self.ndp_ra_managed,
+            FieldId::NdpRaOther => self.ndp_ra_other,
+            FieldId::NdpNaRouter => self.ndp_na_router,
+            FieldId::NdpNaOverride => self.ndp_na_override,
+            FieldId::NdpHasSlaac => self.ndp_has_slaac,
+            FieldId::NdpHasRdnss => self.ndp_has_rdnss,
+            FieldId::NdpMacMismatch => self.ndp_mac_mismatch,
+            FieldId::TunnelPresent => self.tunnel_present,
+            FieldId::TunnelHasGreKey => self.tunnel_has_gre_key,
             _ => false,
         }
     }
@@ -72,6 +107,14 @@ impl FactView for MockFacts {
             FieldId::DnsQnameLen => self.dns_qname_len,
             FieldId::PluginTag => self.plugin_tag,
             FieldId::PluginAux => self.plugin_aux,
+            FieldId::TcpWindow => self.tcp_window,
+            FieldId::TcpMss => self.tcp_mss,
+            FieldId::TcpWscale => self.tcp_wscale,
+            FieldId::NdpType => self.ndp_type,
+            FieldId::NdpRouterLifetime => self.ndp_router_lifetime,
+            FieldId::TunnelDepth => self.tunnel_depth,
+            FieldId::TunnelProto => self.tunnel_proto,
+            FieldId::TunnelGreKey => self.tunnel_gre_key,
             _ => 0,
         }
     }
@@ -89,7 +132,18 @@ impl FactView for MockFacts {
             FieldId::TlsJa4 => self.tls_ja4,
             FieldId::PluginProto => self.plugin_proto,
             FieldId::PluginDetail => self.plugin_detail,
+            FieldId::TcpJa4t => self.tcp_ja4t,
+            FieldId::NdpLinkMac => self.ndp_link_mac,
             _ => "",
+        }
+    }
+
+    fn get_ip(&self, field: FieldId) -> ([u8; 16], u8) {
+        match field {
+            FieldId::NdpTargetIp => self.ndp_target_ip,
+            FieldId::TunnelOuterSrcIp => self.tunnel_outer_src_ip,
+            FieldId::TunnelOuterDstIp => self.tunnel_outer_dst_ip,
+            _ => ([0u8; 16], 0),
         }
     }
 }
@@ -310,6 +364,125 @@ fn field_ids_map_cleanly_to_types_and_fact_bits() {
             FieldId::PluginAux,
             FieldType::U64,
             FACT_PLUGIN,
+        ),
+        ("tcp.ja4t", FieldId::TcpJa4t, FieldType::Str, FACT_JA4T),
+        ("tcp.window", FieldId::TcpWindow, FieldType::U64, FACT_JA4T),
+        ("tcp.mss", FieldId::TcpMss, FieldType::U64, FACT_JA4T),
+        ("tcp.wscale", FieldId::TcpWscale, FieldType::U64, FACT_JA4T),
+        (
+            "ndp.present",
+            FieldId::NdpPresent,
+            FieldType::Bool,
+            FACT_NDP,
+        ),
+        (
+            "ndp.valid_proto",
+            FieldId::NdpValidProto,
+            FieldType::Bool,
+            FACT_NDP,
+        ),
+        ("ndp.type", FieldId::NdpType, FieldType::U64, FACT_NDP),
+        (
+            "ndp.router_lifetime",
+            FieldId::NdpRouterLifetime,
+            FieldType::U64,
+            FACT_NDP,
+        ),
+        (
+            "ndp.ra_managed",
+            FieldId::NdpRaManaged,
+            FieldType::Bool,
+            FACT_NDP,
+        ),
+        (
+            "ndp.ra_other",
+            FieldId::NdpRaOther,
+            FieldType::Bool,
+            FACT_NDP,
+        ),
+        (
+            "ndp.na_router",
+            FieldId::NdpNaRouter,
+            FieldType::Bool,
+            FACT_NDP,
+        ),
+        (
+            "ndp.na_override",
+            FieldId::NdpNaOverride,
+            FieldType::Bool,
+            FACT_NDP,
+        ),
+        (
+            "ndp.has_slaac",
+            FieldId::NdpHasSlaac,
+            FieldType::Bool,
+            FACT_NDP,
+        ),
+        (
+            "ndp.has_rdnss",
+            FieldId::NdpHasRdnss,
+            FieldType::Bool,
+            FACT_NDP,
+        ),
+        (
+            "ndp.mac_mismatch",
+            FieldId::NdpMacMismatch,
+            FieldType::Bool,
+            FACT_NDP,
+        ),
+        (
+            "ndp.link_mac",
+            FieldId::NdpLinkMac,
+            FieldType::Str,
+            FACT_NDP,
+        ),
+        (
+            "ndp.target_ip",
+            FieldId::NdpTargetIp,
+            FieldType::Ip,
+            FACT_NDP,
+        ),
+        (
+            "tunnel.present",
+            FieldId::TunnelPresent,
+            FieldType::Bool,
+            FACT_TUNNEL,
+        ),
+        (
+            "tunnel.depth",
+            FieldId::TunnelDepth,
+            FieldType::U64,
+            FACT_TUNNEL,
+        ),
+        (
+            "tunnel.proto",
+            FieldId::TunnelProto,
+            FieldType::U64,
+            FACT_TUNNEL,
+        ),
+        (
+            "tunnel.gre_key",
+            FieldId::TunnelGreKey,
+            FieldType::U64,
+            FACT_TUNNEL,
+        ),
+        (
+            "tunnel.has_gre_key",
+            FieldId::TunnelHasGreKey,
+            FieldType::Bool,
+            FACT_TUNNEL,
+        ),
+        (
+            "tunnel.outer_src_ip",
+            FieldId::TunnelOuterSrcIp,
+            FieldType::Ip,
+            FACT_TUNNEL,
+        ),
+        (
+            "tunnel.outer_dst_ip",
+            FieldId::TunnelOuterDstIp,
+            FieldType::Ip,
+            FACT_TUNNEL,
         ),
     ];
 
@@ -1152,4 +1325,158 @@ fn plugin_fields_parse_typecheck_and_eval_case_insensitively() {
         let err = parse_expr(bad).expect_err(&format!("expected type error for {bad}"));
         assert_eq!(err.kind, ParseErrorKind::TypeMismatch, "expr={bad}: {err}");
     }
+}
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
+    let policy = PolicyCompiler::compile(
+        &[
+            rule(
+                "drop-ra",
+                10,
+                "ndp.type == 'RA' && ndp.link_mac != '52:54:00:00:00:01'",
+                RuleAction::Drop,
+            ),
+            rule(
+                "drop-ndp-list",
+                20,
+                "ndp.type in ['RA', 'REDIRECT'] && ndp.target_ip in ['fe80::/64']",
+                RuleAction::Drop,
+            ),
+            rule(
+                "drop-gre",
+                30,
+                "tunnel.proto == 'GRE' && tunnel.outer_src_ip == '10.0.0.1'",
+                RuleAction::Drop,
+            ),
+            rule(
+                "drop-tunnel-list",
+                40,
+                "tunnel.proto in ['GRE', 'IPIP', 'IP6IP']",
+                RuleAction::Drop,
+            ),
+            rule(
+                "drop-ja4t",
+                50,
+                "tcp.ja4t == '64240_2-4-8-1-3_1460_7' && tcp.window == 64240 && tcp.mss == 1460 && tcp.wscale == 7",
+                RuleAction::Drop,
+            ),
+        ],
+        RuleAction::Allow,
+    )
+    .expect("wave14 policy compiles");
+
+    let meta = PacketMeta::from_ipv4([192, 168, 1, 1], [10, 0, 0, 1], 6, 50_000, 443, 0);
+
+    // NDP symbolic + case-insensitive MAC
+    let mut rogue_ra = MockFacts {
+        ndp_type: 134,
+        ndp_link_mac: "AA:BB:CC:DD:EE:FF",
+        ..MockFacts::default()
+    };
+    let o_ra = policy.eval_lazy(&meta, &mut rogue_ra, FACT_L3_L4, |m, _| m);
+    assert_eq!(o_ra.matched_rule_id, Some(0));
+
+    let mut auth_ra = MockFacts {
+        ndp_type: 134,
+        ndp_link_mac: "52:54:00:00:00:01",
+        ndp_target_ip: ([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 6),
+        ..MockFacts::default()
+    };
+    let o_ra_list = policy.eval_lazy(&meta, &mut auth_ra, FACT_L3_L4, |m, _| m);
+    assert_eq!(o_ra_list.matched_rule_id, Some(1));
+
+    // Absent IP (ip_version == 0) must never match == or in [...]
+    let mut absent_ip = MockFacts {
+        ndp_type: 137,
+        ..MockFacts::default()
+    };
+    assert_eq!(
+        policy
+            .eval_lazy(&meta, &mut absent_ip, FACT_L3_L4, |m, _| m)
+            .matched_rule_id,
+        None
+    );
+
+    // Tunnel symbolic + outer_src_ip match
+    let mut outer_ip = [0u8; 16];
+    outer_ip[..4].copy_from_slice(&[10, 0, 0, 1]);
+    let mut gre = MockFacts {
+        tunnel_proto: 47,
+        tunnel_outer_src_ip: (outer_ip, 4),
+        ..MockFacts::default()
+    };
+    assert_eq!(
+        policy
+            .eval_lazy(&meta, &mut gre, FACT_L3_L4, |m, _| m)
+            .matched_rule_id,
+        Some(2)
+    );
+
+    let mut ip6ip = MockFacts {
+        tunnel_proto: 41,
+        ..MockFacts::default()
+    };
+    assert_eq!(
+        policy
+            .eval_lazy(&meta, &mut ip6ip, FACT_L3_L4, |m, _| m)
+            .matched_rule_id,
+        Some(3)
+    );
+
+    // JA4T match
+    let mut syn = MockFacts {
+        tcp_ja4t: "64240_2-4-8-1-3_1460_7",
+        tcp_window: 64240,
+        tcp_mss: 1460,
+        tcp_wscale: 7,
+        ..MockFacts::default()
+    };
+    assert_eq!(
+        policy
+            .eval_lazy(&meta, &mut syn, FACT_L3_L4, |m, _| m)
+            .matched_rule_id,
+        Some(4)
+    );
+
+    // Unknown symbol rejected
+    for bad in ["ndp.type == 'BOGUS'", "tunnel.proto == 'BOGUS'"] {
+        let err = parse_expr(bad).expect_err(&format!("expected invalid literal for {bad}"));
+        assert_eq!(
+            err.kind,
+            ParseErrorKind::InvalidLiteral,
+            "expr={bad}: {err}"
+        );
+    }
+
+    // Evict safety: tunnel.outer_src_ip == '10.0.0.1' MUST NOT match fp.dst_ip == 10.0.0.1
+    let evict_policy = PolicyCompiler::compile(
+        &[rule(
+            "drop-outer",
+            10,
+            "tunnel.outer_src_ip == '10.0.0.1'",
+            RuleAction::Drop,
+        )],
+        RuleAction::Allow,
+    )
+    .expect("evict policy compiles");
+    let mut src_ip = [0u8; 16];
+    src_ip[..4].copy_from_slice(&[192, 168, 1, 1]);
+    let mut dst_ip = [0u8; 16];
+    dst_ip[..4].copy_from_slice(&[10, 0, 0, 1]);
+    let fp = EstablishedFingerprint {
+        src_ip,
+        dst_ip,
+        ip_version: 4,
+        ip_proto: 6,
+        src_port: 50_000,
+        dst_port: 443,
+        vlan_id: 0,
+        sni_hash: 0,
+        etld1_hash: 0,
+        ja4_hash: 0,
+        app_proto_id: 0,
+    };
+    assert_eq!(evict_policy.should_evict_established(&fp), None);
 }

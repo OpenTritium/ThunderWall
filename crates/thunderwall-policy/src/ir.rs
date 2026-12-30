@@ -4,8 +4,8 @@ use std::ops::Range;
 
 use thunderwall_common::{
     FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP,
-    FACT_L3_L4, FACT_OPENVPN, FACT_PLUGIN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS,
-    FACT_WIREGUARD,
+    FACT_JA4T, FACT_L3_L4, FACT_NDP, FACT_OPENVPN, FACT_PLUGIN, FACT_QUIC, FACT_SSH,
+    FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL, FACT_WIREGUARD,
 };
 
 use crate::RuleAction;
@@ -72,6 +72,30 @@ pub enum FieldId {
     PluginDetail,
     PluginTag,
     PluginAux,
+    TcpJa4t,
+    TcpWindow,
+    TcpMss,
+    TcpWscale,
+    NdpPresent,
+    NdpValidProto,
+    NdpType,
+    NdpRouterLifetime,
+    NdpRaManaged,
+    NdpRaOther,
+    NdpNaRouter,
+    NdpNaOverride,
+    NdpHasSlaac,
+    NdpHasRdnss,
+    NdpMacMismatch,
+    NdpLinkMac,
+    NdpTargetIp,
+    TunnelPresent,
+    TunnelDepth,
+    TunnelProto,
+    TunnelGreKey,
+    TunnelHasGreKey,
+    TunnelOuterSrcIp,
+    TunnelOuterDstIp,
 }
 
 impl FieldId {
@@ -125,6 +149,30 @@ impl FieldId {
             "plugin.detail" => Some(Self::PluginDetail),
             "plugin.tag" => Some(Self::PluginTag),
             "plugin.aux" => Some(Self::PluginAux),
+            "tcp.ja4t" => Some(Self::TcpJa4t),
+            "tcp.window" => Some(Self::TcpWindow),
+            "tcp.mss" => Some(Self::TcpMss),
+            "tcp.wscale" => Some(Self::TcpWscale),
+            "ndp.present" => Some(Self::NdpPresent),
+            "ndp.valid_proto" => Some(Self::NdpValidProto),
+            "ndp.type" => Some(Self::NdpType),
+            "ndp.router_lifetime" => Some(Self::NdpRouterLifetime),
+            "ndp.ra_managed" => Some(Self::NdpRaManaged),
+            "ndp.ra_other" => Some(Self::NdpRaOther),
+            "ndp.na_router" => Some(Self::NdpNaRouter),
+            "ndp.na_override" => Some(Self::NdpNaOverride),
+            "ndp.has_slaac" => Some(Self::NdpHasSlaac),
+            "ndp.has_rdnss" => Some(Self::NdpHasRdnss),
+            "ndp.mac_mismatch" => Some(Self::NdpMacMismatch),
+            "ndp.link_mac" => Some(Self::NdpLinkMac),
+            "ndp.target_ip" => Some(Self::NdpTargetIp),
+            "tunnel.present" => Some(Self::TunnelPresent),
+            "tunnel.depth" => Some(Self::TunnelDepth),
+            "tunnel.proto" => Some(Self::TunnelProto),
+            "tunnel.gre_key" => Some(Self::TunnelGreKey),
+            "tunnel.has_gre_key" => Some(Self::TunnelHasGreKey),
+            "tunnel.outer_src_ip" => Some(Self::TunnelOuterSrcIp),
+            "tunnel.outer_dst_ip" => Some(Self::TunnelOuterDstIp),
             _ => None,
         }
     }
@@ -180,6 +228,30 @@ impl FieldId {
             Self::PluginDetail => "plugin.detail",
             Self::PluginTag => "plugin.tag",
             Self::PluginAux => "plugin.aux",
+            Self::TcpJa4t => "tcp.ja4t",
+            Self::TcpWindow => "tcp.window",
+            Self::TcpMss => "tcp.mss",
+            Self::TcpWscale => "tcp.wscale",
+            Self::NdpPresent => "ndp.present",
+            Self::NdpValidProto => "ndp.valid_proto",
+            Self::NdpType => "ndp.type",
+            Self::NdpRouterLifetime => "ndp.router_lifetime",
+            Self::NdpRaManaged => "ndp.ra_managed",
+            Self::NdpRaOther => "ndp.ra_other",
+            Self::NdpNaRouter => "ndp.na_router",
+            Self::NdpNaOverride => "ndp.na_override",
+            Self::NdpHasSlaac => "ndp.has_slaac",
+            Self::NdpHasRdnss => "ndp.has_rdnss",
+            Self::NdpMacMismatch => "ndp.mac_mismatch",
+            Self::NdpLinkMac => "ndp.link_mac",
+            Self::NdpTargetIp => "ndp.target_ip",
+            Self::TunnelPresent => "tunnel.present",
+            Self::TunnelDepth => "tunnel.depth",
+            Self::TunnelProto => "tunnel.proto",
+            Self::TunnelGreKey => "tunnel.gre_key",
+            Self::TunnelHasGreKey => "tunnel.has_gre_key",
+            Self::TunnelOuterSrcIp => "tunnel.outer_src_ip",
+            Self::TunnelOuterDstIp => "tunnel.outer_dst_ip",
         }
     }
 
@@ -190,7 +262,11 @@ impl FieldId {
     #[allow(clippy::trivially_copy_pass_by_ref)]
     pub const fn field_type(&self) -> FieldType {
         match self {
-            Self::SrcIp | Self::DstIp => FieldType::Ip,
+            Self::SrcIp
+            | Self::DstIp
+            | Self::NdpTargetIp
+            | Self::TunnelOuterSrcIp
+            | Self::TunnelOuterDstIp => FieldType::Ip,
             Self::IpProto
             | Self::DstPort
             | Self::SrcPort
@@ -203,7 +279,15 @@ impl FieldId {
             | Self::WgKind
             | Self::OvpnOpcode
             | Self::PluginTag
-            | Self::PluginAux => FieldType::U64,
+            | Self::PluginAux
+            | Self::TcpWindow
+            | Self::TcpMss
+            | Self::TcpWscale
+            | Self::NdpType
+            | Self::NdpRouterLifetime
+            | Self::TunnelDepth
+            | Self::TunnelProto
+            | Self::TunnelGreKey => FieldType::U64,
             Self::DnsQname
             | Self::DnsEtld1
             | Self::HttpMethod
@@ -216,7 +300,9 @@ impl FieldId {
             | Self::SshVersion
             | Self::SshSoftware
             | Self::PluginProto
-            | Self::PluginDetail => FieldType::Str,
+            | Self::PluginDetail
+            | Self::TcpJa4t
+            | Self::NdpLinkMac => FieldType::Str,
             Self::DnsValidProto
             | Self::DnsAd
             | Self::DnsCd
@@ -235,7 +321,18 @@ impl FieldId {
             | Self::WgPresent
             | Self::OvpnPresent
             | Self::OvpnIsControlReset
-            | Self::PluginMatched => FieldType::Bool,
+            | Self::PluginMatched
+            | Self::NdpPresent
+            | Self::NdpValidProto
+            | Self::NdpRaManaged
+            | Self::NdpRaOther
+            | Self::NdpNaRouter
+            | Self::NdpNaOverride
+            | Self::NdpHasSlaac
+            | Self::NdpHasRdnss
+            | Self::NdpMacMismatch
+            | Self::TunnelPresent
+            | Self::TunnelHasGreKey => FieldType::Bool,
         }
     }
 
@@ -281,6 +378,27 @@ impl FieldId {
             | Self::PluginDetail
             | Self::PluginTag
             | Self::PluginAux => FACT_PLUGIN,
+            Self::TcpJa4t | Self::TcpWindow | Self::TcpMss | Self::TcpWscale => FACT_JA4T,
+            Self::NdpPresent
+            | Self::NdpValidProto
+            | Self::NdpType
+            | Self::NdpRouterLifetime
+            | Self::NdpRaManaged
+            | Self::NdpRaOther
+            | Self::NdpNaRouter
+            | Self::NdpNaOverride
+            | Self::NdpHasSlaac
+            | Self::NdpHasRdnss
+            | Self::NdpMacMismatch
+            | Self::NdpLinkMac
+            | Self::NdpTargetIp => FACT_NDP,
+            Self::TunnelPresent
+            | Self::TunnelDepth
+            | Self::TunnelProto
+            | Self::TunnelGreKey
+            | Self::TunnelHasGreKey
+            | Self::TunnelOuterSrcIp
+            | Self::TunnelOuterDstIp => FACT_TUNNEL,
         }
     }
 
@@ -295,6 +413,7 @@ impl FieldId {
                 | Self::TlsSni
                 | Self::TlsEtld1
                 | Self::PluginProto
+                | Self::NdpLinkMac
         )
     }
 }
@@ -309,6 +428,11 @@ pub trait FactView {
 
     /// Returns the borrowed slice of a string field.
     fn get_str(&self, field: FieldId) -> &str;
+
+    /// Returns `(ip_bytes, ip_version)` for non-meta IP fields (`ip_version == 0` when absent).
+    fn get_ip(&self, _field: FieldId) -> ([u8; 16], u8) {
+        ([0u8; 16], 0)
+    }
 
     /// Returns `true` when `value` for `field` belongs to live Stage 1 dataset `set_id`.
     fn in_dataset(&self, _set_id: &str, _field: FieldId, _value: &str) -> bool {

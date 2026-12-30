@@ -1,5 +1,9 @@
 //! Pure-Rust hashing and public-suffix helpers (zero external dependencies, zero heap allocation).
 
+/// Standard FNV-1a 32-bit offset basis.
+const FNV1A_32_OFFSET: u32 = 0x811c_9dc5;
+/// Standard FNV-1a 32-bit prime.
+const FNV1A_32_PRIME: u32 = 0x0100_0193;
 /// Standard FNV-1a 64-bit offset basis.
 const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 /// Standard FNV-1a 64-bit prime.
@@ -92,6 +96,17 @@ const TWO_PART_SUFFIXES: [&str; 16] = [
 ];
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Computes the 32-bit FNV-1a hash of `bytes`.
+#[inline]
+pub fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash = FNV1A_32_OFFSET;
+    for &byte in bytes {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(FNV1A_32_PRIME);
+    }
+    hash
+}
 
 /// Computes the 64-bit FNV-1a hash of `bytes`.
 #[inline]
@@ -357,6 +372,8 @@ mod tests {
 
     #[test]
     fn fnv1a_vectors_and_case_folding() {
+        assert_eq!(fnv1a_32(b""), 0x811c_9dc5);
+        assert_eq!(fnv1a_32(b"foobar"), 0xbf9c_f968);
         assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
         assert_eq!(

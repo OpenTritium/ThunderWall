@@ -391,3 +391,15 @@ fn file_reload_event_is_empty_only_when_no_updates_are_present() {
     ev.stage0_deny = Some((vec!["192.0.2.0/24".to_owned()], Vec::new()));
     assert!(!ev.is_empty());
 }
+
+#[test]
+fn rules_file_accepts_ipip_ip6ip_gre_and_esp_protocol_names() {
+    let parsed = parse_rules_file(
+        "10 drop-ipip drop enforce ipip any tunnel.present\n\
+         20 drop-ip6ip drop enforce ip6ip,ipv6_encap any tunnel.present\n\
+         30 drop-gre drop enforce gre any tunnel.proto == 'GRE'\n\
+         40 drop-esp drop enforce esp any ip.proto == 50\n",
+    )
+    .expect("tunnel protocol names must parse");
+    assert_eq!(parsed.snapshot.rule_count(), 4);
+}

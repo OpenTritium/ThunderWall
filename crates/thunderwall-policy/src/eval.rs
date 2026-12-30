@@ -223,8 +223,8 @@ impl PolicySnapshot {
                 addr,
                 ip_version,
             } => {
-                let ip = read_ip(*field, meta);
-                let matches = meta.ip_version == *ip_version
+                let (ip, actual_ver) = read_ip(*field, meta, view);
+                let matches = actual_ver == *ip_version
                     && if *ip_version == 4 {
                         ip[..4] == addr[..4]
                     } else {
@@ -233,10 +233,10 @@ impl PolicySnapshot {
                 matches == *eq
             }
             ExprNode::InCidrList { field, range } => {
-                let ip = read_ip(*field, meta);
+                let (ip, actual_ver) = read_ip(*field, meta, view);
                 self.arena.cidr_pool[range.clone()]
                     .iter()
-                    .any(|cidr| cidr.matches(ip, meta.ip_version))
+                    .any(|cidr| cidr.matches(&ip, actual_ver))
             }
             ExprNode::Not(_) | ExprNode::And(_, _) | ExprNode::Or(_, _) => unreachable!(),
         }
@@ -255,10 +255,11 @@ fn read_u64<V: FactView>(field: FieldId, meta: &PacketMeta, view: &V) -> u64 {
 }
 
 #[inline]
-const fn read_ip(field: FieldId, meta: &PacketMeta) -> &[u8; 16] {
+fn read_ip<V: FactView>(field: FieldId, meta: &PacketMeta, view: &V) -> ([u8; 16], u8) {
     match field {
-        FieldId::SrcIp => &meta.src_ip,
-        _ => &meta.dst_ip,
+        FieldId::SrcIp => (meta.src_ip, meta.ip_version),
+        FieldId::DstIp => (meta.dst_ip, meta.ip_version),
+        other => view.get_ip(other),
     }
 }
 

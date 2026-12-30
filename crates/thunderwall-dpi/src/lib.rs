@@ -28,7 +28,8 @@ pub use crypto::{
 pub use dns_cache::{DnsCache, DnsEntry};
 pub use facts::{
     FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP,
-    FACT_IP_FRAG, FACT_L3_L4, FACT_PLUGIN, FACT_TCP_OVERLAP, FACT_TLS, FlowFacts,
+    FACT_IP_FRAG, FACT_JA4T, FACT_L3_L4, FACT_NDP, FACT_PLUGIN, FACT_TCP_OVERLAP, FACT_TLS,
+    FACT_TUNNEL, FlowFacts,
 };
 pub use fet::{FetResult, classify_fet};
 pub use flow::{FlowEntry, FlowEntryHot, FlowEntryMeta, FlowMeta, Stage2State};
@@ -37,9 +38,16 @@ pub use frag::{
     DEFAULT_FRAG_TIMEOUT_MS, DEFAULT_MAX_DATAGRAM_BYTES, DEFAULT_MAX_DATAGRAMS, FragError,
     FragInput, FragKey, FragStatus, IpFragReasm,
 };
-pub use hash::{extract_etld1, fnv1a_64, fnv1a_64_ascii_lower, sha256, sha256_trunc12_hex};
+pub use hash::{
+    extract_etld1, fnv1a_32, fnv1a_64, fnv1a_64_ascii_lower, sha256, sha256_trunc12_hex,
+};
 pub use parsers::dns::{DnsAnswer, DnsFacts, parse_dns, parse_dns_tcp};
 pub use parsers::http::{HttpFacts, HttpParseStatus, MAX_HTTP_HEADER_BYTES, parse_http1_request};
+pub use parsers::ja4t::{Ja4tFacts, MAX_JA4T_LEN, parse_ja4t};
+pub use parsers::ndp::{
+    ICMPV6_NDP_NA, ICMPV6_NDP_NS, ICMPV6_NDP_RA, ICMPV6_NDP_REDIRECT, ICMPV6_NDP_RS,
+    MAX_NDP_OPTIONS, NdpFacts, parse_ndp,
+};
 pub use parsers::quic::{
     MAX_QUIC_CRYPTO_BYTES, MAX_QUIC_INITIAL_PACKETS, QUIC_V1_INITIAL_SALT, QUIC_V2_INITIAL_SALT,
     QUIC_VERSION_1, QUIC_VERSION_2, QuicCryptoReasm, QuicError, QuicFacts, QuicInitialKeys,
