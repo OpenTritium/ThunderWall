@@ -9,6 +9,7 @@ use std::env;
 use std::ffi::CString;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
@@ -24,7 +25,8 @@ use aya::Ebpf;
 use aya::Pod;
 use aya::maps::lpm_trie::Key as LpmKey;
 use aya::maps::{Array, DevMap, HashMap, LpmTrie, RingBuf, XskMap};
-use aya::programs::links::FdLink;
+use aya::programs::links::{FdLink, PinnedLink};
+use aya::programs::xdp::XdpLink;
 use aya::programs::{Xdp, XdpMode};
 use control_bridge::{OverrideTracker, PodAllow, PodBlock, PodGlobalCfg, PodKey};
 use file_reload::DirReloader;
@@ -73,6 +75,31 @@ const STATS_TRACKER_CAPACITY: usize = 16_384;
 const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
 const LIFECYCLE_CAPACITY: usize = 4_096;
 
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+fn install_shutdown_handlers() -> std::io::Result<()> {
+    // SAFETY: `libc::sigaction` is plain-old-data and zero-initialization is valid.
+    let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+    sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
+    // Leave `SA_RESTART` unset so blocking `poll_fds` wakes immediately with `EINTR`.
+    sa.sa_flags = 0;
+    // SAFETY: `sa.sa_mask` is uniquely owned and valid for `sigemptyset`.
+    if unsafe { libc::sigemptyset(&raw mut sa.sa_mask) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: `sa` registers an async-signal-safe handler with an initialized mask.
+        if unsafe { libc::sigaction(sig, &raw const sa, std::ptr::null_mut()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 struct PodWorkerState(WorkerState);
@@ -85,6 +112,7 @@ struct Config {
     iface_a: String,
     iface_b: String,
     pin_dir: PathBuf,
+    xdp_mode: XdpMode,
     fail_mode: FailMode,
     deploy_mode: u32,
     deny_snis: Vec<String>,
@@ -113,12 +141,21 @@ fn parse_token_arg(flag: &str, value: Option<String>, scope: Scope) -> Result<To
     Ok(TokenEntry { token, scope })
 }
 
+fn parse_xdp_mode(raw: &str) -> Result<XdpMode, String> {
+    match raw {
+        "drv" => Ok(XdpMode::Driver),
+        "skb" => Ok(XdpMode::Skb),
+        other => Err(format!("invalid --xdp-mode: {other} (expected drv or skb)")),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_args() -> Result<Config, String> {
     let mut bpf_obj = None;
     let mut iface_a = None;
     let mut iface_b = None;
     let mut pin_dir = PathBuf::from("/sys/fs/bpf/thunderwall");
+    let mut xdp_mode = XdpMode::Driver;
     let mut fail_mode = FailMode::Open;
     let mut deploy_mode = 0u32;
     let mut deny_snis = Vec::new();
@@ -148,6 +185,10 @@ fn parse_args() -> Result<Config, String> {
             "--iface-a" => iface_a = Some(it.next().ok_or("missing --iface-a")?),
             "--iface-b" => iface_b = Some(it.next().ok_or("missing --iface-b")?),
             "--pin-dir" => pin_dir = PathBuf::from(it.next().ok_or("missing --pin-dir")?),
+            "--xdp-mode" => {
+                let s = it.next().ok_or("missing --xdp-mode")?;
+                xdp_mode = parse_xdp_mode(&s)?;
+            }
             "--fail-mode" => {
                 fail_mode = match it.next().ok_or("missing --fail-mode")?.as_str() {
                     "open" => FailMode::Open,
@@ -246,6 +287,7 @@ fn parse_args() -> Result<Config, String> {
         iface_a: iface_a.ok_or("required: --iface-a <name>")?,
         iface_b: iface_b.ok_or("required: --iface-b <name>")?,
         pin_dir,
+        xdp_mode,
         fail_mode,
         deploy_mode,
         deny_snis,
@@ -693,22 +735,51 @@ fn restore_promisc_guard(iface: &str, guard: Option<PromiscGuard>) {
 fn attach_and_pin(
     prog: &mut Xdp,
     iface: &str,
+    mode: XdpMode,
     pin_dir: &std::path::Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let links_dir = pin_dir.join("links");
     std::fs::create_dir_all(&links_dir)?;
     let pin = links_dir.join(format!("xdp_{iface}"));
-    let _ = std::fs::remove_file(&pin);
+    if pin.exists() {
+        match PinnedLink::from_pin(&pin) {
+            Ok(pinned) => {
+                // Keep the bpffs pin intact so `bpf_link_update` swaps the program in place
+                // with zero detach window if `attach_to_link` fails or SIGKILL arrives.
+                let fd_link: FdLink = pinned.into();
+                let xdp_link: XdpLink = fd_link.try_into()?;
+                let link_id = prog.attach_to_link(xdp_link)?;
+                // Closing our duplicate fd leaves the bpffs pin holding the updated link alive.
+                drop(prog.take_link(link_id)?);
+                println!(
+                    "XDP_LINK iface={iface} action=replaced pin={}",
+                    pin.display()
+                );
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                return Ok(pin);
+            }
+            Err(err) => {
+                eprintln!("WARN XDP_LINK iface={iface} stale_pin_err={err}");
+                let _ = std::fs::remove_file(&pin);
+            }
+        }
+    }
     let c_iface = CString::new(iface)?;
-    let link_id = prog.attach(c_iface.as_c_str(), XdpMode::Driver)?;
+    let link_id = prog.attach(c_iface.as_c_str(), mode)?;
     let link: FdLink = prog.take_link(link_id)?.try_into()?;
     link.pin(&pin)?;
+    println!(
+        "XDP_LINK iface={iface} action=attached mode={mode:?} pin={}",
+        pin.display()
+    );
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     Ok(pin)
 }
 
 #[allow(clippy::too_many_lines)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = parse_args()?;
+    install_shutdown_handlers()?;
     let policy = compile_policy(&cfg.deny_snis, cfg.deny_ssh)?;
 
     let ifindex_a = if_nametoindex(&cfg.iface_a)?;
@@ -820,8 +891,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let prog: &mut Xdp = bpf.program_mut("thunderwall_xdp").unwrap().try_into()?;
     prog.load()?;
-    let pin_a = attach_and_pin(prog, &cfg.iface_a, &cfg.pin_dir)?;
-    let pin_b = attach_and_pin(prog, &cfg.iface_b, &cfg.pin_dir)?;
+    let pin_a = attach_and_pin(prog, &cfg.iface_a, cfg.xdp_mode, &cfg.pin_dir)?;
+    let pin_b = attach_and_pin(prog, &cfg.iface_b, cfg.xdp_mode, &cfg.pin_dir)?;
     // Once pinned links stay live after process exit, disarm immediately so abnormal event-loop
     // errors leave IFF_PROMISC intact alongside the pinned XDP programs.
     if !cfg.unpin_on_exit {
@@ -962,11 +1033,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut drop_total = 0u64;
     let mut arp_total = 0u64;
 
-    loop {
+    let stop_reason = loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            break "signal";
+        }
         if let Some(secs) = cfg.max_seconds
             && start.elapsed() >= Duration::from_secs(secs)
         {
-            break;
+            break "timeout";
         }
 
         let prev_overloaded = bp_monitor.is_overloaded();
@@ -1164,14 +1238,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 timeout_ms,
             )?;
         }
-    }
+    };
 
     #[cfg(feature = "rpc")]
     if let Some((handle, _, _, _, _)) = rpc_session {
         handle.shutdown();
     }
 
-    println!("STOP rx={rx_total} tx={tx_total} drop={drop_total} arp={arp_total}");
+    println!(
+        "STOP reason={stop_reason} rx={rx_total} tx={tx_total} drop={drop_total} arp={arp_total}"
+    );
     if cfg.unpin_on_exit {
         let _ = std::fs::remove_file(&pin_a);
         let _ = std::fs::remove_file(&pin_b);
@@ -1179,4 +1255,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         restore_promisc_guard(&cfg.iface_a, promisc_a);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_xdp_mode_accepts_drv_and_skb_and_rejects_unknown() {
+        assert_eq!(parse_xdp_mode("drv"), Ok(XdpMode::Driver));
+        assert_eq!(parse_xdp_mode("skb"), Ok(XdpMode::Skb));
+        for bad in ["", "hw", "DRV"] {
+            assert!(
+                parse_xdp_mode(bad).is_err(),
+                "expected --xdp-mode {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_signal_handler_sets_atomic_flag() {
+        SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
+        handle_shutdown_signal(libc::SIGTERM);
+        assert!(SHUTDOWN_REQUESTED.load(Ordering::Relaxed));
+        SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
+    }
 }
