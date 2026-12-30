@@ -22,7 +22,58 @@ const MAX_RECORDS: usize = 128;
 const MAX_CIPHERS: usize = 128;
 const MAX_EXTS: usize = 128;
 const MAX_SIGALGS: usize = 64;
+const MAX_TLS_STR_BYTES: usize = 255;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Caller-provided scratch storage used by [`parse_tls_client_hello_buffered`] to reassemble
+/// `SNI` and `ALPN` strings split across TLS record boundaries without heap allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlsScratch {
+    sni: [u8; MAX_TLS_STR_BYTES],
+    sni_len: usize,
+    alpn: [u8; MAX_TLS_STR_BYTES],
+    alpn_len: usize,
+}
+
+impl Default for TlsScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TlsScratch {
+    /// Creates an empty scratch buffer.
+    pub const fn new() -> Self {
+        Self {
+            sni: [0; MAX_TLS_STR_BYTES],
+            sni_len: 0,
+            alpn: [0; MAX_TLS_STR_BYTES],
+            alpn_len: 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.sni_len = 0;
+        self.alpn_len = 0;
+    }
+
+    #[inline]
+    fn sni(&self) -> Option<&str> {
+        if self.sni_len == 0 {
+            return None;
+        }
+        core::str::from_utf8(&self.sni[..self.sni_len]).ok()
+    }
+
+    #[inline]
+    fn alpn(&self) -> Option<&str> {
+        if self.alpn_len == 0 {
+            return None;
+        }
+        core::str::from_utf8(&self.alpn[..self.alpn_len]).ok()
+    }
+}
 
 /// Objective atomic fields extracted from a TLS `ClientHello`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +142,31 @@ impl<'a> HandshakeView<'a> {
             }
         }
         None
+    }
+
+    fn copy_range(&self, hs_offset: usize, dst: &mut [u8]) -> bool {
+        let Some(end) = hs_offset.checked_add(dst.len()) else {
+            return false;
+        };
+        if end > self.total_len {
+            return false;
+        }
+        let mut written = 0usize;
+        for span in &self.spans[..self.span_count] {
+            let span_end = span.hs_start + span.len;
+            let cur = hs_offset + written;
+            if cur >= span.hs_start && cur < span_end {
+                let src_start = span.payload_start + (cur - span.hs_start);
+                let take = (span_end - cur).min(dst.len() - written);
+                dst[written..written + take]
+                    .copy_from_slice(&self.payload[src_start..src_start + take]);
+                written += take;
+                if written == dst.len() {
+                    return true;
+                }
+            }
+        }
+        written == dst.len()
     }
 }
 
@@ -205,55 +281,104 @@ impl Ja4Collector {
     }
 }
 
+enum TlsErrorStatus {
+    NeedMore,
+    NotTls,
+    Truncated,
+}
+
+impl TlsErrorStatus {
+    fn into_status<'a>(self) -> TlsParseStatus<'a> {
+        match self {
+            Self::NeedMore => TlsParseStatus::NeedMore,
+            Self::NotTls => TlsParseStatus::NotTls,
+            Self::Truncated => TlsParseStatus::Truncated,
+        }
+    }
+}
+
 /// Parses a single- or multi-record TLS 1.0–1.3 `ClientHello` and computes its `FoxIO` `JA4`.
 ///
 /// Writes the 36-byte ASCII `JA4` fingerprint into `ja4_out` on [`TlsParseStatus::Complete`]
 /// without performing any heap allocation.
 pub fn parse_tls_client_hello<'a>(payload: &'a [u8], ja4_out: &mut [u8; 36]) -> TlsParseStatus<'a> {
-    let (view, hs_end) = match collect_client_hello_records(payload) {
-        Ok(pair) => pair,
-        Err(status) => return status,
-    };
+    match parse_tls_core(payload, ja4_out, None) {
+        Ok(facts) => TlsParseStatus::Complete(facts),
+        Err(err) => err.into_status(),
+    }
+}
+
+/// Parses a single- or multi-record TLS 1.0–1.3 `ClientHello`, reassembling `SNI` and `ALPN`
+/// values split across TLS record header boundaries into `scratch` without heap allocation.
+///
+/// Returned `sni`, `etld1`, and `alpn` slices borrow from `scratch`. Values exceeding 255 bytes
+/// or containing invalid UTF-8 are left as `None` (never truncated or lossily decoded), while
+/// `has_sni` and `ja4_out` remain populated on [`TlsParseStatus::Complete`].
+pub fn parse_tls_client_hello_buffered<'s>(
+    payload: &[u8],
+    ja4_out: &mut [u8; 36],
+    scratch: &'s mut TlsScratch,
+) -> TlsParseStatus<'s> {
+    scratch.clear();
+    let result = parse_tls_core(payload, ja4_out, Some(&mut *scratch));
+    match result {
+        Ok(facts) => {
+            let sni = scratch.sni();
+            let etld1 = sni.map(extract_etld1);
+            let alpn = scratch.alpn();
+            TlsParseStatus::Complete(TlsFacts {
+                tls_version: facts.tls_version,
+                sni,
+                etld1,
+                has_sni: facts.has_sni,
+                has_ech: facts.has_ech,
+                alpn,
+                ja4: facts.ja4,
+            })
+        }
+        Err(err) => {
+            scratch.clear();
+            err.into_status()
+        }
+    }
+}
+
+fn parse_tls_core<'a>(
+    payload: &'a [u8],
+    ja4_out: &mut [u8; 36],
+    mut scratch: Option<&mut TlsScratch>,
+) -> Result<TlsFacts<'a>, TlsErrorStatus> {
+    let (view, hs_end) = collect_client_hello_records(payload)?;
 
     let mut pos = TLS_HANDSHAKE_HEADER_LEN;
-    let Some(legacy_version) = view.u16_at(pos) else {
-        return TlsParseStatus::NotTls;
-    };
+    let legacy_version = view.u16_at(pos).ok_or(TlsErrorStatus::NotTls)?;
     pos += 2 + 32; // legacy_version + 32-byte random
 
-    let Some(session_id_len) = view.byte_at(pos) else {
-        return TlsParseStatus::NotTls;
-    };
+    let session_id_len = view.byte_at(pos).ok_or(TlsErrorStatus::NotTls)?;
     if session_id_len > 32 {
-        return TlsParseStatus::NotTls;
+        return Err(TlsErrorStatus::NotTls);
     }
     pos += 1 + usize::from(session_id_len);
 
-    let Some(cipher_bytes) = view.u16_at(pos) else {
-        return TlsParseStatus::NotTls;
-    };
+    let cipher_bytes = view.u16_at(pos).ok_or(TlsErrorStatus::NotTls)?;
     let cipher_len = usize::from(cipher_bytes);
     if cipher_len == 0 || cipher_len % 2 != 0 || pos + 2 + cipher_len > hs_end {
-        return TlsParseStatus::NotTls;
+        return Err(TlsErrorStatus::NotTls);
     }
     pos += 2;
 
     let mut ja4 = Ja4Collector::default();
     let cipher_end = pos + cipher_len;
     while pos < cipher_end {
-        let Some(cipher) = view.u16_at(pos) else {
-            return TlsParseStatus::NotTls;
-        };
+        let cipher = view.u16_at(pos).ok_or(TlsErrorStatus::NotTls)?;
         ja4.push_cipher(cipher);
         pos += 2;
     }
 
-    let Some(comp_len) = view.byte_at(pos) else {
-        return TlsParseStatus::NotTls;
-    };
+    let comp_len = view.byte_at(pos).ok_or(TlsErrorStatus::NotTls)?;
     pos += 1 + usize::from(comp_len);
     if pos > hs_end {
-        return TlsParseStatus::NotTls;
+        return Err(TlsErrorStatus::NotTls);
     }
 
     let mut sni: Option<&'a str> = None;
@@ -264,16 +389,12 @@ pub fn parse_tls_client_hello<'a>(payload: &'a [u8], ja4_out: &mut [u8; 36]) -> 
     let mut max_supported_ver: Option<u16> = None;
 
     if pos < hs_end {
-        let Some(exts_len_u16) = view.u16_at(pos) else {
-            return TlsParseStatus::NotTls;
-        };
+        let exts_len_u16 = view.u16_at(pos).ok_or(TlsErrorStatus::NotTls)?;
         pos += 2;
         let exts_len = usize::from(exts_len_u16);
-        let Some(exts_end) = pos.checked_add(exts_len) else {
-            return TlsParseStatus::NotTls;
-        };
+        let exts_end = pos.checked_add(exts_len).ok_or(TlsErrorStatus::NotTls)?;
         if exts_end != hs_end {
-            return TlsParseStatus::NotTls;
+            return Err(TlsErrorStatus::NotTls);
         }
         if !parse_extensions(
             &view,
@@ -286,16 +407,18 @@ pub fn parse_tls_client_hello<'a>(payload: &'a [u8], ja4_out: &mut [u8; 36]) -> 
             &mut has_sni,
             &mut has_ech,
             &mut max_supported_ver,
+            scratch.as_deref_mut(),
         ) {
-            return TlsParseStatus::NotTls;
+            return Err(TlsErrorStatus::NotTls);
         }
     }
 
     let tls_version = max_supported_ver.unwrap_or(legacy_version);
-    let has_domain_sni = has_sni && !sni.is_some_and(is_ip_literal);
+    let effective_sni = scratch.as_deref().map_or(sni, TlsScratch::sni);
+    let has_domain_sni = has_sni && !effective_sni.is_some_and(is_ip_literal);
     ja4.write_ja4(tls_version, has_domain_sni, ja4_out);
 
-    TlsParseStatus::Complete(TlsFacts {
+    Ok(TlsFacts {
         tls_version,
         sni,
         etld1,
@@ -308,21 +431,21 @@ pub fn parse_tls_client_hello<'a>(payload: &'a [u8], ja4_out: &mut [u8; 36]) -> 
 
 fn collect_client_hello_records(
     payload: &[u8],
-) -> Result<(HandshakeView<'_>, usize), TlsParseStatus<'_>> {
+) -> Result<(HandshakeView<'_>, usize), TlsErrorStatus> {
     if payload.is_empty() {
-        return Err(TlsParseStatus::NeedMore);
+        return Err(TlsErrorStatus::NeedMore);
     }
     if payload[0] != TLS_CONTENT_HANDSHAKE {
-        return Err(TlsParseStatus::NotTls);
+        return Err(TlsErrorStatus::NotTls);
     }
     if payload.len() >= 2 && payload[1] != 0x03 {
-        return Err(TlsParseStatus::NotTls);
+        return Err(TlsErrorStatus::NotTls);
     }
     if payload.len() >= 3 && payload[2] > 0x04 {
-        return Err(TlsParseStatus::NotTls);
+        return Err(TlsErrorStatus::NotTls);
     }
     if payload.len() < TLS_RECORD_HEADER_LEN {
-        return Err(TlsParseStatus::NeedMore);
+        return Err(TlsErrorStatus::NeedMore);
     }
 
     let mut view = HandshakeView {
@@ -341,24 +464,24 @@ fn collect_client_hello_records(
             return Ok((view, req));
         }
         if offset == payload.len() || payload.len() - offset < TLS_RECORD_HEADER_LEN {
-            return Err(TlsParseStatus::NeedMore);
+            return Err(TlsErrorStatus::NeedMore);
         }
         if payload[offset] != TLS_CONTENT_HANDSHAKE
             || payload[offset + 1] != 0x03
             || payload[offset + 2] > 0x04
         {
-            return Err(TlsParseStatus::NotTls);
+            return Err(TlsErrorStatus::NotTls);
         }
         let rec_len = usize::from(u16::from_be_bytes([
             payload[offset + 3],
             payload[offset + 4],
         ]));
         if rec_len == 0 {
-            return Err(TlsParseStatus::NotTls);
+            return Err(TlsErrorStatus::NotTls);
         }
         let rec_data_start = offset + TLS_RECORD_HEADER_LEN;
         let Some(rec_end) = rec_data_start.checked_add(rec_len) else {
-            return Err(TlsParseStatus::Truncated);
+            return Err(TlsErrorStatus::Truncated);
         };
 
         // Fail fast on non-ClientHello or oversized handshake headers even in a partial first record.
@@ -367,23 +490,23 @@ fn collect_client_hello_records(
             && avail_len >= 1
             && payload[rec_data_start] != TLS_HANDSHAKE_CLIENT_HELLO
         {
-            return Err(TlsParseStatus::NotTls);
+            return Err(TlsErrorStatus::NotTls);
         }
         if view.total_len == 0 && avail_len >= TLS_HANDSHAKE_HEADER_LEN {
             let body_len = read_u24(&payload[rec_data_start + 1..rec_data_start + 4]);
             if body_len > MAX_TLS_HANDSHAKE_BYTES {
-                return Err(TlsParseStatus::Truncated);
+                return Err(TlsErrorStatus::Truncated);
             }
             required_hs_len = Some(TLS_HANDSHAKE_HEADER_LEN + body_len);
         } else if rec_len > MAX_TLS_HANDSHAKE_BYTES && required_hs_len.is_none() {
-            return Err(TlsParseStatus::Truncated);
+            return Err(TlsErrorStatus::Truncated);
         }
 
         if rec_end > payload.len() {
-            return Err(TlsParseStatus::NeedMore);
+            return Err(TlsErrorStatus::NeedMore);
         }
         if view.span_count >= MAX_RECORDS {
-            return Err(TlsParseStatus::Truncated);
+            return Err(TlsErrorStatus::Truncated);
         }
 
         view.spans[view.span_count] = RecordSpan {
@@ -397,20 +520,20 @@ fn collect_client_hello_records(
 
         if required_hs_len.is_none() && view.total_len >= TLS_HANDSHAKE_HEADER_LEN {
             if view.byte_at(0) != Some(TLS_HANDSHAKE_CLIENT_HELLO) {
-                return Err(TlsParseStatus::NotTls);
+                return Err(TlsErrorStatus::NotTls);
             }
             let (Some(b1), Some(b2), Some(b3)) =
                 (view.byte_at(1), view.byte_at(2), view.byte_at(3))
             else {
-                return Err(TlsParseStatus::NeedMore);
+                return Err(TlsErrorStatus::NeedMore);
             };
             let body_len = read_u24(&[b1, b2, b3]);
             if body_len > MAX_TLS_HANDSHAKE_BYTES {
-                return Err(TlsParseStatus::Truncated);
+                return Err(TlsErrorStatus::Truncated);
             }
             required_hs_len = Some(TLS_HANDSHAKE_HEADER_LEN + body_len);
         } else if required_hs_len.is_none() && view.total_len > MAX_TLS_HANDSHAKE_BYTES {
-            return Err(TlsParseStatus::Truncated);
+            return Err(TlsErrorStatus::Truncated);
         }
     }
 }
@@ -427,6 +550,7 @@ fn parse_extensions<'a>(
     has_sni: &mut bool,
     has_ech: &mut bool,
     max_supported_ver: &mut Option<u16>,
+    mut scratch: Option<&mut TlsScratch>,
 ) -> bool {
     while pos < exts_end {
         let (Some(ext_type), Some(ext_len_u16)) = (view.u16_at(pos), view.u16_at(pos + 2)) else {
@@ -444,12 +568,20 @@ fn parse_extensions<'a>(
 
         match ext_type {
             EXT_SERVER_NAME => {
-                if !parse_sni_ext(view, ext_data, ext_len, sni, etld1, has_sni) {
+                if !parse_sni_ext(
+                    view,
+                    ext_data,
+                    ext_len,
+                    sni,
+                    etld1,
+                    has_sni,
+                    scratch.as_deref_mut(),
+                ) {
                     return false;
                 }
             }
             EXT_ALPN => {
-                if !parse_alpn_ext(view, ext_data, ext_len, ja4, alpn) {
+                if !parse_alpn_ext(view, ext_data, ext_len, ja4, alpn, scratch.as_deref_mut()) {
                     return false;
                 }
             }
@@ -479,6 +611,7 @@ fn parse_sni_ext<'a>(
     sni: &mut Option<&'a str>,
     etld1: &mut Option<&'a str>,
     has_sni: &mut bool,
+    mut scratch: Option<&mut TlsScratch>,
 ) -> bool {
     if ext_len < 2 {
         return false;
@@ -507,7 +640,15 @@ fn parse_sni_ext<'a>(
         }
         if name_type == 0 && name_len > 0 && !*has_sni {
             *has_sni = true;
-            if let Some(bytes) = view.contiguous_slice(name_start, name_len)
+            if let Some(buf) = scratch.as_deref_mut() {
+                buf.sni_len = 0;
+                if name_len <= buf.sni.len()
+                    && view.copy_range(name_start, &mut buf.sni[..name_len])
+                    && core::str::from_utf8(&buf.sni[..name_len]).is_ok()
+                {
+                    buf.sni_len = name_len;
+                }
+            } else if let Some(bytes) = view.contiguous_slice(name_start, name_len)
                 && let Ok(host) = core::str::from_utf8(bytes)
             {
                 *sni = Some(host);
@@ -525,6 +666,7 @@ fn parse_alpn_ext<'a>(
     ext_len: usize,
     ja4: &mut Ja4Collector,
     alpn: &mut Option<&'a str>,
+    scratch: Option<&mut TlsScratch>,
 ) -> bool {
     if ext_len < 2 {
         return false;
@@ -555,7 +697,15 @@ fn parse_alpn_ext<'a>(
         ja4.alpn_first = first;
         ja4.alpn_last = last;
     }
-    if let Some(bytes) = view.contiguous_slice(proto_start, proto_len)
+    if let Some(buf) = scratch {
+        buf.alpn_len = 0;
+        if proto_len <= buf.alpn.len()
+            && view.copy_range(proto_start, &mut buf.alpn[..proto_len])
+            && core::str::from_utf8(&buf.alpn[..proto_len]).is_ok()
+        {
+            buf.alpn_len = proto_len;
+        }
+    } else if let Some(bytes) = view.contiguous_slice(proto_start, proto_len)
         && let Ok(proto) = core::str::from_utf8(bytes)
     {
         *alpn = Some(proto);
@@ -894,5 +1044,217 @@ mod tests {
                 .unwrap()
                 .starts_with("t12i020100_")
         );
+    }
+
+    fn wrap_records_at(hs: &[u8], splits: &[usize]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        for &split in splits {
+            let chunk = &hs[start..split];
+            out.push(TLS_CONTENT_HANDSHAKE);
+            out.extend_from_slice(&0x0301u16.to_be_bytes());
+            out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            out.extend_from_slice(chunk);
+            start = split;
+        }
+        let tail = &hs[start..];
+        out.push(TLS_CONTENT_HANDSHAKE);
+        out.extend_from_slice(&0x0301u16.to_be_bytes());
+        out.extend_from_slice(&(tail.len() as u16).to_be_bytes());
+        out.extend_from_slice(tail);
+        out
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("needle must appear in ClientHello")
+    }
+
+    fn sni_ext_bytes(host: &[u8]) -> Vec<u8> {
+        let mut list = Vec::new();
+        list.push(0);
+        list.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        list.extend_from_slice(host);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&list);
+        ext(EXT_SERVER_NAME, &payload)
+    }
+
+    fn alpn_ext_bytes(protos: &[&[u8]]) -> Vec<u8> {
+        let mut list = Vec::new();
+        for p in protos {
+            list.push(p.len() as u8);
+            list.extend_from_slice(p);
+        }
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&list);
+        ext(EXT_ALPN, &payload)
+    }
+
+    #[test]
+    fn buffered_reassembles_mid_sni_and_mid_alpn_splits_with_identical_ja4() {
+        let exts = vec![
+            sni_ext("sub.evil.com"),
+            alpn_ext(&["h2", "http/1.1"]),
+            supported_versions_ext(&[0x0304, 0x0303]),
+            sigalgs_ext(&[0x0403, 0x0804]),
+        ];
+        let hs = build_client_hello_body(&[0x1301, 0x1302, 0xc02b], &exts);
+        let sni_mid = find_subslice(&hs, b"sub.evil.com") + 6;
+        let alpn_mid = find_subslice(&hs, b"h2") + 1;
+        let single_rec = wrap_records(&hs, 16_384);
+        let split_recs = wrap_records_at(&hs, &[sni_mid, alpn_mid]);
+
+        let mut ja4_single = [0u8; 36];
+        let TlsParseStatus::Complete(single) = parse_tls_client_hello(&single_rec, &mut ja4_single)
+        else {
+            panic!("expected Complete");
+        };
+
+        // Unbuffered parser misses split SNI/ALPN strings (Wave 1 evasion gap).
+        let mut ja4_unbuf = [0u8; 36];
+        let TlsParseStatus::Complete(unbuf) = parse_tls_client_hello(&split_recs, &mut ja4_unbuf)
+        else {
+            panic!("expected Complete");
+        };
+        assert!(unbuf.has_sni);
+        assert_eq!(unbuf.sni, None);
+        assert_eq!(unbuf.alpn, None);
+
+        // Buffered parser reassembles exact contiguous SNI, eTLD+1, ALPN, and identical JA4.
+        let mut scratch = TlsScratch::new();
+        let mut ja4_buf = [0u8; 36];
+        let TlsParseStatus::Complete(buf) =
+            parse_tls_client_hello_buffered(&split_recs, &mut ja4_buf, &mut scratch)
+        else {
+            panic!("expected Complete");
+        };
+        assert!(buf.has_sni);
+        assert_eq!(buf.sni, Some("sub.evil.com"));
+        assert_eq!(buf.etld1, Some("evil.com"));
+        assert_eq!(buf.alpn, Some("h2"));
+        assert_eq!(buf.ja4, single.ja4);
+        assert_eq!(ja4_buf, ja4_single);
+
+        // Extreme 1-byte-per-record split across the entire ClientHello (under MAX_RECORDS).
+        assert!(hs.len() <= MAX_RECORDS);
+        let one_byte_recs = wrap_records(&hs, 1);
+        let mut ja4_one = [0u8; 36];
+        let TlsParseStatus::Complete(one) =
+            parse_tls_client_hello_buffered(&one_byte_recs, &mut ja4_one, &mut scratch)
+        else {
+            panic!("expected Complete for 1-byte records");
+        };
+        assert_eq!(one.sni, Some("sub.evil.com"));
+        assert_eq!(one.etld1, Some("evil.com"));
+        assert_eq!(one.alpn, Some("h2"));
+        assert_eq!(one.ja4, single.ja4);
+        assert_eq!(ja4_one, ja4_single);
+    }
+
+    #[test]
+    fn buffered_reassembles_split_ip_literal_sni_for_accurate_ja4() {
+        let exts = vec![
+            sni_ext("1.2.3.4"),
+            supported_versions_ext(&[0x0304]),
+            sigalgs_ext(&[0x0403]),
+        ];
+        let hs = build_client_hello_body(&[0x1301], &exts);
+        let sni_mid = find_subslice(&hs, b"1.2.3.4") + 3;
+        let single_rec = wrap_records(&hs, 16_384);
+        let split_recs = wrap_records_at(&hs, &[sni_mid]);
+
+        let mut ja4_single = [0u8; 36];
+        let TlsParseStatus::Complete(single) = parse_tls_client_hello(&single_rec, &mut ja4_single)
+        else {
+            panic!("expected Complete");
+        };
+        let mut scratch = TlsScratch::new();
+        let mut ja4_buf = [0u8; 36];
+        let TlsParseStatus::Complete(buf) =
+            parse_tls_client_hello_buffered(&split_recs, &mut ja4_buf, &mut scratch)
+        else {
+            panic!("expected Complete");
+        };
+        assert_eq!(buf.sni, Some("1.2.3.4"));
+        assert!(buf.has_sni);
+        assert!(core::str::from_utf8(&ja4_buf).unwrap().starts_with("t13i"));
+        assert_eq!(buf.ja4, single.ja4);
+    }
+
+    #[test]
+    fn buffered_rejects_invalid_utf8_and_over_255_byte_sni_without_leaking_scratch() {
+        let mut scratch = TlsScratch::new();
+        let mut ja4 = [0u8; 36];
+
+        // Prime scratch with valid values first to ensure failed fields never leak stale data.
+        let valid_hs = build_client_hello_body(
+            &[0x1301],
+            &[sni_ext("prime.example.com"), alpn_ext(&["h2"])],
+        );
+        let valid_rec = wrap_records(&valid_hs, 16_384);
+        let TlsParseStatus::Complete(primed) =
+            parse_tls_client_hello_buffered(&valid_rec, &mut ja4, &mut scratch)
+        else {
+            panic!("expected Complete");
+        };
+        assert_eq!(primed.sni, Some("prime.example.com"));
+        assert_eq!(primed.alpn, Some("h2"));
+
+        // Split invalid UTF-8 in both SNI and ALPN.
+        let bad_sni = b"sub.\xffevil.com";
+        let bad_alpn = b"h\xfe";
+        let bad_hs = build_client_hello_body(
+            &[0x1301],
+            &[
+                sni_ext_bytes(bad_sni),
+                alpn_ext_bytes(&[bad_alpn]),
+                supported_versions_ext(&[0x0304]),
+            ],
+        );
+        let sni_mid = find_subslice(&bad_hs, bad_sni) + 5;
+        let alpn_mid = find_subslice(&bad_hs, bad_alpn) + 1;
+        let bad_recs = wrap_records_at(&bad_hs, &[sni_mid, alpn_mid]);
+        let TlsParseStatus::Complete(bad) =
+            parse_tls_client_hello_buffered(&bad_recs, &mut ja4, &mut scratch)
+        else {
+            panic!("expected Complete");
+        };
+        assert!(bad.has_sni);
+        assert_eq!(bad.sni, None);
+        assert_eq!(bad.etld1, None);
+        assert_eq!(bad.alpn, None);
+
+        // Over-255-byte SNI split across a record boundary must NOT truncate or panic.
+        let long_sni = vec![b'a'; 260];
+        let long_hs = build_client_hello_body(&[0x1301], &[sni_ext_bytes(&long_sni)]);
+        let long_mid = find_subslice(&long_hs, &long_sni) + 130;
+        let long_recs = wrap_records_at(&long_hs, &[long_mid]);
+        let TlsParseStatus::Complete(long) =
+            parse_tls_client_hello_buffered(&long_recs, &mut ja4, &mut scratch)
+        else {
+            panic!("expected Complete");
+        };
+        assert!(long.has_sni);
+        assert_eq!(long.sni, None);
+        assert_eq!(long.etld1, None);
+
+        // Error paths preserve caller's ja4_out buffer untouched.
+        let sentinel = [b'Z'; 36];
+        ja4 = sentinel;
+        assert_eq!(
+            parse_tls_client_hello_buffered(b"GET / HTTP/1.1", &mut ja4, &mut scratch),
+            TlsParseStatus::NotTls
+        );
+        assert_eq!(ja4, sentinel);
+        assert_eq!(
+            parse_tls_client_hello_buffered(&long_recs[..10], &mut ja4, &mut scratch),
+            TlsParseStatus::NeedMore
+        );
+        assert_eq!(ja4, sentinel);
     }
 }

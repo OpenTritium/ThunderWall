@@ -12,6 +12,7 @@ pub mod dns_cache;
 pub mod facts;
 pub mod fet;
 pub mod flow;
+pub mod flow_slab;
 pub mod hash;
 pub mod parsers;
 pub mod reasm;
@@ -23,10 +24,14 @@ pub use facts::{
 };
 pub use fet::{FetResult, classify_fet};
 pub use flow::{FlowEntry, FlowEntryHot, FlowEntryMeta, FlowMeta, Stage2State};
+pub use flow_slab::{EvictedFlow, FlowMetaSlab, FlowSlab, Stage2Slab};
 pub use hash::{extract_etld1, fnv1a_64, fnv1a_64_ascii_lower, sha256, sha256_trunc12_hex};
 pub use parsers::dns::{DnsAnswer, DnsFacts, parse_dns, parse_dns_tcp};
 pub use parsers::http::{HttpFacts, HttpParseStatus, MAX_HTTP_HEADER_BYTES, parse_http1_request};
-pub use parsers::tls::{MAX_TLS_HANDSHAKE_BYTES, TlsFacts, TlsParseStatus, parse_tls_client_hello};
+pub use parsers::tls::{
+    MAX_TLS_HANDSHAKE_BYTES, TlsFacts, TlsParseStatus, TlsScratch, parse_tls_client_hello,
+    parse_tls_client_hello_buffered,
+};
 pub use reasm::{
     DEFAULT_MAX_FLOW_BYTES, MAX_PAGES_PER_FLOW, PAGE_SIZE, ReasmError, ReasmSlab, ReasmStream,
 };
