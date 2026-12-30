@@ -6,8 +6,10 @@
 //! - `OpenGFW` / USENIX Security 2023 `FET` 5-rule lightweight exemption classifier
 //! - Pure-Rust hashing & `eTLD+1` helpers (`fnv1a_64`, `sha256`, `sha256_trunc12_hex`)
 //! - Bounded `ReasmSlab` with strict conflicting-overlap detection
-//! - Zero-copy parsers for `DNS`, `HTTP/1.1`, and multi-record TLS `ClientHello` + `JA4`
+//! - Zero-copy parsers for `DNS`, `HTTP/1.1`, multi-record TLS `ClientHello` + `JA4`, QUIC v1/v2
+//!   Initial decryption, and outer `SSH` / `WireGuard` / `OpenVPN` headers
 
+pub mod crypto;
 pub mod dns_cache;
 pub mod facts;
 pub mod fet;
@@ -17,6 +19,9 @@ pub mod hash;
 pub mod parsers;
 pub mod reasm;
 
+pub use crypto::{
+    Aes128, aes128_gcm_decrypt_in_place, hkdf_expand_label, hkdf_extract, hmac_sha256,
+};
 pub use dns_cache::{DnsCache, DnsEntry};
 pub use facts::{
     FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP,
@@ -28,9 +33,18 @@ pub use flow_slab::{EvictedFlow, FlowMetaSlab, FlowSlab, Stage2Slab};
 pub use hash::{extract_etld1, fnv1a_64, fnv1a_64_ascii_lower, sha256, sha256_trunc12_hex};
 pub use parsers::dns::{DnsAnswer, DnsFacts, parse_dns, parse_dns_tcp};
 pub use parsers::http::{HttpFacts, HttpParseStatus, MAX_HTTP_HEADER_BYTES, parse_http1_request};
+pub use parsers::quic::{
+    MAX_QUIC_CRYPTO_BYTES, MAX_QUIC_INITIAL_PACKETS, QUIC_V1_INITIAL_SALT, QUIC_V2_INITIAL_SALT,
+    QUIC_VERSION_1, QUIC_VERSION_2, QuicCryptoReasm, QuicError, QuicFacts, QuicInitialKeys,
+    QuicInitialOutcome, QuicPacketKind, classify_quic_packet, decode_varint,
+};
 pub use parsers::tls::{
     MAX_TLS_HANDSHAKE_BYTES, TlsFacts, TlsParseStatus, TlsScratch, parse_tls_client_hello,
     parse_tls_client_hello_buffered,
+};
+pub use parsers::tunnels::{
+    OpenVpnFacts, SshFacts, WireGuardKind, parse_openvpn_outer, parse_ssh_banner,
+    parse_wireguard_outer,
 };
 pub use reasm::{
     DEFAULT_MAX_FLOW_BYTES, MAX_PAGES_PER_FLOW, PAGE_SIZE, ReasmError, ReasmSlab, ReasmStream,

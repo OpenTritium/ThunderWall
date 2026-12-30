@@ -181,33 +181,79 @@ fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(reg_h);
 }
 
+/// Streaming pure-Rust FIPS 180-4 SHA-256 hasher with zero heap allocation.
+pub(crate) struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: SHA256_INIT,
+            buf: [0; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = need.min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                compress_block(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+
+        let (chunks, remainder) = data.as_chunks::<64>();
+        for chunk in chunks {
+            compress_block(&mut self.state, chunk);
+        }
+
+        if !remainder.is_empty() {
+            self.buf[..remainder.len()].copy_from_slice(remainder);
+            self.buf_len = remainder.len();
+        }
+    }
+
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
+        let mut tail = [0u8; 64];
+        tail[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        tail[self.buf_len] = 0x80;
+
+        if self.buf_len >= 56 {
+            compress_block(&mut self.state, &tail);
+            tail = [0u8; 64];
+        }
+
+        let bit_len = self.total_len.wrapping_mul(8);
+        tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        compress_block(&mut self.state, &tail);
+
+        let mut digest = [0u8; 32];
+        for (idx, word) in self.state.iter().enumerate() {
+            let base = idx * 4;
+            digest[base..base + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+}
+
 /// Computes a pure-Rust FIPS 180-4 SHA-256 digest without allocating.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut state = SHA256_INIT;
-    let (chunks, remainder) = data.as_chunks::<64>();
-    for chunk in chunks {
-        compress_block(&mut state, chunk);
-    }
-
-    let mut tail = [0u8; 64];
-    tail[..remainder.len()].copy_from_slice(remainder);
-    tail[remainder.len()] = 0x80;
-
-    if remainder.len() >= 56 {
-        compress_block(&mut state, &tail);
-        tail = [0u8; 64];
-    }
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
-    compress_block(&mut state, &tail);
-
-    let mut digest = [0u8; 32];
-    for (idx, word) in state.iter().enumerate() {
-        let base = idx * 4;
-        digest[base..base + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    digest
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize()
 }
 
 /// Computes the first 12 lowercase ASCII hex characters (first 6 bytes) of `sha256(data)`.
