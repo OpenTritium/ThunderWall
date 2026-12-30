@@ -1,7 +1,7 @@
 # ThunderWall 部署与运维手册
 
 > [!NOTE]
-> **版本与验证边界**：当前 `main` 已通过 **Waves 1–12** 验证（含 Debian 13 Linux `6.12.122+deb13-amd64` KVM 端到端测试：Wave 10 9/9 套件、Wave 11 生命周期三项实测 `--xdp-mode drv|skb` / `SIGTERM` `STOP reason=signal` / `bpf_link_update` `action=replaced`，以及 Wave 12 6/6 套件：23 张 map `bpffs` pinning、`--watch-dir` `stage0_deny.list`、`PatchDataSet replace_all=true`、零丢失热重启 `reused=23` + `OverrideTracker` 重建与 TTL 回收、`>1522B` IPv4 出口重分片、`--unpin-on-exit` 清理 links+maps 与冷启动恢复 `PROMISC off`）。`deploy/docker/Dockerfile --target runtime-prebuilt` 亦在 Wave 11（`eaa4800`）通过本地 rootless Docker 冒烟构建（镜像 `103591799` 字节，约 `98.8 MiB`，并验证二进制拒收非法 `--xdp-mode`）。
+> **版本与验证边界**：当前 `main` 已通过 **Waves 1–13** 验证（含 Debian 13 Linux `6.12.122+deb13-amd64` KVM 端到端测试：Wave 10 9/9、Wave 11 生命周期 3/3、Wave 12 6/6，以及 Wave 13 4/4 套件：空策略 TLS 指纹预采集 + `BPF_PROG_TYPE_SYSCALL`（`BPF_F_SLEEPABLE`）内核原子驱逐、实时 `DOMAIN`/`JA4` Stage 1 数据集与 CEL `.inDataSet(...)`、`UpsertFlowOverride(send_rst=true)` 与 `--span --send-rst` 主动 `TCP RST|ACK` 干扰、2 队列 `veth` 多队列 RSS TPC `--queues 2 --cpus 1,2 --frag-worker` 双队列分流与 `2042B` 分片重组/重分片）。`deploy/docker/Dockerfile --target runtime-prebuilt` 亦在 Wave 11（`eaa4800`）通过本地 rootless Docker 冒烟构建（镜像 `103591799` 字节，约 `98.8 MiB`，并验证二进制拒收非法 `--xdp-mode`）。
 
 ---
 
@@ -125,6 +125,12 @@ WantedBy=multi-user.target
 
 > [!NOTE]
 > `--xdp-mode drv|skb`、`SIGTERM`/`SIGINT` 优雅停止（`STOP reason=signal`）与原地 `bpf_link_update` 热替换均已在 `eaa4800` 实现并通过 Debian 13 KVM 验证。原地热替换会保留现有 link 的挂载模式；如需在 `drv` 与 `skb` 之间切换，必须先删除旧的 `/sys/fs/bpf/thunderwall/links/xdp_<ifname>`。
+>
+> **Wave 13 新增运行参数**：
+> - `--queues <1..=32>` / `--cpus <list>`（与 `--cpu` 互斥）：启用多队列对称 RSS TPC worker，每队列独占 `UmemRegion`/`FramePool`/`(sock_a, sock_b)`。
+> - `--frag-worker`：启用独立 `tw-frag` 线程收敛跨队列 IP 分片（受 Linux `net/xdp/xsk.c:xsk_rcv_check` 要求 `(dev, queue_id)` 匹配约束，不在内核将多队列分片重定向到同一 `XSKMAP` 槽位）。
+> - `--send-rst`：对策略阻断的 TCP 流主动注入双向 `TCP RST|ACK` 帧（同样支持 Tier 1A `--span --send-rst`；RPC `UpsertFlowOverride(send_rst=true)` 无需此参数，且拒收 `send_rst && bypass`）。
+> - `--no-eager-tls`：关闭默认开启的空策略 TLS/QUIC 指纹预采集，以节省空策略场景的首次握手解析开销（关闭后空策略存量流无法按 SNI/JA4 回溯驱逐）。
 
 启用服务：
 
@@ -205,7 +211,10 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 | `BPF_MAPS dir=<path> pinned=23 reused=<n> created=<m>` | 23 张 `thunderwall-ebpf` maps 的 `bpffs` pinning 创建/复用统计（热重启应为 `reused=23 created=0`） | 已在 Wave 12 实现并 KVM 验证 |
 | `XDP_LINK iface=<if> action=attached mode=<Driver\|Skb> pin=<path>` / `XDP_LINK iface=<if> action=replaced pin=<path>` | XDP `bpf_link` 首次挂载或 `bpf_link_update` 原地原子替换 | 已在 `eaa4800` 实现并 KVM 验证 |
 | `PROMISC iface=<if> enabled=<bool> already=<bool>` | `PromiscGuard` 自动开启网卡混杂模式 | 已在 `9da568d` 实现 |
-| `CPU_PIN cpu=<n>` | L1 worker 线程绑定核（在 Core 0 `tw-core0-rpc` 启动后执行） | 已在 `9da568d` 实现 |
+| `CPU_PIN worker=<w> cpu=<n>`（单队列兼容 `CPU_PIN cpu=<n>`） | L1 / 分片 worker 线程绑定核（在 Core 0 `tw-core0-rpc` 启动后执行） | 已在 Wave 10/13 实现并 KVM 验证 |
+| `FRAG_WORKER worker=<w> status=ready` | `--frag-worker` 独立跨队列分片收敛线程就绪 | 已在 Wave 13 实现并 2 队列 `veth` KVM 验证 |
+| `EVICT_PROG mode=bpf_syscall` | `BPF_PROG_TYPE_SYSCALL`（`BPF_F_SLEEPABLE`）内核原子驱逐辅助程序加载成功（失败回退用户态并打 `WARN`） | 已在 Wave 13 实现并 KVM 验证 |
+| `RST_INJECT sent=<n> reason=<override\|policy>` | 主动发送双方向校验和合法的 `TCP RST|ACK` 帧 | 已在 Wave 13 实现并 KVM 验证 |
 | `RPC_READY addr=unix:///run/thunderwall/control.sock` | ConnectRPC UDS（`0o600`）监听就绪 | 已在 `9da568d` 实现 |
 | `WATCH_POLICY rules=<n> evict=<bool> evicted=<m>` | `--watch-dir` 原子热加载 `rules.conf` 成功 | 已在 `9da568d` 实现 |
 | `WATCH_DATASET kind=<IpTagV4\|Stage0DenyCidr> upserts=... deletes=...` | `--watch-dir` 增量更新 Stage 0 map 成功 | 已在 `9da568d` 实现（`stage0_deny.list` 已在 Wave 12 KVM 实测） |

@@ -428,18 +428,24 @@ flowchart LR
 
 ---
 
-## 10. 当前实现状态（Waves 1–12 已验证）
+## 10. 当前实现状态（Waves 1–13 已验证）
 
-本节仅记录截至 Wave 12 已验证落地的事实状态，不改变上文设计契约；生产部署与容器化运维说明见 [docs/deployment-runbook.md](deployment-runbook.md) 与 [deploy/docker/](../deploy/docker/)：
+本节仅记录截至 Wave 13 已验证落地的事实状态，不改变上文设计契约；生产部署与容器化运维说明见 [docs/deployment-runbook.md](deployment-runbook.md) 与 [deploy/docker/](../deploy/docker/)：
 
 - **Workspace 结构**：核心 6 个 crate 保留在根 workspace（`common`/`io`/`dpi`/`policy`/`api`/`engine`）；`thunderwall-ebpf`（`aya-ebpf 0.3`）、`thunderwall-loader`（`aya 0.16` + `AF_XDP`）与 `thunderwall-rpc`（`connectrpc 0.10` + `buffa 0.9`）作为独立 `exclude` crate 单独构建。默认 `thunderwall-loader`（不启用 `--features rpc`）经 `cargo tree` 核实不含 `tokio`/`connectrpc`/`buffa`/`thunderwall-rpc`。
 - **L0 eBPF 快路径**：`thunderwall-ebpf` 已实现 23 张 map 的 `thunderwall_xdp`，在 Debian 13（Linux `6.12.122+deb13-amd64`）KVM 上通过 verifier（`xlated 27664B`、`jited 16777B`、栈 `248B`、零 `UND`）、**42/42 `bpftool prog run`**、`bpffs` pin 抗 `SIGABRT`/`SIGKILL`、双向 `FIN`/`FIN-ACK` 缩 TTL 与 `SYN`/`SYN-ACK` 五元组复用重置。
 - **L1 I/O、分片与安全守卫**：`thunderwall-io --features afxdp` 已实现 `XDP_COPY`、`XDP_SHARED_UMEM`、`PromiscGuard`、受检 `UmemRegion::write_chunk` TX、原子 `tx_enqueue_batch` 与线程绑核 `--cpu`（`taskset -cp` 实测 `cpu=1`，在 `tw-core0-rpc` 启动后执行）；`IpFragReasm` + `FragBridge` + `fragment_egress_frame`（零堆分配、`DEFAULT_EGRESS_L3_MTU = 1500`、`MAX_EGRESS_FRAGS = 16`、批量原子 TX 保持铁律 #1）支持 `>1522B` 重组分片出口重分片；`thunderwall-engine` 已落地 P0.1 对端 `ACK` 确认后才卸载 TCP `ALLOW`、P0.2 HTTP/1.x Keep-Alive 禁卸载守卫、`BackpressureMonitor` 迟滞背压与 `Phase0Pipeline::replace_policy`；`thunderwall-dpi` 的 QUIC v1/v2 Initial 解密与 `CRYPTO` 重组已在离线测试（`wave4_quic_tunnels`）及实机 KVM（经 `crates/thunderwall-dpi/examples/quic_frame_gen.rs` 生成 1242B 加密 Initial 包 + 短包 L0 直通，0 额外 `L1_PKT`）验证。
 - **Core 0 控制面、热重载与实机 E2E**：`thunderwall-loader --features rpc` 已打通 `ConnectRPC` + `buffa` 控制面（Bearer RBAC、`ControlPlaneHook`、`OVERRIDE_*`、`IP_TAG_V4_MAP`、`STAGE0_DENY`/`STAGE0_BYPASS`、选择性 `ALLOW_FLOW_MAP` 驱逐 `EbpfEvictOps` 与 `DualTelemetryRing`/`StreamFlowEvents`）；Wave 10 在默认构建中也打通了 `OverrideTracker` TTL 回收（`>=`、`CLOCK_MONOTONIC` 秒）及 `GLOBAL_CFG.override_active_mask` 自动清零，以及 `--watch-dir` 原子热重载（`rules.conf`、`ip_tag_v4.list`、`stage0_deny.list`，非法 CEL 保留 LKG）。已通过 Debian 13 KVM **8/8 Wave 9 E2E** 与 **9/9 Wave 10 KVM 套件**（`CPU_PIN cpu=1`、加密 QUIC v1/v2 + 短包 L0 卸载、`TTL=2` 回收 `count=1 mask=0x0` 且 `bpftool` 确认 `override_active_mask` 归零、`--watch-dir` 规则/标签增删与 LKG 保护、干净退出恢复 `IFF_PROMISC` off）。
 - **部署生命周期、BPF Map Pinning 与零丢失热重启（Waves 11–12）**：`thunderwall-loader` 已实现 `--xdp-mode drv|skb`、async-signal-safe `SIGTERM`/`SIGINT` 优雅停止（`STOP reason=signal|timeout`）、`bpf_link_update` 原地原子热替换（`XDP_LINK ... action=replaced`）、23 张 map 的显式 `bpffs` pinning/复用（`map_pin.rs`，复用时校验 6 项内核属性且不兼容响亮报错）、零盲区 `PatchDataSet replace_all=true`、热重启前重建 `OverrideTracker` + 数据集键集 + 合并 `GLOBAL_CFG`，以及 `--unpin-on-exit` 清理全部 2 个 links 与 23 张 maps。已在 Debian 13（`6.12.122+deb13-amd64`）KVM 完成 Wave 11 三项实测与 Wave 12 六项实测（23 pinned maps、`stage0_deny.list` 热加载、`replace_all=true`、`reused=23 created=0` 零丢失热重启且存量 `ALLOW`/`BLOCK`/`OVERRIDE` 0 `L1_PKT` + 跨重启 override TTL 回收、`2042B` IPv4 出口重分片 `frags=2` + `>1600B` 阻断、`--unpin-on-exit` 全量清理与恢复 `PROMISC off`）；`deploy/docker/Dockerfile --target runtime-prebuilt` 在 `eaa4800` 通过本地 rootless Docker 冒烟构建（`103591799` 字节，约 `98.8 MiB`）。生产环境仍优先推荐 **PVE 独立 Debian 13 VM**。
-- **尚存诚实缺口**：
-  1. 初始策略无 TLS 规则时懒 DPI 不解析 TLS，存量流记录 `sni_hash=0`，无法在后续策略变更时按 SNI 回溯驱逐。
-  2. `thunderwall-loader` 仍使用 `frag_xsk_slot = FRAG_SLOT_INGRESS`，尚未绑定独立分片 `AF_XDP` worker socket。
-  3. KVM 实测环境为单队列 `virtio-net-pci`（`Combined: 1`），尚未在多队列对称 RSS 硬件网卡或多 TPC worker 拓扑压测。
-  4. 未实现主动发 `send_rst`；`EbpfEvictOps` 仍为用户态非 `BPF_PROG_TYPE_SYSCALL` 尽力而为驱逐。
-  5. `PatchDataSet` 尚未支持 `DOMAIN`/`JA4` 的 L0 实时集合同步；无 TLS MITM 解密。
+- **Wave 13 待办清零与实机验证**：在不变更 `proto/thunderwall/v1/engine.proto` 与 `thunderwall-ebpf/src/main.rs`（`29920B` ELF）的前提下落地并验证全部 5 项待办，在 Debian 13（`6.12.122+deb13-amd64`）KVM 完成 **4/4 实测**：
+  1. **空策略预采集 TLS/QUIC 指纹（默认开启，`--no-eager-tls` 关闭）**：即使初始策略无 TLS 规则，L1 仍写入 `sni_hash`/`etld1_hash`/`ja4_hash` 到 `ALLOW_FLOW_MAP`（实测 `(0xda5739decce77393, 0xda5739decce77393, 0x6d242cd32d63eef8)`），支持后续策略热更新按 SNI/JA4 回溯驱逐存量流。
+  2. **`BPF_PROG_TYPE_SYSCALL` 内核原子驱逐（`syscall_evict.rs`）**：纯 Rust 生成字节码（`BPF_PROG_TYPE_SYSCALL = 31`、`BPF_F_SLEEPABLE = 1 << 4`），单次 `BPF_PROG_TEST_RUN` 内完成 `ALLOW_FLOW_MAP` lookup、`flow_gen` 校验、`BLOCK_FLOW_MAP` insert 与 `ALLOW_FLOW_MAP` delete（日志 `EVICT_PROG mode=bpf_syscall`，实测 `evictedFlows=1` 且后续包 L0 丢弃、零 `L1_PKT`）。
+  3. **实时 `DOMAIN` 与 `JA4` Stage 1 数据集 + CEL `.inDataSet(...)`**：`LiveDataSetStore` 支持精确与前导 `*.` 通配域名匹配（ASCII 小写化、去尾点、零堆匹配）及 JA4 精确匹配、`replace_all=true` 零盲区替换、内置 `domain_deny`/`ja4_deny` 规则与自定义 `tls.sni.inDataSet("...")`；通过 `WorkerControlMsg::SwapDataSets` 广播至全部 worker（实测 JA4 `t13d010200_0f2cb44170f4_b9a491fefe05` 精确拦截与清空恢复）。
+  4. **主动 TCP `RST|ACK` 干扰（`rst_inject.rs`）**：支持 `UpsertFlowOverride(send_rst=true)`（拒绝 `send_rst && bypass`）与 `--send-rst` 策略阻断（含 Tier 1A `--span --send-rst`），构造 IPv4/VLAN/IPv6 校验和合法的双方向 `TCP RST|ACK` 帧并实测两端收到有效 RST 帧（`RST_INJECT sent=2 reason=override|policy`）。
+  5. **多队列对称 RSS TPC 与跨队列分片收敛（`worker.rs`）**：支持 `--queues N`、`--cpus list`（兼容 `--cpu`）与 `--frag-worker`，每队列独占 `UmemRegion`/`FramePool`/`(sock_a, sock_b)` 并通过独立 `tw-frag` 线程收敛跨队列 IP 分片。2 队列 `veth` 实测（`--xdp-mode drv`，`CPU_PIN worker=0 cpu=1`、`worker=1 cpu=2`、`FRAG_WORKER worker=2 status=ready`）：32 个多端口 UDP 包分流命中双队列（`worker0_rx=21`、`worker1_rx=19`），`2042B` 分片 UDP 经 `tw-frag` 重组并重分片为 2 个有效帧且载荷逐字节一致。
+- **尚存诚实边界**：
+  1. 无 TLS MITM 解密（ECH 内层 SNI、HTTP/2-3 连接合并与域前置不可见）。
+  2. 多队列 RSS TPC 实测基于 2 队列 `veth`（`XDP_DRV` + `XDP_COPY`），尚未在物理多队列 RSS 网卡（`i226-V`/`X710`）与 `XDP_ZEROCOPY` 上压测。
+  3. 受 Linux 内核 `net/xdp/xsk.c:xsk_rcv_check` 要求 `(dev, queue_id)` 匹配限制，跨队列分片收敛在用户态 `tw-frag` 线程完成，`GLOBAL_CFG.frag_xsk_slot` 保持 `FRAG_SLOT_INGRESS`。
+  4. 主动 `send_rst` 属于尽力而为 TCP 干扰（对 QUIC/UDP 无效且受 SEQ 竞态约束）；可靠阻断仍须采用 Tier 1B 串接或上游 ACL/FlowSpec。
+  5. `DOMAIN`/`JA4` 实时集合运行在 Stage 1（L1 worker 零堆匹配），而非 eBPF L0 map；L0 继续专注 `ip_tag_v4`/`stage0_deny`/`stage0_bypass` 无状态 IP/CIDR 拦截。

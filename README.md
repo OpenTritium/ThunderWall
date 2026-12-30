@@ -30,7 +30,7 @@ thunderwall/
 │   └── thunderwall-rpc/        # Standalone excluded crate: ConnectRPC 0.10 + buffa 0.9 server for engine.proto
 ├── deploy/docker/              # Multi-stage Dockerfile & minimal-cap docker-compose.yml
 ├── docs/
-│   ├── architecture.md         # Finalized architecture design, honest boundaries & Waves 1–12 status
+│   ├── architecture.md         # Finalized architecture design, honest boundaries & Waves 1–13 status
 │   └── deployment-runbook.md   # PVE VM (preferred), Docker/Compose rolling upgrade & ops runbook
 └── tests/pcap-corpus/          # Offline regression corpus directory
 ```
@@ -39,7 +39,7 @@ thunderwall/
 
 ## Status
 
-Verified milestones across Waves 1–12:
+Verified milestones across Waves 1–13:
 - **L0 eBPF XDP (`thunderwall-ebpf`)**: 23-map `aya-ebpf 0.3` XDP program verified on Linux `6.12.122+deb13-amd64` (verifier PASS: `xlated 27664B`, `jited 16777B`, max stack `248B`, zero `UND` symbols), **42/42 `bpftool prog run`** tests, pinned links/maps surviving `SIGABRT`/`SIGKILL`, bidirectional `FIN`/`FIN-ACK` closing TTL, and `SYN`/`SYN-ACK` 5-tuple reuse reset.
 - **`AF_XDP` I/O (`thunderwall-io`, `thunderwall-loader`)**: `XDP_COPY`, `XDP_SHARED_UMEM`, `PromiscGuard` (`IFF_PROMISC` auto-management), checked `UmemRegion::write_chunk` TX, atomic `AfXdpSocket::tx_enqueue_batch`, and `--cpu` L1 thread pinning (`taskset -cp` verified `cpu=1`, applied after spawning Core 0 `tw-core0-rpc`).
 - **IP fragment reassembly & egress re-fragmentation**: IPv4/IPv6 `IpFragReasm` + `FragBridge` + zero-heap `fragment_egress_frame` (`DEFAULT_EGRESS_L3_MTU = 1500`, `MAX_EGRESS_FRAGS = 16`, atomic batch TX preserving iron rule #1). Verified live on KVM with `2042B` allowed UDP (`frags=2`, byte-exact reassembly on peer) and `>1600B` blocked TLS ClientHello drop.
@@ -49,6 +49,12 @@ Verified milestones across Waves 1–12:
 - **Explicit BPF map pinning & hot restart (Wave 12)**: `crates/thunderwall-loader/src/map_pin.rs` pins and reuses all 23 `thunderwall-ebpf` maps under `/sys/fs/bpf/thunderwall/maps/<MAP_NAME>` via `aya 0.16` `EbpfLoader::map_pin_path` (failing loud on `IncompatiblePinnedMap`), rehydrates `OverrideTracker` + dataset key sets + merged `GLOBAL_CFG` before `bpf_link_update`, and removes both links and all 23 maps on `--unpin-on-exit`.
 - **Live KVM verification**: **8/8 Wave 9 E2E**, **9/9 Wave 10 KVM**, **3/3 Wave 11 lifecycle**, and **6/6 Wave 12 KVM suite** passed on Debian 13 (`6.12.122+deb13-amd64`) KVM VM (Wave 12 verified cold start 23 pinned maps, `--watch-dir` `stage0_deny.list` block/clear, `PatchDataSet replace_all=true` on `ip_tag_v4` & `stage0_deny`, true zero-loss hot restart with `reused=23 created=0`, surviving `ALLOW_FLOW_MAP`/`BLOCK_FLOW_MAP`/`OVERRIDE_IPV4_MAP` with 0 `L1_PKT` + post-restart override TTL reap, `2042B` IPv4 egress re-fragmentation `frags=2` + `>1600B` blocked ClientHello drop, and clean `--unpin-on-exit` link+map removal + `PROMISC off` restore).
 - **Deployment assets & loader lifecycle (Wave 11)**: See [docs/deployment-runbook.md](docs/deployment-runbook.md) (PVE dedicated Debian 13 VM preferred) and [deploy/docker/](deploy/docker/) (Dockerfile + minimal-capability Compose). Verified on Debian 13 (`6.12.122+deb13-amd64`) KVM (`eaa4800`): `--xdp-mode drv|skb`, `SIGTERM`/`SIGINT` graceful shutdown (`STOP reason=signal`), atomic in-place `bpf_link_update` (`XDP_LINK ... action=replaced`, no `EBUSY`), and `--unpin-on-exit` pin removal / `IFF_PROMISC` restore-off (tested in the `skb` run and Wave 12 Case 6). Local rootless Docker `--target runtime-prebuilt` smoke build succeeded at `eaa4800` (`103591799` B, ~98.8 MiB) and verified invalid `--xdp-mode` rejection.
+- **Wave 13 backlog completion (verified 4/4 on Debian 13 `6.12.122+deb13-amd64` KVM)**:
+  - **Eager TLS/QUIC fingerprinting on empty policy** (on by default; opt out via `--no-eager-tls`): populates `sni_hash`/`etld1_hash`/`ja4_hash` in `ALLOW_FLOW_MAP` even when the initial policy has no TLS rule, enabling retroactive SNI/JA4 eviction.
+  - **Live `DOMAIN` & `JA4` Stage 1 datasets**: `PatchDataSet` supports `DATA_SET_KIND_DOMAIN` (exact + leading `*.` wildcard, ASCII case-folding, trailing dot stripping) and `DATA_SET_KIND_JA4` with zero-blind-spot `replace_all=true`, built-in `domain_deny` / `ja4_deny` enforcement, and CEL `.inDataSet("set_id")` lookups broadcast atomically to all workers.
+  - **Active TCP `RST|ACK` disruption**: `UpsertFlowOverride(send_rst=true)` (rejects `send_rst && bypass`) and `--send-rst` policy drops (including Tier 1A `--span --send-rst`) inject checksum-verified IPv4/VLAN/IPv6 `TCP RST|ACK` pairs (`RST_INJECT`).
+  - **In-kernel `BPF_PROG_TYPE_SYSCALL` (`BPF_F_SLEEPABLE`) atomic eviction**: pure-Rust `syscall_evict.rs` (`BPF_PROG_TYPE_SYSCALL = 31`, `BPF_F_SLEEPABLE = 1 << 4`) verifies `flow_gen`, inserts `BLOCK_FLOW_MAP`, and deletes `ALLOW_FLOW_MAP` in one `BPF_PROG_TEST_RUN` syscall (`EVICT_PROG mode=bpf_syscall`).
+  - **Multi-queue symmetric RSS TPC workers & cross-queue fragment worker**: `--queues N`, `--cpus list` (`--cpu` alias), and `--frag-worker` give each queue isolated `UmemRegion`/`FramePool`/`(sock_a, sock_b)` sockets plus a dedicated `tw-frag` thread that reassembles/re-fragments cross-queue IP fragments without violating `net/xdp/xsk.c:xsk_rcv_check` (`(dev, queue_id)` binding requirement). Verified on 2-queue `veth` (`mode=drv`, `worker0_rx=21`, `worker1_rx=19`, `2042B` UDP `frags=2` byte-exact reassembly).
 
 ## Build & Test
 
@@ -71,9 +77,7 @@ cargo test --manifest-path crates/thunderwall-loader/Cargo.toml --features rpc
 ## Honest Boundaries
 
 - **No TLS MITM decryption**: ECH inner SNI, HTTP/2-3 connection coalescing, and domain fronting are outside visibility; use external Tier 2/3 proxies or host probes when content DLP is required.
-- **Tier 1A (SPAN/TAP)** is observation/Shadow only; active `send_rst` disruption is not implemented.
-- **Lazy-DPI `sni_hash=0` on empty policy**: when the initial policy has no TLS rule, TLS parsing is skipped and established flows record `sni_hash=0`, so they cannot be retroactively evicted by SNI later.
-- **Live VM NIC topology**: live KVM verification ran on single-queue `virtio-net-pci` (`Combined: 1`), not multi-queue RSS hardware NICs or multiple TPC workers.
-- **Dedicated fragment `AF_XDP` socket**: `thunderwall-loader` currently sets `frag_xsk_slot = FRAG_SLOT_INGRESS` rather than binding a dedicated fragment-reassembly worker socket.
-- **Best-effort eviction**: `EbpfEvictOps` performs non-`BPF_PROG_TYPE_SYSCALL` userspace eviction (best-effort `flow_gen` check rather than atomic kernel helper delete).
-- **Live `PatchDataSet` coverage**: `DOMAIN` and `JA4` live dataset sync are not yet wired into Stage 0 maps (Stage 0 `ip_tag_v4`, `stage0_deny`, and `stage0_bypass` now support both delta and zero-blind-spot `replace_all=true`).
+- **Physical multi-queue RSS hardware validation**: Wave 13 verified `--queues 2 --cpus 1,2 --frag-worker` on 2-queue `veth` (`XDP_DRV` + `XDP_COPY`), not yet on multi-queue physical NIC RSS hardware (`i226-V`/`X710`) or `XDP_ZEROCOPY`.
+- **Kernel `AF_XDP` queue binding (`net/xdp/xsk.c:xsk_rcv_check`)**: Linux requires `XSKMAP` redirects to match `(dev, rx_queue_index)`. Cross-queue IP fragment convergence therefore uses the userspace `tw-frag` worker (`--frag-worker`) with `frag_xsk_slot = FRAG_SLOT_INGRESS`, rather than redirecting fragments from multiple hardware queues into a single kernel `XSKMAP` slot.
+- **Active `send_rst` scope**: best-effort TCP disruption (ineffective against QUIC/UDP and subject to SEQ races or endpoints ignoring RST); reliable blocking requires Tier 1B inline deployment or upstream ACL/FlowSpec.
+- **Stage 0 vs Stage 1 datasets**: `DOMAIN` and `JA4` live datasets run on Stage 1 (L1 workers, zero-heap matching) rather than eBPF L0 maps; L0 `ip_tag_v4`, `stage0_deny`, and `stage0_bypass` continue to enforce stateless CIDR/IP filtering.
