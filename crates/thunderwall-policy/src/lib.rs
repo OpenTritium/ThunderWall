@@ -1,8 +1,24 @@
-//! Bit-Vector pre-index and zero-allocation Typed IR policy foundation.
+//! Bit-Vector pre-index and zero-allocation Typed IR policy engine.
 //!
-//! Full `cel-parser` compilation into Typed IR lands in Phase 0. Keeping the candidate
-//! bit-vector primitives standalone guarantees strict First-Match priority ordering
-//! with zero rule-replication explosion.
+//! Full CEL-subset compilation runs exclusively on Core 0. The hot path executes only
+//! fixed-word bit-vector intersections and flat, zero-boxing typed predicate nodes with
+//! lazy DPI fact extraction.
+
+pub mod cidr;
+pub mod compiler;
+pub mod eval;
+pub mod index;
+pub mod ir;
+pub mod parser;
+
+pub use cidr::{Cidr, CidrParseError};
+pub use compiler::{CompileError, CompileErrorCode, PolicyCompiler, PolicySnapshot, RuleSpec};
+pub use eval::EvalOutcome;
+pub use index::{BitVectorIndex, PacketMeta};
+pub use ir::{CmpOp, CompiledRule, ExprArena, ExprNode, FactView, FieldId, FieldType, StrOp};
+pub use parser::{
+    MAX_EXPR_DEPTH, MAX_EXPR_NODES, ParseError, ParseErrorKind, ParsedExpr, parse_expr,
+};
 
 /// Action returned by a matched policy rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,11 +62,25 @@ impl CandidateMask2048 {
         }
     }
 
+    /// Returns `true` if no candidate bits are set.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
     /// Computes bitwise intersection with zero heap allocation.
     #[inline]
     pub fn and_with(&mut self, other: &Self) {
         for (dst, src) in self.words.iter_mut().zip(other.words) {
             *dst &= src;
+        }
+    }
+
+    /// Computes bitwise union with zero heap allocation.
+    #[inline]
+    pub fn or_with(&mut self, other: &Self) {
+        for (dst, src) in self.words.iter_mut().zip(other.words) {
+            *dst |= src;
         }
     }
 
@@ -65,26 +95,5 @@ impl CandidateMask2048 {
             }
         }
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn intersection_preserves_first_match_order() {
-        let mut a = CandidateMask2048::all_clear();
-        let mut b = CandidateMask2048::all_clear();
-        for idx in [3, 64, 1500, 2047] {
-            a.set(idx);
-        }
-        for idx in [1, 64, 999, 2047] {
-            b.set(idx);
-        }
-        a.and_with(&b);
-        assert_eq!(a.pop_next(), Some(64));
-        assert_eq!(a.pop_next(), Some(2047));
-        assert_eq!(a.pop_next(), None);
     }
 }

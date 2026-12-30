@@ -1,0 +1,925 @@
+use thunderwall_common::{
+    FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP,
+    FACT_L3_L4, FACT_TCP_OVERLAP, FACT_TLS,
+};
+use thunderwall_policy::{
+    CandidateMask2048, Cidr, CompileErrorCode, ExprArena, FactView, FieldId, FieldType,
+    MAX_EXPR_DEPTH, PacketMeta, ParseErrorKind, PolicyCompiler, RuleAction, RuleMode, RuleSpec,
+    parse_expr, parser::parse_into_arena,
+};
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, Default)]
+struct MockFacts {
+    dns_valid_proto: bool,
+    dns_qname: &'static str,
+    dns_etld1: &'static str,
+    dns_qtype: u64,
+    dns_rcode: u64,
+    dns_label_max_len: u64,
+    dns_qname_len: u64,
+    http_method: &'static str,
+    http_host: &'static str,
+    http_uri: &'static str,
+    tls_sni: &'static str,
+    tls_etld1: &'static str,
+    tls_alpn: &'static str,
+    tls_ja4: &'static str,
+    tls_has_sni: bool,
+    tls_has_ech: bool,
+    fet_yes: bool,
+    tcp_overlap: bool,
+    dpi_truncated: bool,
+    dns_cache_hit: bool,
+    dns_mismatch: bool,
+}
+
+impl FactView for MockFacts {
+    fn get_bool(&self, field: FieldId) -> bool {
+        match field {
+            FieldId::DnsValidProto => self.dns_valid_proto,
+            FieldId::TlsHasSni => self.tls_has_sni,
+            FieldId::TlsHasEch => self.tls_has_ech,
+            FieldId::FetYes => self.fet_yes,
+            FieldId::TcpOverlap => self.tcp_overlap,
+            FieldId::DpiTruncated => self.dpi_truncated,
+            FieldId::DnsCacheHit => self.dns_cache_hit,
+            FieldId::DnsMismatch => self.dns_mismatch,
+            _ => false,
+        }
+    }
+
+    fn get_u64(&self, field: FieldId) -> u64 {
+        match field {
+            FieldId::DnsQtype => self.dns_qtype,
+            FieldId::DnsRcode => self.dns_rcode,
+            FieldId::DnsLabelMaxLen => self.dns_label_max_len,
+            FieldId::DnsQnameLen => self.dns_qname_len,
+            _ => 0,
+        }
+    }
+
+    fn get_str(&self, field: FieldId) -> &str {
+        match field {
+            FieldId::DnsQname => self.dns_qname,
+            FieldId::DnsEtld1 => self.dns_etld1,
+            FieldId::HttpMethod => self.http_method,
+            FieldId::HttpHost => self.http_host,
+            FieldId::HttpUri => self.http_uri,
+            FieldId::TlsSni => self.tls_sni,
+            FieldId::TlsEtld1 => self.tls_etld1,
+            FieldId::TlsAlpn => self.tls_alpn,
+            FieldId::TlsJa4 => self.tls_ja4,
+            _ => "",
+        }
+    }
+}
+
+fn rule(id: &str, priority: u32, cel_expr: &str, action: RuleAction) -> RuleSpec {
+    RuleSpec {
+        priority,
+        id: id.to_string(),
+        src_cidrs: Vec::new(),
+        dst_cidrs: Vec::new(),
+        ip_protos: Vec::new(),
+        dst_ports: Vec::new(),
+        cel_expr: cel_expr.to_string(),
+        action,
+        mode: RuleMode::Enforce,
+        max_packets: 16,
+        max_bytes: 16_384,
+    }
+}
+
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn range(&mut self, upper: usize) -> usize {
+        usize::try_from(self.next_u64() % (upper as u64)).expect("fits in usize")
+    }
+}
+
+#[test]
+fn intersection_preserves_first_match_order() {
+    let mut a = CandidateMask2048::all_clear();
+    let mut b = CandidateMask2048::all_clear();
+    for idx in [3, 64, 1500, 2047] {
+        a.set(idx);
+    }
+    for idx in [1, 64, 999, 2047] {
+        b.set(idx);
+    }
+    a.and_with(&b);
+    assert!(!a.is_empty());
+    assert_eq!(a.pop_next(), Some(64));
+    assert_eq!(a.pop_next(), Some(2047));
+    assert_eq!(a.pop_next(), None);
+    assert!(a.is_empty());
+}
+
+#[test]
+fn field_ids_map_cleanly_to_types_and_fact_bits() {
+    let cases = [
+        ("src.ip", FieldId::SrcIp, FieldType::Ip, FACT_L3_L4),
+        ("dst.ip", FieldId::DstIp, FieldType::Ip, FACT_L3_L4),
+        ("ip.proto", FieldId::IpProto, FieldType::U64, FACT_L3_L4),
+        ("dst.port", FieldId::DstPort, FieldType::U64, FACT_L3_L4),
+        ("src.port", FieldId::SrcPort, FieldType::U64, FACT_L3_L4),
+        ("vlan.id", FieldId::VlanId, FieldType::U64, FACT_L3_L4),
+        (
+            "dns.valid_proto",
+            FieldId::DnsValidProto,
+            FieldType::Bool,
+            FACT_DNS,
+        ),
+        ("dns.qname", FieldId::DnsQname, FieldType::Str, FACT_DNS),
+        ("dns.etld1", FieldId::DnsEtld1, FieldType::Str, FACT_DNS),
+        ("dns.qtype", FieldId::DnsQtype, FieldType::U64, FACT_DNS),
+        ("dns.rcode", FieldId::DnsRcode, FieldType::U64, FACT_DNS),
+        (
+            "dns.label_max_len",
+            FieldId::DnsLabelMaxLen,
+            FieldType::U64,
+            FACT_DNS,
+        ),
+        (
+            "dns.qname_len",
+            FieldId::DnsQnameLen,
+            FieldType::U64,
+            FACT_DNS,
+        ),
+        (
+            "http.method",
+            FieldId::HttpMethod,
+            FieldType::Str,
+            FACT_HTTP,
+        ),
+        ("http.host", FieldId::HttpHost, FieldType::Str, FACT_HTTP),
+        ("http.uri", FieldId::HttpUri, FieldType::Str, FACT_HTTP),
+        ("tls.sni", FieldId::TlsSni, FieldType::Str, FACT_TLS),
+        ("tls.etld1", FieldId::TlsEtld1, FieldType::Str, FACT_TLS),
+        ("tls.alpn", FieldId::TlsAlpn, FieldType::Str, FACT_TLS),
+        ("tls.ja4", FieldId::TlsJa4, FieldType::Str, FACT_TLS),
+        ("tls.has_sni", FieldId::TlsHasSni, FieldType::Bool, FACT_TLS),
+        ("tls.has_ech", FieldId::TlsHasEch, FieldType::Bool, FACT_TLS),
+        ("fet.yes", FieldId::FetYes, FieldType::Bool, FACT_FET),
+        (
+            "evasion.tcp_overlap",
+            FieldId::TcpOverlap,
+            FieldType::Bool,
+            FACT_TCP_OVERLAP,
+        ),
+        (
+            "dpi.truncated",
+            FieldId::DpiTruncated,
+            FieldType::Bool,
+            FACT_DPI_TRUNCATED,
+        ),
+        (
+            "dns.cache_hit",
+            FieldId::DnsCacheHit,
+            FieldType::Bool,
+            FACT_DNS_CACHE_HIT,
+        ),
+        (
+            "dns.mismatch",
+            FieldId::DnsMismatch,
+            FieldType::Bool,
+            FACT_DNS_MISMATCH,
+        ),
+    ];
+
+    for (name, id, ty, bit) in cases {
+        assert_eq!(FieldId::from_name(name), Some(id), "name={name}");
+        assert_eq!(id.name(), name);
+        assert_eq!(id.field_type(), ty);
+        assert_eq!(id.required_fact_bit(), bit);
+    }
+    assert_eq!(FieldId::from_name("unknown.field"), None);
+}
+
+#[test]
+fn cidr_parsing_and_matching_ipv4_and_ipv6() {
+    let v4 = Cidr::parse("10.20.30.99/24").expect("valid v4 cidr");
+    assert_eq!(v4.addr[..4], [10, 20, 30, 0]);
+    assert!(v4.matches(&[10, 20, 30, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+    assert!(!v4.matches(&[10, 20, 31, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+    // Version mismatch must never match even for /0.
+    let v4_any = Cidr::parse("0.0.0.0/0").expect("valid v4 /0");
+    assert!(!v4_any.matches(&[0; 16], 6));
+    assert!(v4_any.matches(&[1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+
+    let v4_dirty_tail = [10, 20, 30, 4, 0xff, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert!(v4.matches(&v4_dirty_tail, 4));
+
+    let v4_host = Cidr::parse("192.0.2.5/32").expect("valid v4 /32");
+    assert!(v4_host.matches(&[192, 0, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+    assert!(!v4_host.matches(&[192, 0, 2, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+
+    let v6 = Cidr::parse("2001:db8:abcd::1234/48").expect("valid v6 /48");
+    let v6_hit = [
+        0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9,
+    ];
+    let v6_miss = [
+        0x20, 0x01, 0x0d, 0xb8, 0xab, 0xce, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9,
+    ];
+    assert!(v6.matches(&v6_hit, 6));
+    assert!(!v6.matches(&v6_miss, 6));
+    assert!(!v6.matches(&v6_hit, 4));
+
+    let v6_any = Cidr::parse("::/0").expect("valid v6 /0");
+    assert!(v6_any.matches(&v6_miss, 6));
+    assert!(!v6_any.matches(&[10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+
+    // Reject malformed prefixes and IPs.
+    for bad in [
+        "10.0.0.1",
+        "10.0.0.1/33",
+        "10.0.0.1/",
+        "10.0.0.1/-1",
+        "10.0.0.1/+8",
+        "10.0.0.1/abc",
+        "999.0.0.1/8",
+        "2001:db8::1/129",
+        "not-an-ip/24",
+        "",
+        "10.0.0.1/24/1",
+    ] {
+        assert!(Cidr::parse(bad).is_err(), "expected error for {bad:?}");
+    }
+}
+
+#[test]
+fn parser_precedence_methods_escapes_and_in_lists() {
+    let expr = concat!(
+        "dst.port == 443 && ",
+        "(!tls.has_ech || tls.sni.endsWith('.example.com')) && ",
+        "(http.method in [\"GET\", \"POST\"] || dns.qtype in [1, 16, 28]) && ",
+        "http.uri.startsWith('/api/v1') && ",
+        "http.host.contains(\"a\\\"b\\nc\\\\d\\t'e\\rf\") && ",
+        "src.ip in ['10.0.0.0/8', '192.168.1.1']"
+    );
+    let parsed = parse_expr(expr).expect("valid expression");
+    assert_eq!(
+        parsed.needed_facts,
+        FACT_L3_L4 | FACT_TLS | FACT_HTTP | FACT_DNS
+    );
+
+    // Operator precedence: `&&` binds tighter than `||`.
+    let snap = PolicyCompiler::compile(
+        &[rule(
+            "prec",
+            1,
+            "fet.yes || tls.has_sni && tls.has_ech",
+            RuleAction::Drop,
+        )],
+        RuleAction::Allow,
+    )
+    .expect("compile");
+    let meta = PacketMeta::from_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 6, 12345, 443, 0);
+    let mut facts = MockFacts {
+        fet_yes: true,
+        tls_has_sni: false,
+        tls_has_ech: false,
+        ..MockFacts::default()
+    };
+    let out = snap.eval_lazy(
+        &meta,
+        &mut facts,
+        FACT_L3_L4 | FACT_FET | FACT_TLS,
+        |_, _| 0,
+    );
+    assert_eq!(out.matched_rule_id, Some(0));
+
+    // With parentheses `(fet.yes || tls.has_sni) && tls.has_ech`, same facts MUST NOT match.
+    let snap_paren = PolicyCompiler::compile(
+        &[rule(
+            "paren",
+            1,
+            "(fet.yes || tls.has_sni) && tls.has_ech",
+            RuleAction::Drop,
+        )],
+        RuleAction::Allow,
+    )
+    .expect("compile");
+    let out_paren = snap_paren.eval_lazy(
+        &meta,
+        &mut facts,
+        FACT_L3_L4 | FACT_FET | FACT_TLS,
+        |_, _| 0,
+    );
+    assert_eq!(out_paren.matched_rule_id, None);
+    assert_eq!(out_paren.action, RuleAction::Allow);
+}
+
+#[test]
+fn parser_and_compiler_reject_invalid_inputs_deterministically() {
+    let parse_bad = [
+        ("unknown.foo == 1", ParseErrorKind::UnknownField),
+        ("tls.sni == 443", ParseErrorKind::TypeMismatch),
+        ("fet.yes.endsWith('x')", ParseErrorKind::TypeMismatch),
+        ("dst.port in [80, '443']", ParseErrorKind::TypeMismatch),
+        ("dns.valid_proto in [true]", ParseErrorKind::TypeMismatch),
+        ("tls.sni < 'z'", ParseErrorKind::TypeMismatch),
+        ("tls.sni.endsWith(42)", ParseErrorKind::TypeMismatch),
+        ("tls.sni.regex('a.*')", ParseErrorKind::SyntaxError),
+        ("src.ip == '10.0.0.0/24'", ParseErrorKind::InvalidLiteral),
+        ("src.ip == '999.1.1.1'", ParseErrorKind::InvalidLiteral),
+        ("src.ip in ['bad-cidr']", ParseErrorKind::InvalidCidr),
+        ("tls.sni == 'unterminated", ParseErrorKind::SyntaxError),
+        ("((fet.yes)", ParseErrorKind::SyntaxError),
+        ("fet.yes )", ParseErrorKind::SyntaxError),
+        ("fet.yes &&", ParseErrorKind::SyntaxError),
+        (
+            "dst.port == 999999999999999999999999999",
+            ParseErrorKind::InvalidLiteral,
+        ),
+        ("dst.port == -5", ParseErrorKind::SyntaxError),
+        ("", ParseErrorKind::SyntaxError),
+        ("   ", ParseErrorKind::SyntaxError),
+        ("dst.port == src.port", ParseErrorKind::TypeMismatch),
+    ];
+
+    for (expr, expected) in parse_bad {
+        let err = parse_expr(expr).expect_err(&format!("expected failure for {expr:?}"));
+        assert_eq!(err.kind, expected, "expr={expr:?}, err={err:?}");
+    }
+
+    // Nesting depth > MAX_EXPR_DEPTH (both parens and unary `!`).
+    let deep_parens = format!(
+        "{}fet.yes{}",
+        "(".repeat(MAX_EXPR_DEPTH + 1),
+        ")".repeat(MAX_EXPR_DEPTH + 1)
+    );
+    assert_eq!(
+        parse_expr(&deep_parens).expect_err("deep parens").kind,
+        ParseErrorKind::ExprTooDeep
+    );
+    let deep_not = format!("{}fet.yes", "!".repeat(MAX_EXPR_DEPTH + 1));
+    assert_eq!(
+        parse_expr(&deep_not).expect_err("deep not").kind,
+        ParseErrorKind::ExprTooDeep
+    );
+
+    // Exact boundary MAX_EXPR_DEPTH must succeed.
+    let ok_parens = format!(
+        "{}fet.yes{}",
+        "(".repeat(MAX_EXPR_DEPTH),
+        ")".repeat(MAX_EXPR_DEPTH)
+    );
+    assert!(parse_expr(&ok_parens).is_ok());
+
+    // Bad CIDR in RuleSpec.
+    let mut bad_cidr = rule("r_cidr", 10, "", RuleAction::Drop);
+    bad_cidr.src_cidrs.push("10.0.0.1/33".to_string());
+    let err = PolicyCompiler::compile(&[bad_cidr], RuleAction::Allow).expect_err("bad cidr");
+    assert_eq!(err.code, CompileErrorCode::InvalidCidr);
+    assert_eq!(err.rule_id, "r_cidr");
+    assert_eq!(err.rule_index, 0);
+
+    // Reversed port range.
+    let mut bad_port = rule("r_port", 10, "", RuleAction::Drop);
+    bad_port.dst_ports.push((443, 80));
+    let err = PolicyCompiler::compile(&[bad_port], RuleAction::Allow).expect_err("reversed port");
+    assert_eq!(err.code, CompileErrorCode::InvalidPortRange);
+    assert_eq!(err.rule_id, "r_port");
+
+    // >2,048 rules rejected.
+    let too_many: Vec<RuleSpec> = (0..=CandidateMask2048::MAX_RULES)
+        .map(|i| rule(&format!("r{i}"), i as u32, "", RuleAction::Allow))
+        .collect();
+    let err = PolicyCompiler::compile(&too_many, RuleAction::Drop).expect_err("too many rules");
+    assert_eq!(err.code, CompileErrorCode::TooManyRules);
+
+    // Compile-time pruning: all_needed_facts excludes unreferenced protocols.
+    let snap = PolicyCompiler::compile(
+        &[rule(
+            "tls_only",
+            1,
+            "tls.sni.endsWith('.ok')",
+            RuleAction::Allow,
+        )],
+        RuleAction::Drop,
+    )
+    .expect("compile");
+    assert_eq!(snap.all_needed_facts(), FACT_TLS);
+    assert_eq!(snap.all_needed_facts() & (FACT_DNS | FACT_HTTP), 0);
+}
+
+#[test]
+fn string_matching_handles_case_sensitivity_and_escapes() {
+    let rules = [
+        rule(
+            "sni_case",
+            1,
+            "tls.sni.endsWith('.Example.COM')",
+            RuleAction::Drop,
+        ),
+        rule(
+            "http_method_exact",
+            2,
+            "http.method == 'POST' && http.uri.startsWith('/admin') && http.host.contains('Corp')",
+            RuleAction::Drop,
+        ),
+        rule(
+            "alpn_exact",
+            3,
+            "tls.alpn in ['h2', 'http/1.1']",
+            RuleAction::Allow,
+        ),
+        rule(
+            "escape_eq",
+            4,
+            "http.uri == \"/a\\tb\\nc\\\\'\\\"d\"",
+            RuleAction::Drop,
+        ),
+    ];
+    let snap = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
+    let meta = PacketMeta::from_ipv4([10, 0, 0, 2], [93, 184, 216, 34], 6, 40000, 443, 0);
+
+    let mut f1 = MockFacts {
+        tls_sni: "api.example.com",
+        ..MockFacts::default()
+    };
+    assert_eq!(
+        snap.eval_lazy(&meta, &mut f1, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
+            .matched_rule_id,
+        Some(0)
+    );
+
+    // Lowercase "post" MUST NOT match exact "POST".
+    let mut f2 = MockFacts {
+        http_method: "post",
+        http_uri: "/admin/panel",
+        http_host: "corp.internal",
+        tls_alpn: "H2",
+        ..MockFacts::default()
+    };
+    assert_eq!(
+        snap.eval_lazy(&meta, &mut f2, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
+            .matched_rule_id,
+        None
+    );
+
+    // Proper case "POST" with mixed-case host matches rule 1.
+    f2.http_method = "POST";
+    assert_eq!(
+        snap.eval_lazy(&meta, &mut f2, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
+            .matched_rule_id,
+        Some(1)
+    );
+
+    // Exact ALPN "h2" matches rule 2.
+    f2.http_method = "GET";
+    f2.tls_alpn = "h2";
+    assert_eq!(
+        snap.eval_lazy(&meta, &mut f2, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
+            .matched_rule_id,
+        Some(2)
+    );
+
+    // Escaped characters match verbatim.
+    let mut f3 = MockFacts {
+        http_uri: "/a\tb\nc\\'\"d",
+        ..MockFacts::default()
+    };
+    assert_eq!(
+        snap.eval_lazy(&meta, &mut f3, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
+            .matched_rule_id,
+        Some(3)
+    );
+}
+
+#[test]
+fn lazy_dpi_skips_callback_on_l3_l4_hit_and_requests_exact_missing_bits() {
+    let mut fast_drop = rule("fast_drop", 10, "", RuleAction::Drop);
+    fast_drop.src_cidrs = vec!["198.51.100.0/24".to_string()];
+    fast_drop.ip_protos = vec![6];
+    fast_drop.dst_ports = vec![(443, 443)];
+
+    let mut tls_rule = rule(
+        "tls_block",
+        20,
+        "tls.sni.endsWith('.blocked.example')",
+        RuleAction::Drop,
+    );
+    tls_rule.mode = RuleMode::Shadow;
+    tls_rule.ip_protos = vec![6];
+    tls_rule.dst_ports = vec![(443, 443)];
+
+    let dns_rule = rule(
+        "dns_rule",
+        30,
+        "dns.valid_proto && !fet.yes",
+        RuleAction::Allow,
+    );
+    let http_rule = rule(
+        "http_rule",
+        40,
+        "http.host == 'unused.local'",
+        RuleAction::Allow,
+    );
+
+    let snap = PolicyCompiler::compile(
+        &[http_rule, dns_rule, tls_rule, fast_drop],
+        RuleAction::Allow,
+    )
+    .expect("compile");
+
+    // 1. High-priority L3/L4 rule matches -> ensure_facts called 0 times (even with current_facts=0).
+    let blocked_meta = PacketMeta::from_ipv4([198, 51, 100, 9], [1, 1, 1, 1], 6, 51000, 443, 0);
+    let mut view = MockFacts::default();
+    let mut calls = 0usize;
+    let out = snap.eval_lazy(&blocked_meta, &mut view, 0, |_missing, _| {
+        calls += 1;
+        0
+    });
+    assert_eq!(out.matched_rule_id, Some(0));
+    assert_eq!(out.matched_rule_priority, Some(10));
+    assert_eq!(out.action, RuleAction::Drop);
+    assert_eq!(calls, 0);
+    assert_eq!(out.facts_requested, 0);
+
+    // 2. Non-matching src IP falls through to tls_rule -> requests EXACTLY FACT_TLS, not DNS/HTTP.
+    let other_meta = PacketMeta::from_ipv4([10, 0, 0, 5], [1, 1, 1, 1], 6, 51000, 443, 0);
+    let mut requested_history = Vec::new();
+    let out2 = snap.eval_lazy(&other_meta, &mut view, FACT_L3_L4, |missing, v| {
+        requested_history.push(missing);
+        if missing & FACT_TLS != 0 {
+            v.tls_sni = "evil.blocked.example";
+            return FACT_TLS;
+        }
+        0
+    });
+    assert_eq!(requested_history, vec![FACT_TLS]);
+    assert_eq!(out2.matched_rule_id, Some(1));
+    assert_eq!(out2.mode, RuleMode::Shadow);
+    assert_eq!(out2.action, RuleAction::Drop);
+    assert_eq!(out2.facts_requested, FACT_TLS);
+
+    // 3. When TLS doesn't match and DNS returns 0 (absent), FACT_TLS is NOT requested twice.
+    let mut view3 = MockFacts::default();
+    let mut hist3 = Vec::new();
+    let out3 = snap.eval_lazy(&other_meta, &mut view3, FACT_L3_L4, |missing, _| {
+        hist3.push(missing);
+        0
+    });
+    assert_eq!(out3.matched_rule_id, None);
+    assert_eq!(hist3, vec![FACT_TLS, FACT_DNS | FACT_FET, FACT_HTTP]);
+
+    // 4. Priority tie-breaking preserves original input order.
+    let ties = [
+        rule("first_input", 50, "", RuleAction::Allow),
+        rule("second_input", 50, "", RuleAction::Drop),
+    ];
+    let tie_snap = PolicyCompiler::compile(&ties, RuleAction::ShadowLog).expect("compile");
+    let tie_out = tie_snap.eval_lazy(&other_meta, &mut view3, FACT_L3_L4, |_, _| 0);
+    assert_eq!(tie_out.matched_rule_id, Some(0));
+    assert_eq!(tie_out.action, RuleAction::Allow);
+    assert_eq!(tie_snap.rules()[0].id, "first_input");
+    assert_eq!(tie_snap.rules()[1].id, "second_input");
+}
+
+fn synthesize_overlapping_rules(rng: &mut XorShift64, protos: [u8; 4]) -> Vec<RuleSpec> {
+    let v4_cidrs = [
+        "10.0.0.0/8",
+        "10.1.0.0/16",
+        "10.1.2.0/24",
+        "10.1.2.3/32",
+        "192.168.0.0/16",
+        "192.168.1.0/24",
+        "172.16.0.0/12",
+        "0.0.0.0/0",
+    ];
+    let v6_cidrs = [
+        "2001:db8::/32",
+        "2001:db8:1::/48",
+        "2001:db8:1:2::/64",
+        "2001:db8:1:2::3/128",
+        "fd00::/8",
+        "::/0",
+    ];
+    let port_choices: [(u16, u16); 7] = [
+        (53, 53),
+        (80, 80),
+        (443, 443),
+        (8000, 8100),
+        (1024, 65535),
+        (0, 1023),
+        (0, 65535),
+    ];
+    let exprs = [
+        "",
+        "tls.sni.endsWith('.evil.test')",
+        "tls.sni.endsWith('.example.com') && !tls.has_ech",
+        "dns.valid_proto && !fet.yes",
+        "!dns.valid_proto || fet.yes",
+        "(dst.port == 53 && (!dns.valid_proto || fet.yes)) || tls.has_ech",
+        "dst.port >= 8000 && dst.port <= 8050 && !fet.yes",
+        "tls.sni.contains('good') && dns.qtype in [1, 28]",
+        "http.method in ['GET', 'POST'] && http.uri.startsWith('/api')",
+        "evasion.tcp_overlap || dpi.truncated || dns.mismatch",
+    ];
+
+    let mut rules = Vec::with_capacity(500);
+    for i in 0..500 {
+        let priority = (rng.next_u64() % 120) as u32;
+        let use_v6 = rng.range(4) == 0;
+        let src_cidrs = (0..rng.range(4))
+            .map(|_| {
+                if use_v6 || rng.range(3) == 0 {
+                    v6_cidrs[rng.range(v6_cidrs.len())].to_string()
+                } else {
+                    v4_cidrs[rng.range(v4_cidrs.len())].to_string()
+                }
+            })
+            .collect();
+        let dst_cidrs = (0..rng.range(4))
+            .map(|_| {
+                if use_v6 || rng.range(3) == 0 {
+                    v6_cidrs[rng.range(v6_cidrs.len())].to_string()
+                } else {
+                    v4_cidrs[rng.range(v4_cidrs.len())].to_string()
+                }
+            })
+            .collect();
+        let ip_protos = (0..rng.range(3))
+            .map(|_| protos[rng.range(protos.len())])
+            .collect();
+        let dst_ports = (0..rng.range(4))
+            .map(|_| port_choices[rng.range(port_choices.len())])
+            .collect();
+        let action = match rng.range(3) {
+            0 => RuleAction::Allow,
+            1 => RuleAction::Drop,
+            _ => RuleAction::ShadowLog,
+        };
+        rules.push(RuleSpec {
+            priority,
+            id: format!("r{i}"),
+            src_cidrs,
+            dst_cidrs,
+            ip_protos,
+            dst_ports,
+            cel_expr: exprs[rng.range(exprs.len())].to_string(),
+            action,
+            mode: if rng.range(5) == 0 {
+                RuleMode::Shadow
+            } else {
+                RuleMode::Enforce
+            },
+            max_packets: 16,
+            max_bytes: 16_384,
+        });
+    }
+    rules
+}
+
+#[test]
+fn differential_500_overlapping_rules_2000_random_packets_matches_linear_100_percent() {
+    let mut rng = XorShift64(0x5eed_cafe_babe_1234);
+    let protos: [u8; 4] = [1, 6, 17, 58];
+    let rules = synthesize_overlapping_rules(&mut rng, protos);
+    let snap = PolicyCompiler::compile(&rules, RuleAction::Drop).expect("compile 500 rules");
+
+    let snis = [
+        "api.example.com",
+        "sub.evil.test",
+        "cdn.good.org",
+        "BAD.EVIL.TEST",
+        "",
+    ];
+
+    let v4_samples: [[u8; 4]; 6] = [
+        [10, 1, 2, 3],
+        [10, 1, 2, 99],
+        [10, 9, 0, 1],
+        [192, 168, 1, 42],
+        [172, 20, 5, 6],
+        [8, 8, 8, 8],
+    ];
+    let v6_samples: [[u8; 16]; 4] = [
+        [0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3],
+        [0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1],
+        [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        [
+            0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+        ],
+    ];
+    let port_samples: [u16; 8] = [53, 80, 443, 1023, 1024, 8025, 8099, 50000];
+    let qtypes: [u64; 4] = [1, 16, 28, 10];
+    let methods = ["GET", "POST", "PUT"];
+    let uris = ["/api/v1", "/static/js", "/admin"];
+
+    for pkt_idx in 0..2000 {
+        let meta = if rng.range(3) == 0 {
+            PacketMeta::from_ipv6(
+                v6_samples[rng.range(v6_samples.len())],
+                v6_samples[rng.range(v6_samples.len())],
+                protos[rng.range(protos.len())],
+                rng.next_u64() as u16,
+                port_samples[rng.range(port_samples.len())],
+                rng.next_u64() as u16,
+            )
+        } else {
+            PacketMeta::from_ipv4(
+                v4_samples[rng.range(v4_samples.len())],
+                v4_samples[rng.range(v4_samples.len())],
+                protos[rng.range(protos.len())],
+                rng.next_u64() as u16,
+                port_samples[rng.range(port_samples.len())],
+                rng.next_u64() as u16,
+            )
+        };
+        let mut view = MockFacts {
+            dns_valid_proto: rng.range(2) == 0,
+            dns_qtype: qtypes[rng.range(qtypes.len())],
+            http_method: methods[rng.range(methods.len())],
+            http_uri: uris[rng.range(uris.len())],
+            tls_sni: snis[rng.range(snis.len())],
+            tls_has_ech: rng.range(4) == 0,
+            fet_yes: rng.range(3) == 0,
+            tcp_overlap: rng.range(10) == 0,
+            dpi_truncated: rng.range(10) == 0,
+            dns_mismatch: rng.range(10) == 0,
+            ..MockFacts::default()
+        };
+
+        let expected = snap.eval_linear_reference(&meta, &view);
+        let actual = snap.eval_lazy(&meta, &mut view, FACT_L3_L4, |missing, _| missing);
+        assert_eq!(
+            actual.matched_rule_id, expected,
+            "mismatch on pkt {pkt_idx}: meta={meta:?}, view={view:?}"
+        );
+    }
+}
+
+#[test]
+fn scale_sanity_50_vs_2000_rules_keeps_candidates_checked_single_digit() {
+    fn build_ruleset(count: usize) -> Vec<RuleSpec> {
+        let mut rules = Vec::with_capacity(count);
+        for i in 0..count {
+            let octet2 = ((i / 250) % 250) as u8;
+            let octet3 = (i % 250) as u8;
+            let dst_port = 1000 + (i % 4000) as u16;
+            let proto = if i % 2 == 0 { 6 } else { 17 };
+            rules.push(RuleSpec {
+                priority: i as u32,
+                id: format!("scale-{i}"),
+                src_cidrs: vec![format!("10.{octet2}.{octet3}.0/24")],
+                dst_cidrs: vec![format!("172.16.{octet3}.0/24")],
+                ip_protos: vec![proto],
+                dst_ports: vec![(dst_port, dst_port)],
+                cel_expr: if i % 4 == 0 {
+                    "tls.sni.endsWith('.example.com')".to_string()
+                } else {
+                    String::new()
+                },
+                action: if i % 3 == 0 {
+                    RuleAction::Drop
+                } else {
+                    RuleAction::Allow
+                },
+                mode: RuleMode::Enforce,
+                max_packets: 16,
+                max_bytes: 16_384,
+            });
+        }
+        rules
+    }
+
+    let snap_50 = PolicyCompiler::compile(&build_ruleset(50), RuleAction::Allow).expect("50 rules");
+    let snap_2000 =
+        PolicyCompiler::compile(&build_ruleset(2000), RuleAction::Allow).expect("2000 rules");
+
+    let mut total_50 = 0usize;
+    let mut total_2000 = 0usize;
+    let probes = 200usize;
+    for p in 0..probes {
+        let idx = p * 7;
+        let octet2 = ((idx / 250) % 250) as u8;
+        let octet3 = (idx % 250) as u8;
+        let dst_port = 1000 + (idx % 4000) as u16;
+        let proto = if idx % 2 == 0 { 6 } else { 17 };
+        let meta = PacketMeta::from_ipv4(
+            [10, octet2, octet3, 7],
+            [172, 16, octet3, 9],
+            proto,
+            40_000,
+            dst_port,
+            0,
+        );
+        let mut view = MockFacts {
+            tls_sni: "svc.example.com",
+            ..MockFacts::default()
+        };
+        let o50 = snap_50.eval_lazy(&meta, &mut view, FACT_L3_L4 | FACT_TLS, |_, _| 0);
+        let o2000 = snap_2000.eval_lazy(&meta, &mut view, FACT_L3_L4 | FACT_TLS, |_, _| 0);
+        assert_eq!(
+            o50.matched_rule_id,
+            snap_50.eval_linear_reference(&meta, &view)
+        );
+        assert_eq!(
+            o2000.matched_rule_id,
+            snap_2000.eval_linear_reference(&meta, &view)
+        );
+        total_50 += o50.candidates_checked;
+        total_2000 += o2000.candidates_checked;
+    }
+
+    assert!(total_50 <= probes * 2, "50-rule total_checked={total_50}");
+    assert!(
+        total_2000 <= probes * 2,
+        "2000-rule total_checked={total_2000}"
+    );
+}
+
+#[test]
+fn edge_cases_flipped_literals_ip_equality_empty_in_rollback_and_long_chains() {
+    // parse_into_arena rolls back partial writes on error.
+    let mut arena = ExprArena::default();
+    let _ = parse_into_arena("tls.sni == 'kept.example'", &mut arena).expect("seed");
+    let before = arena.clone();
+    assert!(
+        parse_into_arena(
+            "tls.sni == 'leaked.example' && dst.port == 'bad'",
+            &mut arena
+        )
+        .is_err()
+    );
+    assert_eq!(arena, before);
+
+    // Flipped literals, IP equality/inequality, empty `in []`, and 50-term flat `||` chain.
+    let long_or = (0..50)
+        .map(|i| format!("dst.port == {}", 1000 + i))
+        .collect::<Vec<_>>()
+        .join(" || ");
+    let rules = [
+        rule("empty_in", 1, "dst.port in []", RuleAction::Drop),
+        rule(
+            "flipped_and_ip",
+            2,
+            "443 == dst.port && 8000 <= src.port && src.ip == '10.0.0.1' && dst.ip != '2001:db8::1'",
+            RuleAction::Drop,
+        ),
+        rule("long_or", 3, &long_or, RuleAction::ShadowLog),
+        {
+            let mut r = rule("v4_any_only", 4, "", RuleAction::Allow);
+            r.src_cidrs = vec!["0.0.0.0/0".to_string()];
+            r.dst_ports = vec![(10, 50_000), (100, 200), (500, 600)];
+            r
+        },
+        rule("wildcard_any_ver", 5, "", RuleAction::Drop),
+    ];
+    let snap = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
+
+    let mut view = MockFacts::default();
+    let hit_ip = PacketMeta::from_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 6, 8000, 443, 0);
+    let o_ip = snap.eval_lazy(&hit_ip, &mut view, FACT_L3_L4, |_, _| 0);
+    assert_eq!(o_ip.matched_rule_id, Some(1));
+    assert_eq!(snap.eval_linear_reference(&hit_ip, &view), Some(1));
+
+    let hit_long_or = PacketMeta::from_ipv4([10, 0, 0, 9], [1, 1, 1, 1], 6, 8000, 1049, 0);
+    let o_or = snap.eval_lazy(&hit_long_or, &mut view, FACT_L3_L4, |_, _| 0);
+    assert_eq!(o_or.matched_rule_id, Some(2));
+    assert_eq!(snap.eval_linear_reference(&hit_long_or, &view), Some(2));
+
+    // Overlapping port ranges: port 250 misses (100, 200) but still matches (10, 50000).
+    let hit_overlap = PacketMeta::from_ipv4([10, 0, 0, 9], [1, 1, 1, 1], 6, 8000, 250, 0);
+    let o_overlap = snap.eval_lazy(&hit_overlap, &mut view, FACT_L3_L4, |_, _| 0);
+    assert_eq!(o_overlap.matched_rule_id, Some(3));
+    assert_eq!(snap.eval_linear_reference(&hit_overlap, &view), Some(3));
+
+    // Invalid ip_version (0) must skip 0.0.0.0/0 and hit wildcard rule 4.
+    let bad_ver = PacketMeta {
+        ip_version: 0,
+        dst_port: 250,
+        ..PacketMeta::default()
+    };
+    let o_bad = snap.eval_lazy(&bad_ver, &mut view, FACT_L3_L4, |_, _| 0);
+    assert_eq!(o_bad.matched_rule_id, Some(4));
+    assert_eq!(snap.eval_linear_reference(&bad_ver, &view), Some(4));
+
+    // Exact MAX_RULES (2,048) compiles cleanly and matches bit 2047.
+    let max_rules: Vec<RuleSpec> = (0..CandidateMask2048::MAX_RULES)
+        .map(|i| {
+            let mut r = rule(&format!("m{i}"), i as u32, "", RuleAction::Allow);
+            r.dst_ports = vec![(10_000 + i as u16, 10_000 + i as u16)];
+            r
+        })
+        .collect();
+    let max_snap = PolicyCompiler::compile(&max_rules, RuleAction::Drop).expect("2048 rules");
+    let last_meta = PacketMeta::from_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 6, 1, 12_047, 0);
+    let o_last = max_snap.eval_lazy(&last_meta, &mut view, FACT_L3_L4, |_, _| 0);
+    assert_eq!(o_last.matched_rule_id, Some(2047));
+    assert_eq!(o_last.candidates_checked, 1);
+}
