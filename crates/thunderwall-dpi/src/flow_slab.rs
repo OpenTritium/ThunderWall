@@ -216,6 +216,12 @@ impl FlowSlab {
         (idx, evicted)
     }
 
+    /// Returns the slab slot index currently holding `key`, if live.
+    #[inline]
+    pub fn index_of(&self, key: &CanonicalFlowKey) -> Option<u32> {
+        self.find_index_pos(key).map(|pos| self.index_slots[pos])
+    }
+
     /// Removes `key` from the slab, returning its [`FlowEntry`] if it was present.
     pub fn remove(&mut self, key: &CanonicalFlowKey) -> Option<FlowEntry> {
         let pos = self.find_index_pos(key)?;

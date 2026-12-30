@@ -20,5 +20,5 @@ pub use abi::{
 pub use filter::PluginFilter;
 pub use runtime::{
     CompiledPlugin, FlowPluginState, MAX_PLUGINS, PluginError, PluginInstance, PluginMatch,
-    PluginRegistry, SandboxConfig, WasmPluginRuntime,
+    PluginRegistry, SandboxConfig, WasmPluginDispatcher, WasmPluginRuntime, load_plugin_file,
 };

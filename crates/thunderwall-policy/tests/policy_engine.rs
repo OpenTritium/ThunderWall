@@ -1,6 +1,7 @@
 use thunderwall_common::{
     FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP,
-    FACT_L3_L4, FACT_OPENVPN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS, FACT_WIREGUARD,
+    FACT_L3_L4, FACT_OPENVPN, FACT_PLUGIN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS,
+    FACT_WIREGUARD,
 };
 use thunderwall_policy::{
     CandidateMask2048, Cidr, CompileErrorCode, ExprArena, FactView, FieldId, FieldType,
@@ -36,6 +37,11 @@ struct MockFacts {
     dpi_truncated: bool,
     dns_cache_hit: bool,
     dns_mismatch: bool,
+    plugin_matched: bool,
+    plugin_proto: &'static str,
+    plugin_detail: &'static str,
+    plugin_tag: u64,
+    plugin_aux: u64,
 }
 
 impl FactView for MockFacts {
@@ -53,6 +59,7 @@ impl FactView for MockFacts {
             FieldId::DpiTruncated => self.dpi_truncated,
             FieldId::DnsCacheHit => self.dns_cache_hit,
             FieldId::DnsMismatch => self.dns_mismatch,
+            FieldId::PluginMatched => self.plugin_matched,
             _ => false,
         }
     }
@@ -63,6 +70,8 @@ impl FactView for MockFacts {
             FieldId::DnsRcode => self.dns_rcode,
             FieldId::DnsLabelMaxLen => self.dns_label_max_len,
             FieldId::DnsQnameLen => self.dns_qname_len,
+            FieldId::PluginTag => self.plugin_tag,
+            FieldId::PluginAux => self.plugin_aux,
             _ => 0,
         }
     }
@@ -78,6 +87,8 @@ impl FactView for MockFacts {
             FieldId::TlsEtld1 => self.tls_etld1,
             FieldId::TlsAlpn => self.tls_alpn,
             FieldId::TlsJa4 => self.tls_ja4,
+            FieldId::PluginProto => self.plugin_proto,
+            FieldId::PluginDetail => self.plugin_detail,
             _ => "",
         }
     }
@@ -269,6 +280,36 @@ fn field_ids_map_cleanly_to_types_and_fact_bits() {
             FieldId::OvpnIsControlReset,
             FieldType::Bool,
             FACT_OPENVPN,
+        ),
+        (
+            "plugin.matched",
+            FieldId::PluginMatched,
+            FieldType::Bool,
+            FACT_PLUGIN,
+        ),
+        (
+            "plugin.proto",
+            FieldId::PluginProto,
+            FieldType::Str,
+            FACT_PLUGIN,
+        ),
+        (
+            "plugin.detail",
+            FieldId::PluginDetail,
+            FieldType::Str,
+            FACT_PLUGIN,
+        ),
+        (
+            "plugin.tag",
+            FieldId::PluginTag,
+            FieldType::U64,
+            FACT_PLUGIN,
+        ),
+        (
+            "plugin.aux",
+            FieldId::PluginAux,
+            FieldType::U64,
+            FACT_PLUGIN,
         ),
     ];
 
@@ -1052,6 +1093,61 @@ fn dnssec_bool_fields_parse_typecheck_and_eval() {
         "dns.cd == 'true'",
         "dns.do > 0",
         "dns.has_rrsig in ['true']",
+    ] {
+        let err = parse_expr(bad).expect_err(&format!("expected type error for {bad}"));
+        assert_eq!(err.kind, ParseErrorKind::TypeMismatch, "expr={bad}: {err}");
+    }
+}
+
+#[test]
+fn plugin_fields_parse_typecheck_and_eval_case_insensitively() {
+    let policy = PolicyCompiler::compile(
+        &[
+            rule(
+                "drop-zt",
+                10,
+                "plugin.matched && plugin.proto == 'ZeroTier' && plugin.tag == 1 && plugin.aux == 69122 && plugin.detail == 'hello'",
+                RuleAction::Drop,
+            ),
+            rule(
+                "drop-list",
+                20,
+                "plugin.proto in ['zerotier', 'socks5', 'h2c']",
+                RuleAction::Drop,
+            ),
+        ],
+        RuleAction::Allow,
+    )
+    .expect("plugin policy compiles");
+
+    let meta = PacketMeta::from_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 17, 50_000, 41_234, 0);
+    let mut zt = MockFacts {
+        plugin_matched: true,
+        plugin_proto: "zerotier",
+        plugin_detail: "hello",
+        plugin_tag: 1,
+        plugin_aux: 0x0001_0e02,
+        ..MockFacts::default()
+    };
+    let out_zt = policy.eval_lazy(&meta, &mut zt, FACT_L3_L4, |m, _| m);
+    assert_eq!(out_zt.matched_rule_id, Some(0));
+    assert_eq!(out_zt.action, RuleAction::Drop);
+    assert_eq!(out_zt.facts_requested, FACT_PLUGIN);
+
+    let mut socks = MockFacts {
+        plugin_matched: true,
+        plugin_proto: "socks5",
+        ..MockFacts::default()
+    };
+    let out_socks = policy.eval_lazy(&meta, &mut socks, FACT_L3_L4, |m, _| m);
+    assert_eq!(out_socks.matched_rule_id, Some(1));
+    assert_eq!(out_socks.action, RuleAction::Drop);
+
+    for bad in [
+        "plugin.matched == 1",
+        "plugin.tag == '1'",
+        "plugin.aux == 'x'",
+        "plugin.proto > 5",
     ] {
         let err = parse_expr(bad).expect_err(&format!("expected type error for {bad}"));
         assert_eq!(err.kind, ParseErrorKind::TypeMismatch, "expr={bad}: {err}");

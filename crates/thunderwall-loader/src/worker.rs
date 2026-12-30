@@ -216,6 +216,8 @@ pub struct L1WorkerParams {
     pub tx_inject_rx: Option<mpsc::Receiver<TxInjectJob>>,
     #[cfg(feature = "rpc")]
     pub telemetry_ring: Option<Arc<DualTelemetryRing>>,
+    #[cfg(feature = "wasm")]
+    pub wasm_plugins: Option<Arc<crate::wasm_bridge::WasmPluginBundle>>,
 }
 
 /// Parameters for spawning the dedicated cross-queue fragment-reassembly worker.
@@ -233,6 +235,8 @@ pub struct FragWorkerParams {
     pub tx_inject_tx: mpsc::SyncSender<TxInjectJob>,
     #[cfg(feature = "rpc")]
     pub telemetry_ring: Option<Arc<DualTelemetryRing>>,
+    #[cfg(feature = "wasm")]
+    pub wasm_plugins: Option<Arc<crate::wasm_bridge::WasmPluginBundle>>,
 }
 
 /// Spawns one lock-free L1 `AF_XDP` worker thread owning its sockets, UMEM pool, and pipeline.
@@ -576,6 +580,14 @@ fn run_l1_worker(
     let pipe_cfg = pipeline_config(params.eager_tls_fingerprints);
     let mut pipeline = Phase0Pipeline::new((*params.initial_policy).clone(), &pipe_cfg);
     pipeline.replace_datasets(Arc::clone(&params.initial_datasets));
+    #[cfg(feature = "wasm")]
+    if let Some(bundle) = params.wasm_plugins.as_ref() {
+        let dispatcher = bundle.instantiate_for_worker(pipe_cfg.flow_capacity)?;
+        let count = dispatcher.len();
+        pipeline.set_plugin_dispatcher(Some(Box::new(dispatcher)));
+        println!("WASM_PLUGINS loaded={count} worker={}", params.worker_id);
+        let _ = std::io::stdout().flush();
+    }
     let mut frag_bridge = FragBridge::new();
     let mut lifecycle = LifecycleTracker::new(LIFECYCLE_CAPACITY);
     let mut rst_cache = RstMetaCache::new(RST_CACHE_CAPACITY);
@@ -1001,6 +1013,14 @@ fn run_frag_worker(
     let pipe_cfg = pipeline_config(params.eager_tls_fingerprints);
     let mut pipeline = Phase0Pipeline::new((*params.initial_policy).clone(), &pipe_cfg);
     pipeline.replace_datasets(Arc::clone(&params.initial_datasets));
+    #[cfg(feature = "wasm")]
+    if let Some(bundle) = params.wasm_plugins.as_ref() {
+        let dispatcher = bundle.instantiate_for_worker(pipe_cfg.flow_capacity)?;
+        let count = dispatcher.len();
+        pipeline.set_plugin_dispatcher(Some(Box::new(dispatcher)));
+        println!("WASM_PLUGINS loaded={count} worker={}", params.worker_id);
+        let _ = std::io::stdout().flush();
+    }
     let mut frag_bridge = FragBridge::new();
     let mut lifecycle = LifecycleTracker::new(LIFECYCLE_CAPACITY);
     let mut rst_cache = RstMetaCache::new(RST_CACHE_CAPACITY);

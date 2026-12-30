@@ -666,3 +666,268 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
         ns_per_call
     );
 }
+
+fn internet_checksum(bytes: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        sum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        i += 2;
+    }
+    if i < bytes.len() {
+        sum += u32::from(bytes[i]) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn eth_ipv4_udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+    let udp_len = 8 + payload.len();
+    let ip_len = 20 + udp_len;
+    let mut f = Vec::new();
+    f.extend_from_slice(&[0xaa; 6]);
+    f.extend_from_slice(&[0xbb; 6]);
+    f.extend_from_slice(&0x0800u16.to_be_bytes());
+    let mut ip = [0u8; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 17;
+    ip[12..16].copy_from_slice(&src);
+    ip[16..20].copy_from_slice(&dst);
+    let c = internet_checksum(&ip);
+    ip[10..12].copy_from_slice(&c.to_be_bytes());
+    f.extend_from_slice(&ip);
+    let mut udp = vec![0u8; udp_len];
+    udp[0..2].copy_from_slice(&sp.to_be_bytes());
+    udp[2..4].copy_from_slice(&dp.to_be_bytes());
+    udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    udp[8..].copy_from_slice(payload);
+    let mut pseudo = Vec::new();
+    pseudo.extend_from_slice(&src);
+    pseudo.extend_from_slice(&dst);
+    pseudo.push(0);
+    pseudo.push(17);
+    pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    pseudo.extend_from_slice(&udp);
+    let mut csum = internet_checksum(&pseudo);
+    if csum == 0 {
+        csum = 0xffff;
+    }
+    udp[6..8].copy_from_slice(&csum.to_be_bytes());
+    f.extend_from_slice(&udp);
+    f
+}
+
+fn eth_ipv4_tcp_frame(
+    src: [u8; 4],
+    dst: [u8; 4],
+    sp: u16,
+    dp: u16,
+    seq: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let tcp_len = 20 + payload.len();
+    let ip_len = 20 + tcp_len;
+    let mut f = Vec::new();
+    f.extend_from_slice(&[0xaa; 6]);
+    f.extend_from_slice(&[0xbb; 6]);
+    f.extend_from_slice(&0x0800u16.to_be_bytes());
+    let mut ip = [0u8; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 6;
+    ip[12..16].copy_from_slice(&src);
+    ip[16..20].copy_from_slice(&dst);
+    let c = internet_checksum(&ip);
+    ip[10..12].copy_from_slice(&c.to_be_bytes());
+    f.extend_from_slice(&ip);
+    let mut tcp = vec![0u8; tcp_len];
+    tcp[0..2].copy_from_slice(&sp.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dp.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[12] = 0x50;
+    tcp[13] = 0x18;
+    tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+    tcp[20..].copy_from_slice(payload);
+    let mut pseudo = Vec::new();
+    pseudo.extend_from_slice(&src);
+    pseudo.extend_from_slice(&dst);
+    pseudo.push(0);
+    pseudo.push(6);
+    pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
+    pseudo.extend_from_slice(&tcp);
+    let csum = internet_checksum(&pseudo);
+    tcp[16..18].copy_from_slice(&csum.to_be_bytes());
+    f.extend_from_slice(&tcp);
+    f
+}
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
+    use thunderwall_engine::{PacketVerdict, Phase0Pipeline, PipelineConfig, PipelineReport};
+    use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
+    use thunderwall_wasm::WasmPluginDispatcher;
+
+    let rt = WasmPluginRuntime::new(SandboxConfig::default()).expect("rt");
+    let mut reg = PluginRegistry::new();
+    reg.register(
+        rt.compile_wasm("zerotier", &compile_wat(ZEROTIER_HELLO_WAT))
+            .unwrap()
+            .instantiate(
+                &rt,
+                PluginFilter {
+                    ip_proto: Some(17),
+                    ..PluginFilter::default()
+                },
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    reg.register(
+        rt.compile_wasm("socks5", &compile_wat(SOCKS5_GREETING_WAT))
+            .unwrap()
+            .instantiate(
+                &rt,
+                PluginFilter {
+                    ip_proto: Some(6),
+                    ..PluginFilter::default()
+                },
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    reg.register(
+        rt.compile_wasm("h2c", &compile_wat(H2C_PREFACE_WAT))
+            .unwrap()
+            .instantiate(
+                &rt,
+                PluginFilter {
+                    ip_proto: Some(6),
+                    ..PluginFilter::default()
+                },
+            )
+            .unwrap(),
+    )
+    .unwrap();
+
+    let rules = vec![
+        RuleSpec {
+            priority: 10,
+            id: "drop-zt".to_string(),
+            src_cidrs: Vec::new(),
+            dst_cidrs: Vec::new(),
+            ip_protos: vec![17],
+            dst_ports: Vec::new(),
+            cel_expr: "plugin.matched && plugin.proto == 'zerotier'".to_string(),
+            action: RuleAction::Drop,
+            mode: RuleMode::Enforce,
+            max_packets: 16,
+            max_bytes: 16_384,
+        },
+        RuleSpec {
+            priority: 20,
+            id: "drop-socks5".to_string(),
+            src_cidrs: Vec::new(),
+            dst_cidrs: Vec::new(),
+            ip_protos: vec![6],
+            dst_ports: Vec::new(),
+            cel_expr: "plugin.matched && plugin.proto == 'socks5'".to_string(),
+            action: RuleAction::Drop,
+            mode: RuleMode::Enforce,
+            max_packets: 16,
+            max_bytes: 16_384,
+        },
+        RuleSpec {
+            priority: 30,
+            id: "drop-h2c".to_string(),
+            src_cidrs: Vec::new(),
+            dst_cidrs: Vec::new(),
+            ip_protos: vec![6],
+            dst_ports: Vec::new(),
+            cel_expr: "plugin.matched && plugin.proto == 'h2c'".to_string(),
+            action: RuleAction::Drop,
+            mode: RuleMode::Enforce,
+            max_packets: 16,
+            max_bytes: 16_384,
+        },
+    ];
+    let policy = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
+    let cfg = PipelineConfig::default();
+    let mut pipeline = Phase0Pipeline::new(policy, &cfg);
+    pipeline.set_plugin_dispatcher(Some(Box::new(WasmPluginDispatcher::new(
+        reg,
+        cfg.flow_capacity,
+    ))));
+    let mut rep = PipelineReport::default();
+
+    let c = [10, 200, 0, 10];
+    let s = [10, 200, 0, 20];
+
+    // ZeroTier HELLO on non-standard port 41234 drops + offloads; encrypted data forwards.
+    let zt_out = pipeline.inspect_frame(
+        &eth_ipv4_udp_frame(
+            c,
+            s,
+            50001,
+            41234,
+            &build_zerotier_hello(0, 1, 12, [1, 14, 2]),
+        ),
+        100,
+        &mut rep,
+    );
+    assert_eq!(zt_out.verdict, PacketVerdict::Drop);
+    assert_eq!(zt_out.offload.expect("zt offload").action, RuleAction::Drop);
+
+    let zt_enc_out = pipeline.inspect_frame(
+        &eth_ipv4_udp_frame(
+            c,
+            s,
+            50002,
+            41234,
+            &build_zerotier_hello(1, 0, 12, [1, 14, 2]),
+        ),
+        100,
+        &mut rep,
+    );
+    assert_eq!(zt_enc_out.verdict, PacketVerdict::Forward);
+
+    // SOCKS5 greeting drops + offloads; HTTP/1.1 forwards.
+    let s5_out = pipeline.inspect_frame(
+        &eth_ipv4_tcp_frame(c, s, 51001, 1080, 1, &[0x05, 0x02, 0x00, 0x02]),
+        100,
+        &mut rep,
+    );
+    assert_eq!(s5_out.verdict, PacketVerdict::Drop);
+    assert_eq!(s5_out.offload.expect("s5 offload").action, RuleAction::Drop);
+
+    let http_out = pipeline.inspect_frame(
+        &eth_ipv4_tcp_frame(c, s, 51002, 1080, 1, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"),
+        100,
+        &mut rep,
+    );
+    assert_eq!(http_out.verdict, PacketVerdict::Forward);
+
+    // h2c preface drops + offloads; TLS ClientHello prefix forwards.
+    let h2c_out = pipeline.inspect_frame(
+        &eth_ipv4_tcp_frame(c, s, 52001, 8080, 1, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
+        100,
+        &mut rep,
+    );
+    assert_eq!(h2c_out.verdict, PacketVerdict::Drop);
+    assert_eq!(
+        h2c_out.offload.expect("h2c offload").action,
+        RuleAction::Drop
+    );
+
+    let tls_out = pipeline.inspect_frame(
+        &eth_ipv4_tcp_frame(c, s, 52002, 8080, 1, b"\x16\x03\x01\x00\x20hello_tls"),
+        100,
+        &mut rep,
+    );
+    assert_eq!(tls_out.verdict, PacketVerdict::Forward);
+}

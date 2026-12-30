@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use thunderwall_common::{
     CanonicalFlowKey, FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED,
-    FACT_FET, FACT_HTTP, FACT_L3_L4, FACT_OPENVPN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS,
-    FACT_WIREGUARD,
+    FACT_FET, FACT_HTTP, FACT_L3_L4, FACT_OPENVPN, FACT_PLUGIN, FACT_QUIC, FACT_SSH,
+    FACT_TCP_OVERLAP, FACT_TLS, FACT_WIREGUARD,
 };
 use thunderwall_dpi::flow::FlowEntry;
 use thunderwall_dpi::flow_slab::{FlowSlab, Stage2Slab};
@@ -22,7 +22,10 @@ use thunderwall_dpi::parsers::tunnels::{
     parse_wireguard_outer,
 };
 use thunderwall_dpi::reasm::{DEFAULT_MAX_FLOW_BYTES, ReasmError, ReasmSlab, ReasmStream};
-use thunderwall_dpi::{DnsCache, DnsEntry, classify_fet};
+use thunderwall_dpi::{
+    AppPluginDispatcher, AppPluginFacts, AppPluginInput, AppPluginStatus, DnsCache, DnsEntry,
+    classify_fet,
+};
 use thunderwall_io::parse::{
     IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, ParsedIp, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN,
     parse_frame,
@@ -422,6 +425,7 @@ struct LiveFactView<'a, 'd> {
     ssh: Option<SshFacts<'a>>,
     wg_kind: Option<WireGuardKind>,
     ovpn: Option<OpenVpnFacts>,
+    plugin: Option<AppPluginFacts>,
 }
 
 impl Default for LiveFactView<'_, '_> {
@@ -449,6 +453,7 @@ impl Default for LiveFactView<'_, '_> {
             ssh: None,
             wg_kind: None,
             ovpn: None,
+            plugin: None,
         }
     }
 }
@@ -492,6 +497,7 @@ impl FactView for LiveFactView<'_, '_> {
             FieldId::WgPresent => self.wg_kind.is_some(),
             FieldId::OvpnPresent => self.ovpn.is_some(),
             FieldId::OvpnIsControlReset => self.ovpn.is_some_and(|o| o.is_control_reset),
+            FieldId::PluginMatched => self.plugin.is_some_and(|p| p.matched),
             _ => false,
         }
     }
@@ -511,6 +517,8 @@ impl FactView for LiveFactView<'_, '_> {
                 Some(WireGuardKind::Transport) => 4,
             },
             FieldId::OvpnOpcode => self.ovpn.map_or(0, |o| u64::from(o.opcode)),
+            FieldId::PluginTag => self.plugin.map_or(0, |p| u64::from(p.tag_id)),
+            FieldId::PluginAux => self.plugin.map_or(0, |p| u64::from(p.aux_u32)),
             _ => 0,
         }
     }
@@ -530,6 +538,8 @@ impl FactView for LiveFactView<'_, '_> {
             }
             FieldId::SshVersion => self.ssh.map_or("", |s| s.proto_version),
             FieldId::SshSoftware => self.ssh.map_or("", |s| s.software),
+            FieldId::PluginProto => self.plugin.as_ref().map_or("", AppPluginFacts::proto_name),
+            FieldId::PluginDetail => self.plugin.as_ref().map_or("", AppPluginFacts::detail),
             _ => "",
         }
     }
@@ -575,6 +585,7 @@ pub struct Phase0Pipeline {
     pending_dns: PendingDnsTable,
     scratch: Box<[u8]>,
     tls_scratch: TlsScratch,
+    plugin_dispatcher: Option<Box<dyn AppPluginDispatcher>>,
 }
 
 impl std::fmt::Debug for Phase0Pipeline {
@@ -623,15 +634,27 @@ impl Phase0Pipeline {
             pending_dns,
             scratch: vec![0u8; DEFAULT_MAX_FLOW_BYTES].into_boxed_slice(),
             tls_scratch: TlsScratch::new(),
+            plugin_dispatcher: None,
         }
+    }
+
+    /// Installs or removes an optional zero-dep [`AppPluginDispatcher`] (e.g., `thunderwall-wasm`).
+    pub fn set_plugin_dispatcher(&mut self, dispatcher: Option<Box<dyn AppPluginDispatcher>>) {
+        self.plugin_dispatcher = dispatcher;
     }
 
     /// Removes `key` from `FlowSlab` and releases any attached `Stage2Slab` / QUIC slot so a
     /// confirmed TCP 5-tuple reuse undergoes fresh DPI inspection.
     pub fn reset_flow(&mut self, key: &CanonicalFlowKey) -> bool {
+        let removed_slot = self.flows.index_of(key);
         let Some(removed) = self.flows.remove(key) else {
             return false;
         };
+        if let (Some(slot), Some(dispatcher)) =
+            (removed_slot, self.plugin_dispatcher.as_deref_mut())
+        {
+            dispatcher.reset_flow(slot as usize);
+        }
         self.release_stage2_slot(removed.hot.stage2_idx);
         if (removed.hot.flags & FLOW_ALLOW_PENDING) != 0 {
             for slot in &mut *self.pending_allows {
@@ -827,6 +850,8 @@ impl Phase0Pipeline {
                 &self.dns_cache,
                 &mut self.tls_scratch,
                 None,
+                self.plugin_dispatcher.as_deref_mut(),
+                None,
                 &pkt,
                 &meta,
                 pkt.l4_payload,
@@ -890,6 +915,8 @@ impl Phase0Pipeline {
             reasm_streams: &mut self.reasm_streams,
             quic_reasms: &mut self.quic_reasms,
             quic_active: &mut self.quic_active,
+            evicted_slots: [None; 2],
+            evicted_len: 0,
         };
         let eval = evaluate_packet(
             &self.policy,
@@ -899,6 +926,8 @@ impl Phase0Pipeline {
             &self.dns_cache,
             &mut self.tls_scratch,
             Some(&mut quic_ctx),
+            self.plugin_dispatcher.as_deref_mut(),
+            None,
             pkt,
             meta,
             pkt.l4_payload,
@@ -910,6 +939,13 @@ impl Phase0Pipeline {
             report,
         );
         quic_ctx.apply_eval(pkt.flow_key, now_sec, &eval, report);
+        let evicted_slots = quic_ctx.evicted_slots;
+        let evicted_len = quic_ctx.evicted_len;
+        if let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() {
+            for slot in evicted_slots.into_iter().take(evicted_len).flatten() {
+                dispatcher.reset_flow(slot as usize);
+            }
+        }
     }
 
     fn process_udp_dns(
@@ -942,6 +978,8 @@ impl Phase0Pipeline {
             &mut self.eager_quic,
             &self.dns_cache,
             &mut self.tls_scratch,
+            None,
+            self.plugin_dispatcher.as_deref_mut(),
             None,
             pkt,
             meta,
@@ -1123,6 +1161,8 @@ impl Phase0Pipeline {
                 &self.dns_cache,
                 &mut self.tls_scratch,
                 None,
+                self.plugin_dispatcher.as_deref_mut(),
+                Some(flow_idx as usize),
                 pkt,
                 meta,
                 pkt.l4_payload,
@@ -1172,6 +1212,9 @@ impl Phase0Pipeline {
             report.flow_evictions += 1;
             self.release_stage2_slot(evicted.stage2_idx);
             self.pending_allows[flow_idx as usize] = None;
+            if let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() {
+                dispatcher.reset_flow(flow_idx as usize);
+            }
         }
 
         let existing = self
@@ -1234,6 +1277,8 @@ impl Phase0Pipeline {
             &self.dns_cache,
             &mut self.tls_scratch,
             None,
+            self.plugin_dispatcher.as_deref_mut(),
+            Some(flow_idx as usize),
             pkt,
             meta,
             eval_payload,
@@ -1288,9 +1333,17 @@ struct UdpQuicCtx<'a> {
     reasm_streams: &'a mut [ReasmStream],
     quic_reasms: &'a mut [QuicCryptoReasm],
     quic_active: &'a mut [bool],
+    evicted_slots: [Option<u32>; 2],
+    evicted_len: usize,
 }
 
 impl UdpQuicCtx<'_> {
+    fn record_evicted(&mut self, flow_idx: u32) {
+        if self.evicted_len < self.evicted_slots.len() {
+            self.evicted_slots[self.evicted_len] = Some(flow_idx);
+            self.evicted_len += 1;
+        }
+    }
     fn release_stage2_slot(&mut self, stage2_idx: u32) {
         release_stage2_slot_parts(
             stage2_idx,
@@ -1313,6 +1366,7 @@ impl UdpQuicCtx<'_> {
             report.flow_evictions += 1;
             self.release_stage2_slot(evicted.stage2_idx);
             self.pending_allows[flow_idx as usize] = None;
+            self.record_evicted(flow_idx);
         }
         let existing_s2 = self
             .flows
@@ -1379,6 +1433,7 @@ impl UdpQuicCtx<'_> {
                         report.flow_evictions += 1;
                         self.release_stage2_slot(evicted.stage2_idx);
                         self.pending_allows[flow_idx as usize] = None;
+                        self.record_evicted(flow_idx);
                     }
                     let existing_s2 = self
                         .flows
@@ -1576,6 +1631,8 @@ fn evaluate_packet<'a>(
     dns_cache: &DnsCache,
     tls_scratch: &mut TlsScratch,
     mut quic_ctx: Option<&mut UdpQuicCtx<'_>>,
+    mut plugin_dispatcher: Option<&mut (dyn AppPluginDispatcher + '_)>,
+    flow_slot: Option<usize>,
     pkt: &ParsedIp<'_>,
     meta: &PacketMeta,
     payload: &'a [u8],
@@ -1829,6 +1886,35 @@ fn evaluate_packet<'a>(
             if (missing & FACT_OPENVPN) != 0 {
                 v.ovpn = parse_openvpn_outer(payload, is_tcp);
                 provided |= FACT_OPENVPN;
+            }
+
+            if (missing & FACT_PLUGIN) != 0 {
+                if let Some(dispatcher) = plugin_dispatcher.as_deref_mut() {
+                    let input = AppPluginInput {
+                        src_port: meta.src_port,
+                        dst_port: meta.dst_port,
+                        ip_proto: meta.ip_proto,
+                        ip_version: meta.ip_version,
+                        is_reverse: !pkt.is_forward,
+                        call_index: 0,
+                    };
+                    match dispatcher.inspect_packet(flow_slot, &input, payload) {
+                        (AppPluginStatus::Matched, facts) => {
+                            v.plugin = Some(facts);
+                            provided |= FACT_PLUGIN;
+                        }
+                        (AppPluginStatus::NeedMore, _) if is_tcp && !truncated => {
+                            need_more = true;
+                        }
+                        _ => {
+                            v.plugin = None;
+                            provided |= FACT_PLUGIN;
+                        }
+                    }
+                } else {
+                    v.plugin = None;
+                    provided |= FACT_PLUGIN;
+                }
             }
 
             if (missing & (FACT_DNS_CACHE_HIT | FACT_DNS_MISMATCH)) != 0 {

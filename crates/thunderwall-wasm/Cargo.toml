@@ -10,9 +10,12 @@ default = ["compile"]
 compile = ["wasmtime/cranelift"]
 
 [dependencies]
+thunderwall-dpi = { path = "../thunderwall-dpi" }
 wasmtime = { version = "52", default-features = false, features = ["runtime", "std"] }
 
 [dev-dependencies]
+thunderwall-engine = { path = "../thunderwall-engine" }
+thunderwall-policy = { path = "../thunderwall-policy" }
 wat = "1"
 
 [lints.rust]

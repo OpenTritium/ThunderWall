@@ -19,6 +19,7 @@ pub mod flow_slab;
 pub mod frag;
 pub mod hash;
 pub mod parsers;
+pub mod plugin;
 pub mod reasm;
 
 pub use crypto::{
@@ -27,7 +28,7 @@ pub use crypto::{
 pub use dns_cache::{DnsCache, DnsEntry};
 pub use facts::{
     FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP,
-    FACT_IP_FRAG, FACT_L3_L4, FACT_TCP_OVERLAP, FACT_TLS, FlowFacts,
+    FACT_IP_FRAG, FACT_L3_L4, FACT_PLUGIN, FACT_TCP_OVERLAP, FACT_TLS, FlowFacts,
 };
 pub use fet::{FetResult, classify_fet};
 pub use flow::{FlowEntry, FlowEntryHot, FlowEntryMeta, FlowMeta, Stage2State};
@@ -51,6 +52,10 @@ pub use parsers::tls::{
 pub use parsers::tunnels::{
     OpenVpnFacts, SshFacts, WireGuardKind, parse_openvpn_outer, parse_ssh_banner,
     parse_wireguard_outer,
+};
+pub use plugin::{
+    AppPluginDispatcher, AppPluginFacts, AppPluginInput, AppPluginStatus, MAX_PLUGIN_DETAIL_LEN,
+    MAX_PLUGIN_PROTO_LEN,
 };
 pub use reasm::{
     DEFAULT_MAX_FLOW_BYTES, MAX_PAGES_PER_FLOW, PAGE_SIZE, ReasmError, ReasmSlab, ReasmStream,

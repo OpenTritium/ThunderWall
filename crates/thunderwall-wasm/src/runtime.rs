@@ -2,7 +2,9 @@
 
 use std::error::Error;
 use std::fmt;
+use std::path::Path;
 
+use thunderwall_dpi::{AppPluginDispatcher, AppPluginFacts, AppPluginInput, AppPluginStatus};
 use wasmtime::{
     Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
     TypedFunc,
@@ -482,6 +484,185 @@ impl PluginRegistry {
             }
         }
         matches
+    }
+
+    /// Evaluates active plugins in registration order and returns the first match with zero heap
+    /// allocation, preserving `NeedMore` if any remaining active plugin requested another segment.
+    pub fn inspect_flow_first_match(
+        &mut self,
+        state: &mut FlowPluginState,
+        meta: &PluginInputMeta,
+        payload: &[u8],
+    ) -> (PluginStatus, PluginFacts) {
+        let mut any_need_more = false;
+        for (idx, inst) in self.instances.iter_mut().enumerate() {
+            let bit = 1u16 << idx;
+            if (state.finished_mask & bit) != 0 {
+                continue;
+            }
+            if !inst.filter.matches(meta, payload) {
+                continue;
+            }
+            let call_idx = u32::from(state.call_counts[idx]);
+            if call_idx >= inst.filter.max_calls_per_flow {
+                state.finished_mask |= bit;
+                continue;
+            }
+
+            let mut call_meta = *meta;
+            call_meta.call_index = call_idx;
+            state.call_counts[idx] = state.call_counts[idx].saturating_add(1);
+            let calls_done = u32::from(state.call_counts[idx]) >= inst.filter.max_calls_per_flow;
+
+            match inst.inspect(&call_meta, payload) {
+                Ok((PluginStatus::Matched, facts)) => {
+                    if facts.done || calls_done {
+                        state.finished_mask |= bit;
+                    }
+                    return (PluginStatus::Matched, facts);
+                }
+                Ok((PluginStatus::NeedMore, _)) => {
+                    if calls_done {
+                        state.finished_mask |= bit;
+                    } else {
+                        any_need_more = true;
+                    }
+                }
+                Ok((PluginStatus::NotMatched, _)) | Err(_) => {
+                    state.finished_mask |= bit;
+                }
+            }
+        }
+        if any_need_more {
+            (PluginStatus::NeedMore, PluginFacts::default())
+        } else {
+            (PluginStatus::NotMatched, PluginFacts::default())
+        }
+    }
+}
+
+/// Bridges a per-worker [`PluginRegistry`] into `thunderwall_dpi::AppPluginDispatcher`.
+#[derive(Debug)]
+pub struct WasmPluginDispatcher {
+    registry: PluginRegistry,
+    flow_states: Box<[FlowPluginState]>,
+}
+
+impl WasmPluginDispatcher {
+    /// Creates a new dispatcher sized for `flow_capacity` `FlowSlab` slots.
+    pub fn new(registry: PluginRegistry, flow_capacity: usize) -> Self {
+        Self {
+            registry,
+            flow_states: vec![FlowPluginState::default(); flow_capacity].into_boxed_slice(),
+        }
+    }
+
+    /// Returns the number of registered plugins inside this dispatcher.
+    pub fn len(&self) -> usize {
+        self.registry.len()
+    }
+
+    /// Returns `true` when no plugins are registered.
+    pub fn is_empty(&self) -> bool {
+        self.registry.is_empty()
+    }
+}
+
+impl AppPluginDispatcher for WasmPluginDispatcher {
+    fn inspect_packet(
+        &mut self,
+        flow_slot: Option<usize>,
+        input: &AppPluginInput,
+        payload: &[u8],
+    ) -> (AppPluginStatus, AppPluginFacts) {
+        let meta = PluginInputMeta {
+            src_port: input.src_port,
+            dst_port: input.dst_port,
+            ip_proto: input.ip_proto,
+            ip_version: input.ip_version,
+            is_reverse: input.is_reverse,
+            call_index: input.call_index,
+        };
+        let (status, facts) = if let Some(slot) = flow_slot
+            && let Some(state) = self.flow_states.get_mut(slot)
+        {
+            self.registry
+                .inspect_flow_first_match(state, &meta, payload)
+        } else {
+            let mut tmp = FlowPluginState::default();
+            self.registry
+                .inspect_flow_first_match(&mut tmp, &meta, payload)
+        };
+        (to_dpi_status(status), to_dpi_facts(&facts))
+    }
+
+    fn reset_flow(&mut self, flow_slot: usize) {
+        if let Some(state) = self.flow_states.get_mut(flow_slot) {
+            *state = FlowPluginState::default();
+        }
+    }
+}
+
+/// Loads a `.wasm` (with `compile` feature) or trusted AOT `.cwasm` plugin file from disk.
+///
+/// # Safety
+/// If `path` has extension `.cwasm`, the file MUST have been produced by a trusted compatible
+/// Wasmtime build matching `runtime`'s engine configuration.
+///
+/// # Errors
+/// Returns [`PluginError`] on I/O errors, unsupported extension, disabled `compile` feature,
+/// compilation/deserialization failure, or forbidden imports.
+pub unsafe fn load_plugin_file(
+    runtime: &WasmPluginRuntime,
+    name: impl Into<String>,
+    path: &Path,
+) -> Result<CompiledPlugin, PluginError> {
+    let bytes = std::fs::read(path)
+        .map_err(|err| PluginError::Compile(format!("read {}: {err}", path.display())))?;
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("cwasm") => {
+            // SAFETY: Caller guarantees `.cwasm` originates from a trusted compatible build.
+            unsafe { runtime.load_cwasm(name, &bytes) }
+        }
+        Some("wasm") => {
+            #[cfg(feature = "compile")]
+            {
+                runtime.compile_wasm(name, &bytes)
+            }
+            #[cfg(not(feature = "compile"))]
+            {
+                let _ = (runtime, name);
+                Err(PluginError::Compile(format!(
+                    "cannot load raw .wasm {} without 'compile' feature",
+                    path.display()
+                )))
+            }
+        }
+        other => Err(PluginError::Compile(format!(
+            "unsupported plugin extension {other:?} for {} (expected .wasm or .cwasm)",
+            path.display()
+        ))),
+    }
+}
+
+const fn to_dpi_status(status: PluginStatus) -> AppPluginStatus {
+    match status {
+        PluginStatus::NotMatched => AppPluginStatus::NotMatched,
+        PluginStatus::Matched => AppPluginStatus::Matched,
+        PluginStatus::NeedMore => AppPluginStatus::NeedMore,
+    }
+}
+
+const fn to_dpi_facts(facts: &PluginFacts) -> AppPluginFacts {
+    AppPluginFacts {
+        matched: facts.matched,
+        done: facts.done,
+        tag_id: facts.tag_id,
+        aux_u32: facts.aux_u32,
+        proto_name_buf: facts.proto_name_buf,
+        proto_name_len: facts.proto_name_len,
+        detail_buf: facts.detail_buf,
+        detail_len: facts.detail_len,
     }
 }
 

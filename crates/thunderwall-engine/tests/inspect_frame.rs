@@ -938,3 +938,157 @@ fn dnssec_metadata_and_symbolic_qtypes_work_end_to_end_on_udp_and_tcp() {
     assert_eq!(r_tcp_unsigned.verdict, PacketVerdict::Forward);
     assert!(r_tcp_unsigned.offload.is_none());
 }
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn plugin_dispatcher_is_lazy_supports_udp_drop_tcp_need_more_and_reset_flow() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use thunderwall_dpi::{AppPluginDispatcher, AppPluginFacts, AppPluginInput, AppPluginStatus};
+
+    #[derive(Debug)]
+    struct MockPlugin {
+        calls: Arc<AtomicUsize>,
+        resets: Arc<AtomicUsize>,
+        tcp_seen: Vec<usize>,
+    }
+
+    impl AppPluginDispatcher for MockPlugin {
+        fn inspect_packet(
+            &mut self,
+            flow_slot: Option<usize>,
+            input: &AppPluginInput,
+            payload: &[u8],
+        ) -> (AppPluginStatus, AppPluginFacts) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if input.ip_proto == 17 && payload.starts_with(b"ZT") {
+                let mut f = AppPluginFacts {
+                    matched: true,
+                    done: true,
+                    tag_id: 1,
+                    aux_u32: 42,
+                    ..AppPluginFacts::default()
+                };
+                f.proto_name_buf[..8].copy_from_slice(b"zerotier");
+                f.proto_name_len = 8;
+                return (AppPluginStatus::Matched, f);
+            }
+            if input.ip_proto == 6 {
+                let slot = flow_slot.expect("tcp flow slot");
+                if self.tcp_seen.contains(&slot) && payload.starts_with(b"BAD12") {
+                    let mut f = AppPluginFacts {
+                        matched: true,
+                        done: true,
+                        tag_id: 2,
+                        ..AppPluginFacts::default()
+                    };
+                    f.proto_name_buf[..4].copy_from_slice(b"demo");
+                    f.proto_name_len = 4;
+                    return (AppPluginStatus::Matched, f);
+                }
+                if payload.starts_with(b"BAD1") {
+                    self.tcp_seen.push(slot);
+                    return (AppPluginStatus::NeedMore, AppPluginFacts::default());
+                }
+            }
+            (AppPluginStatus::NotMatched, AppPluginFacts::default())
+        }
+
+        fn reset_flow(&mut self, flow_slot: usize) {
+            self.resets.fetch_add(1, Ordering::Relaxed);
+            self.tcp_seen.retain(|&s| s != flow_slot);
+        }
+    }
+
+    // 1. Lazy DPI: zero calls when policy does not reference plugin.* fields.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let resets = Arc::new(AtomicUsize::new(0));
+    let mut lazy_p = pipeline(&[spec(
+        "deny-tls",
+        443,
+        6,
+        "tls.sni == 'blocked.example'",
+        RuleMode::Enforce,
+    )]);
+    lazy_p.set_plugin_dispatcher(Some(Box::new(MockPlugin {
+        calls: Arc::clone(&calls),
+        resets: Arc::clone(&resets),
+        tcp_seen: Vec::new(),
+    })));
+    let mut rep = PipelineReport::default();
+    let _ = lazy_p.inspect_frame(
+        &udp_frame(CLIENT, SERVER, 40001, 41234, b"ZT!!"),
+        10,
+        &mut rep,
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    // 2. UDP plugin match -> Drop + offload Drop; TCP NeedMore -> Matched on seg2; reset_flow fires.
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let resets2 = Arc::new(AtomicUsize::new(0));
+    let mut p = pipeline(&[RuleSpec {
+        priority: 10,
+        id: "drop-plugin".to_string(),
+        src_cidrs: Vec::new(),
+        dst_cidrs: Vec::new(),
+        ip_protos: Vec::new(),
+        dst_ports: Vec::new(),
+        cel_expr: "plugin.matched && plugin.proto in ['zerotier', 'demo']".to_string(),
+        action: RuleAction::Drop,
+        mode: RuleMode::Enforce,
+        max_packets: 16,
+        max_bytes: 16_384,
+    }]);
+    p.set_plugin_dispatcher(Some(Box::new(MockPlugin {
+        calls: Arc::clone(&calls2),
+        resets: Arc::clone(&resets2),
+        tcp_seen: Vec::new(),
+    })));
+    let out_udp = p.inspect_frame(
+        &udp_frame(CLIENT, SERVER, 40002, 41234, b"ZT!!"),
+        10,
+        &mut rep,
+    );
+    assert_eq!(out_udp.verdict, PacketVerdict::Drop);
+    assert_eq!(
+        out_udp.offload.expect("udp plugin offload").action,
+        RuleAction::Drop
+    );
+
+    let seg1 = p.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 52001, 9000, 1, b"BAD1", false),
+        10,
+        &mut rep,
+    );
+    assert_eq!(seg1.verdict, PacketVerdict::Forward);
+    assert!(seg1.offload.is_none());
+    let seg2 = p.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 52001, 9000, 5, b"2", false),
+        10,
+        &mut rep,
+    );
+    assert_eq!(seg2.verdict, PacketVerdict::Drop);
+    assert_eq!(
+        seg2.offload.expect("tcp plugin offload").action,
+        RuleAction::Drop
+    );
+
+    // Reset flow 52001 and verify reset_flow callback ran; then verify BAD1 -> BAD12 drops again.
+    assert!(p.reset_flow(&key(52001, 9000)));
+    assert_eq!(resets2.load(Ordering::Relaxed), 1);
+    let _ = p.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 52002, 9000, 1, b"BAD1", false),
+        10,
+        &mut rep,
+    );
+    let seg2_bad = p.inspect_frame(
+        &tcp_frame(CLIENT, SERVER, 52002, 9000, 5, b"2", false),
+        10,
+        &mut rep,
+    );
+    assert_eq!(seg2_bad.verdict, PacketVerdict::Drop);
+    assert_eq!(
+        seg2_bad.offload.expect("tcp plugin offload").action,
+        RuleAction::Drop
+    );
+}

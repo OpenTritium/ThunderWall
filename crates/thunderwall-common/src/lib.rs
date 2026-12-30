@@ -50,6 +50,7 @@ pub const FACT_QUIC: u32 = 1 << 10;
 pub const FACT_SSH: u32 = 1 << 11;
 pub const FACT_WIREGUARD: u32 = 1 << 12;
 pub const FACT_OPENVPN: u32 = 1 << 13;
+pub const FACT_PLUGIN: u32 = 1 << 14;
 
 /// Action verdict shared across L0/L1.
 #[repr(u8)]

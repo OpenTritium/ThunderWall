@@ -4,7 +4,8 @@ use std::ops::Range;
 
 use thunderwall_common::{
     FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP,
-    FACT_L3_L4, FACT_OPENVPN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS, FACT_WIREGUARD,
+    FACT_L3_L4, FACT_OPENVPN, FACT_PLUGIN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS,
+    FACT_WIREGUARD,
 };
 
 use crate::RuleAction;
@@ -66,6 +67,11 @@ pub enum FieldId {
     OvpnPresent,
     OvpnOpcode,
     OvpnIsControlReset,
+    PluginMatched,
+    PluginProto,
+    PluginDetail,
+    PluginTag,
+    PluginAux,
 }
 
 impl FieldId {
@@ -114,6 +120,11 @@ impl FieldId {
             "ovpn.present" => Some(Self::OvpnPresent),
             "ovpn.opcode" => Some(Self::OvpnOpcode),
             "ovpn.is_control_reset" => Some(Self::OvpnIsControlReset),
+            "plugin.matched" => Some(Self::PluginMatched),
+            "plugin.proto" => Some(Self::PluginProto),
+            "plugin.detail" => Some(Self::PluginDetail),
+            "plugin.tag" => Some(Self::PluginTag),
+            "plugin.aux" => Some(Self::PluginAux),
             _ => None,
         }
     }
@@ -164,6 +175,11 @@ impl FieldId {
             Self::OvpnPresent => "ovpn.present",
             Self::OvpnOpcode => "ovpn.opcode",
             Self::OvpnIsControlReset => "ovpn.is_control_reset",
+            Self::PluginMatched => "plugin.matched",
+            Self::PluginProto => "plugin.proto",
+            Self::PluginDetail => "plugin.detail",
+            Self::PluginTag => "plugin.tag",
+            Self::PluginAux => "plugin.aux",
         }
     }
 
@@ -185,7 +201,9 @@ impl FieldId {
             | Self::DnsQnameLen
             | Self::QuicVersion
             | Self::WgKind
-            | Self::OvpnOpcode => FieldType::U64,
+            | Self::OvpnOpcode
+            | Self::PluginTag
+            | Self::PluginAux => FieldType::U64,
             Self::DnsQname
             | Self::DnsEtld1
             | Self::HttpMethod
@@ -196,7 +214,9 @@ impl FieldId {
             | Self::TlsAlpn
             | Self::TlsJa4
             | Self::SshVersion
-            | Self::SshSoftware => FieldType::Str,
+            | Self::SshSoftware
+            | Self::PluginProto
+            | Self::PluginDetail => FieldType::Str,
             Self::DnsValidProto
             | Self::DnsAd
             | Self::DnsCd
@@ -214,7 +234,8 @@ impl FieldId {
             | Self::SshPresent
             | Self::WgPresent
             | Self::OvpnPresent
-            | Self::OvpnIsControlReset => FieldType::Bool,
+            | Self::OvpnIsControlReset
+            | Self::PluginMatched => FieldType::Bool,
         }
     }
 
@@ -255,6 +276,11 @@ impl FieldId {
             Self::SshPresent | Self::SshVersion | Self::SshSoftware => FACT_SSH,
             Self::WgPresent | Self::WgKind => FACT_WIREGUARD,
             Self::OvpnPresent | Self::OvpnOpcode | Self::OvpnIsControlReset => FACT_OPENVPN,
+            Self::PluginMatched
+            | Self::PluginProto
+            | Self::PluginDetail
+            | Self::PluginTag
+            | Self::PluginAux => FACT_PLUGIN,
         }
     }
 
@@ -263,7 +289,12 @@ impl FieldId {
     pub const fn is_case_insensitive_str(&self) -> bool {
         matches!(
             self,
-            Self::DnsQname | Self::DnsEtld1 | Self::HttpHost | Self::TlsSni | Self::TlsEtld1
+            Self::DnsQname
+                | Self::DnsEtld1
+                | Self::HttpHost
+                | Self::TlsSni
+                | Self::TlsEtld1
+                | Self::PluginProto
         )
     }
 }

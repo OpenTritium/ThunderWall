@@ -23,6 +23,8 @@ mod map_pin;
 mod rpc_runtime;
 mod rst_inject;
 mod syscall_evict;
+#[cfg(feature = "wasm")]
+mod wasm_bridge;
 mod worker;
 
 use aya::maps::lpm_trie::Key as LpmKey;
@@ -120,6 +122,12 @@ struct Config {
     watch_dir: Option<PathBuf>,
     #[cfg(feature = "rpc")]
     rpc: Option<RpcRuntimeConfig>,
+    #[cfg(feature = "wasm")]
+    wasm_plugins: Vec<wasm_bridge::WasmPluginSpec>,
+    #[cfg(feature = "wasm")]
+    wasm_fuel: u64,
+    #[cfg(feature = "wasm")]
+    wasm_max_mem_bytes: usize,
 }
 
 #[cfg(feature = "rpc")]
@@ -174,6 +182,12 @@ fn parse_args() -> Result<Config, String> {
     let mut unsafe_allow_plaintext_bind = false;
     #[cfg(feature = "rpc")]
     let mut rpc_tokens: Vec<TokenEntry> = Vec::new();
+    #[cfg(feature = "wasm")]
+    let mut wasm_plugin_raws: Vec<String> = Vec::new();
+    #[cfg(feature = "wasm")]
+    let mut wasm_fuel: u64 = 50_000;
+    #[cfg(feature = "wasm")]
+    let mut wasm_max_mem_bytes: usize = 256 * 1024;
 
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -258,6 +272,31 @@ fn parse_args() -> Result<Config, String> {
                     Scope::ReadOnly,
                 )?);
             }
+            #[cfg(feature = "wasm")]
+            "--wasm-plugin" => {
+                wasm_plugin_raws.push(it.next().ok_or("missing --wasm-plugin")?);
+            }
+            #[cfg(feature = "wasm")]
+            "--wasm-fuel" => {
+                let s = it.next().ok_or("missing --wasm-fuel")?;
+                wasm_fuel = s
+                    .parse::<u64>()
+                    .map_err(|e| format!("bad --wasm-fuel: {e}"))?;
+                if wasm_fuel == 0 {
+                    return Err("--wasm-fuel must be > 0".to_owned());
+                }
+            }
+            #[cfg(feature = "wasm")]
+            "--wasm-max-mem-kib" => {
+                let s = it.next().ok_or("missing --wasm-max-mem-kib")?;
+                let kib = s
+                    .parse::<usize>()
+                    .map_err(|e| format!("bad --wasm-max-mem-kib: {e}"))?;
+                if kib < 64 {
+                    return Err("--wasm-max-mem-kib must be >= 64".to_owned());
+                }
+                wasm_max_mem_bytes = kib.checked_mul(1024).ok_or("--wasm-max-mem-kib overflow")?;
+            }
             other => return Err(format!("unknown flag: {other}")),
         }
     }
@@ -308,6 +347,12 @@ fn parse_args() -> Result<Config, String> {
         }
     };
 
+    #[cfg(feature = "wasm")]
+    let wasm_plugins = wasm_plugin_raws
+        .iter()
+        .map(|raw| wasm_bridge::parse_wasm_plugin_arg(raw, wasm_fuel, wasm_max_mem_bytes))
+        .collect::<Result<Vec<_>, _>>()?;
+
     Ok(Config {
         bpf_obj: bpf_obj.ok_or("required: --bpf-obj <path>")?,
         iface_a: iface_a.ok_or("required: --iface-a <name>")?,
@@ -333,6 +378,12 @@ fn parse_args() -> Result<Config, String> {
         watch_dir,
         #[cfg(feature = "rpc")]
         rpc,
+        #[cfg(feature = "wasm")]
+        wasm_plugins,
+        #[cfg(feature = "wasm")]
+        wasm_fuel,
+        #[cfg(feature = "wasm")]
+        wasm_max_mem_bytes,
     })
 }
 
@@ -710,6 +761,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map(|(_, _, ring, _, _)| Arc::clone(ring));
 
+    #[cfg(feature = "wasm")]
+    let wasm_bundle = if cfg.wasm_plugins.is_empty() {
+        None
+    } else {
+        // SAFETY: Operator-provided `.cwasm` paths must come from a trusted compatible build.
+        Some(unsafe {
+            wasm_bridge::WasmPluginBundle::load_bundle(
+                &cfg.wasm_plugins,
+                cfg.wasm_max_mem_bytes,
+                cfg.wasm_fuel,
+            )?
+        })
+    };
+
     let mut workers: Vec<WorkerHandle> = Vec::with_capacity(total_workers as usize);
     let mut inject_receiver_slot = inject_receiver;
     for (q, (sock_a, sock_b, pool)) in queue_pairs.into_iter().enumerate() {
@@ -735,6 +800,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             #[cfg(feature = "rpc")]
             telemetry_ring: telemetry_ring_shared.clone(),
+            #[cfg(feature = "wasm")]
+            wasm_plugins: wasm_bundle.clone(),
         })?;
         workers.push(handle);
     }
@@ -760,6 +827,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tx_inject_tx,
             #[cfg(feature = "rpc")]
             telemetry_ring: telemetry_ring_shared,
+            #[cfg(feature = "wasm")]
+            wasm_plugins: wasm_bundle,
         })?;
         workers.push(handle);
     }
