@@ -9,7 +9,7 @@ use thunderwall_common::{
 use thunderwall_dpi::hash::{extract_etld1, fnv1a_64_ascii_lower};
 use thunderwall_dpi::parsers::dns::{DnsFacts, parse_dns, parse_dns_tcp};
 use thunderwall_dpi::parsers::http::{HttpFacts, HttpParseStatus, parse_http1_request};
-use thunderwall_dpi::parsers::tls::{TlsFacts, TlsParseStatus, parse_tls_client_hello};
+use thunderwall_dpi::parsers::tls::{TlsParseStatus, TlsScratch, parse_tls_client_hello_buffered};
 use thunderwall_dpi::reasm::{DEFAULT_MAX_FLOW_BYTES, ReasmError, ReasmSlab, ReasmStream};
 use thunderwall_dpi::{DnsCache, DnsEntry, classify_fet};
 use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, ParsedIp, parse_frame};
@@ -59,6 +59,9 @@ pub struct FlowDecision {
     pub fet_yes: bool,
     pub tcp_overlap: bool,
     pub dpi_truncated: bool,
+    pub sni_hash: u64,
+    pub etld1_hash: u64,
+    pub ja4_hash: u64,
 }
 
 /// Summary counters produced by [`Phase0Pipeline::run_io`].
@@ -91,7 +94,12 @@ struct StreamSlot {
 struct LiveFactView<'a> {
     dns: Option<DnsFacts<'a>>,
     http: Option<HttpFacts<'a>>,
-    tls: Option<TlsFacts<'a>>,
+    tls_has_sni: bool,
+    tls_has_ech: bool,
+    tls_sni_buf: [u8; 255],
+    tls_sni_len: usize,
+    tls_alpn_buf: [u8; 255],
+    tls_alpn_len: usize,
     tls_ja4_buf: [u8; 36],
     has_ja4: bool,
     fet_yes: bool,
@@ -106,7 +114,12 @@ impl Default for LiveFactView<'_> {
         Self {
             dns: None,
             http: None,
-            tls: None,
+            tls_has_sni: false,
+            tls_has_ech: false,
+            tls_sni_buf: [0u8; 255],
+            tls_sni_len: 0,
+            tls_alpn_buf: [0u8; 255],
+            tls_alpn_len: 0,
             tls_ja4_buf: [0u8; 36],
             has_ja4: false,
             fet_yes: false,
@@ -118,12 +131,30 @@ impl Default for LiveFactView<'_> {
     }
 }
 
+impl LiveFactView<'_> {
+    fn tls_sni(&self) -> Option<&str> {
+        if self.tls_sni_len == 0 {
+            None
+        } else {
+            core::str::from_utf8(&self.tls_sni_buf[..self.tls_sni_len]).ok()
+        }
+    }
+
+    fn tls_alpn(&self) -> Option<&str> {
+        if self.tls_alpn_len == 0 {
+            None
+        } else {
+            core::str::from_utf8(&self.tls_alpn_buf[..self.tls_alpn_len]).ok()
+        }
+    }
+}
+
 impl FactView for LiveFactView<'_> {
     fn get_bool(&self, field: FieldId) -> bool {
         match field {
             FieldId::DnsValidProto => self.dns.is_some_and(|d| d.valid_proto),
-            FieldId::TlsHasSni => self.tls.is_some_and(|t| t.has_sni),
-            FieldId::TlsHasEch => self.tls.is_some_and(|t| t.has_ech),
+            FieldId::TlsHasSni => self.tls_has_sni,
+            FieldId::TlsHasEch => self.tls_has_ech,
             FieldId::FetYes => self.fet_yes,
             FieldId::TcpOverlap => self.tcp_overlap,
             FieldId::DpiTruncated => self.dpi_truncated,
@@ -150,9 +181,9 @@ impl FactView for LiveFactView<'_> {
             FieldId::HttpMethod => self.http.map_or("", |h| h.method),
             FieldId::HttpHost => self.http.and_then(|h| h.host).unwrap_or(""),
             FieldId::HttpUri => self.http.map_or("", |h| h.uri),
-            FieldId::TlsSni => self.tls.and_then(|t| t.sni).unwrap_or(""),
-            FieldId::TlsEtld1 => self.tls.and_then(|t| t.etld1).unwrap_or(""),
-            FieldId::TlsAlpn => self.tls.and_then(|t| t.alpn).unwrap_or(""),
+            FieldId::TlsSni => self.tls_sni().unwrap_or(""),
+            FieldId::TlsEtld1 => self.tls_sni().map_or("", extract_etld1),
+            FieldId::TlsAlpn => self.tls_alpn().unwrap_or(""),
             FieldId::TlsJa4 if self.has_ja4 => {
                 core::str::from_utf8(&self.tls_ja4_buf).unwrap_or("")
             }
@@ -471,11 +502,25 @@ fn evaluate_packet<'a>(
 
         if (missing & FACT_TLS) != 0 {
             let mut ja4 = [0u8; 36];
-            match parse_tls_client_hello(payload, &mut ja4) {
+            let mut scratch = TlsScratch::new();
+            match parse_tls_client_hello_buffered(payload, &mut ja4, &mut scratch) {
                 TlsParseStatus::Complete(tls) => {
+                    v.tls_has_sni = tls.has_sni;
+                    v.tls_has_ech = tls.has_ech;
+                    if let Some(sni) = tls.sni {
+                        let bytes = sni.as_bytes();
+                        let n = bytes.len().min(v.tls_sni_buf.len());
+                        v.tls_sni_buf[..n].copy_from_slice(&bytes[..n]);
+                        v.tls_sni_len = n;
+                    }
+                    if let Some(alpn) = tls.alpn {
+                        let bytes = alpn.as_bytes();
+                        let n = bytes.len().min(v.tls_alpn_buf.len());
+                        v.tls_alpn_buf[..n].copy_from_slice(&bytes[..n]);
+                        v.tls_alpn_len = n;
+                    }
                     v.tls_ja4_buf = tls.ja4;
                     v.has_ja4 = true;
-                    v.tls = Some(tls);
                     provided |= FACT_TLS;
                 }
                 TlsParseStatus::NeedMore => {
@@ -516,10 +561,7 @@ fn evaluate_packet<'a>(
         if (missing & (FACT_DNS_CACHE_HIT | FACT_DNS_MISMATCH)) != 0 {
             if let Some(entry) = dns_cache.lookup(meta.src_ip, meta.dst_ip, now_sec) {
                 v.dns_cache_hit = true;
-                let domain = v
-                    .tls
-                    .and_then(|t| t.sni)
-                    .or_else(|| v.http.and_then(|h| h.host));
+                let domain = v.tls_sni().or_else(|| v.http.and_then(|h| h.host));
                 if let Some(dom) = domain {
                     let d_hash = fnv1a_64_ascii_lower(dom.as_bytes());
                     let e_hash = fnv1a_64_ascii_lower(extract_etld1(dom).as_bytes());
@@ -557,17 +599,32 @@ fn evaluate_packet<'a>(
         return None;
     }
 
+    let (sni_hash, etld1_hash) = view.tls_sni().map_or((0, 0), |sni| {
+        (
+            fnv1a_64_ascii_lower(sni.as_bytes()),
+            fnv1a_64_ascii_lower(extract_etld1(sni).as_bytes()),
+        )
+    });
+    let ja4_hash = if view.has_ja4 {
+        fnv1a_64_ascii_lower(&view.tls_ja4_buf)
+    } else {
+        0
+    };
+
     report.decisions.push(FlowDecision {
         flow_key: pkt.flow_key,
         action: outcome.action,
         mode: outcome.mode,
         matched_rule_id: outcome.matched_rule_id,
         facts_requested: outcome.facts_requested,
-        tls_has_ech: view.tls.is_some_and(|t| t.has_ech),
+        tls_has_ech: view.tls_has_ech,
         dns_valid_proto: view.dns.is_some_and(|d| d.valid_proto),
         fet_yes: view.fet_yes,
         tcp_overlap: view.tcp_overlap,
         dpi_truncated: view.dpi_truncated,
+        sni_hash,
+        etld1_hash,
+        ja4_hash,
     });
     Some(outcome)
 }
