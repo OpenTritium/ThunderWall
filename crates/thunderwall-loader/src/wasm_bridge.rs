@@ -207,4 +207,25 @@ mod tests {
             );
         }
     }
+
+    #[cfg(not(feature = "wasm"))]
+    #[test]
+    fn wasm_aot_rejects_raw_wasm_without_compile_feature() {
+        let tmp =
+            std::env::temp_dir().join(format!("tw-wasm-aot-test-{}.wasm", std::process::id()));
+        std::fs::write(&tmp, b"\x00asm\x01\x00\x00\x00").expect("write dummy wasm");
+        let spec = WasmPluginSpec {
+            name: "dummy".to_owned(),
+            path: tmp.clone(),
+            filter: PluginFilter::default(),
+        };
+        // SAFETY: Test passes a `.wasm` path (never hits `.cwasm` deserialization).
+        let err = unsafe { WasmPluginBundle::load_bundle(&[spec], 262_144, 50_000) }
+            .expect_err("raw .wasm must fail in wasm-aot mode");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            err.contains("without 'compile' feature"),
+            "unexpected error: {err}"
+        );
+    }
 }

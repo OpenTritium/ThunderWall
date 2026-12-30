@@ -218,7 +218,7 @@ pub struct L1WorkerParams {
     pub tx_inject_rx: Option<mpsc::Receiver<TxInjectJob>>,
     #[cfg(feature = "rpc")]
     pub telemetry_ring: Option<Arc<DualTelemetryRing>>,
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-aot")]
     pub wasm_plugins: Option<Arc<crate::wasm_bridge::WasmPluginBundle>>,
 }
 
@@ -237,7 +237,7 @@ pub struct FragWorkerParams {
     pub tx_inject_tx: mpsc::SyncSender<TxInjectJob>,
     #[cfg(feature = "rpc")]
     pub telemetry_ring: Option<Arc<DualTelemetryRing>>,
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-aot")]
     pub wasm_plugins: Option<Arc<crate::wasm_bridge::WasmPluginBundle>>,
 }
 
@@ -588,7 +588,7 @@ fn run_l1_worker(
     let pipe_cfg = pipeline_config(params.eager_tls_fingerprints);
     let mut pipeline = Phase0Pipeline::new((*params.initial_policy).clone(), &pipe_cfg);
     pipeline.replace_datasets(Arc::clone(&params.initial_datasets));
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-aot")]
     if let Some(bundle) = params.wasm_plugins.as_ref() {
         let dispatcher = bundle.instantiate_for_worker(pipe_cfg.flow_capacity)?;
         let count = dispatcher.len();
@@ -1023,7 +1023,7 @@ fn run_frag_worker(
     let pipe_cfg = pipeline_config(params.eager_tls_fingerprints);
     let mut pipeline = Phase0Pipeline::new((*params.initial_policy).clone(), &pipe_cfg);
     pipeline.replace_datasets(Arc::clone(&params.initial_datasets));
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-aot")]
     if let Some(bundle) = params.wasm_plugins.as_ref() {
         let dispatcher = bundle.instantiate_for_worker(pipe_cfg.flow_capacity)?;
         let count = dispatcher.len();

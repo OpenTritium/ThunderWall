@@ -5,13 +5,20 @@ edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
 
+[[bin]]
+name = "tw-wasm-pack"
+path = "src/bin/tw-wasm-pack.rs"
+required-features = ["pack"]
+
 [features]
 default = ["compile"]
 compile = ["wasmtime/cranelift"]
+pack = ["compile", "dep:wat"]
 
 [dependencies]
 thunderwall-dpi = { path = "../thunderwall-dpi" }
 wasmtime = { version = "52", default-features = false, features = ["runtime", "std"] }
+wat = { version = "1", optional = true }
 
 [dev-dependencies]
 thunderwall-engine = { path = "../thunderwall-engine" }

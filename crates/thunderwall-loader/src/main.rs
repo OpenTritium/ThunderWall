@@ -23,7 +23,7 @@ mod map_pin;
 mod rpc_runtime;
 mod rst_inject;
 mod syscall_evict;
-#[cfg(feature = "wasm")]
+#[cfg(feature = "wasm-aot")]
 mod wasm_bridge;
 mod worker;
 
@@ -122,11 +122,11 @@ struct Config {
     watch_dir: Option<PathBuf>,
     #[cfg(feature = "rpc")]
     rpc: Option<RpcRuntimeConfig>,
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-aot")]
     wasm_plugins: Vec<wasm_bridge::WasmPluginSpec>,
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-aot")]
     wasm_fuel: u64,
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-aot")]
     wasm_max_mem_bytes: usize,
 }
 
@@ -182,11 +182,11 @@ fn parse_args() -> Result<Config, String> {
     let mut unsafe_allow_plaintext_bind = false;
     #[cfg(feature = "rpc")]
     let mut rpc_tokens: Vec<TokenEntry> = Vec::new();
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-aot")]
     let mut wasm_plugin_raws: Vec<String> = Vec::new();
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-aot")]
     let mut wasm_fuel: u64 = 50_000;
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-aot")]
     let mut wasm_max_mem_bytes: usize = 256 * 1024;
 
     let mut it = env::args().skip(1);
@@ -272,11 +272,11 @@ fn parse_args() -> Result<Config, String> {
                     Scope::ReadOnly,
                 )?);
             }
-            #[cfg(feature = "wasm")]
+            #[cfg(feature = "wasm-aot")]
             "--wasm-plugin" => {
                 wasm_plugin_raws.push(it.next().ok_or("missing --wasm-plugin")?);
             }
-            #[cfg(feature = "wasm")]
+            #[cfg(feature = "wasm-aot")]
             "--wasm-fuel" => {
                 let s = it.next().ok_or("missing --wasm-fuel")?;
                 wasm_fuel = s
@@ -286,7 +286,7 @@ fn parse_args() -> Result<Config, String> {
                     return Err("--wasm-fuel must be > 0".to_owned());
                 }
             }
-            #[cfg(feature = "wasm")]
+            #[cfg(feature = "wasm-aot")]
             "--wasm-max-mem-kib" => {
                 let s = it.next().ok_or("missing --wasm-max-mem-kib")?;
                 let kib = s
@@ -347,7 +347,7 @@ fn parse_args() -> Result<Config, String> {
         }
     };
 
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-aot")]
     let wasm_plugins = wasm_plugin_raws
         .iter()
         .map(|raw| wasm_bridge::parse_wasm_plugin_arg(raw, wasm_fuel, wasm_max_mem_bytes))
@@ -378,11 +378,11 @@ fn parse_args() -> Result<Config, String> {
         watch_dir,
         #[cfg(feature = "rpc")]
         rpc,
-        #[cfg(feature = "wasm")]
+        #[cfg(feature = "wasm-aot")]
         wasm_plugins,
-        #[cfg(feature = "wasm")]
+        #[cfg(feature = "wasm-aot")]
         wasm_fuel,
-        #[cfg(feature = "wasm")]
+        #[cfg(feature = "wasm-aot")]
         wasm_max_mem_bytes,
     })
 }
@@ -761,7 +761,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map(|(_, _, ring, _, _)| Arc::clone(ring));
 
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-aot")]
     let wasm_bundle = if cfg.wasm_plugins.is_empty() {
         None
     } else {
@@ -800,7 +800,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             #[cfg(feature = "rpc")]
             telemetry_ring: telemetry_ring_shared.clone(),
-            #[cfg(feature = "wasm")]
+            #[cfg(feature = "wasm-aot")]
             wasm_plugins: wasm_bundle.clone(),
         })?;
         workers.push(handle);
@@ -827,7 +827,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tx_inject_tx,
             #[cfg(feature = "rpc")]
             telemetry_ring: telemetry_ring_shared,
-            #[cfg(feature = "wasm")]
+            #[cfg(feature = "wasm-aot")]
             wasm_plugins: wasm_bundle,
         })?;
         workers.push(handle);

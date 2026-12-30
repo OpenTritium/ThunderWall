@@ -12,7 +12,8 @@ path = "src/main.rs"
 [features]
 default = []
 rpc = ["dep:buffa", "dep:connectrpc", "dep:thunderwall-rpc", "dep:tokio"]
-wasm = ["dep:thunderwall-wasm"]
+wasm-aot = ["dep:thunderwall-wasm"]
+wasm = ["wasm-aot", "thunderwall-wasm/compile"]
 
 [dependencies]
 aya = "0.16"
@@ -26,7 +27,7 @@ thunderwall-engine = { path = "../thunderwall-engine" }
 thunderwall-io = { path = "../thunderwall-io", features = ["afxdp"] }
 thunderwall-policy = { path = "../thunderwall-policy" }
 thunderwall-rpc = { path = "../thunderwall-rpc", optional = true }
-thunderwall-wasm = { path = "../thunderwall-wasm", optional = true }
+thunderwall-wasm = { path = "../thunderwall-wasm", default-features = false, optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "signal", "net"], optional = true }
 
 [lints.rust]

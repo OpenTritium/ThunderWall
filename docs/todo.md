@@ -63,10 +63,13 @@
 
 ## 三、协议插件与 Tier C 旁路生态（Phase 3 按需演进）
 
-- [ ] **首批正式 Tier B Wasm 插件包**
-  - **所属层级**：独立 `wasm32` 插件工程与预编译 `.cwasm` 构建流水线（复用 `crates/thunderwall-wasm`）
-  - **切入点与设计**：将已实机验证的 `ZeroTier` / `SOCKS5` / 明文 `h2c` 原型沉淀为独立插件包与发布构建流程；按需扩展 `SOCKS4`、明文 `IKE`、内网 `SMB`/`RDP`/`DHCP`/`LLMNR`/`NBNS` 及工控 OT 协议。
-  - **约束与验收**：默认 `thunderwall-loader` 不引入 `wasmtime`/`thunderwall-wasm`；插件触发 Fuel 超限或 trap 时转发核零崩溃、零阻塞。
+- [x] **首批正式 Tier B Wasm 插件包** *(Wave 17 已验证：`plugins/tier-b/` + `tw-wasm-pack` + `wasm-aot` + `TRACK2_WAVE17_ALL_PASS`)*
+  - **所属层级**：独立 `plugins/tier-b/` 插件包、`crates/thunderwall-wasm` 预编译工具 `tw-wasm-pack`（`--features pack`）与无 Cranelift 加载器 `thunderwall-loader --features wasm-aot`
+  - **已落地实现**：
+    - 在 [plugins/tier-b/](../plugins/tier-b/) 交付 10 个官方零导入、无 WASI、无可变全局状态、有界循环 ABI v1 `.wat` 插件（`zerotier`、`socks5`、`socks4`/`4a`、`h2c`、`ike` 含 NAT-T、`smb` v1/v2/v3、`rdp` X.224 `neg_req`/`cookie`、`dhcp`/`bootp`、`llmnr_nbns`、`modbus`），附 [README.md](../plugins/tier-b/README.md) 与 [examples-plugins.conf](../plugins/tier-b/examples-plugins.conf)。
+    - `crates/thunderwall-wasm` 新增可选 `--features pack` 二进制 `tw-wasm-pack`（`build`/`verify`），输出 AOT `.cwasm` 与 `sha256sum -c` 兼容的 `manifest.sha256`（复用 `thunderwall_dpi::sha256` 与 `wat`，零新增依赖），构建时强制做零导入与 ABI v1 往返实例化校验。
+    - `crates/thunderwall-loader` 新增无 Cranelift `wasm-aot` feature（`--features rpc,wasm-aot` release `7.8M`，`cargo tree` 确认零 `cranelift`/`wat`），并保持默认 `loader` 仅依赖 `aya` + `libc`；`wasm-aot` 模式下拒绝加载原始 `.wasm`。
+  - **实机结果**：Debian 13 KVM `sha256sum -c manifest.sha256` 10/10 OK，无 Cranelift `thunderwall-loader --features rpc,wasm-aot` 同时加载全部 10 个 `.cwasm`（各 `18472B`）并通过 3/3 实机场景（Case 1 `zerotier`/`socks4`/`socks4a`/`socks5`/`h2c` 阻断与良性放行；Case 2 `ike`/`ike_natt`/`smb2`/`rdp`/`dhcp`/`llmnr`/`nbns`/`modbus` 阻断与畸形/负样本放行；Case 3 前置恶意 `spin_loop` Fuel 耗尽与 `trap_abort` `unreachable` 后转发核零崩溃、零阻塞且后续 `socks5` 仍精确阻断入 `BLOCK_FLOW_MAP`）。
 
 - [~] **Tier C L2 独立旁路服务（`thunderwall-l2`）**
   - **所属层级**：独立旁路进程（经 `StreamFlowEvents` + `UpsertFlowOverride` 与引擎通信）
@@ -105,3 +108,4 @@
 - **Wave 14 核心 L3/L4 协议补齐**：`JA4T` TCP SYN 指纹、`NDP` Rogue RA 与 `mac_mismatch` 防护、有界 `GRE`/`IPIP`/`6in4`/`6in6` 解封装（最多 2 层、超限 Fail-Closed），以及 `flow_tunnel_hash` 跨隧道防碰撞隔离（KVM 实机验证通过）。
 - **Wave 15 安全联动与开箱体验闭环**：零分配明文 HTTP 结构走私信号（`http.{host_conflict,cl_te_conflict,invalid_ctl,path_traversal}`）、定向 `TelemetryFlowKey` 与 `EVASION_SIGNAL_*` 遥测闭环、低误报开箱基线规则包（`examples/presets/`），以及独立 Tier C 旁路进程 `crates/thunderwall-l2`（自动升级 L0 TTL 封禁 + 外部雷池/反代 Webhook 桥接；Debian 13 KVM `TRACK2_WAVE15_ALL_PASS`）。
 - **Wave 16 QUIC 连接迁移与流跟踪加固**：双向 Server Initial/Handshake 确认后卸载 `ALLOW_FLOW_MAP`、固定容量零堆分配 `QuicCidTable`（被动 NAT IP/端口迁移继承 `sni_hash`/`etld1_hash`/`ja4_hash` 与热更新策略阻断、被拒 `odcid` 防换端口绕过）、`quic.is_short_header`/`quic.migrated` CEL 字段与孤立 1-RTT 短包无状态丢弃（不污染 `BLOCK_FLOW_MAP`、支持同端口重握手）；Debian 13 KVM `TRACK2_WAVE16_ALL_PASS`。
+- **Wave 17 首批正式 Tier B Wasm 插件包与无 Cranelift AOT 流水线**：`plugins/tier-b/` 交付 10 个官方零导入 ABI v1 插件（`zerotier`/`socks5`/`socks4`/`h2c`/`ike`/`smb`/`rdp`/`dhcp`/`llmnr_nbns`/`modbus`），`tw-wasm-pack`（`--features pack`）完成 AOT `.cwasm`（各 `18472B`）预编译与 `manifest.sha256` 校验，`thunderwall-loader --features wasm-aot`（release `7.8M`）实现零 `cranelift`/`wat` 生产加载；Debian 13 KVM `TRACK2_WAVE17_ALL_PASS`（含恶意 Fuel 耗尽与 trap 故障隔离）。
