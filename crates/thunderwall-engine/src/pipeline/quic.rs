@@ -15,7 +15,7 @@ use thunderwall_policy::{PacketMeta, RuleAction, RuleMode};
 use super::eval::{record_flow_decision, release_stage2_slot_parts};
 use super::fact_view::LiveFactView;
 use super::types::{
-    EvalResult, FLOW_ALLOW_PENDING, FlowDecision, PendingAllow, PendingQuicAllow, PipelineReport,
+    EvalResult, FlowDecision, FlowFlags, PendingAllow, PendingQuicAllow, PipelineReport,
 };
 
 pub(super) struct UdpQuicCtx<'a> {
@@ -78,9 +78,9 @@ impl UdpQuicCtx<'_> {
                 .flows
                 .get_by_idx(flow_idx)
                 .expect("inserted QUIC flow slot must be live");
-            (entry.hot.flags, entry.hot.stage2_idx)
+            (FlowFlags::from_raw(entry.hot.flags), entry.hot.stage2_idx)
         };
-        if existing_flags == 0 && self.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
+        if existing_flags.is_empty() && self.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
             self.flow_tunnel_hash[flow_idx.as_usize()] = self.cur_tunnel_hash;
         }
         if existing_s2.is_some() {
@@ -140,7 +140,9 @@ impl UdpQuicCtx<'_> {
                 .flows
                 .get_by_idx_mut(flow_idx)
                 .expect("QUIC flow slot must remain live");
-            entry.hot.flags |= FLOW_ALLOW_PENDING;
+            entry.hot.flags = FlowFlags::from_raw(entry.hot.flags)
+                .with_allow_pending()
+                .raw();
             self.pending_allows[flow_idx.as_usize()] = Some(PendingAllow::Quic(PendingQuicAllow {
                 decision: *decision,
                 initiator_is_forward: self.initiator_is_forward,
@@ -229,9 +231,10 @@ impl UdpQuicCtx<'_> {
                             .flows
                             .get_by_idx(flow_idx)
                             .expect("flow slot must remain live");
-                        (entry.hot.flags, entry.hot.stage2_idx)
+                        (FlowFlags::from_raw(entry.hot.flags), entry.hot.stage2_idx)
                     };
-                    if existing_flags == 0 && self.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
+                    if existing_flags.is_empty() && self.flow_tunnel_hash[flow_idx.as_usize()] == 0
+                    {
                         self.flow_tunnel_hash[flow_idx.as_usize()] = self.cur_tunnel_hash;
                     }
                     if existing_s2.is_some() {

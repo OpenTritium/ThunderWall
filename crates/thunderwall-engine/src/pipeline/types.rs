@@ -12,13 +12,120 @@ use thunderwall_policy::{RuleAction, RuleMode};
 use super::quic::QuicEvalMeta;
 
 pub(super) const NO_MATCHED_RULE: u32 = u32::MAX;
-pub(super) const FLOW_DECIDED: u32 = 1 << 0;
-pub(super) const FLOW_ACTION_ALLOW: u32 = 1 << 1;
-pub(super) const FLOW_ACTION_DROP: u32 = 1 << 2;
-pub(super) const FLOW_MODE_SHADOW: u32 = 1 << 3;
-pub(super) const FLOW_ALLOW_PENDING: u32 = 1 << 4;
-pub(super) const FLOW_KEEPALIVE_HTTP: u32 = 1 << 5;
-pub(super) const FLOW_HTTP_INIT_FWD: u32 = 1 << 6;
+const FLOW_DECIDED: u32 = 1 << 0;
+const FLOW_ACTION_ALLOW: u32 = 1 << 1;
+const FLOW_ACTION_DROP: u32 = 1 << 2;
+const FLOW_MODE_SHADOW: u32 = 1 << 3;
+const FLOW_ALLOW_PENDING: u32 = 1 << 4;
+const FLOW_KEEPALIVE_HTTP: u32 = 1 << 5;
+const FLOW_HTTP_INIT_FWD: u32 = 1 << 6;
+
+/// Typed wrapper over `FlowEntryHot::flags`, preserving the exact `u32` ABI bit positions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct FlowFlags(u32);
+
+impl FlowFlags {
+    pub(super) const EMPTY: Self = Self(0);
+
+    const DECISION_MASK: u32 =
+        FLOW_DECIDED | FLOW_ACTION_ALLOW | FLOW_ACTION_DROP | FLOW_MODE_SHADOW | FLOW_ALLOW_PENDING;
+
+    #[inline]
+    pub(super) const fn raw(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub(super) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    #[inline]
+    pub(super) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub(super) const fn is_decided(self) -> bool {
+        (self.0 & FLOW_DECIDED) != 0
+    }
+
+    #[inline]
+    pub(super) const fn is_shadow(self) -> bool {
+        (self.0 & FLOW_MODE_SHADOW) != 0
+    }
+
+    #[inline]
+    pub(super) const fn is_enforce(self) -> bool {
+        !self.is_shadow()
+    }
+
+    #[inline]
+    pub(super) const fn is_drop(self) -> bool {
+        (self.0 & FLOW_ACTION_DROP) != 0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) const fn is_allow(self) -> bool {
+        (self.0 & FLOW_ACTION_ALLOW) != 0
+    }
+
+    #[inline]
+    pub(super) const fn is_allow_pending(self) -> bool {
+        (self.0 & FLOW_ALLOW_PENDING) != 0
+    }
+
+    #[inline]
+    pub(super) const fn keepalive_http(init_forward: bool) -> Self {
+        Self(FLOW_KEEPALIVE_HTTP | if init_forward { FLOW_HTTP_INIT_FWD } else { 0 })
+    }
+
+    #[inline]
+    pub(super) const fn keepalive_http_init_forward(self) -> Option<bool> {
+        if (self.0 & FLOW_KEEPALIVE_HTTP) != 0 {
+            Some((self.0 & FLOW_HTTP_INIT_FWD) != 0)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(super) const fn fail_closed_drop() -> Self {
+        Self(FLOW_DECIDED | FLOW_ACTION_DROP)
+    }
+
+    #[inline]
+    pub(super) const fn from_decision(decision: &FlowDecision) -> Self {
+        let mut bits = FLOW_DECIDED;
+        if matches!(decision.mode, RuleMode::Shadow)
+            || matches!(decision.action, RuleAction::ShadowLog)
+        {
+            bits |= FLOW_MODE_SHADOW;
+        }
+        match decision.action {
+            RuleAction::Allow => bits |= FLOW_ACTION_ALLOW,
+            RuleAction::Drop => bits |= FLOW_ACTION_DROP,
+            RuleAction::ShadowLog => {}
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    pub(super) const fn with_allow_pending(self) -> Self {
+        Self(self.0 | FLOW_ALLOW_PENDING)
+    }
+
+    #[inline]
+    pub(super) const fn without_allow_pending(self) -> Self {
+        Self(self.0 & !FLOW_ALLOW_PENDING)
+    }
+
+    #[inline]
+    pub(super) const fn clear_decision(self) -> Self {
+        Self(self.0 & !Self::DECISION_MASK)
+    }
+}
 
 /// Default independent idle timeout (seconds) for pending `Stage2` reassembly slots.
 pub const DEFAULT_STAGE2_REASM_TIMEOUT_SEC: u32 = 2;
@@ -289,4 +396,160 @@ pub(super) enum EvalResult {
         quic_buffered: bool,
         held_0rtt: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_decision(mode: RuleMode, action: RuleAction) -> FlowDecision {
+        FlowDecision {
+            flow_key: CanonicalFlowKey::from_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 40000, 443, 6, 0).0,
+            action,
+            mode,
+            matched_rule_id: None,
+            facts_requested: 0,
+            tls_has_ech: false,
+            dns_valid_proto: false,
+            fet_yes: false,
+            tcp_overlap: false,
+            dpi_truncated: false,
+            sni_hash: 0,
+            etld1_hash: 0,
+            dns_qname_hash: 0,
+            dns_etld1_hash: 0,
+            ja4_hash: 0,
+            ja4t_hash: 0,
+            app_proto_id: 0,
+            dns_qtype: 0,
+            dns_label_max_len: 0,
+            dns_rcode: 0,
+            src_is_ep0: true,
+            evasion_signals: 0,
+        }
+    }
+
+    #[test]
+    fn flow_flags_abi_bit_positions_remain_fixed() {
+        assert_eq!(FLOW_DECIDED, 1 << 0);
+        assert_eq!(FLOW_ACTION_ALLOW, 1 << 1);
+        assert_eq!(FLOW_ACTION_DROP, 1 << 2);
+        assert_eq!(FLOW_MODE_SHADOW, 1 << 3);
+        assert_eq!(FLOW_ALLOW_PENDING, 1 << 4);
+        assert_eq!(FLOW_KEEPALIVE_HTTP, 1 << 5);
+        assert_eq!(FLOW_HTTP_INIT_FWD, 1 << 6);
+
+        assert!(FlowFlags::EMPTY.is_empty());
+        assert_eq!(FlowFlags::EMPTY.raw(), 0);
+        assert_eq!(FlowFlags::default(), FlowFlags::EMPTY);
+        assert_eq!(FlowFlags::fail_closed_drop().raw(), (1 << 0) | (1 << 2));
+        assert_eq!(FlowFlags::keepalive_http(false).raw(), 1 << 5);
+        assert_eq!(FlowFlags::keepalive_http(true).raw(), (1 << 5) | (1 << 6));
+    }
+
+    #[test]
+    fn flow_flags_from_decision_covers_all_modes_and_actions() {
+        let enforce_allow =
+            FlowFlags::from_decision(&sample_decision(RuleMode::Enforce, RuleAction::Allow));
+        assert_eq!(enforce_allow.raw(), FLOW_DECIDED | FLOW_ACTION_ALLOW);
+        assert!(enforce_allow.is_decided());
+        assert!(enforce_allow.is_enforce());
+        assert!(!enforce_allow.is_shadow());
+        assert!(enforce_allow.is_allow());
+        assert!(!enforce_allow.is_drop());
+        assert!(!enforce_allow.is_allow_pending());
+
+        let enforce_drop =
+            FlowFlags::from_decision(&sample_decision(RuleMode::Enforce, RuleAction::Drop));
+        assert_eq!(enforce_drop.raw(), FLOW_DECIDED | FLOW_ACTION_DROP);
+        assert!(enforce_drop.is_decided());
+        assert!(enforce_drop.is_enforce());
+        assert!(enforce_drop.is_drop());
+        assert!(!enforce_drop.is_allow());
+
+        let enforce_shadow_log =
+            FlowFlags::from_decision(&sample_decision(RuleMode::Enforce, RuleAction::ShadowLog));
+        assert_eq!(enforce_shadow_log.raw(), FLOW_DECIDED | FLOW_MODE_SHADOW);
+        assert!(enforce_shadow_log.is_decided());
+        assert!(enforce_shadow_log.is_shadow());
+        assert!(!enforce_shadow_log.is_enforce());
+        assert!(!enforce_shadow_log.is_allow());
+        assert!(!enforce_shadow_log.is_drop());
+
+        let shadow_allow =
+            FlowFlags::from_decision(&sample_decision(RuleMode::Shadow, RuleAction::Allow));
+        assert_eq!(
+            shadow_allow.raw(),
+            FLOW_DECIDED | FLOW_MODE_SHADOW | FLOW_ACTION_ALLOW
+        );
+        assert!(shadow_allow.is_shadow());
+        assert!(shadow_allow.is_allow());
+        assert!(!shadow_allow.is_drop());
+
+        let shadow_drop =
+            FlowFlags::from_decision(&sample_decision(RuleMode::Shadow, RuleAction::Drop));
+        assert_eq!(
+            shadow_drop.raw(),
+            FLOW_DECIDED | FLOW_MODE_SHADOW | FLOW_ACTION_DROP
+        );
+        assert!(shadow_drop.is_shadow());
+        assert!(shadow_drop.is_drop());
+        assert!(!shadow_drop.is_allow());
+
+        let shadow_log =
+            FlowFlags::from_decision(&sample_decision(RuleMode::Shadow, RuleAction::ShadowLog));
+        assert_eq!(shadow_log.raw(), FLOW_DECIDED | FLOW_MODE_SHADOW);
+        assert!(shadow_log.is_shadow());
+        assert!(!shadow_log.is_allow());
+        assert!(!shadow_log.is_drop());
+    }
+
+    #[test]
+    fn flow_flags_pending_and_clear_decision_transitions() {
+        let decided =
+            FlowFlags::from_decision(&sample_decision(RuleMode::Enforce, RuleAction::Allow));
+        let pending = decided.with_allow_pending();
+        assert!(pending.is_allow_pending());
+        assert!(pending.is_decided());
+        assert!(pending.is_allow());
+        assert_eq!(pending.with_allow_pending(), pending);
+
+        let confirmed = pending.without_allow_pending();
+        assert!(!confirmed.is_allow_pending());
+        assert_eq!(confirmed, decided);
+        assert_eq!(confirmed.without_allow_pending(), decided);
+
+        // Preserves keep-alive and unknown upper bits while clearing all 5 decision bits.
+        let keepalive_and_upper = FlowFlags::from_raw(
+            pending.raw() | FLOW_KEEPALIVE_HTTP | FLOW_HTTP_INIT_FWD | (1 << 31),
+        );
+        let cleared = keepalive_and_upper.clear_decision();
+        assert!(!cleared.is_decided());
+        assert!(!cleared.is_allow());
+        assert!(!cleared.is_drop());
+        assert!(!cleared.is_shadow());
+        assert!(!cleared.is_allow_pending());
+        assert_eq!(cleared.keepalive_http_init_forward(), Some(true));
+        assert_eq!(
+            cleared.raw(),
+            FLOW_KEEPALIVE_HTTP | FLOW_HTTP_INIT_FWD | (1 << 31)
+        );
+    }
+
+    #[test]
+    fn flow_flags_keepalive_http_direction() {
+        assert_eq!(FlowFlags::EMPTY.keepalive_http_init_forward(), None);
+        assert_eq!(
+            FlowFlags::from_raw(FLOW_HTTP_INIT_FWD).keepalive_http_init_forward(),
+            None
+        );
+        assert_eq!(
+            FlowFlags::keepalive_http(false).keepalive_http_init_forward(),
+            Some(false)
+        );
+        assert_eq!(
+            FlowFlags::keepalive_http(true).keepalive_http_init_forward(),
+            Some(true)
+        );
+    }
 }
