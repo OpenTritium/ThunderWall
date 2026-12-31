@@ -22,6 +22,8 @@ for arg in "$@"; do
   esac
 done
 
+export PATH="${HOME}/.cargo/bin:${PATH}"
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
@@ -54,6 +56,29 @@ cargo test "${OFFLINE_ARG[@]}" -p thunderwall-io --features nfqueue
 
 echo "=== [3/5] Non-default workspace crates & ebpf check/clippy + test ==="
 cargo check "${OFFLINE_ARG[@]}" --manifest-path crates/thunderwall-ebpf/Cargo.toml
+if [[ "${SKIP_BPF_BUILD:-0}" != "1" ]]; then
+  if ! command -v bpf-linker >/dev/null 2>&1; then
+    echo "FAIL: bpf-linker not found in PATH (set SKIP_BPF_BUILD=1 to bypass)" >&2
+    exit 1
+  fi
+  cargo +nightly clippy "${OFFLINE_ARG[@]}" \
+    --manifest-path crates/thunderwall-ebpf/Cargo.toml \
+    --features bpf \
+    --target bpfel-unknown-none \
+    -Z build-std=core \
+    -- -D warnings
+  cargo +nightly build "${OFFLINE_ARG[@]}" \
+    --manifest-path crates/thunderwall-ebpf/Cargo.toml \
+    --features bpf \
+    --target bpfel-unknown-none \
+    -Z build-std=core \
+    --release
+  if command -v llvm-objdump >/dev/null 2>&1; then
+    ebpf_secs="$(llvm-objdump -h crates/thunderwall-ebpf/target/bpfel-unknown-none/release/thunderwall-ebpf)"
+    grep -qE '[[:space:]]xdp[[:space:]]' <<<"${ebpf_secs}" || { echo "FAIL: thunderwall-ebpf ELF missing xdp section" >&2; exit 1; }
+    grep -qE '[[:space:]]maps[[:space:]]' <<<"${ebpf_secs}" || { echo "FAIL: thunderwall-ebpf ELF missing maps section" >&2; exit 1; }
+  fi
+fi
 
 cargo clippy "${OFFLINE_ARG[@]}" -p thunderwall-rpc --all-targets -- -D warnings
 cargo clippy "${OFFLINE_ARG[@]}" -p thunderwall-rpc --no-default-features --lib -- -D warnings
