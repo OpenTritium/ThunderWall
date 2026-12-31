@@ -505,6 +505,7 @@ fn unknown_ethertype_and_truncations_rejected() {
 #[test]
 fn arp_parsing_with_padding_and_malformed() {
     let mut f = build_eth_header(&[(EtherType::VLAN.raw(), 7)], EtherType::ARP.raw());
+    let arp_start = f.len();
     f.extend_from_slice(&1u16.to_be_bytes()); // HTYPE Ethernet
     f.extend_from_slice(&EtherType::IPV4.to_be_bytes()); // PTYPE IPv4
     f.push(6); // HLEN
@@ -519,17 +520,22 @@ fn arp_parsing_with_padding_and_malformed() {
     let ParsedFrame::Arp(arp) = parse_frame(&f).unwrap() else {
         panic!("expected ARP");
     };
-    assert_eq!(arp.vlan_id, 7);
     assert_eq!(arp.op, 1);
     assert_eq!(arp.sender_mac, MacAddr::new(0xde, 0xad, 0xbe, 0xef, 0x00, 0x01));
     assert_eq!(arp.sender_ip.octets(), [192, 168, 1, 5]);
     assert_eq!(arp.target_ip.octets(), [192, 168, 1, 1]);
 
-    let short = &f[..14 + 4 + 27];
+    let eth = parse_eth_header(&f).unwrap();
+    assert_eq!(eth.vlan_id, VlanId::new(7).unwrap());
+    let mut untagged = build_eth_header(&[], EtherType::ARP.raw());
+    untagged.extend_from_slice(eth.payload);
+    assert_eq!(parse_frame(&untagged), Ok(ParsedFrame::Arp(arp)));
+
+    let short = &f[..arp_start + 27];
     assert_eq!(parse_frame(short).unwrap_err(), ParseError::MalformedArp);
 
     let mut bad_ptype = f;
-    bad_ptype[14 + 4 + 2..14 + 4 + 4].copy_from_slice(&EtherType::IPV6.to_be_bytes());
+    bad_ptype[arp_start + 2..arp_start + 4].copy_from_slice(&EtherType::IPV6.to_be_bytes());
     assert_eq!(parse_frame(&bad_ptype).unwrap_err(), ParseError::MalformedArp);
 }
 

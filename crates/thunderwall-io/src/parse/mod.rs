@@ -4,8 +4,8 @@ use std::fmt;
 use thunderwall_common::{
     ArpInfo, CanonicalFlowKey, EtherType, IpAddrPair, IpProto, IpVersion, MacAddr, NormFlags, TcpFlags, VlanId,
     wire::{
-        ARP_IPV4_LEN, ETH_HDR_LEN, FRAG_UNIT, IPV4_FRAG_OFFSET_MASK, IPV4_MF, MAX_IPV6_EXT_HEADERS, MAX_VLAN_TAGS,
-        VLAN_HDR_LEN, ethernet_addresses,
+        ETH_HDR_LEN, FRAG_UNIT, IPV4_FRAG_OFFSET_MASK, IPV4_MF, MAX_IPV6_EXT_HEADERS, MAX_VLAN_TAGS, VLAN_HDR_LEN,
+        ethernet_addresses,
     },
 };
 
@@ -236,8 +236,8 @@ impl std::error::Error for ParseError {}
 
 /// Parses an Ethernet II frame without heap allocation.
 ///
-/// When one or two VLAN tags (`802.1Q` / `QinQ`) are present, `vlan_id` records the
-/// outermost VLAN ID (`0` when untagged).
+/// [`ParsedIp::vlan_id`] records the outermost VLAN ID. For ARP frames, use
+/// [`parse_eth_header`] to read [`EthHeader::vlan_id`].
 ///
 /// # Errors
 /// Returns [`ParseError`] for truncated headers, disallowed `EtherType` values,
@@ -249,7 +249,10 @@ pub fn parse_frame(frame: &[u8]) -> Result<ParsedFrame<'_>, ParseError> {
         EtherType::IPV4 | EtherType::IPV6 => {
             parse_ip_bounded(eth.src_mac, eth.vlan_id, eth.ethertype, eth.payload, false).map(ParsedFrame::Ip)
         }
-        EtherType::ARP => parse_arp(eth.payload, eth.vlan_id.raw()).map(ParsedFrame::Arp),
+        EtherType::ARP => {
+            let arp = eth.payload.first_chunk().and_then(ArpInfo::from_header).ok_or(ParseError::MalformedArp)?;
+            Ok(ParsedFrame::Arp(arp))
+        }
         other => Err(ParseError::UnsupportedEtherType(other.raw())),
     }
 }
@@ -332,11 +335,6 @@ pub fn parse_eth_header(frame: &[u8]) -> Result<EthHeader<'_>, ParseError> {
     }
 
     Ok(EthHeader { src_mac, vlan_id, ethertype, payload: &frame[offset..] })
-}
-
-fn parse_arp(payload: &[u8], vlan_id: u16) -> Result<ArpInfo, ParseError> {
-    let header = payload.first_chunk::<ARP_IPV4_LEN>().ok_or(ParseError::MalformedArp)?;
-    ArpInfo::from_header(header, vlan_id).ok_or(ParseError::MalformedArp)
 }
 
 #[cfg(test)]
