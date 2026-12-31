@@ -2,11 +2,13 @@
 //!
 //! A `u64` accumulator defers carries for an entire IP packet, including a 32-bit `IPv6` payload length.
 //! Partial sums can be added directly only when each preceding part ends on a 16-bit boundary.
-//! On x86-64 hosts, long slices use AVX2 when available at runtime.
+//! On x86-64, 20- and 40-byte slices use SSE2. Long slices use AVX2 when available at runtime.
 
+use self::portable::sum_portable;
 use crate::IpProto;
 use core::net::{Ipv4Addr, Ipv6Addr};
 
+mod portable;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
@@ -18,19 +20,6 @@ pub fn sum(bytes: &[u8]) -> u64 {
         return total;
     }
     sum_portable(bytes)
-}
-
-#[inline]
-fn sum_portable(bytes: &[u8]) -> u64 {
-    let mut total = 0u64;
-    let (words, tail) = bytes.as_chunks::<2>();
-    for word in words {
-        total += u64::from(u16::from_be_bytes(*word));
-    }
-    if let [last] = tail {
-        total += u64::from(*last) << u8::BITS;
-    }
-    total
 }
 
 /// Folds end-around carries into 16 bits and complements the result.
@@ -61,7 +50,12 @@ pub fn verify(pseudo_sum: u64, data: &[u8]) -> bool {
 /// See [RFC 9293 §3.1](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.1).
 #[inline]
 pub fn ipv4_pseudo_sum(src: Ipv4Addr, dst: Ipv4Addr, proto: IpProto, len: u16) -> u64 {
-    sum(&src.octets()) + sum(&dst.octets()) + u64::from(proto.raw()) + u64::from(len)
+    // The six network-order words fit in a u32 even before folding.
+    let address_sum = |addr: Ipv4Addr| {
+        let bits = addr.to_bits();
+        (bits >> 16) + (bits & 0xFFFF)
+    };
+    u64::from(address_sum(src) + address_sum(dst) + u32::from(proto.raw()) + u32::from(len))
 }
 
 /// Sums the `IPv6` pseudo-header per [RFC 8200 §8.1](https://www.rfc-editor.org/rfc/rfc8200.html#section-8.1).
@@ -138,6 +132,8 @@ mod tests {
     fn large_all_ff_buffer_exceeding_131kib_does_not_overflow() {
         let buf = std::vec![0xFFu8; 140 * 1024];
         let expected = 71_680u64 * 0xFFFFu64;
+        assert_eq!(sum_portable(&buf), expected);
+        assert_eq!(sum_portable(&buf[..buf.len() - 1]), expected - 0xff);
         assert_eq!(sum(&buf), expected);
         assert_eq!(finalize(expected), 0);
         assert!(verify(0, &buf));

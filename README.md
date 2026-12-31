@@ -71,9 +71,10 @@ on those types in private modules as free functions.
 All user-space crates require a **Linux** compilation target. The XDP program builds separately for `bpfel-unknown-none`.
 
 [Cargo configuration](.cargo/config.toml) sets **x86-64-v2** as the minimum CPU level for Linux x86-64 builds,
-including the Docker builder. One binary covers both v2 and v3 hosts. It automatically selects the
-[AVX2 checksum implementation](crates/thunderwall-common/src/checksum/x86_64.rs) for long packets when available.
-Linux ARM64 uses the portable checksum implementation.
+including the Docker builder. One binary covers both v2 and v3 hosts. The
+[x86-64 checksum implementation](crates/thunderwall-common/src/checksum/x86_64.rs) uses SSE2 for 20- and 40-byte slices
+and selects AVX2 at runtime for slices of at least 96 bytes when available. All remaining cases, including Linux ARM64,
+use the portable implementation.
 
 [rustfmt.toml](rustfmt.toml) uses Rust 2024 style, compact layouts, and a 120-column target.
 Use `module/mod.rs` for modules with child files and `module.rs` for leaf modules.
