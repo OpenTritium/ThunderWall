@@ -1,6 +1,6 @@
 //! Zero-copy L2/L3/L4 Ethernet frame decoder with bounded VLAN and IPv6 extension-header walks.
 
-use std::fmt;
+use std::{fmt, net::Ipv6Addr};
 use thunderwall_common::{
     ArpInfo, CanonicalFlowKey, EtherType, IpAddrPair, IpProto, IpVersion, MacAddr, NormFlags, TcpFlags, VlanId,
     wire::{
@@ -79,6 +79,8 @@ pub struct ParsedIp<'a> {
     /// Outermost `VLAN` ID ([`VlanId::UNTAGGED`] when untagged).
     pub vlan_id: VlanId,
     pub ip_proto: IpProto,
+    /// Final destination when an active Routing header overrides the on-wire destination.
+    routing_dst: Option<Ipv6Addr>,
     /// `IPv4` TTL or `IPv6` Hop Limit.
     pub hop_limit: u8,
     pub l4: L4Header<'a>,
@@ -104,6 +106,13 @@ impl ParsedIp<'_> {
     #[inline]
     pub const fn packet_meta(&self) -> thunderwall_common::PacketMeta {
         thunderwall_common::PacketMeta::from_flow(&self.flow_key, self.is_forward)
+    }
+
+    /// Endpoints for upper-layer pseudo-headers, including deferred ICMPv6 validation.
+    /// Flow identity and policy use the on-wire addresses returned by [`Self::packet_meta`].
+    #[inline]
+    pub fn checksum_ips(&self) -> IpAddrPair {
+        ipv6::checksum_ips(self.packet_meta().ips, self.routing_dst)
     }
 
     /// Returns the L4 source port (`0` for non-`TCP`/`UDP` protocols or non-first fragments).
@@ -181,6 +190,9 @@ pub enum ParseError {
     InvalidIpv6PayloadLen { payload_len: u16, available: usize },
     TooManyExtHeaders,
     TruncatedExtHeader,
+    AlreadyFragmented,
+    MalformedIpv6Routing,
+    UnsupportedIpv6Routing(u8),
     TruncatedTcp,
     InvalidTcpDataOffset(u8),
     TruncatedUdp,
@@ -214,6 +226,9 @@ impl fmt::Display for ParseError {
                 write!(f, "more than {MAX_IPV6_EXT_HEADERS} IPv6 extension headers")
             }
             Self::TruncatedExtHeader => f.write_str("truncated IPv6 extension header"),
+            Self::AlreadyFragmented => f.write_str("IPv6 packet already contains a Fragment header"),
+            Self::MalformedIpv6Routing => f.write_str("malformed IPv6 Routing header"),
+            Self::UnsupportedIpv6Routing(ty) => write!(f, "unsupported active IPv6 Routing type: {ty}"),
             Self::TruncatedTcp => f.write_str("truncated TCP header"),
             Self::InvalidTcpDataOffset(off) => write!(f, "invalid TCP data offset words: {off}"),
             Self::TruncatedUdp => f.write_str("truncated UDP header"),
@@ -288,10 +303,11 @@ pub fn parse_ip_packet_with_l4_csum(ip: &[u8], trust_l4_csum: bool) -> Result<Pa
 }
 
 mod ip;
+mod ipv6;
 mod l4;
 
 use ip::parse_ip_bounded;
-pub use ip::{Ipv6Fragment, find_ipv6_fragment};
+pub use ipv6::{Ipv6Fragment, Ipv6FragmentLayout, Ipv6FragmentPoint, find_ipv6_fragment, ipv6_fragment_layout};
 
 /// Ethernet header after a bounded VLAN walk, with the original payload borrowed in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

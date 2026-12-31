@@ -10,7 +10,8 @@
 | --- | --- | --- |
 | 以太网、VLAN、IP 协议和 TCP 标志 | [common/types.rs](../crates/thunderwall-common/src/types.rs) 中的 `EtherType`、`VlanId`、`IpProto`、`TcpFlags`、`NormFlags` | 开启 Linux I/O 后，测试将协议编号与 `libc` 逐项对照 |
 | 以太网 MAC 地址 | [common/mac.rs](../crates/thunderwall-common/src/mac.rs) 中的 `MacAddr` 和 `FormattedMac` | 编译期检查地址大小和对齐。文本测试覆盖每个位置的所有 ASCII 字符。迁移说明见[以太网地址](ip-addresses.md#以太网地址) |
-| 链路层、IP 和传输层报头长度、分片偏移和解析上限 | [common/wire.rs](../crates/thunderwall-common/src/wire.rs) | XDP 和用户态共用上限。用户态的普通解析与分片重组共用 [IPv6 扩展头遍历](../crates/thunderwall-io/src/parse/ip.rs) |
+| 链路层、IP 和传输层报头长度、分片偏移和解析上限 | [common/wire.rs](../crates/thunderwall-common/src/wire.rs) | XDP 和用户态共用上限。普通解析、重组和再次分片共用 [IPv6 扩展头遍历](../crates/thunderwall-io/src/parse/ipv6.rs) |
+| Internet 校验和与 IP 伪首部 | [common/checksum.rs](../crates/thunderwall-common/src/checksum.rs) | [RFC 1071 §3](https://www.rfc-editor.org/rfc/rfc1071.html#section-3) 提供测试向量。[IPv6 路由规则](ip-addresses.md#上层校验和与-ipv6-路由) 决定最终目的地址 |
 | ARP | [common/arp.rs](../crates/thunderwall-common/src/arp.rs) 定义 `ArpOp` 并解码以太网 IPv4 ARP 报头 | Linux I/O 测试对照 `libc::ARPOP_*`。其他操作码保留原始的 16 位值，完整列表见 [IANA](https://www.iana.org/assignments/arp-parameters/) |
 | NDP | [common/ndp.rs](../crates/thunderwall-common/src/ndp.rs) 定义 NDP 消息类型、固定头长度和字段 | [DPI](../crates/thunderwall-dpi/src/parsers/ndp.rs) 处理选项、校验和与 MAC 一致性。[策略解析器](../crates/thunderwall-policy/src/parser.rs) 将符号名映射到同一组 `NdpType` |
 | 事实请求、遥测信号、配置和覆盖表 | [common/masks.rs](../crates/thunderwall-common/src/masks.rs) | `FactMask`、`EvasionSignals`、`ConfigFlags`、`OverrideMask` 是独立类型。位位置由测试固定 |

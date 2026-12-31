@@ -1,61 +1,61 @@
-//! Pure-Rust `#![no_std]` RFC 1071 ones'-complement Internet checksum helpers.
+//! Internet checksums per [RFC 1071](https://www.rfc-editor.org/rfc/rfc1071.html).
 //!
-//! Sums are accumulated in `u64` so arbitrarily large payloads (far exceeding 131 KiB of
-//! `0xFF` words) cannot overflow before folding.
+//! A `u64` accumulator defers carries for an entire IP packet, including a 32-bit `IPv6` payload length.
+//! Partial sums can be added directly only when each preceding part ends on a 16-bit boundary.
 
+use crate::IpProto;
 use core::net::{Ipv4Addr, Ipv6Addr};
 
-/// Accumulates big-endian 16-bit words from `bytes` into a `u64` sum.
-///
-/// An odd trailing byte is padded with a zero LSB (`u64::from(last) << 8`) per RFC 1071.
+/// Sums network-order words in an IP packet, padding an odd final byte on the right with zero.
 #[inline]
-pub fn sum_bytes(bytes: &[u8]) -> u64 {
-    let mut sum = 0u64;
-    let (chunks, rem) = bytes.as_chunks::<2>();
-    for chunk in chunks {
-        sum += u64::from(u16::from_be_bytes(*chunk));
+pub fn sum(bytes: &[u8]) -> u64 {
+    let mut total = 0u64;
+    let (words, tail) = bytes.as_chunks::<2>();
+    for word in words {
+        total += u64::from(u16::from_be_bytes(*word));
     }
-    if let Some(&last) = rem.first() {
-        sum += u64::from(last) << u8::BITS;
+    if let [last] = tail {
+        total += u64::from(*last) << u8::BITS;
     }
-    sum
+    total
 }
 
-/// Folds a 64-bit ones'-complement accumulator down to 16 bits and returns its bitwise inverse.
+/// Folds end-around carries into 16 bits and complements the result.
 #[inline]
-pub const fn fold_ones_complement(mut sum: u64) -> u16 {
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
+pub const fn finalize(mut total: u64) -> u16 {
+    while total >> 16 != 0 {
+        total = (total & 0xFFFF) + (total >> 16);
     }
-    !(sum as u16)
+    !(total as u16)
 }
 
-/// Computes the RFC 1071 ones'-complement checksum over `data` seeded with `pseudo_sum`.
+/// Computes the checksum in host byte order. Clear the checksum field before calling.
+/// Pass zero for protocols without a pseudo-header. For UDP, transmit a zero result as `0xFFFF`
+/// per [RFC 768](https://www.rfc-editor.org/rfc/rfc768.html).
 #[inline]
-pub fn ones_complement_checksum(pseudo_sum: u64, data: &[u8]) -> u16 {
-    fold_ones_complement(pseudo_sum + sum_bytes(data))
+pub fn compute(pseudo_sum: u64, data: &[u8]) -> u16 {
+    let (total, carry) = pseudo_sum.overflowing_add(sum(data));
+    finalize(total + u64::from(carry))
 }
 
-/// Returns `true` when `pseudo_sum + sum_bytes(data)` folds to `0xFFFF` (checksum valid).
+/// Verifies a packet including its checksum field. A valid sum folds to `0xFFFF` before inversion.
 #[inline]
-pub fn ones_complement_valid(pseudo_sum: u64, data: &[u8]) -> bool {
-    ones_complement_checksum(pseudo_sum, data) == 0
+pub fn verify(pseudo_sum: u64, data: &[u8]) -> bool {
+    compute(pseudo_sum, data) == 0
 }
 
-/// Computes the partial IPv4 L4 pseudo-header sum for `TCP`/`UDP`.
+/// Sums the `IPv4` pseudo-header with a 16-bit transport length including the transport header.
+/// See [RFC 9293 §3.1](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.1).
 #[inline]
-pub fn ipv4_pseudo_sum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, len: u32) -> u64 {
-    sum_bytes(&src.octets()) + sum_bytes(&dst.octets()) + u64::from(proto) + u64::from(len)
+pub fn ipv4_pseudo_sum(src: Ipv4Addr, dst: Ipv4Addr, proto: IpProto, len: u16) -> u64 {
+    sum(&src.octets()) + sum(&dst.octets()) + u64::from(proto.raw()) + u64::from(len)
 }
 
-/// Computes the partial IPv6 L4 pseudo-header sum for `TCP`/`UDP`/`ICMPv6`.
+/// Sums the `IPv6` pseudo-header per [RFC 8200 §8.1](https://www.rfc-editor.org/rfc/rfc8200.html#section-8.1).
+/// Use the final destination, upper-layer protocol and upper-layer length excluding extension headers.
 #[inline]
-pub fn ipv6_pseudo_sum(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, len: u32) -> u64 {
-    sum_bytes(&src.octets())
-        + sum_bytes(&dst.octets())
-        + u64::from(len >> 16)
-        + u64::from(len & 0xFFFF)
-        + u64::from(proto)
+pub fn ipv6_pseudo_sum(src: Ipv6Addr, dst: Ipv6Addr, proto: IpProto, len: u32) -> u64 {
+    sum(&src.octets()) + sum(&dst.octets()) + u64::from(len >> 16) + u64::from(len & 0xFFFF) + u64::from(proto.raw())
 }
 
 #[cfg(test)]
@@ -65,58 +65,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fold_handles_zero_ffff_and_carries() {
-        assert_eq!(fold_ones_complement(0), 0xFFFF);
-        assert_eq!(fold_ones_complement(0xFFFF), 0);
-        assert_eq!(fold_ones_complement(0x1_0000), 0xFFFE);
-        assert_eq!(fold_ones_complement(0x1_FFFE), 0);
-        assert_eq!(fold_ones_complement(0x2_FFFD), 0);
+    fn rfc_1071_section_3() {
+        // https://www.rfc-editor.org/rfc/rfc1071.html#section-3
+        let data = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
+        assert_eq!(sum(&data), 0x2_ddf0);
+        assert_eq!(compute(0, &data), 0x220d);
+        assert!(verify(0x220d, &data));
+    }
+
+    #[test]
+    fn folds_zero_ffff_and_end_around_carries() {
+        assert_eq!(finalize(0), 0xFFFF);
+        assert_eq!(finalize(0xFFFF), 0);
+        assert_eq!(finalize(0x1_0000), 0xFFFE);
+        assert_eq!(finalize(0x1_FFFE), 0);
+        assert_eq!(finalize(0x2_FFFD), 0);
+        assert_eq!(compute(u64::MAX, &[0, 1]), 0xFFFE);
     }
 
     #[test]
     fn odd_length_buffer_pads_trailing_byte_and_roundtrips() {
-        assert_eq!(sum_bytes(&[]), 0);
-        assert_eq!(sum_bytes(&[0xAB]), 0xAB00);
-        assert_eq!(sum_bytes(&[0x12, 0x34, 0x56]), 0x1234 + 0x5600);
+        assert_eq!(sum(&[]), 0);
+        assert_eq!(sum(&[0xAB]), 0xAB00);
+        assert_eq!(sum(&[0x12, 0x34, 0x56]), 0x1234 + 0x5600);
 
-        let src = Ipv4Addr::from([10, 0, 0, 1]);
-        let dst = Ipv4Addr::from([10, 0, 0, 2]);
-        let mut msg = [0x45u8, 0x00, 0x00, 0x00, 0x12, 0x34, 0x7F];
-        let pseudo = ipv4_pseudo_sum(src, dst, 17, msg.len() as u32);
-        let csum = ones_complement_checksum(pseudo, &msg);
-        msg[2..4].copy_from_slice(&csum.to_be_bytes());
-        assert!(ones_complement_valid(pseudo, &msg));
+        let src = Ipv4Addr::new(10, 0, 0, 1);
+        let dst = Ipv4Addr::new(10, 0, 0, 2);
+        let mut msg = [0, 53, 0, 80, 0, 9, 0, 0, 0x7F];
+        let pseudo = ipv4_pseudo_sum(src, dst, IpProto::UDP, msg.len() as u16);
+        assert_eq!(pseudo, 0x1400 + 1 + 2 + 17 + 9);
+        let csum = compute(pseudo, &msg);
+        msg[6..8].copy_from_slice(&csum.to_be_bytes());
+        assert!(verify(pseudo, &msg));
 
-        msg[6] ^= 0x01;
-        assert!(!ones_complement_valid(pseudo, &msg));
+        msg[8] ^= 0x01;
+        assert!(!verify(pseudo, &msg));
     }
 
     #[test]
     fn ipv6_pseudo_sum_includes_high_length_word_and_roundtrips() {
-        let src = Ipv6Addr::from([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        let dst = Ipv6Addr::from([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
-        let base = ipv6_pseudo_sum(src, dst, 6, 0x0000_0010);
-        let with_high = ipv6_pseudo_sum(src, dst, 6, 0x0002_0010);
+        let src = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+        let base = ipv6_pseudo_sum(src, dst, IpProto::TCP, 0x0000_0010);
+        let with_high = ipv6_pseudo_sum(src, dst, IpProto::TCP, 0x0002_0010);
         assert_eq!(with_high - base, 2);
 
-        let mut hdr = [0u8; 8];
-        hdr[0..2].copy_from_slice(&443u16.to_be_bytes());
-        hdr[4..6].copy_from_slice(&0xBEEFu16.to_be_bytes());
-        let pseudo = ipv6_pseudo_sum(src, dst, 6, hdr.len() as u32);
-        let csum = ones_complement_checksum(pseudo, &hdr);
+        let mut hdr = [128, 0, 0, 0, 0xBE, 0xEF, 0, 1];
+        let pseudo = ipv6_pseudo_sum(src, dst, IpProto::ICMPV6, hdr.len() as u32);
+        assert_eq!(pseudo, 2 * (0x2001 + 0x0db8) + 1 + 2 + 58 + 8);
+        let csum = compute(pseudo, &hdr);
         hdr[2..4].copy_from_slice(&csum.to_be_bytes());
-        assert!(ones_complement_valid(pseudo, &hdr));
+        assert!(verify(pseudo, &hdr));
 
         hdr[5] ^= 0x80;
-        assert!(!ones_complement_valid(pseudo, &hdr));
+        assert!(!verify(pseudo, &hdr));
     }
 
     #[test]
     fn large_all_ff_buffer_exceeding_131kib_does_not_overflow() {
         let buf = std::vec![0xFFu8; 140 * 1024];
         let expected = 71_680u64 * 0xFFFFu64;
-        assert_eq!(sum_bytes(&buf), expected);
-        assert_eq!(fold_ones_complement(expected), 0);
-        assert!(ones_complement_valid(0, &buf));
+        assert_eq!(sum(&buf), expected);
+        assert_eq!(finalize(expected), 0);
+        assert!(verify(0, &buf));
     }
 }

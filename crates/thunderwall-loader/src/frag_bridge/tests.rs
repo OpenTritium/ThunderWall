@@ -1,8 +1,7 @@
-use super::{egress::ipv4_header_checksum, *};
+use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use thunderwall_common::{
     IpVersion, L3Mtu,
-    checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_checksum},
     wire::{IPV6_FRAG_HDR_LEN, TCP_MIN_HDR_LEN},
 };
 use thunderwall_io::parse::{ParsedFrame, parse_frame};
@@ -19,8 +18,8 @@ fn build_tcp_segment_v4(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8>
     tcp[12] = 0x50;
     tcp[13] = 0x18; // PSH+ACK
     tcp[TCP_MIN_HDR_LEN..].copy_from_slice(payload);
-    let pseudo = ipv4_pseudo_sum(src, dst, IpProto::TCP.raw(), u32::try_from(tcp.len()).expect("tcp len fits u32"));
-    let csum = ones_complement_checksum(pseudo, &tcp);
+    let pseudo = checksum::ipv4_pseudo_sum(src, dst, IpProto::TCP, u16::try_from(tcp.len()).expect("tcp len fits u16"));
+    let csum = checksum::compute(pseudo, &tcp);
     tcp[16..18].copy_from_slice(&csum.to_be_bytes());
     tcp
 }
@@ -33,8 +32,8 @@ fn build_tcp_segment_v6(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> Vec<u8>
     tcp[13] = 0x18; // PSH+ACK
     tcp[TCP_MIN_HDR_LEN..].copy_from_slice(payload);
     let len = u32::try_from(tcp.len()).expect("tcp len fits u32");
-    let pseudo = ipv6_pseudo_sum(src, dst, IpProto::TCP.raw(), len);
-    let csum = ones_complement_checksum(pseudo, &tcp);
+    let pseudo = checksum::ipv6_pseudo_sum(src, dst, IpProto::TCP, len);
+    let csum = checksum::compute(pseudo, &tcp);
     tcp[16..18].copy_from_slice(&csum.to_be_bytes());
     tcp
 }
@@ -65,7 +64,7 @@ fn build_ipv4_frame(
     hdr[9] = ip_proto;
     hdr[12..16].copy_from_slice(&SRC_V4.octets());
     hdr[16..20].copy_from_slice(&DST_V4.octets());
-    let csum = ipv4_header_checksum(&hdr);
+    let csum = checksum::compute(0, &hdr);
     hdr[10..12].copy_from_slice(&csum.to_be_bytes());
     frame.extend_from_slice(&hdr);
     frame.extend_from_slice(payload);
@@ -276,7 +275,7 @@ fn fragment_egress_ipv4_roundtrips_oversize_untagged_and_vlan() {
         for (idx, frag) in frags.iter().enumerate() {
             assert!(frag.len() <= l3_off + usize::from(L3Mtu::DEFAULT_ETHERNET.get()));
             let hdr: [u8; IPV4_MIN_HDR_LEN] = frag[l3_off..l3_off + IPV4_MIN_HDR_LEN].try_into().unwrap();
-            assert_eq!(ipv4_header_checksum(&hdr), 0);
+            assert!(checksum::verify(0, &hdr));
             let res = reasm.process_frame(frag, at_ms(idx as u64 + 1));
             if idx + 1 < frags.len() {
                 assert_eq!(res, FragBridgeResult::Pending);
@@ -332,6 +331,58 @@ fn fragment_egress_ipv6_roundtrips_oversize_untagged_and_vlan_preserving_id() {
         };
         assert_eq!(reasm.last_ipv6_frag_id(), ident);
         assert_eq!(&reasm.out_frame()[..len], original.as_slice());
+    }
+}
+
+#[test]
+fn ipv6_fragmentation_retains_routing_and_restores_the_first_fragments_headers() {
+    let ident = 0x9876_5432;
+    let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 3);
+    let data = build_pattern(2000);
+    let tcp = build_tcp_segment_v6(SRC_V6, dst, &data);
+    // Hop-by-Hop -> SRH -> Destination Options -> TCP. Only the first two extensions repeat.
+    let mut body = vec![IpProto::ROUTING.raw(), 0, 0, 0, 0, 0, 0, 0];
+    body.extend_from_slice(&[IpProto::DSTOPT.raw(), 2, 4, 1, 0, 0, 0, 0]);
+    body.extend_from_slice(&dst.octets());
+    body.extend_from_slice(&[IpProto::TCP.raw(), 0, 0, 0, 0, 0, 0, 0]);
+    body.extend_from_slice(&tcp);
+    let original = build_ipv6_frame(Some(42), IpProto::HOPOPT.raw(), None, &body);
+    let mut frags = Vec::new();
+    let count = fragment_egress_frame(&original, L3Mtu::DEFAULT_ETHERNET, ident, |f| frags.push(f.to_vec()));
+    assert_eq!(count, Ok(2));
+    let l3 = ETH_HDR_LEN + VLAN_HDR_LEN;
+    let routing = l3 + IPV6_HDR_LEN + 8;
+    let fragment = routing + 24;
+    for frame in &frags {
+        assert!(frame.len() <= l3 + usize::from(L3Mtu::DEFAULT_ETHERNET.get()));
+        assert_eq!(frame[l3 + 6], IpProto::HOPOPT.raw());
+        assert_eq!(frame[routing], IpProto::FRAGMENT.raw());
+        assert_eq!(&frame[routing + 8..fragment], &dst.octets());
+        assert_eq!(frame[fragment], IpProto::DSTOPT.raw());
+        assert!(is_ip_fragment(frame));
+    }
+
+    // RFC 8200 §4.5 permits different per-fragment headers and Next Header values.
+    frags[1][l3 + 7] -= 1;
+    frags[1][routing + 23] ^= 1;
+    frags[1][fragment] = IpProto::UDP.raw();
+    for [first, last] in [[0, 1], [1, 0]] {
+        let mut bridge = FragBridge::new();
+        assert_eq!(bridge.process_frame(&frags[first], at_ms(1)), FragBridgeResult::Pending);
+        let result = bridge.process_frame(&frags[last], at_ms(2));
+        assert_eq!(result, FragBridgeResult::Reassembled { len: original.len() });
+        let rebuilt = &bridge.out_frame()[..original.len()];
+        assert_eq!(rebuilt, original.as_slice());
+        let ParsedFrame::Ip(parsed) = parse_frame(rebuilt).unwrap() else { panic!("expected IPv6") };
+        assert!(parsed.csum_valid);
+        assert_eq!(parsed.l4_payload, data.as_slice());
+    }
+    // MTU 96 leaves 16 bytes for Destination Options and TCP. Both must fit entirely.
+    for mtu in [L3Mtu::MIN, 96] {
+        assert_eq!(
+            fragment_egress_frame(&original, L3Mtu::new(mtu).unwrap(), ident, |_| panic!("no room")),
+            Err(FragDropReason::TooLarge)
+        );
     }
 }
 

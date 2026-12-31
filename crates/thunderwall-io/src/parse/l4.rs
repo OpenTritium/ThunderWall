@@ -2,8 +2,7 @@
 
 use super::{L4Header, ParseError};
 use thunderwall_common::{
-    IpAddrPair, IpProto, NormFlags, TcpFlags,
-    checksum::ones_complement_valid,
+    IpAddrPair, IpProto, NormFlags, TcpFlags, checksum,
     wire::{TCP_MAX_HDR_LEN, TCP_MIN_HDR_LEN, UDP_HDR_LEN},
 };
 
@@ -26,7 +25,7 @@ pub fn parse_l4<'a>(
     }
 }
 
-fn parse_tcp<'a>(payload: &'a [u8], addrs: &IpAddrPair, verify_l4_csum: bool) -> Result<L4Info<'a>, ParseError> {
+pub(super) fn tcp_header_len(payload: &[u8]) -> Result<usize, ParseError> {
     if payload.len() < TCP_MIN_HDR_LEN {
         return Err(ParseError::TruncatedTcp);
     }
@@ -38,7 +37,11 @@ fn parse_tcp<'a>(payload: &'a [u8], addrs: &IpAddrPair, verify_l4_csum: bool) ->
     if payload.len() < data_offset {
         return Err(ParseError::TruncatedTcp);
     }
+    Ok(data_offset)
+}
 
+fn parse_tcp<'a>(payload: &'a [u8], addrs: &IpAddrPair, verify_l4_csum: bool) -> Result<L4Info<'a>, ParseError> {
+    let data_offset = tcp_header_len(payload)?;
     let src_port = u16::from_be_bytes([payload[0], payload[1]]);
     let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
     let seq = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
@@ -50,12 +53,8 @@ fn parse_tcp<'a>(payload: &'a [u8], addrs: &IpAddrPair, verify_l4_csum: bool) ->
     let syn_with_payload = flags.is_syn() && !l4_payload.is_empty();
     let norm_flags = validate_tcp_norm(payload[12], flags, options);
 
-    let csum_valid = if verify_l4_csum {
-        let pseudo = addrs.pseudo_sum(IpProto::TCP, payload.len() as u32);
-        ones_complement_valid(pseudo, payload)
-    } else {
-        true
-    };
+    let csum_valid = !verify_l4_csum
+        || u16::try_from(payload.len()).is_ok_and(|len| checksum::verify(addrs.pseudo_sum(IpProto::TCP, len), payload));
 
     Ok(L4Info {
         header: L4Header::Tcp { src_port, dst_port, flags, window, options, seq, ack, syn_with_payload },
@@ -129,8 +128,8 @@ fn parse_udp<'a>(
     } else if udp_csum == 0 {
         matches!(addrs, IpAddrPair::V4(..))
     } else {
-        let pseudo = addrs.pseudo_sum(IpProto::UDP, u32::from(udp_len));
-        ones_complement_valid(pseudo, udp_pkt)
+        let pseudo = addrs.pseudo_sum(IpProto::UDP, udp_len);
+        checksum::verify(pseudo, udp_pkt)
     };
 
     Ok(L4Info {

@@ -61,6 +61,27 @@ assert_eq!(CanonicalFlowKey::from_packet(packet.reversed()).0, flow);
 assert_eq!(flow.to_wire().decode(), Some(flow));
 ```
 
+## 上层校验和与 IPv6 路由
+
+流键和策略通过 `ParsedIp::packet_meta()` 读取当前 IP 报头的地址。TCP、UDP 和 NDP 的 ICMPv6 校验使用最终目的地址，
+延迟校验时调用 `ParsedIp::checksum_ips()`。[RFC 8200 §8.1](https://www.rfc-editor.org/rfc/rfc8200.html#section-8.1)
+规定伪首部使用上层协议号和上层报文长度，长度不包含 IPv6 扩展头。
+
+当 `Segments Left` 为零时，直接使用 IPv6 基本头中的目的地址。仍有路段时，
+[解析器](../crates/thunderwall-io/src/parse/ipv6.rs) 按类型确定最终目的地址。
+
+| Routing Type | 地址来源 |
+| --- | --- |
+| [2 · Mobile IPv6](https://www.rfc-editor.org/rfc/rfc6275.html#section-6.4) | 唯一的归属地址 |
+| [3 · RPL](https://www.rfc-editor.org/rfc/rfc6554.html#section-3) | 按压缩前缀长度与填充长度还原地址向量的最后一项 |
+| [4 · SRH](https://www.rfc-editor.org/rfc/rfc8754.html#section-2) | 逆序存放的段列表中的 `Segment List[0]` |
+
+其他仍有路段的类型返回 `UnsupportedIpv6Routing`，包括已弃用的 [Type 0](https://www.rfc-editor.org/rfc/rfc5095.html#section-3)
+和依赖外部映射的 [CRH](https://www.rfc-editor.org/rfc/rfc9631.html#section-4)。受支持类型的地址越界或段数非法时返回 `MalformedIpv6Routing`。
+
+按 [RFC 8200 §4.5](https://www.rfc-editor.org/rfc/rfc8200.html#section-4.5)，重组保留偏移量为零的分片中位于 Fragment 之前的头部，
+并恢复该片的 Next Header。再次分片时，Routing Header 和它之前的扩展头随每个分片发送。
+
 ## 编码边界
 
 - **报头** 的 IPv4 和 IPv6 地址位置由 [`common::wire`](../crates/thunderwall-common/src/wire.rs) 维护。XDP、普通解析器和分片重组分别验证报头长度，再调用 `ipv4_addresses` 或 `ipv6_addresses`。
@@ -72,6 +93,9 @@ assert_eq!(flow.to_wire().decode(), Some(flow));
 
 ## Rust 调用方迁移
 
+- 从 `thunderwall_common` 导入 `checksum`，使用 `checksum::compute` 和 `checksum::verify`。分段计算时用 `sum` 和 `finalize`，除最后一段外各段长度应为偶数。
+  伪首部函数接收 `IpProto`。IPv4 长度用 `u16`，IPv6 用 `u32`。`IpAddrPair::pseudo_sum` 用于普通 IP 包，长度为 `u16`。
+- `FragKey::ipv4` 接收 `IpProto`，`FragKey::ipv6` 移除 Next Header 参数。完整 IPv6 重组在偏移量为零时传入 `FragInput::ipv6_headers`，输出长度包含保留的头部。
 - `ArpInfo.sender_mac`、`EthHeader.src_mac`、`ParsedIp.src_mac` 和 `parse_ndp` 的以太网源地址改用 `thunderwall_common::MacAddr`。
   用 `thunderwall_common::FormattedMac::from(mac)` 替代 `thunderwall_dpi::FormattedMac::from_octets(bytes)`。
 - 从 `thunderwall_common` 导入 `PacketMeta`、`IpVersion` 和 `ArpInfo`。遥测中的 `TelemetryFlowKey` 已由 `PacketMeta` 取代。

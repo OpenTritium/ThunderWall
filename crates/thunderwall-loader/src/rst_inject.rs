@@ -5,8 +5,7 @@
 
 use thunderwall_api::OverrideTarget;
 use thunderwall_common::{
-    CanonicalFlowKey, EtherType, IpAddrPair, IpProto, MacAddr, PacketMeta, TcpFlags, VlanId,
-    checksum::ones_complement_checksum,
+    CanonicalFlowKey, EtherType, IpAddrPair, IpProto, MacAddr, PacketMeta, TcpFlags, VlanId, checksum,
     wire::{IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, TCP_MIN_HDR_LEN, VLAN_HDR_LEN},
 };
 use thunderwall_dpi::FixedLruMap;
@@ -203,8 +202,8 @@ fn write_rst_frame(buf: &mut [u8; 80], spec: &RstFrameSpec) -> usize {
     tcp[8..12].copy_from_slice(&spec.ack.to_be_bytes());
     tcp[12] = 0x50;
     tcp[13] = TcpFlags::RST.with(TcpFlags::ACK).bits();
-    let pseudo_sum = spec.packet.ips.pseudo_sum(IpProto::TCP, TCP_MIN_HDR_LEN as u32);
-    let tcp_csum = ones_complement_checksum(pseudo_sum, &tcp);
+    let pseudo_sum = spec.packet.ips.pseudo_sum(IpProto::TCP, TCP_MIN_HDR_LEN as u16);
+    let tcp_csum = checksum::compute(pseudo_sum, &tcp);
     tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
     match spec.packet.ips {
@@ -227,7 +226,7 @@ fn write_rst_frame(buf: &mut [u8; 80], spec: &RstFrameSpec) -> usize {
             ip[9] = IpProto::TCP.raw();
             ip[12..16].copy_from_slice(&src.octets());
             ip[16..20].copy_from_slice(&dst.octets());
-            let ip_csum = ones_complement_checksum(0, &ip);
+            let ip_csum = checksum::compute(0, &ip);
             ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
             buf[l3_off..l4_off].copy_from_slice(&ip);
         }
@@ -241,10 +240,7 @@ fn write_rst_frame(buf: &mut [u8; 80], spec: &RstFrameSpec) -> usize {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    use thunderwall_common::{
-        IpVersion,
-        checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum},
-    };
+    use thunderwall_common::IpVersion;
 
     #[expect(clippy::too_many_arguments)]
     fn build_tcp_sample_v4(
@@ -268,8 +264,8 @@ mod tests {
         tcp[12] = 0x50;
         tcp[13] = 0x18; // PSH+ACK
         tcp[TCP_MIN_HDR_LEN..].copy_from_slice(payload);
-        let pseudo = ipv4_pseudo_sum(src_ip, dst_ip, IpProto::TCP.raw(), u32::try_from(tcp.len()).unwrap());
-        let tcp_csum = ones_complement_checksum(pseudo, &tcp);
+        let pseudo = checksum::ipv4_pseudo_sum(src_ip, dst_ip, IpProto::TCP, u16::try_from(tcp.len()).unwrap());
+        let tcp_csum = checksum::compute(pseudo, &tcp);
         tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
         let mut ip = [0u8; IPV4_MIN_HDR_LEN];
@@ -280,7 +276,7 @@ mod tests {
         ip[9] = IpProto::TCP.raw();
         ip[12..16].copy_from_slice(&src_ip.octets());
         ip[16..20].copy_from_slice(&dst_ip.octets());
-        let ip_csum = ones_complement_checksum(0, &ip);
+        let ip_csum = checksum::compute(0, &ip);
         ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
 
         frame.extend_from_slice(&ip);
@@ -303,8 +299,8 @@ mod tests {
         tcp[12] = 0x50;
         tcp[13] = 0x18;
         tcp[TCP_MIN_HDR_LEN..].copy_from_slice(payload);
-        let pseudo = ipv6_pseudo_sum(src_ip, dst_ip, IpProto::TCP.raw(), u32::try_from(tcp.len()).unwrap());
-        let tcp_csum = ones_complement_checksum(pseudo, &tcp);
+        let pseudo = checksum::ipv6_pseudo_sum(src_ip, dst_ip, IpProto::TCP, u32::try_from(tcp.len()).unwrap());
+        let tcp_csum = checksum::compute(pseudo, &tcp);
         tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
         let mut ip = [0u8; IPV6_HDR_LEN];

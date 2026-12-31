@@ -1,7 +1,8 @@
-use thunderwall_dpi::{FragAddrs, FragError, FragInput, FragKey, FragStatus, IpFragReasm};
+use thunderwall_common::{IpProto, wire::IPV6_HDR_LEN};
+use thunderwall_dpi::{FragAddrs, FragError, FragInput, FragKey, FragStatus, IpFragReasm, Ipv6FragHeaders};
 
 fn v4_key(ident: u16) -> FragKey {
-    FragKey::ipv4([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), ident, 17, 0)
+    FragKey::ipv4([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), ident, IpProto::UDP, 0)
 }
 
 fn v6_key(ident: u32) -> FragKey {
@@ -9,13 +10,12 @@ fn v6_key(ident: u32) -> FragKey {
         [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1].into(),
         [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2].into(),
         ident,
-        17,
         10,
     )
 }
 
 fn frag(key: FragKey, offset: u16, mf: bool, payload: &[u8], now_ms: u64) -> FragInput<'_> {
-    FragInput { key, frag_offset_bytes: offset, more_fragments: mf, payload, now_ms }
+    FragInput { key, frag_offset_bytes: offset, ipv6_headers: None, more_fragments: mf, payload, now_ms }
 }
 
 #[test]
@@ -74,6 +74,52 @@ fn atomic_fragment_completes_without_consuming_slot() {
     );
     assert_eq!(&out[..5], b"solo!");
     assert_eq!(reasm.active_datagrams(), 1);
+}
+
+#[test]
+fn ipv6_headers_share_the_payload_budget_in_either_arrival_order() {
+    let key = v6_key(7);
+    let mut headers = [0; IPV6_HDR_LEN + 8];
+    headers[0] = 0x60;
+    headers[6] = IpProto::HOPOPT.raw();
+    headers[IPV6_HDR_LEN] = IpProto::FRAGMENT.raw();
+    let prefix = Ipv6FragHeaders { bytes: &headers, next_header_offset: IPV6_HDR_LEN, next_header: IpProto::UDP };
+    let first = FragInput { ipv6_headers: Some(prefix), ..frag(key, 0, true, b"abcdefgh", 1) };
+    let last = frag(key, 8, false, b"ijklmnop", 1);
+    let mut out = [0; IPV6_HDR_LEN + 24];
+    for [a, b] in [[first, last], [last, first]] {
+        let mut small = IpFragReasm::with_config(1, 23, 50);
+        assert_eq!(small.push(a, &mut out), FragStatus::Pending);
+        assert_eq!(small.push(b, &mut out), FragStatus::Rejected(FragError::TooLarge));
+        assert_eq!(small.active_datagrams(), 0);
+
+        let mut exact = IpFragReasm::with_config(1, 24, 50);
+        assert_eq!(exact.push(a, &mut out), FragStatus::Pending);
+        assert_eq!(exact.push(b, &mut out), FragStatus::Complete { key, len: out.len() });
+        assert_eq!(&out[4..6], &24u16.to_be_bytes());
+        assert_eq!(out[IPV6_HDR_LEN], IpProto::UDP.raw());
+        assert_eq!(&out[headers.len()..], b"abcdefghijklmnop");
+    }
+}
+
+#[test]
+fn ipv6_atomic_with_matching_id_preserves_the_pending_datagram() {
+    let mut reasm = IpFragReasm::with_config(1, 16, 50);
+    let key = v6_key(42);
+    let mut out = [0; IPV6_HDR_LEN + 16];
+    assert_eq!(reasm.push(frag(key, 0, true, b"abcdefgh", 1), &mut out), FragStatus::Pending);
+    let mut headers = [0; IPV6_HDR_LEN];
+    headers[0] = 0x60;
+    headers[6] = IpProto::FRAGMENT.raw();
+    let prefix = Ipv6FragHeaders { bytes: &headers, next_header_offset: 6, next_header: IpProto::UDP };
+    let atomic = FragInput { ipv6_headers: Some(prefix), ..frag(key, 0, false, b"separate", 2) };
+    assert_eq!(reasm.push(atomic, &mut out), FragStatus::Complete { key, len: IPV6_HDR_LEN + 8 });
+    assert_eq!(&out[4..6], &8u16.to_be_bytes());
+    assert_eq!(out[6], IpProto::UDP.raw());
+    assert_eq!(&out[IPV6_HDR_LEN..IPV6_HDR_LEN + 8], b"separate");
+    assert_eq!(reasm.active_datagrams(), 1);
+    assert_eq!(reasm.push(frag(key, 8, false, b"ijklmnop", 3), &mut out), FragStatus::Complete { key, len: 16 });
+    assert_eq!(&out[..16], b"abcdefghijklmnop");
 }
 
 #[test]
@@ -186,7 +232,10 @@ fn alignment_empty_and_size_bounds_rejected() {
     assert_eq!(reasm.push(frag(key, 0, false, b"", 10), &mut out), FragStatus::Rejected(FragError::Malformed));
     // Typed FragAddrs keeps IPv4 and IPv6 shapes distinct and prevents mismatched versions.
     assert_eq!(key.ip_version(), thunderwall_common::IpVersion::V4);
-    assert_eq!(key.addrs, FragAddrs::V4 { src: [10, 0, 0, 1].into(), dst: [10, 0, 0, 2].into(), ident: 0x6666 });
+    assert_eq!(
+        key.addrs,
+        FragAddrs::V4 { src: [10, 0, 0, 1].into(), dst: [10, 0, 0, 2].into(), ident: 0x6666, proto: IpProto::UDP }
+    );
     let k6 = v6_key(0x0001_6666);
     assert_eq!(k6.ip_version(), thunderwall_common::IpVersion::V6);
     assert!(matches!(k6.addrs, FragAddrs::V6 { ident: 0x0001_6666, .. }));

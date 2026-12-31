@@ -6,13 +6,13 @@
 
 use std::fmt;
 use thunderwall_common::{
-    EtherType, IpProto, MonotonicNs,
+    EtherType, IpProto, MonotonicNs, checksum,
     wire::{
         ETH_HDR_LEN, IPV4_MAX_HDR_LEN, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, MAX_VLAN_TAGS, VLAN_HDR_LEN, ipv4_addresses,
         ipv6_addresses,
     },
 };
-use thunderwall_dpi::frag::{FragError, FragInput, FragKey, FragStatus, IpFragReasm};
+use thunderwall_dpi::frag::{FragError, FragInput, FragKey, FragStatus, IpFragReasm, Ipv6FragHeaders};
 use thunderwall_io::{IpFragInfo, ParseError, find_ipv6_fragment, parse_eth_header};
 
 mod egress;
@@ -200,7 +200,7 @@ impl FragBridge {
         };
 
         let ident = u16::from_be_bytes([ip[4], ip[5]]);
-        let ip_proto = ip[9];
+        let ip_proto = IpProto::new(ip[9]);
         let (src, dst) = ipv4_addresses(header);
         let payload = &ip[ihl..total_len];
 
@@ -209,6 +209,7 @@ impl FragBridge {
         let input = FragInput {
             key: FragKey::ipv4(src, dst, ident, ip_proto, vlan_id),
             frag_offset_bytes,
+            ipv6_headers: None,
             more_fragments,
             payload,
             now_ms,
@@ -229,7 +230,7 @@ impl FragBridge {
                 hdr[2..4].copy_from_slice(&ip_total_len.to_be_bytes());
                 hdr[6..8].copy_from_slice(&0u16.to_be_bytes());
                 hdr[10..12].copy_from_slice(&0u16.to_be_bytes());
-                let csum = egress::ipv4_header_checksum(&hdr);
+                let csum = checksum::compute(0, &hdr);
                 hdr[10..12].copy_from_slice(&csum.to_be_bytes());
                 self.out_frame[l3_off..hdr_len].copy_from_slice(&hdr);
                 FragBridgeResult::Reassembled { len: hdr_len + len }
@@ -259,32 +260,26 @@ impl FragBridge {
 
         let (src_ip, dst_ip) = ipv6_addresses(header);
 
-        let hdr_len = l3_off + IPV6_HDR_LEN;
-        let max_payload = self.reasm.max_datagram_bytes();
         let input = FragInput {
-            key: FragKey::ipv6(src_ip, dst_ip, frag.ident, frag.next_header.raw(), vlan_id),
+            key: FragKey::ipv6(src_ip, dst_ip, frag.ident, vlan_id),
             frag_offset_bytes: frag.info.offset,
+            ipv6_headers: (frag.info.offset == 0).then(|| Ipv6FragHeaders {
+                bytes: &ip[..frag.point.offset],
+                next_header_offset: frag.point.next_header_offset,
+                next_header: frag.next_header,
+            }),
             more_fragments: frag.info.more_fragments,
             payload: frag.payload,
             now_ms,
         };
 
-        match self.reasm.push(input, &mut self.out_frame[hdr_len..hdr_len + max_payload]) {
+        match self.reasm.push(input, &mut self.out_frame[l3_off..]) {
             FragStatus::Pending => FragBridgeResult::Pending,
             FragStatus::Rejected(err) => FragBridgeResult::Dropped(map_frag_error(err)),
             FragStatus::Complete { len, .. } => {
-                let Ok(ip_payload_len) = u16::try_from(len) else {
-                    return FragBridgeResult::Dropped(FragDropReason::TooLarge);
-                };
                 self.last_ipv6_frag_id = frag.ident;
                 self.out_frame[..l3_off].copy_from_slice(&frame[..l3_off]);
-                // Rebuild a contiguous 40-byte IPv6 header pointing directly at `frag.next_header.raw()`.
-                let mut hdr = [0u8; IPV6_HDR_LEN];
-                hdr.copy_from_slice(&ip[..IPV6_HDR_LEN]);
-                hdr[4..6].copy_from_slice(&ip_payload_len.to_be_bytes());
-                hdr[6] = frag.next_header.raw();
-                self.out_frame[l3_off..hdr_len].copy_from_slice(&hdr);
-                FragBridgeResult::Reassembled { len: hdr_len + len }
+                FragBridgeResult::Reassembled { len: l3_off + len }
             }
         }
     }

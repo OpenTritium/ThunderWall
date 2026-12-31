@@ -1,10 +1,7 @@
 //! Zero-allocation RFC 4861 `IPv6` Neighbor Discovery (`NDP`) parser.
 
 use core::net::Ipv6Addr;
-use thunderwall_common::{
-    FormattedMac, IpAddrPair, IpProto, MacAddr, NdpHeader, NdpMessage, NdpType,
-    checksum::{ipv6_pseudo_sum, ones_complement_valid},
-};
+use thunderwall_common::{FormattedMac, IpAddrPair, IpProto, MacAddr, NdpHeader, NdpMessage, NdpType, checksum};
 
 const MAX_NDP_OPTIONS: usize = 16;
 const SOURCE_LINK_LAYER_ADDRESS: u8 = 1;
@@ -71,10 +68,11 @@ impl NdpFacts {
 
 /// Extracts NDP facts without allocation. A malformed packet retains its recognized header
 /// and any complete options preceding the error so policy can inspect them.
+/// Supply the final destination for the ICMPv6 pseudo-header when a Routing header is active.
 pub fn parse_ndp(
-    ips: IpAddrPair, ip_proto: IpProto, hop_limit: u8, eth_src_mac: MacAddr, payload: &[u8],
+    checksum_ips: IpAddrPair, ip_proto: IpProto, hop_limit: u8, eth_src_mac: MacAddr, payload: &[u8],
 ) -> Option<NdpFacts> {
-    let IpAddrPair::V6(src_ip, dst_ip) = ips else { return None };
+    let IpAddrPair::V6(src_ip, dst_ip) = checksum_ips else { return None };
     if ip_proto != IpProto::ICMPV6 {
         return None;
     }
@@ -92,14 +90,13 @@ pub fn parse_ndp(
 }
 
 fn icmpv6_checksum_valid(src_ip: Ipv6Addr, dst_ip: Ipv6Addr, payload: &[u8]) -> bool {
-    let pseudo = ipv6_pseudo_sum(src_ip, dst_ip, IpProto::ICMPV6.raw(), payload.len() as u32);
-    ones_complement_valid(pseudo, payload)
+    let pseudo = checksum::ipv6_pseudo_sum(src_ip, dst_ip, IpProto::ICMPV6, payload.len() as u32);
+    checksum::verify(pseudo, payload)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thunderwall_common::checksum::ones_complement_checksum;
 
     const LL_ROUTER: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     const LL_ALL_NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
@@ -115,8 +112,8 @@ mod tests {
     fn sign_icmpv6(src: Ipv6Addr, dst: Ipv6Addr, msg: &mut [u8]) {
         msg[2] = 0;
         msg[3] = 0;
-        let pseudo = ipv6_pseudo_sum(src, dst, IpProto::ICMPV6.raw(), msg.len() as u32);
-        let csum = ones_complement_checksum(pseudo, msg);
+        let pseudo = checksum::ipv6_pseudo_sum(src, dst, IpProto::ICMPV6, msg.len() as u32);
+        let csum = checksum::compute(pseudo, msg);
         msg[2..4].copy_from_slice(&csum.to_be_bytes());
     }
 

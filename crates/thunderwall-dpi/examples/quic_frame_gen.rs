@@ -10,8 +10,7 @@
 
 use std::{env, fmt::Write as _, net::Ipv4Addr, process::ExitCode};
 use thunderwall_common::{
-    EtherType, IpProto, MacAddr,
-    checksum::{ipv4_pseudo_sum, ones_complement_checksum},
+    EtherType, IpProto, MacAddr, checksum,
     wire::{ETH_HDR_LEN, IPV4_MIN_HDR_LEN, UDP_HDR_LEN},
 };
 use thunderwall_dpi::{
@@ -312,7 +311,7 @@ fn build_eth_ipv4_udp_macs(
     ip[9] = IpProto::UDP.raw();
     ip[12..16].copy_from_slice(&src_ip.octets());
     ip[16..20].copy_from_slice(&dst_ip.octets());
-    let ip_csum = ones_complement_checksum(0, &ip);
+    let ip_csum = checksum::compute(0, &ip);
     ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
     frame.extend_from_slice(&ip);
 
@@ -321,8 +320,8 @@ fn build_eth_ipv4_udp_macs(
     udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
     udp[4..6].copy_from_slice(&udp_len.to_be_bytes());
     udp[UDP_HDR_LEN..].copy_from_slice(payload);
-    let pseudo = ipv4_pseudo_sum(src_ip, dst_ip, IpProto::UDP.raw(), u32::from(udp_len));
-    let udp_csum = match ones_complement_checksum(pseudo, &udp) {
+    let pseudo = checksum::ipv4_pseudo_sum(src_ip, dst_ip, IpProto::UDP, udp_len);
+    let udp_csum = match checksum::compute(pseudo, &udp) {
         0 => u16::MAX, // A zero field would disable UDP checksumming on IPv4.
         value => value,
     };

@@ -11,7 +11,10 @@ use core::{
     fmt,
     net::{Ipv4Addr, Ipv6Addr},
 };
-use thunderwall_common::{IpVersion, wire::FRAG_UNIT};
+use thunderwall_common::{
+    IpProto, IpVersion,
+    wire::{FRAG_UNIT, IPV6_HDR_LEN},
+};
 
 /// Maximum legal IPv4/IPv6 non-jumbogram payload length representable by 16-bit offset/length.
 const MAX_IP_DATAGRAM_BYTES: usize = u16::MAX as usize;
@@ -20,8 +23,9 @@ const MAX_IP_DATAGRAM_BYTES: usize = u16::MAX as usize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FragAddrs {
     /// `IPv4` addresses and 16-bit identification field.
-    V4 { src: Ipv4Addr, dst: Ipv4Addr, ident: u16 },
-    /// `IPv6` addresses and 32-bit fragment identification field.
+    V4 { src: Ipv4Addr, dst: Ipv4Addr, ident: u16, proto: IpProto },
+    /// The `IPv6` Next Header can differ across fragments and is not part of the reassembly key.
+    /// See [RFC 8200 §4.5](https://www.rfc-editor.org/rfc/rfc8200.html#section-4.5).
     V6 { src: Ipv6Addr, dst: Ipv6Addr, ident: u32 },
 }
 
@@ -30,21 +34,19 @@ pub enum FragAddrs {
 pub struct FragKey {
     /// Version-tagged source/destination addresses and fragment identification.
     pub addrs: FragAddrs,
-    /// Upper-layer IP protocol / next-header number.
-    pub ip_proto: u8,
     /// Outer `VLAN` identifier (`0` when untagged).
     pub vlan_id: u16,
 }
 
 impl FragKey {
     /// Constructs a canonical `IPv4` fragment key.
-    pub const fn ipv4(src: Ipv4Addr, dst: Ipv4Addr, ident: u16, ip_proto: u8, vlan_id: u16) -> Self {
-        Self { addrs: FragAddrs::V4 { src, dst, ident }, ip_proto, vlan_id }
+    pub const fn ipv4(src: Ipv4Addr, dst: Ipv4Addr, ident: u16, proto: IpProto, vlan_id: u16) -> Self {
+        Self { addrs: FragAddrs::V4 { src, dst, ident, proto }, vlan_id }
     }
 
     /// Constructs a canonical `IPv6` fragment key preserving the full 32-bit identification.
-    pub const fn ipv6(src: Ipv6Addr, dst: Ipv6Addr, ident: u32, ip_proto: u8, vlan_id: u16) -> Self {
-        Self { addrs: FragAddrs::V6 { src, dst, ident }, ip_proto, vlan_id }
+    pub const fn ipv6(src: Ipv6Addr, dst: Ipv6Addr, ident: u32, vlan_id: u16) -> Self {
+        Self { addrs: FragAddrs::V6 { src, dst, ident }, vlan_id }
     }
 
     /// Returns the IP version (`4` or `6`).
@@ -57,13 +59,33 @@ impl FragKey {
     }
 }
 
+/// Per-fragment IPv6 headers retained from the offset-zero fragment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv6FragHeaders<'a> {
+    /// IPv6 base header and all extensions preceding the Fragment header.
+    pub bytes: &'a [u8],
+    /// Offset of the Next Header octet that points to the Fragment header.
+    pub next_header_offset: usize,
+    /// Next Header value from the removed Fragment header.
+    pub next_header: IpProto,
+}
+
+impl Ipv6FragHeaders<'_> {
+    fn write(&self, out: &mut [u8]) {
+        out[..self.bytes.len()].copy_from_slice(self.bytes);
+        out[self.next_header_offset] = self.next_header.raw();
+    }
+}
+
 /// Incoming IP fragment supplied to [`IpFragReasm::push`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FragInput<'a> {
     /// Datagram reassembly key.
     pub key: FragKey,
-    /// Byte offset of `payload` within the reassembled datagram (must be a multiple of 8).
+    /// Byte offset within the fragmentable part, excluding any retained headers.
     pub frag_offset_bytes: u16,
+    /// Supply on the first IPv6 fragment to prepend its headers to the completed payload.
+    pub ipv6_headers: Option<Ipv6FragHeaders<'a>>,
     /// `true` if additional fragments follow (`MF` / `M` flag).
     pub more_fragments: bool,
     /// Fragment payload bytes.
@@ -81,7 +103,7 @@ pub enum FragError {
     TooLarge,
     /// Conflicting byte overlap or inconsistent terminal datagram length detected.
     OverlapDetected,
-    /// Fragment payload was empty.
+    /// Fragment payload was empty or the supplied IPv6 header metadata was invalid.
     Malformed,
     /// All datagram slots are currently occupied by live, unexpired entries.
     TableFull,
@@ -97,7 +119,7 @@ impl fmt::Display for FragError {
             Self::InvalidOffset => "IP fragment offset or non-terminal length is not 8-byte aligned",
             Self::TooLarge => "IP fragment exceeds maximum reassembled datagram size",
             Self::OverlapDetected => "conflicting IP fragment overlap or total length detected",
-            Self::Malformed => "empty IP fragment payload",
+            Self::Malformed => "invalid IP fragment payload or headers",
             Self::TableFull => "IP fragment reassembly table is full",
             Self::TimedOut => "IP fragment reassembly timed out",
             Self::OutBufTooSmall => "output buffer is too small for reassembled IP datagram",
@@ -115,13 +137,24 @@ pub enum FragStatus {
     Complete {
         /// Key of the completed datagram.
         key: FragKey,
-        /// Total reassembled payload length written into `out`.
+        /// Total bytes written, including any retained IPv6 headers.
         len: usize,
     },
     /// Fragment was buffered; additional fragments are still missing.
     Pending,
     /// Fragment (and possibly its datagram slot) was rejected.
     Rejected(FragError),
+}
+
+impl FragStatus {
+    fn complete(key: FragKey, headers: usize, len: usize, out: &mut [u8]) -> Self {
+        if headers != 0 {
+            // The payload cap includes all retained extensions and excludes the fixed header.
+            let payload_len = (len - IPV6_HDR_LEN) as u16;
+            out[4..6].copy_from_slice(&payload_len.to_be_bytes());
+        }
+        Self::Complete { key, len }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -131,6 +164,7 @@ struct ActiveFragSlot {
     total_len: Option<usize>,
     present_bytes: usize,
     max_end: usize,
+    header_len: usize,
 }
 
 /// Deterministic, fixed-capacity, zero-allocation-after-`new()` `IPv4`/`IPv6` fragment reassembler.
@@ -180,7 +214,10 @@ impl IpFragReasm {
         );
 
         let bitmap_words = presence::words_for(max_datagram_bytes);
-        let total_buf_bytes = max_datagrams.checked_mul(max_datagram_bytes).expect("fragment buffer slab overflow");
+        // The fragmentable part grows from the front. The first fragment's headers live at the back,
+        // so out-of-order delivery never shifts already buffered data. Extensions count against the payload cap.
+        let total_buf_bytes =
+            max_datagrams.checked_mul(max_datagram_bytes + IPV6_HDR_LEN).expect("fragment buffer slab overflow");
         let total_bitmap_words = max_datagrams.checked_mul(bitmap_words).expect("fragment bitmap slab overflow");
 
         Self {
@@ -241,23 +278,29 @@ impl IpFragReasm {
     /// On [`FragError::OutBufTooSmall`], the completed slot is kept intact so the caller may
     /// retry with a larger output buffer before the hold timeout expires.
     pub fn push(&mut self, input: FragInput<'_>, out: &mut [u8]) -> FragStatus {
-        let (offset, end) = match self.validate_input(input) {
+        let (offset, end) = match self.validate_input(&input) {
             Ok(bounds) => bounds,
             Err(err) => return FragStatus::Rejected(err),
         };
 
         let (matched_idx, first_free_idx, key_timed_out) = self.reap_and_locate(input.key, input.now_ms);
-        if key_timed_out {
+        let atomic_v6 = offset == 0 && !input.more_fragments && input.key.ip_version() == IpVersion::V6;
+        if key_timed_out && !atomic_v6 {
             return FragStatus::Rejected(FragError::TimedOut);
         }
 
-        // Atomic fragment (offset == 0, MF == false) with no existing slot bypasses table allocation.
-        if matched_idx.is_none() && offset == 0 && !input.more_fragments {
-            if out.len() < input.payload.len() {
+        // Atomic IPv6 fragments are independent of any in-flight datagram with the same ID (RFC 6946).
+        if atomic_v6 || (matched_idx.is_none() && offset == 0 && !input.more_fragments) {
+            let header_len = input.ipv6_headers.map_or(0, |h| h.bytes.len());
+            let len = header_len + end;
+            if out.len() < len {
                 return FragStatus::Rejected(FragError::OutBufTooSmall);
             }
-            out[..input.payload.len()].copy_from_slice(input.payload);
-            return FragStatus::Complete { key: input.key, len: input.payload.len() };
+            if let Some(headers) = input.ipv6_headers {
+                headers.write(out);
+            }
+            out[header_len..len].copy_from_slice(input.payload);
+            return FragStatus::complete(input.key, header_len, len, out);
         }
 
         let slot_idx = if let Some(idx) = matched_idx {
@@ -278,20 +321,23 @@ impl IpFragReasm {
             && let Some(total_len) = slot.total_len
             && slot.present_bytes == total_len
         {
-            if out.len() < total_len {
+            let len = slot.header_len + total_len;
+            if out.len() < len {
                 return FragStatus::Rejected(FragError::OutBufTooSmall);
             }
-            let key = slot.key;
-            let base_byte = slot_idx * self.max_datagram_bytes;
-            out[..total_len].copy_from_slice(&self.buffers[base_byte..base_byte + total_len]);
+            let stride = self.max_datagram_bytes + IPV6_HDR_LEN;
+            let base = slot_idx * stride;
+            out[..slot.header_len].copy_from_slice(&self.buffers[base + stride - slot.header_len..base + stride]);
+            out[slot.header_len..len].copy_from_slice(&self.buffers[base..base + total_len]);
+            let status = FragStatus::complete(slot.key, slot.header_len, len, out);
             self.free_slot(slot_idx);
-            return FragStatus::Complete { key, len: total_len };
+            return status;
         }
 
         FragStatus::Pending
     }
 
-    fn validate_input(&self, input: FragInput<'_>) -> Result<(usize, usize), FragError> {
+    fn validate_input(&self, input: &FragInput<'_>) -> Result<(usize, usize), FragError> {
         if input.payload.is_empty() {
             return Err(FragError::Malformed);
         }
@@ -303,8 +349,21 @@ impl IpFragReasm {
 
         let offset = usize::from(input.frag_offset_bytes);
         let end = offset.checked_add(input.payload.len()).ok_or(FragError::TooLarge)?;
-        if end > self.max_datagram_bytes || end > MAX_IP_DATAGRAM_BYTES {
+        if end > self.max_datagram_bytes {
             return Err(FragError::TooLarge);
+        }
+        if let Some(h) = input.ipv6_headers {
+            if offset != 0
+                || input.key.ip_version() != IpVersion::V6
+                || h.bytes.len() < IPV6_HDR_LEN
+                || (h.next_header_offset != 6 && h.next_header_offset < IPV6_HDR_LEN)
+                || h.bytes.get(h.next_header_offset) != Some(&IpProto::FRAGMENT.raw())
+            {
+                return Err(FragError::Malformed);
+            }
+            if h.bytes.len() - IPV6_HDR_LEN > self.max_datagram_bytes - end {
+                return Err(FragError::TooLarge);
+            }
         }
         Ok((offset, end))
     }
@@ -348,7 +407,21 @@ impl IpFragReasm {
             return Err(FragError::OverlapDetected);
         }
 
-        let base_byte = slot_idx * self.max_datagram_bytes;
+        let stride = self.max_datagram_bytes + IPV6_HDR_LEN;
+        let base_byte = slot_idx * stride;
+        if let Some(headers) = input.ipv6_headers {
+            let len = headers.bytes.len();
+            if len > stride - slot.max_end {
+                return Err(FragError::TooLarge);
+            }
+            if slot.header_len == 0 {
+                headers.write(&mut self.buffers[base_byte + stride - len..base_byte + stride]);
+                slot.header_len = len;
+            }
+        }
+        if end > stride - slot.header_len {
+            return Err(FragError::TooLarge);
+        }
         let base_word = slot_idx * self.bitmap_words;
         let mut newly_present = 0usize;
 
@@ -385,8 +458,14 @@ impl IpFragReasm {
 
     fn alloc_slot(&mut self, idx: usize, key: FragKey, now_ms: u64) {
         debug_assert!(self.slots[idx].is_none());
-        self.slots[idx] =
-            Some(ActiveFragSlot { key, created_ms: now_ms, total_len: None, present_bytes: 0, max_end: 0 });
+        self.slots[idx] = Some(ActiveFragSlot {
+            key,
+            created_ms: now_ms,
+            total_len: None,
+            present_bytes: 0,
+            max_end: 0,
+            header_len: 0,
+        });
         self.active_count += 1;
     }
 

@@ -53,8 +53,13 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             provided |= FactMask::JA4T;
         }
         if missing.intersects(FactMask::NDP) {
-            v.ndp =
-                parse_ndp(self.meta.ips, self.pkt.ip_proto, self.pkt.hop_limit, self.pkt.src_mac, self.pkt.l4_payload);
+            v.ndp = parse_ndp(
+                self.pkt.checksum_ips(),
+                self.pkt.ip_proto,
+                self.pkt.hop_limit,
+                self.pkt.src_mac,
+                self.pkt.l4_payload,
+            );
             provided |= FactMask::NDP;
         }
         let dns_entry = if missing.intersects(FactMask::DNS_CACHE_HIT | FactMask::DNS_MISMATCH) {

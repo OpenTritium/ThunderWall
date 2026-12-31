@@ -17,8 +17,9 @@ pub mod umem;
 pub use afxdp_abi::{AfXdpConfig, AfXdpConfigError, RingDepth, ValidatedAfXdpConfig, XdpBindMode, XdpDesc};
 pub use nfqueue_abi::{NetlinkEvent, NfqueueConfig, NfqueueConfigError, NfqueuePacket};
 pub use parse::{
-    EthHeader, IpFragInfo, Ipv6Fragment, L4Header, ParseError, ParsedFrame, ParsedIp, TunnelMeta, find_ipv6_fragment,
-    parse_eth_header, parse_frame, parse_ip_packet, parse_ip_packet_with_l4_csum,
+    EthHeader, IpFragInfo, Ipv6Fragment, Ipv6FragmentLayout, Ipv6FragmentPoint, L4Header, ParseError, ParsedFrame,
+    ParsedIp, TunnelMeta, find_ipv6_fragment, ipv6_fragment_layout, parse_eth_header, parse_frame, parse_ip_packet,
+    parse_ip_packet_with_l4_csum,
 };
 pub use pcap::{MAX_PACKET_LEN, PcapByteOrder, PcapIo, PcapTimestampUnit, PcapWriter, write_pcap};
 pub use poller::{AdaptivePoller, PollAction};

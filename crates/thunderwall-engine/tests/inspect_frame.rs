@@ -4,7 +4,10 @@ pub mod support;
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use support::{CLIENT, SERVER, client_hello_record, internet_checksum};
-use thunderwall_common::{ArpOp, CanonicalFlowKey, EtherType, MacAddr, PortRange};
+use thunderwall_common::{
+    ArpOp, CanonicalFlowKey, EtherType, IpProto, MacAddr, PortRange,
+    wire::{ETH_HDR_LEN, IPV6_HDR_LEN},
+};
 use thunderwall_engine::{
     FlowInvalidation, InspectionPipeline, NormalizationConfig, PacketVerdict, PipelineConfig, PipelineReport,
 };
@@ -968,6 +971,43 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
         assert_eq!(p_no_ja4t.inspect_frame(&syn, 10, &mut rep).verdict(), PacketVerdict::Forward);
     }
     assert_eq!(p_no_ja4t.active_flows(), 0);
+}
+
+#[test]
+fn ndp_checksum_uses_the_final_routing_destination() {
+    let mut p = pipeline(&[RuleSpec {
+        priority: 10,
+        id: "bad-ndp".to_string(),
+        src_cidrs: Vec::new(),
+        dst_cidrs: Vec::new(),
+        ip_protos: vec![IpProto::ICMPV6.raw()],
+        dst_ports: Vec::new(),
+        cel_expr: "ndp.present && !ndp.valid_proto".to_string(),
+        action: RuleAction::Drop,
+        mode: RuleMode::Enforce,
+        max_packets: 16,
+        max_bytes: 16_384,
+    }]);
+    let mut report = PipelineReport::default();
+    let mac = MacAddr::new(0x52, 0x54, 0xab, 0xcd, 0xef, 1);
+    let src = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+    let transit = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+    let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 3);
+    let mut ra = vec![134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
+    ra.extend_from_slice(&mac.octets());
+    // The independent test helper computes the ICMPv6 checksum before inserting a routing header.
+    let mut frame = ipv6_icmpv6_frame(mac, src, dst, 255, ra);
+    let l4 = ETH_HDR_LEN + IPV6_HDR_LEN;
+    let mut route = vec![IpProto::ICMPV6.raw(), 2, 4, 1, 0, 0, 0, 0];
+    route.extend_from_slice(&dst.octets());
+    frame.splice(l4..l4, route);
+    let payload_len = (frame.len() - l4) as u16;
+    frame[ETH_HDR_LEN + 4..ETH_HDR_LEN + 6].copy_from_slice(&payload_len.to_be_bytes());
+    frame[ETH_HDR_LEN + 6] = IpProto::ROUTING.raw();
+    frame[l4 - 16..l4].copy_from_slice(&transit.octets());
+    assert_eq!(p.inspect_frame(&frame, 10, &mut report).verdict(), PacketVerdict::Forward);
+    frame[l4 + 23] ^= 1;
+    assert_eq!(p.inspect_frame(&frame, 11, &mut report).verdict(), PacketVerdict::Drop);
 }
 
 #[test]

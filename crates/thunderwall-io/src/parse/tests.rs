@@ -1,9 +1,6 @@
 use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use thunderwall_common::{
-    ArpOp,
-    checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_checksum, ones_complement_valid, sum_bytes},
-};
+use thunderwall_common::{ArpOp, checksum};
 
 fn build_eth_header(vlans: &[(u16, u16)], ethertype: u16) -> Vec<u8> {
     let mut frame = Vec::new();
@@ -33,7 +30,7 @@ fn build_ipv4_header(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, options: &[u8], fl
     hdr.extend_from_slice(&src.octets());
     hdr.extend_from_slice(&dst.octets());
     hdr.extend_from_slice(options);
-    let csum = ones_complement_checksum(0, &hdr);
+    let csum = checksum::compute(0, &hdr);
     hdr[10..12].copy_from_slice(&csum.to_be_bytes());
     hdr
 }
@@ -56,7 +53,7 @@ fn build_tcp_segment(
     seg.extend_from_slice(&[0, 0]);
     seg.extend_from_slice(options);
     seg.extend_from_slice(payload);
-    let csum = ones_complement_checksum(pseudo_sum, &seg);
+    let csum = checksum::compute(pseudo_sum, &seg);
     seg[16..18].copy_from_slice(&csum.to_be_bytes());
     seg
 }
@@ -70,7 +67,7 @@ fn build_udp_datagram(pseudo_sum: u64, src_port: u16, dst_port: u16, payload: &[
     dgram.extend_from_slice(&[0, 0]);
     dgram.extend_from_slice(payload);
     if !zero_csum {
-        let mut csum = ones_complement_checksum(pseudo_sum, &dgram);
+        let mut csum = checksum::compute(pseudo_sum, &dgram);
         if csum == 0 {
             csum = 0xFFFF;
         }
@@ -86,7 +83,7 @@ fn build_ipv4_tcp_frame(
     let (src, dst) = addrs;
     let (src_port, dst_port) = ports;
     let tcp_len = (20 + payload.len()) as u16;
-    let pseudo = ipv4_pseudo_sum(src, dst, IpProto::TCP.raw(), u32::from(tcp_len));
+    let pseudo = checksum::ipv4_pseudo_sum(src, dst, IpProto::TCP, tcp_len);
     let tcp = build_tcp_segment(pseudo, src_port, dst_port, (100, 200), flags, &[], payload);
     let ip = build_ipv4_header(src, dst, IpProto::TCP.raw(), ip_opts, flags_frag, tcp_len);
     let mut frame = build_eth_header(vlans, EtherType::IPV4.raw());
@@ -270,7 +267,7 @@ fn ipv4_udp_valid_zero_and_bad_checksum() {
     let src = Ipv4Addr::new(192, 168, 1, 10);
     let dst = Ipv4Addr::new(8, 8, 8, 8);
     let payload = b"dnsquery";
-    let pseudo = ipv4_pseudo_sum(src, dst, IpProto::UDP.raw(), (8 + payload.len()) as u32);
+    let pseudo = checksum::ipv4_pseudo_sum(src, dst, IpProto::UDP, (8 + payload.len()) as u16);
 
     let build = |zero: bool| {
         let udp = build_udp_datagram(pseudo, 54321, 53, payload, zero);
@@ -311,9 +308,9 @@ fn ipv4_udp_checksum_ffff_is_valid() {
     let dst = Ipv4Addr::new(10, 0, 0, 2);
     // Choose payload so raw sum without checksum hits 0xFFFF => complement is 0 => wire 0xFFFF.
     let mut payload = [0u8, 0u8];
-    let pseudo = ipv4_pseudo_sum(src, dst, IpProto::UDP.raw(), 10);
+    let pseudo = checksum::ipv4_pseudo_sum(src, dst, IpProto::UDP, 10);
     let base_udp = build_udp_datagram(pseudo, 1000, 2000, &payload, true);
-    let partial = ones_complement_checksum(pseudo, &base_udp);
+    let partial = checksum::compute(pseudo, &base_udp);
     payload = partial.to_be_bytes();
     let udp = build_udp_datagram(pseudo, 1000, 2000, &payload, false);
     assert_eq!(&udp[6..8], &[0xFF, 0xFF]);
@@ -332,7 +329,7 @@ fn ipv4_udp_checksum_ffff_is_valid() {
 fn ipv4_udp_invalid_lengths_rejected() {
     let src = Ipv4Addr::new(10, 0, 0, 1);
     let dst = Ipv4Addr::new(10, 0, 0, 2);
-    let pseudo = ipv4_pseudo_sum(src, dst, IpProto::UDP.raw(), 8);
+    let pseudo = checksum::ipv4_pseudo_sum(src, dst, IpProto::UDP, 8);
     let mut udp = build_udp_datagram(pseudo, 1000, 2000, &[], true);
     udp[4..6].copy_from_slice(&7u16.to_be_bytes());
     let ip = build_ipv4_header(src, dst, IpProto::UDP.raw(), &[], 0, 8);
@@ -546,7 +543,7 @@ fn ipv6_tcp_valid_bad_and_syn_with_payload() {
     let src = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
     let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
     let payload = b"ipv6data";
-    let pseudo = ipv6_pseudo_sum(src, dst, IpProto::TCP.raw(), (20 + payload.len()) as u32);
+    let pseudo = checksum::ipv6_pseudo_sum(src, dst, IpProto::TCP, (20 + payload.len()) as u32);
     let tcp = build_tcp_segment(pseudo, 50000, 443, (1, 2), TcpFlags::SYN, &[], payload);
     let ip = build_ipv6_header(src, dst, IpProto::TCP.raw(), tcp.len() as u16);
     let mut frame = build_eth_header(&[], EtherType::IPV6.raw());
@@ -574,7 +571,7 @@ fn ipv6_udp_valid_zero_and_bad_checksum() {
     let src = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     let dst = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
     let payload = b"hello6";
-    let pseudo = ipv6_pseudo_sum(src, dst, IpProto::UDP.raw(), (8 + payload.len()) as u32);
+    let pseudo = checksum::ipv6_pseudo_sum(src, dst, IpProto::UDP, (8 + payload.len()) as u32);
 
     let build = |zero: bool| {
         let udp = build_udp_datagram(pseudo, 12345, 53, payload, zero);
@@ -626,10 +623,116 @@ fn ipv6_icmpv6_and_padding_trimmed() {
 }
 
 #[test]
+fn ipv6_srh_uses_segment_zero_for_tcp_but_keeps_wire_flow_endpoints() {
+    let src = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9);
+    let transit = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+    let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let pseudo = checksum::ipv6_pseudo_sum(src, dst, IpProto::TCP, 23);
+    let tcp = build_tcp_segment(pseudo, 1234, 443, (1, 2), TcpFlags::ACK, &[], b"odd");
+    let mut body = vec![IpProto::TCP.raw(), 5, 4, 1, 1, 0, 0, 0];
+    body.extend_from_slice(&dst.octets());
+    body.extend_from_slice(&transit.octets());
+    body.extend_from_slice(&[124, 6, 1, 2, 3, 4, 5, 6]); // Experimental TLV after the segment list.
+    body.extend_from_slice(&tcp);
+    let packet = build_ipv6_pkt(src, transit, IpProto::ROUTING.raw(), &body);
+    let parsed = parse_ip_packet(&packet).unwrap();
+    assert!(parsed.csum_valid);
+    assert_eq!(parsed.l4_payload, b"odd");
+    assert_eq!(parsed.packet_meta().ips, IpAddrPair::V6(src, transit));
+    assert_eq!(parsed.checksum_ips(), IpAddrPair::V6(src, dst));
+    let plain = build_ipv6_pkt(src, transit, IpProto::TCP.raw(), &tcp);
+    assert_eq!(parsed.flow_key, parse_ip_packet(&plain).unwrap().flow_key);
+    assert!(!parse_ip_packet(&plain).unwrap().csum_valid);
+
+    body[23] ^= 1;
+    let bad = build_ipv6_pkt(src, transit, IpProto::ROUTING.raw(), &body);
+    assert!(!parse_ip_packet(&bad).unwrap().csum_valid);
+    assert!(parse_ip_packet_with_l4_csum(&bad, true).unwrap().csum_valid);
+}
+
+#[test]
+fn ipv6_udp_uses_mobile_reduced_srh_and_compressed_rpl_destinations() {
+    let src = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let transit = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+    let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 3);
+    let pseudo = checksum::ipv6_pseudo_sum(src, dst, IpProto::UDP, 11);
+    let udp = build_udp_datagram(pseudo, 53000, 53, b"dns", false);
+    let mut full = vec![IpProto::UDP.raw(), 2, 2, 1, 0, 0, 0, 0];
+    full.extend_from_slice(&dst.octets());
+    let mut reduced = full.clone();
+    reduced[2] = 4; // A reduced SRH allows Segments Left == Last Entry + 1.
+    // Two suffixes (2 + 1 bytes) and five padding bytes.
+    let rpl = vec![IpProto::UDP.raw(), 1, 3, 2, 0xef, 0x50, 0, 0, 0, 4, 3, 0, 0, 0, 0, 0];
+    for mut body in [full, reduced, rpl] {
+        body.extend_from_slice(&udp);
+        let packet = build_ipv6_pkt(src, transit, IpProto::ROUTING.raw(), &body);
+        let parsed = parse_ip_packet(&packet).unwrap();
+        assert!(parsed.csum_valid);
+        assert_eq!(parsed.checksum_ips(), IpAddrPair::V6(src, dst));
+        assert_eq!(parsed.l4_payload, b"dns");
+    }
+}
+
+#[test]
+fn ipv6_spent_and_unsupported_routes_follow_segments_left() {
+    let src = Ipv6Addr::LOCALHOST;
+    let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+    let pseudo = checksum::ipv6_pseudo_sum(src, dst, IpProto::UDP, 8);
+    let udp = build_udp_datagram(pseudo, 1234, 53, &[], false);
+    for ty in [0, 5, 6, 253] {
+        let mut body = vec![IpProto::UDP.raw(), 0, ty, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&udp);
+        let packet = build_ipv6_pkt(src, dst, IpProto::ROUTING.raw(), &body);
+        let parsed = parse_ip_packet(&packet).unwrap();
+        assert!(parsed.csum_valid);
+        assert_eq!(parsed.checksum_ips(), parsed.packet_meta().ips);
+        body[3] = 1;
+        let packet = build_ipv6_pkt(src, dst, IpProto::ROUTING.raw(), &body);
+        assert_eq!(parse_ip_packet(&packet), Err(ParseError::UnsupportedIpv6Routing(ty)));
+    }
+}
+
+#[test]
+fn malformed_active_ipv6_routes_cannot_read_into_transport_data() {
+    for (len, ty, left, field, pad) in [
+        (0, 2, 1, 0, 0),
+        (2, 2, 2, 0, 0),
+        (0, 4, 1, 0, 0),
+        (2, 4, 1, 1, 0),
+        (2, 4, 2, 0, 0),
+        (0, 3, 1, 0, 0),
+        (1, 3, 1, 0xff, 0x80),
+        (1, 3, 1, 0xef, 0),
+        (1, 3, 3, 0xef, 0x50),
+    ] {
+        let mut body = vec![IpProto::ICMPV6.raw(), len, ty, left, field, pad, 0, 0];
+        body.resize(8 + usize::from(len) * 8 + 32, 0);
+        let packet = build_ipv6_pkt([1; 16].into(), [2; 16].into(), IpProto::ROUTING.raw(), &body);
+        assert_eq!(parse_ip_packet(&packet), Err(ParseError::MalformedIpv6Routing));
+    }
+}
+
+#[test]
+fn ipv6_atomic_fragment_after_routing_still_verifies_udp() {
+    let src = Ipv6Addr::LOCALHOST;
+    let transit = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+    let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 3);
+    let pseudo = checksum::ipv6_pseudo_sum(src, dst, IpProto::UDP, 9);
+    let mut body = vec![IpProto::FRAGMENT.raw(), 2, 4, 1, 0, 0, 0, 0];
+    body.extend_from_slice(&dst.octets());
+    body.extend_from_slice(&[IpProto::UDP.raw(), 0, 0, 0, 0, 0, 0, 1]);
+    body.extend_from_slice(&build_udp_datagram(pseudo, 1000, 53, b"a", false));
+    let mut packet = build_ipv6_pkt(src, transit, IpProto::ROUTING.raw(), &body);
+    assert!(parse_ip_packet(&packet).unwrap().csum_valid);
+    *packet.last_mut().unwrap() ^= 1;
+    assert!(!parse_ip_packet(&packet).unwrap().csum_valid);
+}
+
+#[test]
 fn ipv6_ext_headers_four_accepted_five_rejected() {
     let src = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
     let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
-    let pseudo = ipv6_pseudo_sum(src, dst, IpProto::TCP.raw(), 20);
+    let pseudo = checksum::ipv6_pseudo_sum(src, dst, IpProto::TCP, 20);
     let tcp = build_tcp_segment(pseudo, 1000, 443, (0, 0), TcpFlags::SYN, &[], &[]);
 
     // 4 ext headers: HBH(8B) -> Routing(8B) -> DestOpts(8B) -> AH(12B, hdr_ext_len=1) -> TCP
@@ -720,7 +823,7 @@ fn fragment_lookup_stops_before_fragmentable_options_but_l4_resumes() {
 fn ipv6_fragment_first_and_non_first() {
     let src = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
     let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
-    let pseudo = ipv6_pseudo_sum(src, dst, IpProto::TCP.raw(), 24);
+    let pseudo = checksum::ipv6_pseudo_sum(src, dst, IpProto::TCP, 24);
     let mut tcp = build_tcp_segment(pseudo, 2222, 443, (1, 2), TcpFlags::ACK, &[], b"frag");
     tcp[16] ^= 0xFF; // partial fragment shouldn't fail L4 checksum
 
@@ -862,7 +965,7 @@ fn build_gre_packet(
     }
     out.extend_from_slice(inner);
     if include_csum {
-        let mut csum = ones_complement_checksum(0, &out);
+        let mut csum = checksum::compute(0, &out);
         if bad_csum {
             csum ^= 0x00FF;
         }
@@ -888,7 +991,7 @@ fn ipv4_tcp_bytes(
     src: Ipv4Addr, dst: Ipv4Addr, ports: (u16, u16), flags: TcpFlags, opts: &[u8], payload: &[u8],
 ) -> Vec<u8> {
     let tcp_len = (20 + opts.len() + payload.len()) as u16;
-    let pseudo = ipv4_pseudo_sum(src, dst, IpProto::TCP.raw(), u32::from(tcp_len));
+    let pseudo = checksum::ipv4_pseudo_sum(src, dst, IpProto::TCP, tcp_len);
     let tcp = build_tcp_segment(pseudo, ports.0, ports.1, (10, 20), flags, opts, payload);
     build_ipv4_pkt(src, dst, IpProto::TCP.raw(), &tcp)
 }
@@ -897,7 +1000,7 @@ fn ipv6_tcp_bytes(
     src: Ipv6Addr, dst: Ipv6Addr, ports: (u16, u16), flags: TcpFlags, opts: &[u8], payload: &[u8],
 ) -> Vec<u8> {
     let tcp_len = (20 + opts.len() + payload.len()) as u32;
-    let pseudo = ipv6_pseudo_sum(src, dst, IpProto::TCP.raw(), tcp_len);
+    let pseudo = checksum::ipv6_pseudo_sum(src, dst, IpProto::TCP, tcp_len);
     let tcp = build_tcp_segment(pseudo, ports.0, ports.1, (10, 20), flags, opts, payload);
     build_ipv6_pkt(src, dst, IpProto::TCP.raw(), &tcp)
 }
@@ -1273,8 +1376,8 @@ fn build_ipv4_tcp_raw(ip_opts: &[u8], data_offset_lo: u8, tcp_flags: u8, tcp_opt
     seg.extend_from_slice(&[0, 0, 0, 0]);
     seg.extend_from_slice(tcp_opts);
     seg.extend_from_slice(payload);
-    let pseudo = ipv4_pseudo_sum(src, dst, IpProto::TCP.raw(), seg.len() as u32);
-    let csum = ones_complement_checksum(pseudo, &seg);
+    let pseudo = checksum::ipv4_pseudo_sum(src, dst, IpProto::TCP, seg.len() as u16);
+    let csum = checksum::compute(pseudo, &seg);
     seg[16..18].copy_from_slice(&csum.to_be_bytes());
 
     let mut frame = build_eth_header(&[], EtherType::IPV4.raw());
@@ -1393,7 +1496,7 @@ fn normalization_tcp_reserved_bits_flags_and_options() {
 #[test]
 fn normalization_propagates_outer_tunnel_ipv4_lsrr() {
     let inner_tcp = build_tcp_segment(
-        ipv4_pseudo_sum([10, 1, 0, 1].into(), [10, 2, 0, 2].into(), IpProto::TCP.raw(), 20),
+        checksum::ipv4_pseudo_sum([10, 1, 0, 1].into(), [10, 2, 0, 2].into(), IpProto::TCP, 20),
         12345,
         80,
         (1, 1),
@@ -1426,7 +1529,7 @@ fn parse_ip_packet_with_l4_csum_true_accepts_bad_csum_but_rejects_bad_udp_len() 
     let dst = Ipv4Addr::new(198, 51, 100, 2);
     let payload = b"abcd";
     let udp_len = (8 + payload.len()) as u16;
-    let pseudo = ipv4_pseudo_sum(src, dst, IpProto::UDP.raw(), u32::from(udp_len));
+    let pseudo = checksum::ipv4_pseudo_sum(src, dst, IpProto::UDP, udp_len);
     let mut udp = build_udp_datagram(pseudo, 40000, 53, payload, false);
     // Corrupt UDP checksum while keeping length valid.
     udp[6] ^= 0xFF;
@@ -1447,14 +1550,6 @@ fn parse_ip_packet_with_l4_csum_true_accepts_bad_csum_but_rejects_bad_udp_len() 
         parse_ip_packet_with_l4_csum(&bad_len_pkt, true).unwrap_err(),
         ParseError::InvalidUdpLen { udp_len: udp_len + 1, available: usize::from(udp_len) }
     );
-}
-
-#[test]
-fn sum_bytes_and_ones_complement_handle_140kib_all_ff_without_overflow() {
-    let buf = vec![0xFFu8; 140 * 1024];
-    let expected = 71_680u64 * 0xFFFFu64;
-    assert_eq!(sum_bytes(&buf), expected);
-    assert!(ones_complement_valid(0, &buf));
 }
 
 #[cfg(all(target_os = "linux", any(feature = "afxdp", feature = "nfqueue")))]

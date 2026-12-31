@@ -105,12 +105,13 @@ impl IpAddrPair {
         }
     }
 
-    /// Accumulates the transport pseudo-header for this address family.
+    /// Sums the transport pseudo-header of a non-jumbo IP packet.
+    /// For jumbograms use [`checksum::ipv6_pseudo_sum`] with the full 32-bit length.
     #[inline]
-    pub fn pseudo_sum(self, proto: IpProto, len: u32) -> u64 {
+    pub fn pseudo_sum(self, proto: IpProto, len: u16) -> u64 {
         match self {
-            Self::V4(src, dst) => checksum::ipv4_pseudo_sum(src, dst, proto.raw(), len),
-            Self::V6(src, dst) => checksum::ipv6_pseudo_sum(src, dst, proto.raw(), len),
+            Self::V4(src, dst) => checksum::ipv4_pseudo_sum(src, dst, proto, len),
+            Self::V6(src, dst) => checksum::ipv6_pseudo_sum(src, dst, proto, u32::from(len)),
         }
     }
 }

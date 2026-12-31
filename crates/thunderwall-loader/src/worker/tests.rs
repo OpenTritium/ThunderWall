@@ -1,10 +1,7 @@
 use super::shared::{observe_rst_if_enabled, parse_trace_packets_flag};
 use crate::rst_inject::RstMetaCache;
 use std::ffi::OsStr;
-use thunderwall_common::{
-    IpProto, MonotonicNs,
-    checksum::{ipv4_pseudo_sum, ones_complement_checksum},
-};
+use thunderwall_common::{IpProto, MonotonicNs, checksum};
 
 fn build_valid_tcp_v4_frame() -> Vec<u8> {
     tcp_frame(false, &[])
@@ -28,8 +25,8 @@ fn tcp_frame(reverse: bool, payload: &[u8]) -> Vec<u8> {
     tcp[8..12].copy_from_slice(&2u32.to_be_bytes());
     tcp[12] = 0x50;
     tcp[13] = 0x10;
-    let pseudo = ipv4_pseudo_sum(src_ip.into(), dst_ip.into(), IpProto::TCP.raw(), tcp.len() as u32);
-    let tcp_csum = ones_complement_checksum(pseudo, &tcp);
+    let pseudo = checksum::ipv4_pseudo_sum(src_ip.into(), dst_ip.into(), IpProto::TCP, tcp.len() as u16);
+    let tcp_csum = checksum::compute(pseudo, &tcp);
     tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
     let mut ip = [0u8; 20];
@@ -40,7 +37,7 @@ fn tcp_frame(reverse: bool, payload: &[u8]) -> Vec<u8> {
     ip[9] = IpProto::TCP.raw();
     ip[12..16].copy_from_slice(&src_ip);
     ip[16..20].copy_from_slice(&dst_ip);
-    let ip_csum = ones_complement_checksum(0, &ip);
+    let ip_csum = checksum::compute(0, &ip);
     ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
 
     frame.extend_from_slice(&ip);
@@ -101,7 +98,7 @@ fn fragments() -> [Vec<u8>; 2] {
         fragment[16..18].copy_from_slice(&(20 + parts[i].len() as u16).to_be_bytes());
         fragment[20..22].copy_from_slice(&[0x2000u16, 2][i].to_be_bytes());
         fragment[24..26].fill(0);
-        let csum = ones_complement_checksum(0, &fragment[14..]);
+        let csum = checksum::compute(0, &fragment[14..]);
         fragment[24..26].copy_from_slice(&csum.to_be_bytes());
         fragment.extend_from_slice(parts[i]);
         fragment

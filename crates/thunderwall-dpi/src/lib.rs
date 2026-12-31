@@ -33,7 +33,7 @@ pub use dns_cache::{DnsCache, DnsEntry};
 pub use fet::{FetExemption, FetResult, classify_fet};
 pub use flow::{FlowEntry, FlowEntryHot, FlowEntryMeta};
 pub use flow_slab::{EvictedFlow, FlowSlab, Stage2Slab};
-pub use frag::{FragAddrs, FragError, FragInput, FragKey, FragStatus, IpFragReasm};
+pub use frag::{FragAddrs, FragError, FragInput, FragKey, FragStatus, IpFragReasm, Ipv6FragHeaders};
 pub use hash::{sha256, sha256_trunc12_hex};
 pub use lru_map::{FixedLruIter, FixedLruMap};
 pub use parsers::{
