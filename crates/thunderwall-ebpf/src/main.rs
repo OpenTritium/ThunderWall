@@ -186,19 +186,22 @@ fn handle_arp(ctx: &XdpContext, offset: usize, vlan_id: u16, cfg: &GlobalCfg) ->
         let ptype = u16::from_be_bytes([b[2], b[3]]);
         let hlen = b[4];
         let plen = b[5];
-        if htype == 1 && ptype == ETH_P_IPV4 && hlen == 6 && plen == 4 {
-            if let Some(mut entry) = ARP_RINGBUF.reserve::<ArpSummaryEvent>(0) {
-                let evt = ArpSummaryEvent {
-                    sender_ip: [b[14], b[15], b[16], b[17]],
-                    target_ip: [b[24], b[25], b[26], b[27]],
-                    sender_mac: [b[8], b[9], b[10], b[11], b[12], b[13]],
-                    vlan_id,
-                    op: u16::from_be_bytes([b[6], b[7]]),
-                    reserved: 0,
-                };
-                entry.write(evt);
-                entry.submit(0);
-            }
+        if htype == 1
+            && ptype == ETH_P_IPV4
+            && hlen == 6
+            && plen == 4
+            && let Some(mut entry) = ARP_RINGBUF.reserve::<ArpSummaryEvent>(0)
+        {
+            let evt = ArpSummaryEvent {
+                sender_ip: [b[14], b[15], b[16], b[17]],
+                target_ip: [b[24], b[25], b[26], b[27]],
+                sender_mac: [b[8], b[9], b[10], b[11], b[12], b[13]],
+                vlan_id,
+                op: u16::from_be_bytes([b[6], b[7]]),
+                reserved: 0,
+            };
+            entry.write(evt);
+            entry.submit(0);
         }
     }
     bypass_action(ctx, cfg)
@@ -413,34 +416,29 @@ fn check_overrides(
     now_sec: u32,
 ) -> Option<u32> {
     let ov_mask = cfg.override_active_mask;
-    if (ov_mask & OVERRIDE_MASK_FLOW) != 0 {
-        if let Some(flags) = check_override_hit(unsafe { OVERRIDE_FLOW_MAP.get(flow_key) }, now_sec)
-        {
+    if (ov_mask & OVERRIDE_MASK_FLOW) != 0
+        && let Some(flags) = check_override_hit(unsafe { OVERRIDE_FLOW_MAP.get(flow_key) }, now_sec)
+    {
+        return Some(apply_override(ctx, cfg, flags));
+    }
+    if (ov_mask & OVERRIDE_MASK_IPV4) != 0
+        && let Some((src, dst)) = ipv4_addrs
+    {
+        if let Some(flags) = check_override_hit(unsafe { OVERRIDE_IPV4_MAP.get(&src) }, now_sec) {
+            return Some(apply_override(ctx, cfg, flags));
+        }
+        if let Some(flags) = check_override_hit(unsafe { OVERRIDE_IPV4_MAP.get(&dst) }, now_sec) {
             return Some(apply_override(ctx, cfg, flags));
         }
     }
-    if (ov_mask & OVERRIDE_MASK_IPV4) != 0 {
-        if let Some((src, dst)) = ipv4_addrs {
-            if let Some(flags) = check_override_hit(unsafe { OVERRIDE_IPV4_MAP.get(&src) }, now_sec)
-            {
-                return Some(apply_override(ctx, cfg, flags));
-            }
-            if let Some(flags) = check_override_hit(unsafe { OVERRIDE_IPV4_MAP.get(&dst) }, now_sec)
-            {
-                return Some(apply_override(ctx, cfg, flags));
-            }
+    if (ov_mask & OVERRIDE_MASK_IPV6) != 0
+        && let Some((src, dst)) = ipv6_addrs
+    {
+        if let Some(flags) = check_override_hit(unsafe { OVERRIDE_IPV6_MAP.get(&src) }, now_sec) {
+            return Some(apply_override(ctx, cfg, flags));
         }
-    }
-    if (ov_mask & OVERRIDE_MASK_IPV6) != 0 {
-        if let Some((src, dst)) = ipv6_addrs {
-            if let Some(flags) = check_override_hit(unsafe { OVERRIDE_IPV6_MAP.get(&src) }, now_sec)
-            {
-                return Some(apply_override(ctx, cfg, flags));
-            }
-            if let Some(flags) = check_override_hit(unsafe { OVERRIDE_IPV6_MAP.get(&dst) }, now_sec)
-            {
-                return Some(apply_override(ctx, cfg, flags));
-            }
+        if let Some(flags) = check_override_hit(unsafe { OVERRIDE_IPV6_MAP.get(&dst) }, now_sec) {
+            return Some(apply_override(ctx, cfg, flags));
         }
     }
     if (ov_mask & OVERRIDE_MASK_CIDR) != 0 {
@@ -499,29 +497,29 @@ fn check_stage0_filters(
             return Some(xdp_action::XDP_DROP);
         }
         if (cfg.l2_flags & CFG_FLAG_IP_TAG_ACTIVE) != 0 {
-            if let Some(tag) = unsafe { IP_TAG_V4_MAP.get(&src) } {
-                if *tag != 0 {
-                    return Some(xdp_action::XDP_DROP);
-                }
+            if let Some(tag) = unsafe { IP_TAG_V4_MAP.get(&src) }
+                && *tag != 0
+            {
+                return Some(xdp_action::XDP_DROP);
             }
-            if let Some(tag) = unsafe { IP_TAG_V4_MAP.get(&dst) } {
-                if *tag != 0 {
-                    return Some(xdp_action::XDP_DROP);
-                }
+            if let Some(tag) = unsafe { IP_TAG_V4_MAP.get(&dst) }
+                && *tag != 0
+            {
+                return Some(xdp_action::XDP_DROP);
             }
         }
-    } else if let Some((src, dst)) = ipv6_addrs {
-        if stage0_deny_lpm(&STAGE0_DENY_V6, 128, src, dst) {
-            return Some(xdp_action::XDP_DROP);
-        }
+    } else if let Some((src, dst)) = ipv6_addrs
+        && stage0_deny_lpm(&STAGE0_DENY_V6, 128, src, dst)
+    {
+        return Some(xdp_action::XDP_DROP);
     }
 
     // Step 4b: Explicit bidirectional static bypass after deny checks (zero lookups when flag is 0).
     if (cfg.l2_flags & CFG_FLAG_STAGE0_BYPASS_ACTIVE) != 0 {
-        if let Some(val) = unsafe { STAGE0_BYPASS_FLOW.get(flow_key) } {
-            if *val != 0 {
-                return Some(bypass_action(ctx, cfg));
-            }
+        if let Some(val) = unsafe { STAGE0_BYPASS_FLOW.get(flow_key) }
+            && *val != 0
+        {
+            return Some(bypass_action(ctx, cfg));
         }
         let bypassed = if let Some((src, dst)) = ipv4_addrs {
             stage0_bypass_lpm(&STAGE0_BYPASS_V4, 32, src, dst)
@@ -536,12 +534,11 @@ fn check_stage0_filters(
     }
 
     // Step 4c: New-flow per-source IPv4 token bucket (zero lookups when flag is 0).
-    if (cfg.l2_flags & CFG_FLAG_RATE_LIMIT_ACTIVE) != 0 {
-        if let Some((src, _)) = ipv4_addrs {
-            if !allow_new_ipv4_rate(&src, now_ns) {
-                return Some(xdp_action::XDP_DROP);
-            }
-        }
+    if (cfg.l2_flags & CFG_FLAG_RATE_LIMIT_ACTIVE) != 0
+        && let Some((src, _)) = ipv4_addrs
+        && !allow_new_ipv4_rate(&src, now_ns)
+    {
+        return Some(xdp_action::XDP_DROP);
     }
 
     None
@@ -689,10 +686,10 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
     }
 
     // Step 3: Independent BlockFlowMap FIRST (never evicted or kicked back by SYN).
-    if let Some(blk) = unsafe { BLOCK_FLOW_MAP.get(&flow_key) } {
-        if !is_expired(blk.expire_sec, now_sec) {
-            return Ok(xdp_action::XDP_DROP);
-        }
+    if let Some(blk) = unsafe { BLOCK_FLOW_MAP.get(&flow_key) }
+        && !is_expired(blk.expire_sec, now_sec)
+    {
+        return Ok(xdp_action::XDP_DROP);
     }
 
     // Step 3b: AllowFlowMap fast-path offload (1 lookup on 90%+ elephant flows).
