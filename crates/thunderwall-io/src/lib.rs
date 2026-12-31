@@ -13,7 +13,6 @@ pub mod nfqueue_linux;
 pub mod parse;
 pub mod pcap;
 pub mod poller;
-pub mod ring;
 pub mod umem;
 
 pub use afxdp_abi::{
@@ -28,7 +27,6 @@ pub use parse::{
 };
 pub use pcap::{PcapByteOrder, PcapIo, PcapTimestampUnit, PcapWriter, write_pcap};
 pub use poller::{AdaptivePoller, PollAction};
-pub use ring::{DescRing, RingError};
 pub use umem::{FramePool, FramePoolError};
 
 /// Borrowed single-packet view valid only within the current processing call stack.

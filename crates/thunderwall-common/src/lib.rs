@@ -5,8 +5,79 @@
 
 use core::mem::{align_of, size_of};
 
+pub mod checksum;
 pub mod hash;
 pub mod types;
+
+/// Shared L2/L3/L4 wire-protocol constants used by L0 eBPF and L1 parsers.
+pub mod proto {
+    /// `EtherType` for `IPv4`.
+    pub const ETH_TYPE_IPV4: u16 = 0x0800;
+    /// `EtherType` for `ARP`.
+    pub const ETH_TYPE_ARP: u16 = 0x0806;
+    /// `EtherType` for IEEE `802.1Q` customer VLAN tag.
+    pub const ETH_TYPE_VLAN: u16 = 0x8100;
+    /// `EtherType` for `IPv6`.
+    pub const ETH_TYPE_IPV6: u16 = 0x86DD;
+    /// `EtherType` for IEEE `802.1ad` `QinQ` service VLAN tag.
+    pub const ETH_TYPE_QINQ: u16 = 0x88A8;
+
+    /// `IPv6` Hop-by-Hop Options extension header.
+    pub const IP_PROTO_HOPOPT: u8 = 0;
+    /// `TCP` protocol number.
+    pub const IP_PROTO_TCP: u8 = 6;
+    /// `UDP` protocol number.
+    pub const IP_PROTO_UDP: u8 = 17;
+    /// `IPv6` Routing extension header.
+    pub const IP_PROTO_ROUTING: u8 = 43;
+    /// `IPv6` Fragment extension header.
+    pub const IP_PROTO_FRAGMENT: u8 = 44;
+    /// Authentication Header (`AH`).
+    pub const IP_PROTO_AH: u8 = 51;
+    /// `IPv6` Destination Options extension header.
+    pub const IP_PROTO_DSTOPT: u8 = 60;
+
+    /// `TCP` FIN flag.
+    pub const TCP_FIN: u8 = 0x01;
+    /// `TCP` SYN flag.
+    pub const TCP_SYN: u8 = 0x02;
+    /// `TCP` RST flag.
+    pub const TCP_RST: u8 = 0x04;
+    /// `TCP` ACK flag.
+    pub const TCP_ACK: u8 = 0x10;
+    /// `TCP` URG flag.
+    pub const TCP_URG: u8 = 0x20;
+}
+
+/// Maximum number of NIC RX queues (and `XSKMAP` slots) per port.
+pub const MAX_QUEUES_PER_PORT: u32 = 32;
+
+/// Exact set of 23 ELF maps emitted by `thunderwall-ebpf` and pinned under `<pin_dir>/maps/`.
+pub const PINNED_MAP_NAMES: [&str; 23] = [
+    "GLOBAL_CFG",
+    "OVERRIDE_FLOW_MAP",
+    "OVERRIDE_IPV4_MAP",
+    "OVERRIDE_IPV6_MAP",
+    "OVERRIDE_CIDR_V4",
+    "OVERRIDE_CIDR_V6",
+    "BLOCK_FLOW_MAP",
+    "ALLOW_FLOW_MAP",
+    "CTRL_NOTIFY_MAP",
+    "FLOW_STATS_MAP",
+    "STAGE0_DENY_V4",
+    "STAGE0_DENY_V6",
+    "IP_TAG_V4_MAP",
+    "STAGE0_BYPASS_FLOW",
+    "STAGE0_BYPASS_V4",
+    "STAGE0_BYPASS_V6",
+    "RATE_CFG_MAP",
+    "STAGE0_RATE_V4",
+    "QUEUE_TO_WORKER_MAP",
+    "WORKER_STATE_MAP",
+    "DEVMAP",
+    "XSKMAP",
+    "ARP_RINGBUF",
+];
 
 pub use hash::{
     FNV1A_32_OFFSET, FNV1A_32_PRIME, FNV1A_64_OFFSET, FNV1A_64_PRIME, extract_etld1, fnv1a_32,
@@ -40,10 +111,6 @@ pub const FLOW_STATE_PROBING: u8 = 0;
 pub const FLOW_STATE_ALLOW: u8 = 1;
 pub const FLOW_STATE_CLOSING: u8 = 2;
 
-/// `AllowFlowVal::flags` values.
-pub const FLOW_FLAG_RECHECK_PENDING: u8 = 1 << 0;
-pub const FLOW_FLAG_HAS_ECH: u8 = 1 << 1;
-
 /// Extracted flow-fact presence bitmask shared by `thunderwall-dpi` and `thunderwall-policy`.
 pub const FACT_L3_L4: u32 = 1 << 0;
 pub const FACT_IP_FRAG: u32 = 1 << 1;
@@ -75,12 +142,70 @@ pub const EVASION_SIGNAL_HTTP_INVALID_CTL: u32 = 1 << 6;
 pub const EVASION_SIGNAL_HTTP_PATH_TRAVERSAL: u32 = 1 << 7;
 pub const EVASION_SIGNAL_DNS_INVALID_PROTO: u32 = 1 << 8;
 
-/// Action verdict shared across L0/L1.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FlowAction {
-    Allow = 1,
-    Drop = 2,
+/// XDP deployment mode discriminator stored in [`GlobalCfg::deploy_mode`].
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XdpDeployMode {
+    #[default]
+    Inline = 0,
+    PassiveSpan = 1,
+}
+
+/// Canonical application-protocol identifiers stored in [`AllowFlowVal::app_proto_id`].
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppProtoId {
+    #[default]
+    Unknown = 0,
+    Tls = 1,
+    Quic = 2,
+    Http = 3,
+    DnsQuery = 4,
+    DnsResponse = 5,
+    Ssh = 6,
+    WireGuard = 7,
+    OpenVpn = 8,
+}
+
+impl AppProtoId {
+    /// Returns the numeric wire/ABI discriminator.
+    #[inline]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+
+    /// Converts a numeric discriminator into [`AppProtoId`], mapping unrecognized values to [`Self::Unknown`].
+    #[inline]
+    pub const fn from_u16(v: u16) -> Self {
+        match v {
+            1 => Self::Tls,
+            2 => Self::Quic,
+            3 => Self::Http,
+            4 => Self::DnsQuery,
+            5 => Self::DnsResponse,
+            6 => Self::Ssh,
+            7 => Self::WireGuard,
+            8 => Self::OpenVpn,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Global L0 runtime configuration populated by Core 0 at startup (exact 32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GlobalCfg {
+    pub override_active_mask: u32,
+    pub default_fail_mode: u32,
+    pub ifindex_a: u32,
+    pub ifindex_b: u32,
+    /// `0` = Tier 1B inline (`DEVMAP`), `1` = Tier 1A passive SPAN (`XDP_DROP` on allowed flow).
+    pub deploy_mode: u32,
+    /// Bitmask of `L2_FLAG_ALLOW_*` switches for controlled STP/LLDP passthrough.
+    pub l2_flags: u32,
+    /// Dedicated `XSKMAP` slot for IPv4/IPv6 fragments, or `FRAG_SLOT_INGRESS` for ingress queue.
+    pub frag_xsk_slot: u32,
+    pub reserved: u32,
 }
 
 /// Fail-mode policy when a worker heartbeat times out or signals overload.
@@ -261,14 +386,22 @@ pub struct RateBucket {
 const _: () = assert!(size_of::<CanonicalFlowKey>() == 40);
 const _: () = assert!(align_of::<CanonicalFlowKey>() == 2);
 const _: () = assert!(size_of::<CtrlNotifyKey>() == 48);
+const _: () = assert!(align_of::<CtrlNotifyKey>() == 2);
 const _: () = assert!(size_of::<AllowFlowVal>() == 64);
 const _: () = assert!(align_of::<AllowFlowVal>() == 64);
 const _: () = assert!(size_of::<BlockFlowVal>() == 24);
+const _: () = assert!(align_of::<BlockFlowVal>() == 8);
 const _: () = assert!(size_of::<FlowStats>() == 16);
+const _: () = assert!(align_of::<FlowStats>() == 8);
 const _: () = assert!(size_of::<WorkerState>() == 16);
+const _: () = assert!(align_of::<WorkerState>() == 8);
 const _: () = assert!(size_of::<ArpSummaryEvent>() == 20);
+const _: () = assert!(align_of::<ArpSummaryEvent>() == 2);
 const _: () = assert!(size_of::<RateLimitCfg>() == 16);
+const _: () = assert!(align_of::<RateLimitCfg>() == 8);
 const _: () = assert!(size_of::<RateBucket>() == 16);
+const _: () = assert!(align_of::<RateBucket>() == 8);
+const _: () = assert!(size_of::<GlobalCfg>() == 32 && align_of::<GlobalCfg>() == 4);
 
 #[cfg(test)]
 mod tests {
@@ -312,5 +445,49 @@ mod tests {
         assert!(fwd1);
         assert!(!fwd2);
         assert_eq!(k1.ip_version, 6);
+    }
+
+    #[test]
+    fn app_proto_id_roundtrips_and_maps_unknown() {
+        let variants = [
+            (0u16, AppProtoId::Unknown),
+            (1, AppProtoId::Tls),
+            (2, AppProtoId::Quic),
+            (3, AppProtoId::Http),
+            (4, AppProtoId::DnsQuery),
+            (5, AppProtoId::DnsResponse),
+            (6, AppProtoId::Ssh),
+            (7, AppProtoId::WireGuard),
+            (8, AppProtoId::OpenVpn),
+        ];
+        for (raw, expected) in variants {
+            assert_eq!(AppProtoId::from_u16(raw), expected);
+            assert_eq!(expected.as_u16(), raw);
+        }
+        assert_eq!(AppProtoId::default(), AppProtoId::Unknown);
+        for unknown in [9u16, 443, u16::MAX] {
+            assert_eq!(AppProtoId::from_u16(unknown), AppProtoId::Unknown);
+        }
+    }
+
+    #[test]
+    fn global_cfg_deploy_mode_and_pinned_map_names() {
+        assert_eq!(XdpDeployMode::default(), XdpDeployMode::Inline);
+        assert_eq!(XdpDeployMode::Inline as u32, 0);
+        assert_eq!(XdpDeployMode::PassiveSpan as u32, 1);
+
+        let cfg = GlobalCfg::default();
+        assert_eq!(cfg.deploy_mode, XdpDeployMode::Inline as u32);
+        assert_eq!(cfg.override_active_mask, 0);
+        assert_eq!(cfg.reserved, 0);
+
+        assert_eq!(MAX_QUEUES_PER_PORT, 32);
+        assert_eq!(PINNED_MAP_NAMES.len(), 23);
+        assert_eq!(PINNED_MAP_NAMES[0], "GLOBAL_CFG");
+        assert_eq!(PINNED_MAP_NAMES[22], "ARP_RINGBUF");
+        for (i, &name) in PINNED_MAP_NAMES.iter().enumerate() {
+            assert_ne!(name, "");
+            assert!(!PINNED_MAP_NAMES[..i].contains(&name));
+        }
     }
 }

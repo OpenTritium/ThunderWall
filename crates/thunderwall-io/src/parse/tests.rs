@@ -1,25 +1,8 @@
-use super::l4::sum_bytes;
+use thunderwall_common::checksum::{
+    ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_checksum, ones_complement_valid, sum_bytes,
+};
+
 use super::*;
-
-fn ones_complement_checksum(pseudo_sum: u64, data: &[u8]) -> u16 {
-    let mut sum = pseudo_sum + sum_bytes(data);
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn ipv4_pseudo_sum(src: [u8; 4], dst: [u8; 4], proto: u8, len: u16) -> u64 {
-    sum_bytes(&src) + sum_bytes(&dst) + u64::from(proto) + u64::from(len)
-}
-
-fn ipv6_pseudo_sum(src: [u8; 16], dst: [u8; 16], proto: u8, len: u32) -> u64 {
-    sum_bytes(&src)
-        + sum_bytes(&dst)
-        + u64::from(len >> 16)
-        + u64::from(len & 0xFFFF)
-        + u64::from(proto)
-}
 
 fn build_eth_header(vlans: &[(u16, u16)], ethertype: u16) -> Vec<u8> {
     let mut frame = Vec::new();
@@ -126,7 +109,7 @@ fn build_ipv4_tcp_frame(
     let (src, dst) = addrs;
     let (src_port, dst_port) = ports;
     let tcp_len = (20 + payload.len()) as u16;
-    let pseudo = ipv4_pseudo_sum(src, dst, IP_PROTO_TCP, tcp_len);
+    let pseudo = ipv4_pseudo_sum(src, dst, IP_PROTO_TCP, u32::from(tcp_len));
     let tcp = build_tcp_segment(pseudo, src_port, dst_port, (100, 200), flags, &[], payload);
     let ip = build_ipv4_header(src, dst, IP_PROTO_TCP, ip_opts, flags_frag, tcp_len);
     let mut frame = build_eth_header(vlans, ETH_TYPE_IPV4);
@@ -324,7 +307,7 @@ fn ipv4_udp_valid_zero_and_bad_checksum() {
     let src = [192, 168, 1, 10];
     let dst = [8, 8, 8, 8];
     let payload = b"dnsquery";
-    let pseudo = ipv4_pseudo_sum(src, dst, IP_PROTO_UDP, (8 + payload.len()) as u16);
+    let pseudo = ipv4_pseudo_sum(src, dst, IP_PROTO_UDP, (8 + payload.len()) as u32);
 
     let build = |zero: bool| {
         let udp = build_udp_datagram(pseudo, 54321, 53, payload, zero);
@@ -974,7 +957,7 @@ fn ipv4_tcp_bytes(
     payload: &[u8],
 ) -> Vec<u8> {
     let tcp_len = (20 + opts.len() + payload.len()) as u16;
-    let pseudo = ipv4_pseudo_sum(src, dst, IP_PROTO_TCP, tcp_len);
+    let pseudo = ipv4_pseudo_sum(src, dst, IP_PROTO_TCP, u32::from(tcp_len));
     let tcp = build_tcp_segment(pseudo, ports.0, ports.1, (10, 20), flags, opts, payload);
     build_ipv4_pkt(src, dst, IP_PROTO_TCP, &tcp)
 }
@@ -1435,7 +1418,7 @@ fn build_ipv4_tcp_raw(
     seg.extend_from_slice(&[0, 0, 0, 0]);
     seg.extend_from_slice(tcp_opts);
     seg.extend_from_slice(payload);
-    let pseudo = ipv4_pseudo_sum(src, dst, IP_PROTO_TCP, seg.len() as u16);
+    let pseudo = ipv4_pseudo_sum(src, dst, IP_PROTO_TCP, seg.len() as u32);
     let csum = ones_complement_checksum(pseudo, &seg);
     seg[16..18].copy_from_slice(&csum.to_be_bytes());
 
@@ -1608,7 +1591,7 @@ fn parse_ip_packet_with_l4_csum_true_accepts_bad_csum_but_rejects_bad_udp_len() 
     let dst = [198, 51, 100, 2];
     let payload = b"abcd";
     let udp_len = (8 + payload.len()) as u16;
-    let pseudo = ipv4_pseudo_sum(src, dst, IP_PROTO_UDP, udp_len);
+    let pseudo = ipv4_pseudo_sum(src, dst, IP_PROTO_UDP, u32::from(udp_len));
     let mut udp = build_udp_datagram(pseudo, 40000, 53, payload, false);
     // Corrupt UDP checksum while keeping length valid.
     udp[6] ^= 0xFF;
@@ -1643,5 +1626,5 @@ fn sum_bytes_and_ones_complement_handle_140kib_all_ff_without_overflow() {
     let buf = vec![0xFFu8; 140 * 1024];
     let expected = 71_680u64 * 0xFFFFu64;
     assert_eq!(sum_bytes(&buf), expected);
-    assert!(super::l4::ones_complement_valid(0, &buf));
+    assert!(ones_complement_valid(0, &buf));
 }

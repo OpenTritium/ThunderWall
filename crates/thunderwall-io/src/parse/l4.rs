@@ -1,5 +1,7 @@
 //! L4 (`TCP`/`UDP`) parsing and Internet checksum validation.
 
+use thunderwall_common::checksum::ones_complement_valid;
+
 use super::ip::IpAddrPair;
 use super::{
     IP_PROTO_TCP, IP_PROTO_UDP, NORM_TCP_INVALID_FLAGS, NORM_TCP_MALFORMED_OPTS,
@@ -185,24 +187,4 @@ fn parse_udp<'a>(
         norm_flags: 0,
         l4_payload: &udp_pkt[8..],
     })
-}
-
-pub(super) fn sum_bytes(bytes: &[u8]) -> u64 {
-    let mut sum = 0u64;
-    let (chunks, rem) = bytes.as_chunks::<2>();
-    for chunk in chunks {
-        sum += u64::from(u16::from_be_bytes(*chunk));
-    }
-    if let Some(&last) = rem.first() {
-        sum += u64::from(last) << 8;
-    }
-    sum
-}
-
-pub(super) fn ones_complement_valid(pseudo_sum: u64, data: &[u8]) -> bool {
-    let mut sum = pseudo_sum + sum_bytes(data);
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16) == 0
 }

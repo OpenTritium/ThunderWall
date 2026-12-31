@@ -1,8 +1,9 @@
 //! Bounded L3 (`IPv4`/`IPv6`) and L3 tunnel (`GRE`/`IPIP`/`6in4`/`6in6`) parsing.
 
 use thunderwall_common::CanonicalFlowKey;
+use thunderwall_common::checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_valid};
 
-use super::l4::{L4Info, ones_complement_valid, parse_l4, sum_bytes};
+use super::l4::{L4Info, parse_l4};
 use super::{
     ETH_TYPE_IPV4, ETH_TYPE_IPV6, ETH_TYPE_TEB, IP_PROTO_AH, IP_PROTO_DSTOPT, IP_PROTO_FRAGMENT,
     IP_PROTO_GRE, IP_PROTO_HOPOPT, IP_PROTO_IPIP, IP_PROTO_IPV6_ENCAP, IP_PROTO_ROUTING,
@@ -249,16 +250,8 @@ impl IpAddrPair {
 
     pub(super) fn pseudo_sum(&self, proto: u8, len: u32) -> u64 {
         match *self {
-            Self::V4(src, dst) => {
-                sum_bytes(&src) + sum_bytes(&dst) + u64::from(proto) + u64::from(len)
-            }
-            Self::V6(src, dst) => {
-                sum_bytes(&src)
-                    + sum_bytes(&dst)
-                    + u64::from(len >> 16)
-                    + u64::from(len & 0xFFFF)
-                    + u64::from(proto)
-            }
+            Self::V4(src, dst) => ipv4_pseudo_sum(src, dst, proto, len),
+            Self::V6(src, dst) => ipv6_pseudo_sum(src, dst, proto, len),
         }
     }
 }

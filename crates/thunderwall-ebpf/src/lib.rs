@@ -1,15 +1,14 @@
 #![no_std]
-//! Placeholder crate for the Phase 1 Aya eBPF XDP program (`bpfel-unknown-none`).
+//! Aya eBPF XDP L0 fast-path crate (`bpfel-unknown-none`).
 //!
-//! Planned maps (pinned to bpffs together with `bpf_link` in Phase 1):
-//! - `OverrideMap` (guarded by `override_active_mask`)
-//! - `BlockFlowMap` (never evicted by `SYN`)
-//! - `AllowFlowMap` (`BPF_MAP_TYPE_LRU_HASH`, value = `thunderwall_common::AllowFlowVal`)
-//! - `FlowStatsMap` (`BPF_MAP_TYPE_PERCPU_HASH`, value = `thunderwall_common::FlowStats`)
-//! - `Stage0DenyTrie` (`LpmTrie`) & `IpTagMap`
-//! - `QueueToWorkerMap`, `WorkerStateMap`, `XskMap`, `DevMap`, `ArpRingBuf`
+//! The XDP program binary lives in `src/main.rs` and is built with `--features bpf` using
+//! `bpf-linker`. It exposes the 23 bpffs-pinned maps listed in
+//! `thunderwall_common::PINNED_MAP_NAMES`, including `GLOBAL_CFG`, emergency override maps,
+//! `BLOCK_FLOW_MAP`, `ALLOW_FLOW_MAP`, `CTRL_NOTIFY_MAP`, `FLOW_STATS_MAP`, Stage 0 deny/tag/
+//! bypass/rate-limit maps, `QUEUE_TO_WORKER_MAP`, `WORKER_STATE_MAP`, `DEVMAP`, `XSKMAP`, and
+//! `ARP_RINGBUF`.
 //!
-//! Deliberately excluded from host workspace builds until `aya-ebpf` and `bpf-linker`
-//! are wired in Phase 1.
+//! This library target re-exports `thunderwall_common` and builds on the host without `aya-ebpf`
+//! so shared ABI imports remain checkable outside the BPF target.
 
 pub use thunderwall_common;

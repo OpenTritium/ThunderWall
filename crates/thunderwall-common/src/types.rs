@@ -7,33 +7,51 @@ use core::mem::{align_of, size_of};
 
 use crate::hash::{extract_etld1, fnv1a_64_ascii_lower};
 
-/// ASCII case-insensitive 64-bit FNV-1a hash of a full domain name or TLS/QUIC SNI (`0` = absent).
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct DomainHash(u64);
+macro_rules! define_u64_hash {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident,
+        zero_doc = $zero_doc:expr,
+        new_doc = $new_doc:expr,
+    ) => {
+        $(#[$meta])*
+        #[repr(transparent)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+        pub struct $name(u64);
+
+        impl $name {
+            #[doc = $zero_doc]
+            pub const ZERO: Self = Self(0);
+
+            #[doc = $new_doc]
+            #[inline]
+            pub const fn new(raw: u64) -> Self {
+                Self(raw)
+            }
+
+            /// Returns the underlying 64-bit hash value.
+            #[inline]
+            pub const fn raw(self) -> u64 {
+                self.0
+            }
+
+            /// Returns `true` when this hash is the absent sentinel (`0`).
+            #[inline]
+            pub const fn is_zero(self) -> bool {
+                self.0 == 0
+            }
+        }
+    };
+}
+
+define_u64_hash!(
+    /// ASCII case-insensitive 64-bit FNV-1a hash of a full domain name or TLS/QUIC SNI (`0` = absent).
+    pub struct DomainHash,
+    zero_doc = "Sentinel representing an absent or unparsed domain/SNI hash.",
+    new_doc = "Wraps a raw 64-bit FNV-1a domain hash.",
+);
 
 impl DomainHash {
-    /// Sentinel representing an absent or unparsed domain/SNI hash.
-    pub const ZERO: Self = Self(0);
-
-    /// Wraps a raw 64-bit FNV-1a domain hash.
-    #[inline]
-    pub const fn new(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    /// Returns the underlying 64-bit hash value.
-    #[inline]
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-
-    /// Returns `true` when this hash is the absent sentinel (`0`).
-    #[inline]
-    pub const fn is_zero(self) -> bool {
-        self.0 == 0
-    }
-
     /// Computes the ASCII case-insensitive FNV-1a hash of `domain`.
     #[inline]
     pub fn from_domain(domain: &str) -> Self {
@@ -47,33 +65,14 @@ impl DomainHash {
     }
 }
 
-/// ASCII case-insensitive 64-bit FNV-1a hash of an `eTLD+1` registrable domain (`0` = absent).
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Etld1Hash(u64);
+define_u64_hash!(
+    /// ASCII case-insensitive 64-bit FNV-1a hash of an `eTLD+1` registrable domain (`0` = absent).
+    pub struct Etld1Hash,
+    zero_doc = "Sentinel representing an absent or unparsed `eTLD+1` hash.",
+    new_doc = "Wraps a raw 64-bit FNV-1a `eTLD+1` hash.",
+);
 
 impl Etld1Hash {
-    /// Sentinel representing an absent or unparsed `eTLD+1` hash.
-    pub const ZERO: Self = Self(0);
-
-    /// Wraps a raw 64-bit FNV-1a `eTLD+1` hash.
-    #[inline]
-    pub const fn new(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    /// Returns the underlying 64-bit hash value.
-    #[inline]
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-
-    /// Returns `true` when this hash is the absent sentinel (`0`).
-    #[inline]
-    pub const fn is_zero(self) -> bool {
-        self.0 == 0
-    }
-
     /// Extracts the `eTLD+1` suffix from `domain` and hashes it ASCII case-insensitively.
     #[inline]
     pub fn from_domain(domain: &str) -> Self {
@@ -87,33 +86,14 @@ impl Etld1Hash {
     }
 }
 
-/// ASCII case-insensitive 64-bit FNV-1a hash of a TLS/QUIC `JA4` fingerprint (`0` = absent).
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Ja4Hash(u64);
+define_u64_hash!(
+    /// ASCII case-insensitive 64-bit FNV-1a hash of a TLS/QUIC `JA4` fingerprint (`0` = absent).
+    pub struct Ja4Hash,
+    zero_doc = "Sentinel representing an absent or unparsed `JA4` hash.",
+    new_doc = "Wraps a raw 64-bit FNV-1a `JA4` hash.",
+);
 
 impl Ja4Hash {
-    /// Sentinel representing an absent or unparsed `JA4` hash.
-    pub const ZERO: Self = Self(0);
-
-    /// Wraps a raw 64-bit FNV-1a `JA4` hash.
-    #[inline]
-    pub const fn new(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    /// Returns the underlying 64-bit hash value.
-    #[inline]
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-
-    /// Returns `true` when this hash is the absent sentinel (`0`).
-    #[inline]
-    pub const fn is_zero(self) -> bool {
-        self.0 == 0
-    }
-
     /// Computes the ASCII case-insensitive FNV-1a hash of raw `JA4` fingerprint bytes.
     #[inline]
     pub fn from_ja4_bytes(bytes: &[u8]) -> Self {
