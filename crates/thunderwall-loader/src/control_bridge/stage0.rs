@@ -411,7 +411,7 @@ pub fn apply_stage0_bypass_cidr_replace(
 /// # Concurrency Note
 ///
 /// [`EvictMapOps::block_and_delete_if_gen_matches`] uses an in-kernel `BPF_PROG_TYPE_SYSCALL`
-/// helper when supplied via [`Self::with_syscall_prog`]; otherwise it falls back to a
+/// helper when supplied via [`Self::new`]; otherwise it falls back to a
 /// best-effort user-space re-read of `ALLOW_FLOW_MAP`, `flow_gen` check, insert into
 /// `BLOCK_FLOW_MAP`, and delete from `ALLOW_FLOW_MAP`.
 pub struct EbpfEvictOps<'a> {

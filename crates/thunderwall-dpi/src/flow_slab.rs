@@ -3,7 +3,7 @@
 //! Includes:
 //! - [`FlowSlab`]: open-addressing hash index (seeded `foldhash::fast::RandomState` +
 //!   backward-shift deletion, zero tombstones) paired with an intrusive doubly-linked LRU list
-//!   in [`FlowEntryMeta`]
+//!   in [`crate::flow::FlowEntryMeta`]
 //! - [`Stage2Slab`]: O(1) zero-payload index free-list pool for lazily allocated Stage 2 slots
 
 use core::fmt;

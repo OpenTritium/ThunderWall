@@ -4,8 +4,8 @@
 //! - Shared `Pod` ABI wrappers matching `thunderwall-ebpf` (`GLOBAL_CFG`, flow maps, `FLOW_STATS_MAP`).
 //! - TTL-bounded emergency override updates honoring `CLOCK_MONOTONIC` seconds.
 //! - All-or-nothing delta updates for `IP_TAG_V4_MAP`, `STAGE0_DENY_V4/V6`, and `STAGE0_BYPASS_V4/V6`.
-//! - Best-effort [`EvictMapOps`] adapter over `ALLOW_FLOW_MAP` and `BLOCK_FLOW_MAP`.
-//! - `FLOW_STATS_MAP` per-CPU aggregation feeding [`StatsDeltaTracker`] and [`DualTelemetryRing`].
+//! - Best-effort [`thunderwall_engine::EvictMapOps`] adapter over `ALLOW_FLOW_MAP` and `BLOCK_FLOW_MAP`.
+//! - `FLOW_STATS_MAP` per-CPU aggregation feeding [`thunderwall_api::StatsDeltaTracker`] and [`thunderwall_api::DualTelemetryRing`].
 
 use std::net::IpAddr;
 

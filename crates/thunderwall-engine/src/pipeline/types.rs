@@ -130,7 +130,7 @@ impl FlowFlags {
 /// Default independent idle timeout (seconds) for pending `Stage2` reassembly slots.
 pub const DEFAULT_STAGE2_REASM_TIMEOUT_SEC: u32 = 2;
 
-/// Configuration for [`InspectionPipeline`].
+/// Configuration for [`super::InspectionPipeline`].
 #[derive(Clone, Debug)]
 #[expect(clippy::struct_excessive_bools)]
 pub struct PipelineConfig {
@@ -269,8 +269,9 @@ pub struct FlowOffload {
     pub decision: FlowDecision,
 }
 
-/// Result of [`InspectionPipeline::inspect_frame`], [`InspectionPipeline::inspect_ip_packet`],
-/// or [`InspectionPipeline::inspect_parsed`].
+/// Result of [`super::InspectionPipeline::inspect_frame`],
+/// [`super::InspectionPipeline::inspect_ip_packet`], or
+/// [`super::InspectionPipeline::inspect_parsed`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketOutcome {
     pub verdict: PacketVerdict,
@@ -301,7 +302,7 @@ impl PacketOutcome {
     }
 }
 
-/// Summary counters produced by [`InspectionPipeline::run_io`].
+/// Summary counters produced by [`super::InspectionPipeline::run_io`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PipelineReport {
     pub total_packets: u64,
