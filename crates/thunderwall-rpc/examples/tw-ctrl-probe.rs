@@ -1,13 +1,13 @@
 //! Minimal CLI probe for verifying `ThunderWall` mTLS hot-rotation and outbound reverse
 //! `ConnectRPC` tunnels on live hosts/VMs (excluded from `thunderwall-loader` builds).
 
-use std::env;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use buffa::EnumValue;
+use clap::{Args, Parser, Subcommand};
 use connectrpc::client::ClientConfig;
 use connectrpc::http::Uri;
 use thunderwall_rpc::reverse::ReverseTunnelAcceptor;
@@ -20,8 +20,61 @@ use thunderwall_rpc::{
 };
 use tokio::net::TcpListener;
 
-fn next_val(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
-    it.next().ok_or_else(|| format!("missing value for {flag}"))
+#[derive(Parser, Debug)]
+#[command(name = "tw-ctrl-probe")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Probe mTLS connectivity and optionally hold a telemetry stream across cert rotation.
+    MtlsProbe(MtlsProbeArgs),
+    /// Listen for an outbound reverse `ConnectRPC` tunnel and exercise control/telemetry RPCs.
+    ReverseCtrl(ReverseCtrlArgs),
+}
+
+#[derive(Args, Debug)]
+struct MtlsProbeArgs {
+    #[arg(long)]
+    addr: SocketAddr,
+    #[arg(long, default_value = "localhost")]
+    sni: String,
+    #[arg(long)]
+    ca: PathBuf,
+    #[arg(long)]
+    cert: Option<PathBuf>,
+    #[arg(long)]
+    key: Option<PathBuf>,
+    #[arg(long)]
+    token: Option<String>,
+    #[arg(long)]
+    hold_stream: bool,
+    #[arg(long)]
+    expect_verdict: bool,
+}
+
+#[derive(Args, Debug)]
+struct ReverseCtrlArgs {
+    #[arg(long)]
+    bind: SocketAddr,
+    #[arg(long, requires = "key")]
+    cert: Option<PathBuf>,
+    #[arg(long, requires = "cert")]
+    key: Option<PathBuf>,
+    #[arg(long)]
+    client_ca: Option<PathBuf>,
+    #[arg(long)]
+    token: Option<String>,
+    #[arg(long)]
+    ban_ip: Option<String>,
+    #[arg(long, default_value_t = 30)]
+    ttl: u32,
+    #[arg(long, default_value_t = 0)]
+    expect_verdicts: usize,
+    #[arg(long)]
+    test_reconnect: bool,
 }
 
 fn cert_fingerprint(bytes: &[u8]) -> String {
@@ -32,36 +85,17 @@ fn cert_fingerprint(bytes: &[u8]) -> String {
     )
 }
 
-#[expect(clippy::too_many_lines)]
-async fn run_mtls_probe(args: Vec<String>) -> Result<(), String> {
-    let mut addr: Option<SocketAddr> = None;
-    let mut sni = "localhost".to_owned();
-    let mut ca: Option<PathBuf> = None;
-    let mut cert: Option<PathBuf> = None;
-    let mut key: Option<PathBuf> = None;
-    let mut token: Option<String> = None;
-    let mut hold_stream = false;
-    let mut expect_verdict = false;
-
-    let mut it = args.into_iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--addr" => {
-                let raw = next_val(&mut it, "--addr")?;
-                addr = Some(raw.parse().map_err(|e| format!("bad --addr: {e}"))?);
-            }
-            "--sni" => sni = next_val(&mut it, "--sni")?,
-            "--ca" => ca = Some(PathBuf::from(next_val(&mut it, "--ca")?)),
-            "--cert" => cert = Some(PathBuf::from(next_val(&mut it, "--cert")?)),
-            "--key" => key = Some(PathBuf::from(next_val(&mut it, "--key")?)),
-            "--token" => token = Some(next_val(&mut it, "--token")?),
-            "--hold-stream" => hold_stream = true,
-            "--expect-verdict" => expect_verdict = true,
-            other => return Err(format!("unknown mtls-probe flag: {other}")),
-        }
-    }
-    let addr = addr.ok_or("missing --addr")?;
-    let ca = ca.ok_or("missing --ca")?;
+async fn run_mtls_probe(args: MtlsProbeArgs) -> Result<(), String> {
+    let MtlsProbeArgs {
+        addr,
+        sni,
+        ca,
+        cert,
+        key,
+        token,
+        hold_stream,
+        expect_verdict,
+    } = args;
     let tls = HotReloadClientTls::load(&TlsClientConfig {
         ca_path: ca,
         server_name: Some(sni.clone()),
@@ -155,45 +189,19 @@ async fn run_mtls_probe(args: Vec<String>) -> Result<(), String> {
 }
 
 #[expect(clippy::too_many_lines)]
-async fn run_reverse_ctrl(args: Vec<String>) -> Result<(), String> {
-    let mut bind: Option<SocketAddr> = None;
-    let mut cert: Option<PathBuf> = None;
-    let mut key: Option<PathBuf> = None;
-    let mut client_ca: Option<PathBuf> = None;
-    let mut token: Option<String> = None;
-    let mut ban_ip: Option<String> = None;
-    let mut ttl_sec = 30u32;
-    let mut expect_verdicts = 0usize;
-    let mut test_reconnect = false;
+async fn run_reverse_ctrl(args: ReverseCtrlArgs) -> Result<(), String> {
+    let ReverseCtrlArgs {
+        bind,
+        cert,
+        key,
+        client_ca,
+        token,
+        ban_ip,
+        ttl: ttl_sec,
+        expect_verdicts,
+        test_reconnect,
+    } = args;
 
-    let mut it = args.into_iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--bind" => {
-                let raw = next_val(&mut it, "--bind")?;
-                bind = Some(raw.parse().map_err(|e| format!("bad --bind: {e}"))?);
-            }
-            "--cert" => cert = Some(PathBuf::from(next_val(&mut it, "--cert")?)),
-            "--key" => key = Some(PathBuf::from(next_val(&mut it, "--key")?)),
-            "--client-ca" => client_ca = Some(PathBuf::from(next_val(&mut it, "--client-ca")?)),
-            "--token" => token = Some(next_val(&mut it, "--token")?),
-            "--ban-ip" => ban_ip = Some(next_val(&mut it, "--ban-ip")?),
-            "--ttl" => {
-                ttl_sec = next_val(&mut it, "--ttl")?
-                    .parse()
-                    .map_err(|e| format!("bad --ttl: {e}"))?;
-            }
-            "--expect-verdicts" => {
-                expect_verdicts = next_val(&mut it, "--expect-verdicts")?
-                    .parse()
-                    .map_err(|e| format!("bad --expect-verdicts: {e}"))?;
-            }
-            "--test-reconnect" => test_reconnect = true,
-            other => return Err(format!("unknown reverse-ctrl flag: {other}")),
-        }
-    }
-
-    let bind = bind.ok_or("missing --bind")?;
     let tls = match (cert, key) {
         (Some(cert_path), Some(key_path)) => Some(std::sync::Arc::new(HotReloadServerTls::load(
             &TlsServerConfig {
@@ -330,16 +338,10 @@ async fn run_reverse_ctrl(args: Vec<String>) -> Result<(), String> {
 
 #[tokio::main]
 async fn main() {
-    let mut args = env::args().skip(1);
-    let Some(cmd) = args.next() else {
-        eprintln!("usage: tw-ctrl-probe (mtls-probe | reverse-ctrl) [flags...]");
-        std::process::exit(2);
-    };
-    let rest: Vec<String> = args.collect();
-    let res = match cmd.as_str() {
-        "mtls-probe" => run_mtls_probe(rest).await,
-        "reverse-ctrl" => run_reverse_ctrl(rest).await,
-        other => Err(format!("unknown subcommand: {other}")),
+    let cli = Cli::parse();
+    let res = match cli.command {
+        Command::MtlsProbe(args) => run_mtls_probe(args).await,
+        Command::ReverseCtrl(args) => run_reverse_ctrl(args).await,
     };
     if let Err(err) = res {
         eprintln!("ERR {err}");

@@ -430,15 +430,15 @@ fn spawn_tls_reload_watcher(
                     if let Some(st) = watcher_state.as_ref() {
                         st.record_tls_cert_loaded(generation, true);
                     }
-                    println!(
-                        "TLS_RELOAD generation={generation} mtls={}",
-                        watcher_tls.is_mtls()
+                    tracing::info!(
+                        generation,
+                        mtls = watcher_tls.is_mtls(),
+                        "TLS_RELOAD credentials rotated"
                     );
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    eprintln!("WARN TLS_RELOAD err={err} keeping LKG");
+                    tracing::warn!(error = %err, "TLS_RELOAD failed; keeping LKG");
                 }
             }
         }
@@ -485,8 +485,10 @@ where
                 match accepted {
                     Ok((tcp, peer_addr)) => {
                         let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                            eprintln!(
-                                "WARN RPC_TLS max concurrent connections ({MAX_CONCURRENT_CONNS}) reached; dropping peer={peer_addr}"
+                            tracing::warn!(
+                                max_conns = MAX_CONCURRENT_CONNS,
+                                peer = %peer_addr,
+                                "RPC_TLS max concurrent connections reached; dropping connection"
                             );
                             continue;
                         };
@@ -511,9 +513,10 @@ where
                         });
                     }
                     Err(err) => {
-                        eprintln!(
-                            "WARN RPC_TLS accept err={err}; retrying in {}ms",
-                            ACCEPT_ERROR_BACKOFF.as_millis()
+                        tracing::warn!(
+                            error = %err,
+                            retry_ms = ACCEPT_ERROR_BACKOFF.as_millis(),
+                            "RPC_TLS accept failed; retrying"
                         );
                         tokio::select! {
                             changed = accept_sd.changed() => {

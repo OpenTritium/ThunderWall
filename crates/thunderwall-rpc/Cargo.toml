@@ -7,7 +7,11 @@ license.workspace = true
 
 [dependencies]
 buffa = { workspace = true, features = ["json"] }
+bytes.workspace = true
 connectrpc = { workspace = true, features = ["json", "server", "client"] }
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
 hyper-util.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
@@ -19,12 +23,15 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "syn
 tokio-rustls.workspace = true
 tokio-stream.workspace = true
 tower.workspace = true
+tracing.workspace = true
 
 [build-dependencies]
 connectrpc-build.workspace = true
 
 [dev-dependencies]
+clap.workspace = true
 rcgen.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

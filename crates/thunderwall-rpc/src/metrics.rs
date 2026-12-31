@@ -1,5 +1,6 @@
 //! Bounded Prometheus `/metrics` and `/healthz` HTTP/1.1 exposition endpoint.
 
+use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io;
@@ -7,7 +8,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use bytes::Bytes;
+use http::header::{CONNECTION, CONTENT_TYPE};
+use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 
@@ -240,100 +248,51 @@ pub fn render_prometheus_metrics(state: &EngineState) -> String {
     out
 }
 
-async fn write_response(
-    stream: &mut TcpStream,
-    status: &str,
-    content_type: &str,
-    body: &str,
-) -> io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body.as_bytes()).await?;
-    stream.flush().await
+fn text_response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: impl Into<Bytes>,
+) -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(body.into()));
+    *resp.status_mut() = status;
+    let headers = resp.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    resp
 }
 
-async fn handle_metrics_conn(mut stream: TcpStream, state: Arc<EngineState>) {
-    let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 1024];
-    let read_res = tokio::time::timeout(READ_TIMEOUT, async {
-        loop {
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
-            }
-            if buf.len().saturating_add(n) > MAX_HEADER_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "headers exceed 8 KiB",
-                ));
-            }
-            buf.extend_from_slice(&tmp[..n]);
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                return Ok(());
-            }
-        }
-    })
-    .await;
-
-    let Ok(Ok(())) = read_res else {
-        let _ = write_response(
-            &mut stream,
-            "400 Bad Request",
-            "text/plain",
-            "bad request\n",
-        )
-        .await;
-        return;
-    };
-
-    let Ok(text) = std::str::from_utf8(&buf) else {
-        let _ = write_response(&mut stream, "400 Bad Request", "text/plain", "bad utf8\n").await;
-        return;
-    };
-    let Some(req_line) = text.lines().next() else {
-        let _ = write_response(&mut stream, "400 Bad Request", "text/plain", "empty\n").await;
-        return;
-    };
-    let mut parts = req_line.split_whitespace();
-    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
-        let _ = write_response(&mut stream, "400 Bad Request", "text/plain", "malformed\n").await;
-        return;
-    };
-    let path = target.split('?').next().unwrap_or(target);
-
-    if method != "GET" {
-        let _ = write_response(
-            &mut stream,
-            "405 Method Not Allowed",
+fn handle_metrics_request(req: &Request<Incoming>, state: &EngineState) -> Response<Full<Bytes>> {
+    if req.method() != Method::GET {
+        return text_response(
+            StatusCode::METHOD_NOT_ALLOWED,
             "text/plain",
             "method not allowed\n",
-        )
-        .await;
-        return;
+        );
     }
 
-    match path {
-        "/metrics" => {
-            let body = render_prometheus_metrics(&state);
-            let _ = write_response(
-                &mut stream,
-                "200 OK",
-                "text/plain; version=0.0.4; charset=utf-8",
-                &body,
-            )
-            .await;
-        }
-        "/healthz" => {
-            let _ =
-                write_response(&mut stream, "200 OK", "text/plain; charset=utf-8", "ok\n").await;
-        }
-        _ => {
-            let _ = write_response(&mut stream, "404 Not Found", "text/plain", "not found\n").await;
-        }
+    match req.uri().path() {
+        "/metrics" => text_response(
+            StatusCode::OK,
+            "text/plain; version=0.0.4; charset=utf-8",
+            render_prometheus_metrics(state),
+        ),
+        "/healthz" => text_response(StatusCode::OK, "text/plain; charset=utf-8", "ok\n"),
+        _ => text_response(StatusCode::NOT_FOUND, "text/plain", "not found\n"),
     }
+}
+
+async fn handle_metrics_conn(stream: TcpStream, state: Arc<EngineState>) {
+    let service = service_fn(move |req: Request<Incoming>| {
+        let state = Arc::clone(&state);
+        async move { Ok::<_, Infallible>(handle_metrics_request(&req, &state)) }
+    });
+    let _ = http1::Builder::new()
+        .max_buf_size(MAX_HEADER_BYTES)
+        .header_read_timeout(READ_TIMEOUT)
+        .timer(TokioTimer::new())
+        .keep_alive(false)
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
 }
 
 /// Serves Prometheus `/metrics` and `/healthz` on a pre-bound `listener` until `shutdown` fires.

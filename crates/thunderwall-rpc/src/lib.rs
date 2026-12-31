@@ -1407,8 +1407,9 @@ where
                 match accepted {
                     Ok((stream, _addr)) => {
                         let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                            eprintln!(
-                                "WARN RPC_UDS max concurrent connections ({MAX_CONCURRENT_CONNS}) reached; dropping connection"
+                            tracing::warn!(
+                                max_conns = MAX_CONCURRENT_CONNS,
+                                "RPC_UDS max concurrent connections reached; dropping connection"
                             );
                             continue;
                         };
@@ -1428,9 +1429,10 @@ where
                         });
                     }
                     Err(err) => {
-                        eprintln!(
-                            "WARN RPC_UDS accept err={err}; retrying in {}ms",
-                            ACCEPT_ERROR_BACKOFF.as_millis()
+                        tracing::warn!(
+                            error = %err,
+                            retry_ms = ACCEPT_ERROR_BACKOFF.as_millis(),
+                            "RPC_UDS accept failed; retrying"
                         );
                         tokio::select! {
                             res = accept_shutdown.changed() => {

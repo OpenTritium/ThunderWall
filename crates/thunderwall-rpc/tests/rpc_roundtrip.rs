@@ -554,15 +554,8 @@ async fn rpc_supports_connect_json_and_grpc_protocols() {
 
 #[tokio::test]
 async fn uds_server_roundtrip_and_cleanup() {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock after epoch")
-        .as_nanos();
-    let socket_path = std::env::temp_dir().join(format!(
-        "thunderwall-rpc-test-{}-{nonce}.sock",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&socket_path);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket_path = dir.path().join("control.sock");
 
     let state = Arc::new(thunderwall_rpc::EngineState::default());
     let router = build_router(state);

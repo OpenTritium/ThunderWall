@@ -2,9 +2,8 @@
 //! Prometheus `/metrics`, mTLS certificate hot-rotation (zero dropped live sessions + LKG guard),
 //! and outbound reverse `ConnectRPC` tunnel (plaintext + mTLS, RBAC, telemetry, auto-reconnect).
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use buffa::EnumValue;
 use connectrpc::client::ClientConfig;
@@ -60,19 +59,6 @@ impl ControlPlaneHook for RecordingHook {
     ) -> Result<(u32, u32), HookError> {
         Ok((0, 0))
     }
-}
-
-fn temp_dir(label: &str) -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("epoch")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "thunderwall-rpc-ops-{label}-{}-{nonce}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("mkdir temp");
-    dir
 }
 
 fn generate_ca_and_leaves(cn_suffix: &str) -> (String, String, String, String, String) {
@@ -179,7 +165,11 @@ async fn prometheus_metrics_validates_bind_and_serves_text_exposition() {
     let (code, head, body) =
         send_http(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     assert_eq!(code, 200);
-    assert!(head.contains("text/plain; version=0.0.4"));
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("text/plain; version=0.0.4; charset=utf-8")
+    );
+    assert!(head.to_ascii_lowercase().contains("connection: close"));
     for expected in [
         "thunderwall_process_resident_memory_bytes 12345",
         "thunderwall_engine_degraded 1",
@@ -195,15 +185,39 @@ async fn prometheus_metrics_validates_bind_and_serves_text_exposition() {
         assert!(body.contains(expected), "missing {expected} in:\n{body}");
     }
 
-    let (code, _, body) = send_http(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (code, head, body) = send_http(
+        addr,
+        "GET /metrics?ignored=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert_eq!(code, 200);
+    assert!(head.to_ascii_lowercase().contains("connection: close"));
+    assert!(body.contains("thunderwall_build_info"));
+
+    let (code, head, body) =
+        send_http(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(code, 200);
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("text/plain; charset=utf-8")
+    );
+    assert!(head.to_ascii_lowercase().contains("connection: close"));
     assert_eq!(body, "ok\n");
 
-    let (code, _, _) = send_http(addr, "POST /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (code, _, body) =
+        send_http(addr, "POST /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     assert_eq!(code, 405);
+    assert_eq!(body, "method not allowed\n");
 
-    let (code, _, _) = send_http(addr, "GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (code, _, body) = send_http(addr, "GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     assert_eq!(code, 404);
+    assert_eq!(body, "not found\n");
+
+    let big_hdr = "a".repeat(9 * 1024);
+    let oversized_req =
+        format!("GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-Pad: {big_hdr}\r\n\r\n");
+    let (code, _, _) = send_http(addr, &oversized_req).await;
+    assert!(matches!(code, 400 | 431), "unexpected status {code}");
 
     let _ = sd_tx.send(());
     task.await.expect("join").expect("ok");
@@ -212,7 +226,8 @@ async fn prometheus_metrics_validates_bind_and_serves_text_exposition() {
 #[tokio::test]
 #[expect(clippy::too_many_lines)]
 async fn mtls_hot_rotation_preserves_live_session_guards_lkg_and_swaps_ca() {
-    let dir = temp_dir("mtls-rot");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
     let (ca1, srv1_c, srv1_k, cli1_c, cli1_k) = generate_ca_and_leaves("1");
     let (ca2, srv2_c, srv2_k, cli2_c, cli2_k) = generate_ca_and_leaves("2");
 
@@ -387,7 +402,6 @@ async fn mtls_hot_rotation_preserves_live_session_guards_lkg_and_swaps_ca() {
 
     let _ = sd_tx.send(());
     srv_task.await.expect("join").expect("ok");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -403,7 +417,8 @@ async fn reverse_connectrpc_tunnel_works_over_mtls_and_reconnects_after_drop() {
     };
     assert!(bad_remote.validate().is_err());
 
-    let dir = temp_dir("rev-mtls");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
     let (ca, srv_c, srv_k, cli_c, cli_k) = generate_ca_and_leaves("rev");
     let ca_p = dir.join("ca.crt");
     let srv_cert_path = dir.join("srv.crt");
@@ -576,7 +591,6 @@ async fn reverse_connectrpc_tunnel_works_over_mtls_and_reconnects_after_drop() {
 
     let _ = sd_tx.send(true);
     let _ = agent_task.await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 trait CapturedLen {
@@ -591,8 +605,8 @@ impl CapturedLen for Arc<RecordingHook> {
 
 #[tokio::test]
 async fn rpc_override_rejects_unspecified_action_and_invalid_vlan() {
-    let dir = temp_dir("ov-validate");
-    let sock_path = dir.join("control.sock");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock_path = tmp.path().join("control.sock");
     let state = Arc::new(EngineState::default());
     let router = build_router_for_service(ThunderwallRpcService::new(Arc::clone(&state)));
     let (sd_tx, sd_rx) = oneshot::channel::<()>();
@@ -675,12 +689,12 @@ async fn rpc_override_rejects_unspecified_action_and_invalid_vlan() {
 
     let _ = sd_tx.send(());
     srv_task.await.expect("join").expect("ok");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn hot_reload_server_and_client_tls_reload_cleanly() {
-    let dir = temp_dir("tls-single-read");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
     let (ca1, srv1_c, srv1_k, cli1_c, cli1_k) = generate_ca_and_leaves("sr1");
     let (ca2, srv2_c, srv2_k, cli2_c, cli2_k) = generate_ca_and_leaves("sr2");
 
@@ -726,6 +740,4 @@ fn hot_reload_server_and_client_tls_reload_cleanly() {
     // Corrupt client cert keeps LKG.
     std::fs::write(&cli_cert, b"invalid").unwrap();
     assert!(client_tls.reload_if_changed().is_err());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

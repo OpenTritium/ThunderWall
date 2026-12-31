@@ -5,7 +5,6 @@
 //! HTTP/2 role on that same socket so the controller can invoke `FirewallControl` and
 //! `FirewallTelemetry` directly without opening inbound ports on the edge firewall.
 
-use std::io::Write;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -273,7 +272,7 @@ pub async fn run_reverse_agent(
         Some(t) => match HotReloadClientTls::load(t) {
             Ok(loaded) => Some(Arc::new(loaded)),
             Err(err) => {
-                eprintln!("ERR REVERSE_TUNNEL invalid TLS config: {err}");
+                tracing::error!(error = %err, "REVERSE_TUNNEL invalid TLS config");
                 return;
             }
         },
@@ -294,7 +293,7 @@ pub async fn run_reverse_agent(
         let host = match extract_host(&cfg.controller_addr) {
             Ok(h) => h.to_owned(),
             Err(err) => {
-                eprintln!("ERR REVERSE_TUNNEL {err}");
+                tracing::error!(error = %err, "REVERSE_TUNNEL invalid controller address");
                 return;
             }
         };
@@ -310,7 +309,10 @@ pub async fn run_reverse_agent(
                     .map_err(|err| format!("connect {}: {err}", cfg.controller_addr))?;
                 if let (Some(tls_cfg), Some(hot_tls)) = (&cfg.tls, &client_tls) {
                     if let Err(err) = hot_tls.reload_if_changed() {
-                        eprintln!("WARN REVERSE_TUNNEL TLS reload err={err} keeping LKG");
+                        tracing::warn!(
+                            error = %err,
+                            "REVERSE_TUNNEL TLS reload failed; keeping LKG"
+                        );
                     }
                     let sni_str = tls_cfg.server_name.clone().unwrap_or(host);
                     let sni = ServerName::try_from(sni_str.clone())
@@ -341,11 +343,12 @@ pub async fn run_reverse_agent(
                 }
                 ever_connected = true;
                 state.set_reverse_tunnel_connected(true);
-                println!(
-                    "REVERSE_TUNNEL state=connected agent={} addr={}",
-                    cfg.agent_id, cfg.controller_addr
+                tracing::info!(
+                    state = "connected",
+                    agent = %cfg.agent_id,
+                    addr = %cfg.controller_addr,
+                    "REVERSE_TUNNEL connected"
                 );
-                let _ = std::io::stdout().flush();
 
                 let mut conn_sd = shutdown.clone();
                 let shutdown_fut = async move {
@@ -369,18 +372,20 @@ pub async fn run_reverse_agent(
                 if *shutdown.borrow() {
                     return;
                 }
-                println!(
-                    "REVERSE_TUNNEL state=disconnected agent={} addr={}",
-                    cfg.agent_id, cfg.controller_addr
+                tracing::info!(
+                    state = "disconnected",
+                    agent = %cfg.agent_id,
+                    addr = %cfg.controller_addr,
+                    "REVERSE_TUNNEL disconnected"
                 );
-                let _ = std::io::stdout().flush();
             }
             Err(err) => {
                 state.set_reverse_tunnel_connected(false);
-                eprintln!(
-                    "WARN REVERSE_TUNNEL agent={} err={err} retry_ms={}",
-                    cfg.agent_id,
-                    backoff.as_millis()
+                tracing::warn!(
+                    agent = %cfg.agent_id,
+                    error = %err,
+                    retry_ms = backoff.as_millis(),
+                    "REVERSE_TUNNEL connect failed; retrying"
                 );
             }
         }
