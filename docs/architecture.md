@@ -42,7 +42,7 @@ flowchart TD
 
         subgraph L1["Core 1..N · L1 同步 TPC 慢路径 (原生线程 · 无Tokio · 无io_uring)"]
             XSK["自持 AF_XDP 环 (XDP_SHARED_UMEM) + 40行 poll() 自适应休眠"]
-            MEM["冷热拆池: UMEM / Bumpalo / 128B FlowSlab / Stage2Slab / FlowMetaSlab / ReasmSlab"]
+            MEM["冷热拆池: UMEM / Bumpalo / 128B FlowSlab / Stage2Slab / ReasmSlab"]
             EVAL["Bit-Vector预筛 -> 有序短路求值(Typed IR) -> 按需懒DPI + 纯Rust SIMD多模"]
             DNS["全局 4-Way 全原子无UB DnsCache (仅作阻断/审计增强)"]
         end
@@ -201,14 +201,14 @@ flowchart TD
 
     subgraph C1["Core 1 · 原生同步 TPC Worker (std::thread 绑核)"]
         IO1["自持 AF_XDP 环 + 40行标准 poll() (无io_uring)"]
-        MEM1["冷热拆池: UMEM + Bumpalo + FlowSlab/Stage2/Meta/Reasm/Frag"]
+        MEM1["冷热拆池: UMEM + Bumpalo + FlowSlab/Stage2/Reasm/Frag"]
         ENG1["核内独占态: Bit-Vector预筛 + Typed IR + 懒DPI + Live DataSet"]
         RB1["分级 SPSC (高优告警环 + 常规流环)"]
     end
 
     subgraph CN["Core N · 原生同步 TPC Worker (std::thread 绑核)"]
         ION["自持 AF_XDP 环 + 40行标准 poll() (无io_uring)"]
-        MEMN["冷热拆池: UMEM + Bumpalo + FlowSlab/Stage2/Meta/Reasm/Frag"]
+        MEMN["冷热拆池: UMEM + Bumpalo + FlowSlab/Stage2/Reasm/Frag"]
         ENGN["核内独占态: Bit-Vector预筛 + Typed IR + 懒DPI + Live DataSet"]
         RBN["分级 SPSC (高优告警环 + 常规流环)"]
     end
@@ -251,15 +251,15 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **1. 包缓冲 UMEM** | 每 worker 独占 `XDP_SHARED_UMEM` | 16,384 帧 × 4KB（严禁跨包扣留 UMEM 帧，彻底杜绝双口多环 FQ 饥饿死锁） | **64 MB** |
 | **2. 瞬态 Bump Arena** | 每 worker 独占 `bumpalo` | 单包/单批临时解码草稿；批末 **`arena.reset()` O(1) 归零** | **4 MB** |
-| **3. 独立流索引 + `FlowSlab`** | SwissTable 索引（262K × `u32` ≈ 2 MB）+ **精确 128B `FlowEntry`（2 Cache Lines）** | CL0(64B)：`FlowKey(40)+snapshot_gen(4)+eval_cursor(4)+last_seen_tick(4)+stage2_idx(4)+flags(4)+pkt_cnt(2)+proto(2)`；<br>CL1(64B)：`lru(8)+cand_mask(8)+sni_hash(8)+etld1_hash(8)+ja4(8)+ja4t(4)+dns_hash(8)+meta_idx(4)+fact_mask(4)+bytes(4)`（10 万条 = 12.8 MB） | **~15 MB** |
-| **4. 懒分配深审池（Stage 2）** | 按需分配，满池 LRU 淘汰时**强制 Fail-Closed 阻断** + 单 `src_ip` 配额上限（≤64 块） | `Stage2Slab`（16K × 192B = 3.1 MB，存双向 TCP 重组头 + 160B 协议/在线统计态）+ `FlowMetaSlab`（16K × 256B = 4.2 MB，存跨包 SNI/Host/原始 JA4 串）+ `ReasmSlab`（1KB 小页 + 4KB 大页混合 = 16 MB，单流硬上限 32KB）+ `FragSlab`（2 MB，3s 回收） | **~25.3 MB** |
+| **3. 独立流索引 + `FlowSlab`** | SwissTable 索引（262K × `u32` ≈ 2 MB）+ **精确 128B `FlowEntry`（2 Cache Lines）** | CL0 `FlowEntryHot`(64B)：`key(40)+snapshot_gen(4)+matched_rule_id(4)+last_seen_tick(4)+stage2_idx(4)+flags(4)+pkt_count(2)+app_proto_id(2)`；<br>CL1 `FlowEntryMeta`(64B)：`candidate_mask(8)+sni_hash(8)+etld1_hash(8)+ja4_hash(8)+dns_domain_hash(8)+ja4t_hash(4)+lru_prev(4)+lru_next(4)+reserved(4)+fact_mask(4)+byte_count(4)`（10 万条 = 12.8 MB） | **~15 MB** |
+| **4. 懒分配深审池（Stage 2）** | 按需分配，满池 LRU 淘汰时**强制 Fail-Closed 阻断** + 单 `src_ip` 配额上限（≤64 块） | 当前实现中 `Stage2Slab` 为零载荷 O(1) 索引空闲池（配合 `ReasmSlab` 单流硬上限 32KB 与 `FragSlab` 3s 回收），跨包持久指纹直接内联在 `FlowEntryMeta` 缓存行内 | 按配置上限静态预分配 |
 
 > [!NOTE]
 > **诚实确定性 RSS 上限**：单 TPC worker 数据面固定 **~108 MB**（1 核入门模式整机数据面 ~116 MB；4 核万兆模式整机数据面 ~440 MB，含 8 MB 全局 `DnsCache`；叠加 Core 0 控制面与规则快照后，4 核整机 RSS 稳定锁定在 **< 600 MB**，绝不随恶意洪泛上涨）。
 
 ### 5.5 Rust 零 UB 与并发发布硬约束
 
-1. **双代快照发布顺序与低载释放**：Core 0 严格执行 `ArcSwap::store(new_snap)` → `POLICY_GEN.store(new_gen, Release)`；L1 在批末**及每 `10ms` `poll()` 唤醒路径**检查 `POLICY_GEN.load(Acquire)`（旧快照滞留封顶 10ms）。L1 保留 `current + prev` 双代快照让普通变更下的半截握手流自然收尾；紧急变更保留协议解析态不动，仅用 `FlowEntry + FlowMeta` 已持久化事实重放新策略，错过阶段按 `fact_mask` 标 `Missed`，绝不重置回 `Probing`。
+1. **双代快照发布顺序与低载释放**：Core 0 严格执行 `ArcSwap::store(new_snap)` → `POLICY_GEN.store(new_gen, Release)`；L1 在批末**及每 `10ms` `poll()` 唤醒路径**检查 `POLICY_GEN.load(Acquire)`（旧快照滞留封顶 10ms）。L1 保留 `current + prev` 双代快照让普通变更下的半截握手流自然收尾；紧急变更保留协议解析态不动，仅用 `FlowEntry`（含 `FlowEntryMeta` 缓存行）已持久化事实重放新策略，错过阶段按 `fact_mask` 标 `Missed`，绝不重置回 `Probing`。
 2. **100% 无 UB 共享 `DnsCache`**：采用固定 **4-Way Set-Associative Cache**（无开放寻址探测链断裂），64B 对齐槽严格为 `#[repr(C, align(64))] struct CacheSlot { seq: AtomicU64, data: [AtomicU64; 7] }`（全原子整数，杜绝 Rust Data Race UB）。读端 `seq(Acquire)` → 读 7 个 `AtomicU64(Relaxed)` → **`fence(Acquire)`** → 重读 `seq(Relaxed)`，**最多重试 2 次即返回 Miss（杜绝活锁）**；多写者用 `CAS` 抢奇数锁 + **`fence(Release)`** + 写前脏检查 + 每核写限速。
 
 ---
@@ -272,7 +272,7 @@ Retina/Iris 适用于无序监测订阅，而防火墙是严格 **First-Match**�
 
 1. **编译期（Core 0）**：使用 `cel-parser` 校验 CEL 语法并静态类型检查，编译出两份只读扁平数据：
    - **L3/L4 Bit-Vector 预索引**：2,000 条规则仅占 256B（4 个 Cache Line）。按 `(src_cidr, dst_cidr, proto, dst_port)` 查 4 个位图做按位与，~30ns 将 2,000 条规则收束为 **2~5 条候选规则号**（50→2,000 规则耗时近乎恒定，绝无节点爆炸）。
-   - **强类型扁平谓词字节码（Typed Predicate IR）**：直接按 `FieldId(u16)` 读取 `FlowEntry` / `PacketView` / `FlowMeta` 切片，**零装箱、零 `HashMap`、零堆分配**；引用 `DataSet`/`EntityTags` 仅存稳定 `set_id`/`tag_bit`，因此高频 **`PatchDataSet` 原地原子更新外部集合，永不触发策略重编**。
+   - **强类型扁平谓词字节码（Typed Predicate IR）**：直接按 `FieldId(u16)` 读取 `FlowEntry` / `PacketView` / `FlowEntryMeta` 切片，**零装箱、零 `HashMap`、零堆分配**；引用 `DataSet`/`EntityTags` 仅存稳定 `set_id`/`tag_bit`，因此高频 **`PatchDataSet` 原地原子更新外部集合，永不触发策略重编**。
 2. **执行期（L1 按优先级短路 + 懒重构）**：
    - 按候选规则序号从小到大求值；若当前最高优候选规则需要的字段尚未提取（查 `needed_fields_mask & !flow.fact_mask`），才**懒分配 `Stage2Slab`/`ReasmSlab` 并激活对应协议解析器**。
    - 一旦某高优规则命中或全部候选证伪，立即停机落叶，100% 保证**零优先级反转**且未被引用的高级协议 **0 CPU、0 内存损耗**。
@@ -289,11 +289,11 @@ Retina/Iris 适用于无序监测订阅，而防火墙是严格 **First-Match**�
 
 #### 6.2.1 协议四层归属与可选 Wasmtime 插件边界
 
-按 **① 流量覆盖面与热路径耦合度、② 是否需要首包同步 `DROP`、③ 协议解析复杂度与 CVE 攻击面** 三个客观标准，将全部协议划分为四层归属；`wasmtime` 作为独立 `exclude` crate + 可选 Cargo feature（默认关闭，不污染根零依赖 workspace）：
+按 **① 流量覆盖面与热路径耦合度、② 是否需要首包同步 `DROP`、③ 协议解析复杂度与 CVE 攻击面** 三个客观标准，将全部协议划分为四层归属；`thunderwall-wasm` 作为根 workspace 的非默认成员（`wasmtime` 经可选 Cargo feature 默认关闭，不污染 6 个核心 crate 与默认 `thunderwall-loader`）：
 
 | 分层 | 运行位置与约束 | 覆盖协议 / 能力 | 选型理由 |
 | :--- | :--- | :--- | :--- |
-| **Tier A：原生零依赖核心**（常驻必选） | 核心 6 crate 内零外部依赖、零堆分配、与 `ReasmSlab`/`DnsCache`/`JA4`/`0-RTT` 直连 | L2–L4、`TLS 1.2/1.3`、`QUIC v1/v2`（含加密 `h2`/`h3` 的 `SNI`/`ALPN`/`JA4`/`has_ech`/`0-RTT` 元数据）、`DNS`/`DNSSEC`（UDP/TCP 53、`DoT`/`DoH`/`DoQ` 元数据）、极简 `HTTP/1.1` 基础头（`Method`/`Host`/`URI` + Keep-Alive 边界）、`FET`、内置轻量外层隧道（`SSH`/`WireGuard`/`OpenVPN`） | 覆盖边界 90%+ 主体流量，必须微秒级零拷贝同步判决 |
+| **Tier A：原生核心**（常驻必选） | `thunderwall-common` 零外部依赖；核心 6 crate 默认仅含经审计的零传递依赖 `#![no_std]` crate `{foldhash, httparse, subtle}`，热路径零堆分配、与 `ReasmSlab`/`DnsCache`/`JA4`/`0-RTT` 直连 | L2–L4、`TLS 1.2/1.3`、`QUIC v1/v2`（含加密 `h2`/`h3` 的 `SNI`/`ALPN`/`JA4`/`has_ech`/`0-RTT` 元数据）、`DNS`/`DNSSEC`（UDP/TCP 53、`DoT`/`DoH`/`DoQ` 元数据）、极简 `HTTP/1.1` 基础头（`Method`/`Host`/`URI` + Keep-Alive 边界）、`FET`、内置轻量外层隧道（`SSH`/`WireGuard`/`OpenVPN`） | 覆盖边界 90%+ 主体流量，必须微秒级零拷贝同步判决 |
 | **Tier B：L1 内联 Wasmtime 插件**（可选，默认关闭） | 独立 crate；离线 AOT `.cwasm`、严格 **Fuel 指令配额**、**零 WASI 权限**、定长共享字节缓冲 ABI（禁 JSON/Protobuf 序列化）；仅在端口/首字节预过滤命中且流未终判时触发 1~N 次，**仅回写客观 `Facts` 交核心 CEL 判决** | `ZeroTier`（明文 `HELLO` 握手）、`SOCKS4/5`、`HTTP CONNECT` 扩展规则、明文 `h2c` 连接前导/首帧、明文 `IKE`、`SMB`/`RDP`/`DHCP`、企业私有/工控 OT 协议（如 `MQTT`/`Modbus` 基础头）、可选 `GRE`/`IPIP` 扩展策略 | 需要首包同步阻断，但属于长尾、易变或历史漏洞高发协议，Wasm 沙箱天然隔离崩溃与死循环 DoS |
 | **Tier C：L2 旁路 Wasmtime 插件**（可选，默认关闭） | 绝不进入转发核；独立进程消费 `FlowEventBatch` 或首包/HTTP 头采样，命中后调现有 `UpsertFlowOverride`/`PatchDataSet` 毫秒级急刹 L0（允许首包放行，换转发核 **0 尾延迟抖动**） | `HTTP` 之上深度 L7（轻 WAF、API/GraphQL/gRPC-Web/WebSocket）、明文 `h2c` 有状态 HPACK 多流审计、跨流统计反规避（`VLESS`/`Hysteria2`/`MTProto`/`Stratum`、`BitTorrent`/`PT`、慢速隐蔽 DNS / ICMP 隧道）、`NDP` 资产发现、端口扫描、低频 C2 心跳 | 解析重、规则频繁变更、依赖跨包/跨连接状态或易受 HPACK Bomb/正则回溯影响 |
 | **Tier D：集合直匹 / 明确不做** | 复用现有 `DOMAIN`/`JA4`/`CIDR`/`EntityTags` 实时集合；或不纳入边界防火墙 | SaaS/网盘/IM/远控/C2 集合直匹；加密 `h2`/`h3` 深层内容与 WAF（交由 TLS 终止网关/显式代理/主机探针，恪守无 MITM 边界）；数据库/中间件有线协议与通用载荷正则多模扫描（明确剔除） | 避免破坏弱侵入式边界定位、确定性 RSS 与最小攻击面 |
@@ -323,14 +323,14 @@ Retina/Iris 适用于无序监测订阅，而防火墙是严格 **First-Match**�
 | 架构层次 | 选定技术 / Crate | 选型理由 |
 | :--- | :--- | :--- |
 | **主体语言** | **Rust** (MSRV 1.88+) | 内存安全根除 DPI RCE、零 GC 停顿、`const_assert!` 钉死内存布局。 |
-| **核隔离与内存** | **原生 `libc` 绑核 + 自研定长冷热 Slab / Arena（零外部依赖）** | 128B `FlowEntry` + 懒分配 `Stage2`/`Meta`/`Reasm` 池，彻底消灭热路径全局堆分配，保持核心 6 crate 零外部依赖。 |
-| **内核 eBPF** | **`aya` (0.16+)** + **`aya-ebpf` (0.3)** | 100% 纯 Rust 前后端共享 `#[repr(C)]` 类型；原生 CO-RE/BTF、`BPF Link & Map Pinning`、`PERCPU_HASH`、`RingBuf`。 |
+| **核隔离与内存** | **原生 `libc` 绑核 + 自研定长冷热 Slab / Arena** | 128B `FlowEntry`（内联 `FlowEntryHot`/`FlowEntryMeta` 缓存行）+ 零载荷 `Stage2Slab` 索引池 + `ReasmSlab`，彻底消灭热路径全局堆分配；`thunderwall-common` 零外部依赖，核心 6 crate 仅含 `{foldhash, httparse, subtle}`（`afxdp`/`nfqueue` 按需启用 `libc`）。 |
+| **内核 eBPF** | **`aya` (0.16+)** + **`aya-ebpf` (0.3)** | 100% 纯 Rust 前后端共享 `#[repr(C)]` 类型；原生 CO-RE/BTF、`BPF Link & Map Pinning`、`PERCPU_HASH`、`RingBuf`（因 `aya-ebpf 0.3`/`aya 0.16` 尚未提供 `BPF_PROG_TYPE_SYSCALL`，原子驱逐辅助程序由 `thunderwall-loader/src/syscall_evict.rs` 直接组装并通过 `SYS_bpf` 加载执行）。 |
 | **报文接入与 I/O** | **自持原生 AF_XDP 封装（`thunderwall-io --features afxdp`）+ `poll()` + `PacketIo` Trait** | 完全掌控 `XDP_COPY`/`XDP_ZEROCOPY`、`XDP_SHARED_UMEM` 与独立 FQ/CQ；`PacketIo` 抽象 `AfXdpIo`（支持 `XDP_DRV` 与 `XDP_SKB` 通用回退）与 `PcapIo`（离线回归）。 |
-| **协议解析** | **纯 Rust 零外部依赖原生核心解析器（`thunderwall-io` / `thunderwall-dpi`）** | 100% 纯 Rust 零 C++ FFI、核心数据面零外部 crate 依赖，避免载荷正则/多模扫描破坏确定性 RSS 与攻击面最小化。 |
-| **可选应用层插件（默认关闭）** | **独立 `thunderwall-wasm`（`wasmtime 52`，离线 AOT `.cwasm` + Fuel 配额 + 零 WASI）** | 隔离于根零依赖 workspace 之外，以 Tier B 内联定长缓冲 ABI 承载长尾/高危协议，通过 `tw-wasm-pack` 预编译并由无 Cranelift 的 `thunderwall-loader --features wasm-aot` 加载。 |
-| **规则引擎** | **自研 CEL 子集编译器（零外部依赖）+ Bit-Vector 预索引 + 零分配 Typed IR + `InspectionPipeline`** | 保留 CEL 灵活表达力，热路径彻底零堆分配、零树爆炸、零优先级反转，支持 `LiveDataSetStore` 与 LKG 持久化。 |
-| **序列化与 RPC** | **独立 `thunderwall-rpc`（Protobuf `buffa 0.9` + `connectrpc 0.10` + `rustls`/`ring`）** | 全栈唯一序列化协议；一份服务同时支持 Connect / 原生 gRPC / gRPC-Web / `curl` JSON，内建 Prometheus `/metrics`、mTLS 热轮换与反向出站 HTTP/2 穿 NAT 纳管（零 `aws-lc`/`openssl`）。 |
-| **核间无锁遥测** | **自研分级双环 `DualTelemetryRing`（零外部依赖）** | 高优告警环 + 常规流环分离；水位 >75% 仅丢常规 `ALLOW` 并上报 `dropped_events`，严保 `DROP`/`Alert`/`Unknown` 不丢，绝不反压转发核。 |
+| **协议解析** | **纯 Rust 原生核心解析器（`thunderwall-io` / `thunderwall-dpi`）** | 100% 纯 Rust 零 C++ FFI，仅引入经审计的零传递依赖 `#![no_std]` crate（`foldhash`、`httparse`），避免载荷正则/多模扫描破坏确定性 RSS 与攻击面最小化。 |
+| **可选应用层插件（默认关闭）** | **非默认 workspace crate `thunderwall-wasm`（`wasmtime 52`，离线 AOT `.cwasm` + Fuel 配额 + 零 WASI）** | 不进 `default-members` 且默认 feature 关闭，以 Tier B 内联定长缓冲 ABI 承载长尾/高危协议，通过 `tw-wasm-pack`（`clap`/`sha2`/`tempfile`，产物权限 `0644`）预编译并由无 Cranelift 的 `thunderwall-loader --features wasm-aot` 加载。 |
+| **规则引擎** | **自研 CEL 子集编译器（`thunderwall-policy`，仅依赖 `foldhash`）+ `BoolLogic` 栈式 VM + Bit-Vector 预索引 + 零分配 Typed IR + `InspectionPipeline`** | 保留 CEL 灵活表达力，热路径彻底零堆分配、零树爆炸、零优先级反转，支持 `LiveDataSetStore`（`dataset/`）、形式化验证（`verify/`）与 LKG 持久化。 |
+| **序列化与 RPC** | **非默认 workspace crate `thunderwall-rpc`（`default = ["server"]`；Protobuf `buffa 0.9` + `connectrpc 0.10` + `rustls`/`ring`）** | 全栈唯一序列化协议；一份服务同时支持 Connect / 原生 gRPC / gRPC-Web / `curl` JSON，内建 `hyper` Prometheus `/metrics`、`tracing` stderr 诊断、mTLS 热轮换与反向出站 HTTP/2 穿 NAT 纳管（零 `aws-lc`/`openssl`）；生产 `thunderwall-l2` 经 `default-features = false` 消费客户端，零 `thunderwall-policy`/`rustls`/`tokio-rustls`。 |
+| **核间无锁遥测** | **自研分级双环 `DualTelemetryRing`（`thunderwall-api`，鉴权常值比较使用 `subtle`）** | 高优告警环 + 常规流环分离；水位 >75% 仅丢常规 `ALLOW` 并上报 `dropped_events`，严保 `DROP`/`Alert`/`Unknown` 不丢，绝不反压转发核。 |
 
 ### 7.2 低成本硬件与布线基线
 
@@ -368,7 +368,7 @@ service FirewallTelemetry {
 ```
 
 > [!TIP]
-> **单机零依赖模式**：内置 `DirReloader` 监听 `/etc/thunderwall/{rules.conf, ip_tag_v4.list, stage0_deny.list}`，进程内直调同一套规则/集合热重载逻辑，保证单机与集中纳管行为一致。
+> **单机无外部控制面模式**：内置 `DirReloader` 监听 `/etc/thunderwall/{rules.conf, ip_tag_v4.list, stage0_deny.list}`，进程内直调同一套规则/集合热重载逻辑，保证单机与集中纳管行为一致。
 
 ### 8.2 可选传输与鉴权档位（不强制 mTLS，防误曝）
 
@@ -384,22 +384,22 @@ service FirewallTelemetry {
 ```text
 thunderwall/
 ├── proto/                    # 唯一契约真源: thunderwall/v1/engine.proto
-├── crates/                   # 根 workspace（default-members: 6 个核心 crate，共享 Cargo.lock）
-│   ├── thunderwall-common/   # #![no_std] #[repr(C)] L0/L1 ABI 类型 + 统一 FNV-1a/eTLD+1 (hash.rs)
-│   ├── thunderwall-io/       # PacketIo / PcapIo / parse/{mod,ip,l4,tests}.rs / 可选 AfXdpIo (--features afxdp)
-│   ├── thunderwall-dpi/      # FlowSlab/Stage2/Meta/Reasm/IpFragReasm、DnsCache、FET、TLS/JA4、QUIC v1/v2、QuicCidTable
-│   ├── thunderwall-policy/   # CEL 子集编译器、Bit-Vector 预索引、Typed IR、LKG、LiveDataSetStore、EvictionIndex
-│   ├── thunderwall-api/      # 传输/鉴权守卫、DualTelemetryRing、StatsDeltaTracker、FileWatch
-│   ├── thunderwall-engine/   # InspectionPipeline (pipeline/{mod,types,pending_dns,fact_view,quic,eval}.rs)、驱逐扫描、背压监控
-│   ├── thunderwall-loader/   # 主守护进程（lib+bin：cli、control_bridge、file_reload、frag_bridge、map_pin、rpc_runtime、worker）
-│   ├── thunderwall-rpc/      # ConnectRPC 0.10 + buffa 0.9、Prometheus /metrics、rustls+ring 热轮换、反向出站穿 NAT 隧道
-│   ├── thunderwall-wasm/     # 可选零导入 Wasmtime Tier B 运行时与 tw-wasm-pack (--features pack)
-│   └── thunderwall-l2/       # 可选 Tier C 旁路进程（自动升级封禁、跨流启发式、外部 WAF Webhook 桥接）
-├── crates/thunderwall-ebpf/  # 独立 exclude crate：Aya 0.3 XDP 内核快路径（23 maps，bpfel-unknown-none）
+├── crates/                   # 根 workspace（10 个宿主 crate，default-members: 6 个核心 crate，共享 Cargo.lock）
+│   ├── thunderwall-common/   # #![no_std] #[repr(C)] 零外部依赖 L0/L1 ABI 类型 + 统一 FNV-1a/eTLD+1 (hash.rs) & checksum.rs
+│   ├── thunderwall-io/       # PacketIo / PcapIo / parse/{mod,ip,l4,tests}.rs / afxdp_linux/{mod,umem,socket,netdev,cpu,tests}.rs / nfqueue
+│   ├── thunderwall-dpi/      # FlowSlab/Stage2Slab/ReasmSlab/IpFragReasm、DnsCache、FET、tls/、quic/、QuicCidTable (foldhash/httparse)
+│   ├── thunderwall-policy/   # CEL 子集编译器、BoolLogic (logic.rs)、Bit-Vector、Typed IR、verify/、dataset/ (LiveDataSetStore)、LKG (foldhash)
+│   ├── thunderwall-api/      # 传输/鉴权守卫 (subtle)、DualTelemetryRing、StatsDeltaTracker、FileWatch
+│   ├── thunderwall-engine/   # InspectionPipeline (pipeline/{mod,types,pending_dns,fact_view,quic,track,eval/}.rs, FlowFlags)、驱逐扫描、背压监控
+│   ├── thunderwall-loader/   # 主守护进程（lib+bin：cli/、control_bridge/、daemon_common.rs、file_reload.rs、frag_bridge/、live_control/、map_pin.rs、nfq_daemon.rs、rpc_runtime.rs、syscall_evict.rs、worker/、xdp_daemon.rs）
+│   ├── thunderwall-rpc/      # ConnectRPC 0.10 + buffa 0.9（default = ["server"]）、hyper /metrics、tracing、rustls+ring 热轮换、反向出站穿 NAT 隧道
+│   ├── thunderwall-wasm/     # 可选零导入 Wasmtime Tier B 运行时与 tw-wasm-pack（--features pack；clap/sha2/tempfile，0644 权限产物）
+│   └── thunderwall-l2/       # 可选 Tier C 旁路进程（thunderwall-rpc default-features = false、lru、hyper Webhook、clap、tracing）
+├── crates/thunderwall-ebpf/  # 独立 exclude crate（独立 Cargo.lock）：Aya 0.3 XDP 内核快路径（23 maps，bpfel-unknown-none）
 ├── deploy/docker/            # 多阶段 Dockerfile 与最小权限 docker-compose.yml
 ├── examples/presets/         # 低误报开箱基线 rules.conf 模板（Shadow / Enforce）
 ├── plugins/tier-b/           # 官方 10 个零导入 ABI v1 Tier B Wasm 插件（.wat）
-└── scripts/check-all.sh      # 统一 fmt / clippy / test / cargo tree 依赖边界门禁
+└── scripts/check-all.sh      # 自动前置 $HOME/.cargo/bin；fmt / clippy / test / 真 bpfel-unknown-none 构建与段校验 / cargo tree 边界门禁
 ```
 
 ---
@@ -452,13 +452,13 @@ flowchart LR
 
 | 子系统 | 实现状态与核心组件 | 验证摘要 |
 | :--- | :--- | :--- |
-| **L0 eBPF XDP (`thunderwall-ebpf`)** | 23 张 map、`XDP_DRV` + `DEVMAP` 直通、分离 `ALLOW_FLOW_MAP`/`BLOCK_FLOW_MAP`、`FLOW_STATS_MAP`（`PERCPU_HASH`）、`OVERRIDE_*` 位图快跳、`STAGE0_DENY`/`STAGE0_BYPASS`/`IP_TAG_V4_MAP`/`STAGE0_RATE_V4`、显式 `bpffs` link+map pinning 与零丢失热重启（`reused=23 created=0`） | verifier 通过（`xlated 27664B`、`jited 16777B`、栈 `248B`、零 `UND`、ELF `29920B`）；`42/42 bpftool prog run`；`SIGABRT`/`SIGKILL` 保活实测 |
-| **L1 I/O 与分片 (`thunderwall-io`, `thunderwall-loader`)** | `AF_XDP` `XDP_COPY` + `XDP_SHARED_UMEM`、`PromiscGuard`、多队列对称 RSS TPC（`--queues`/`--cpus`）、独立 `tw-frag` 跨队列分片重组与零堆出口重分片（`<= 1500B` MTU、原子批量 TX）、有界 `GRE`/`IPIP`/`6in4`/`6in6` 解封装（最多 2 层、超限 Fail-Closed） | 2 队列 `veth` `XDP_DRV` 分流、IPv4/IPv6 `2042B` 重分片逐字节一致、3 层嵌套隧道 Fail-Closed 丢弃实测通过 |
-| **核心 DPI 与流安全 (`thunderwall-dpi`, `thunderwall-engine`)** | 强类型 `FlowIdx`/`Stage2Idx`/`MetaIdx`、`DomainHash`/`Etld1Hash`/`Ja4Hash`/`MonotonicSec`、共享零堆 `FixedLruMap<K, V>`（支撑 `QuicCidTable`/`PendingDnsTable`/`LifecycleTracker`/`RstMetaCache`）与 `FlowSlab` LRU 尾增量 TTL 回收；严格 L3/L4 流量规范化（`NORM_*`：IPv4 LSRR/SSRR、畸形选项、TCP 保留位 `0x0E` 且保留 `0x01` `AccECN`、非法标志位组合、`min_tcp_payload_ttl` 防低 TTL 诱饵、可选 `drop_syn_with_payload`，在任何 slab/DPI 分配前拒绝）；`JA4T` TCP SYN 指纹、`NDP` Rogue RA / `mac_mismatch`、`DNS`/`DNSSEC` 元数据（不做 `RRSIG` 验签）与 `DnsCache`、明文 HTTP/1.1 Keep-Alive 走私信号（`host_conflict`/`cl_te_conflict`/`invalid_ctl`/`path_traversal`）、零状态 `FET`、`SSH`（含分片 banner `NeedMore`）/`WireGuard`/`OpenVPN`、TLS 1.2/1.3（空策略预采集 `SNI`/`eTLD+1`/`JA4`/`has_ech`）、QUIC v1/v2 Initial 解密 + 双向确认 + 被动 `QuicCidTable` 迁移跟踪 + 短包无状态丢弃；`InspectionPipeline` 拆分自 `pipeline/`；零依赖确定性仿真测试（`dst_simulation.rs`，支持 `TW_DST_SEED` 复现） | 离线 BIND 9 DNSSEC PCAP、真实 Docker 协议抓包、8 种子混沌 DST 与差分等价验证及 Debian 13 KVM 内联测试全部通过 |
-| **策略引擎与主动干扰 (`thunderwall-policy`, `thunderwall-loader`)** | CEL 子集编译 → Bit-Vector 预索引 + 零分配 Typed IR、纯 Rust 形式化验证（`verify.rs`：IPv4/IPv6 独立原子区间划分遮蔽/不可达检测 + 保守健全的 L3/L4 不变量证明与反例见证，接入 `ApplyRuleSet(dry_run=true)` 与 `WARN POLICY_SHADOWED`）、支持 `@default_action allow\|drop\|shadow` 与 `--default-action`（含 `examples/presets/strict-allowlist-{shadow,enforce}.conf` 与无 `FlowSlab` 分配的纯 SYN 默认拒绝）、`LiveDataSetStore`（`DOMAIN`/`JA4` + `.inDataSet(...)`）、`LKG` 持久化、主动双向 `TCP RST\|ACK` 干扰、`BPF_PROG_TYPE_SYSCALL`（`BPF_F_SLEEPABLE`）原子 `flow_gen`-checked 驱逐、`--watch-dir` 原子热重载 | 策略零反转、遮蔽检测与不变量证明、实时数据集热切换、内核原子驱逐零 `L1_PKT` 与非法配置保留 LKG 实测通过 |
-| **控制面与运维加固 (`thunderwall-rpc`, `thunderwall-loader`)** | ConnectRPC 0.10 + `buffa` 0.9（`uds`/`tls_token`/`tls_mtls`/受限 `plaintext`）、Bearer RBAC、Prometheus `GET /metrics` & `GET /healthz`（默认 loopback）、`rustls`+`ring` 定时/`SIGHUP` mTLS 热轮换（LKG 保护、不断存量流）、`TW-REV-1` 反向出站 HTTP/2 穿 NAT 纳管（`250ms -> 5s` 重连退避） | 零 `aws-lc`/`openssl`；Debian 13 KVM 实测 Prometheus 指标、热轮换零中断与真实 `iptables MASQUERADE` NAT 反向纳管通过 |
-| **Tier B Wasm 插件 (`thunderwall-wasm`, `plugins/tier-b/`)** | 官方 10 个零导入、无 WASI ABI v1 `.wat` 插件（`zerotier`/`socks5`/`socks4`/`h2c`/`ike`/`smb`/`rdp`/`dhcp`/`llmnr_nbns`/`modbus`）、`tw-wasm-pack`（`--features pack`）AOT `.cwasm` 与 `manifest.sha256` 校验、无 Cranelift `thunderwall-loader --features wasm-aot` | `sha256sum -c` 10/10 OK；全部插件实机拦截与恶意 Fuel 耗尽/trap 故障隔离通过 |
-| **Tier C 旁路服务 (`thunderwall-l2`)** | 独立进程订阅 `StreamFlowEvents`：双桶滑窗自动升级封禁（`IpAllowlist` 保护）、跨流启发式（`Hll64` 慢速 DNS 隧道 + `NXDOMAIN` 客户端归因、`ExactSet32` `Hysteria2` 跳跃、`PT` 扇出、`VLESS`/`MTProto`、`Stratum`，`--heuristics`/`--heuristics-shadow`）、有界 HTTP/1.1 JSON Webhook（`GET /healthz`、`POST /v1/ban`） | `SIGKILL` 强杀旁路转发面零中断；自动封禁、白名单 `403`、启发式 Enforce/Shadow 实测零误封通过 |
+| **L0 eBPF XDP (`thunderwall-ebpf`)** | 23 张 map、`XDP_DRV` + `DEVMAP` 直通、分离 `ALLOW_FLOW_MAP`/`BLOCK_FLOW_MAP`、`FLOW_STATS_MAP`（`PERCPU_HASH`）、`OVERRIDE_*` 位图快跳、`STAGE0_DENY`/`STAGE0_BYPASS`/`IP_TAG_V4_MAP`/`STAGE0_RATE_V4`、显式 `bpffs` link+map pinning 与零丢失热重启（`reused=23 created=0`）；`check-all.sh` 实跑 `bpfel-unknown-none` `clippy -D warnings`、`release` ELF 与 `xdp`/`maps` 段检查（支持 `SKIP_BPF_BUILD=1` 跳过） | verifier 通过（`xlated 27664B`、`jited 16777B`、栈 `248B`、零 `UND`、ELF `29920B`）；`42/42 bpftool prog run`；`SIGABRT`/`SIGKILL` 保活实测 |
+| **L1 I/O 与分片 (`thunderwall-io`, `thunderwall-loader`)** | `AF_XDP` `XDP_COPY` + `XDP_SHARED_UMEM`（拆分自 `afxdp_linux/{mod,umem,socket,netdev,cpu}.rs`）、`PromiscGuard`、多队列对称 RSS TPC（`--queues`/`--cpus`、`worker/`）、独立 `tw-frag` 跨队列分片重组与零堆出口重分片（`<= 1500B` MTU、原子批量 TX、`frag_bridge/`）、有界 `GRE`/`IPIP`/`6in4`/`6in6` 解封装（最多 2 层、超限 Fail-Closed） | 2 队列 `veth` `XDP_DRV` 分流、IPv4/IPv6 `2042B` 重分片逐字节一致、3 层嵌套隧道 Fail-Closed 丢弃实测通过 |
+| **核心 DPI 与流安全 (`thunderwall-dpi`, `thunderwall-engine`)** | 强类型 `FlowIdx`/`Stage2Idx`、`DomainHash`/`Etld1Hash`/`Ja4Hash`/`MonotonicSec`、`FlowFlags`、`foldhash` 驱动的零堆 `FixedLruMap<K, V>`（支撑 `QuicCidTable`/`PendingDnsTable`/`LifecycleTracker`/`RstMetaCache`）与 `FlowSlab` LRU 尾增量 TTL 回收；严格 L3/L4 流量规范化（`NORM_*`：IPv4 LSRR/SSRR、畸形选项、TCP 保留位 `0x0E` 且保留 `0x01` `AccECN`、非法标志位组合、`min_tcp_payload_ttl` 防低 TTL 诱饵、可选 `drop_syn_with_payload`，在任何 slab/DPI 分配前拒绝）；`JA4T` TCP SYN 指纹、`NDP` Rogue RA / `mac_mismatch`、`DNS`/`DNSSEC` 元数据（不做 `RRSIG` 验签）与 `DnsCache`、`httparse` 驱动的明文 HTTP/1.1 Keep-Alive 走私信号（`host_conflict`/`cl_te_conflict`/`invalid_ctl`/`path_traversal`）、零状态 `FET`、`SSH`（含分片 banner `NeedMore`）/`WireGuard`/`OpenVPN`、TLS 1.2/1.3（`tls/`，空策略预采集 `SNI`/`eTLD+1`/`JA4`/`has_ech`）、QUIC v1/v2 Initial 解密 + 双向确认 + 被动 `QuicCidTable` 迁移跟踪 + 短包无状态丢弃（`quic/`）；`InspectionPipeline` 拆分自 `pipeline/`（含 `eval/`）；零依赖确定性仿真测试（`dst_simulation.rs`，支持 `TW_DST_SEED` 复现） | 离线 BIND 9 DNSSEC PCAP、真实 Docker 协议抓包、8 种子混沌 DST 与差分等价验证及 Debian 13 KVM 内联测试全部通过 |
+| **策略引擎与主动干扰 (`thunderwall-policy`, `thunderwall-loader`)** | CEL 子集编译 → `BoolLogic` 栈式 VM（`logic.rs`）+ Bit-Vector 预索引 + 零分配 Typed IR、纯 Rust 形式化验证（`verify/`：IPv4/IPv6 独立原子区间划分遮蔽/不可达检测 + 保守健全的 L3/L4 不变量证明与反例见证，接入 `ApplyRuleSet(dry_run=true)` 与 `WARN POLICY_SHADOWED`）、支持 `@default_action allow\|drop\|shadow` 与 `--default-action`（含 `examples/presets/strict-allowlist-{shadow,enforce}.conf` 与无 `FlowSlab` 分配的纯 SYN 默认拒绝）、`dataset/`（`LiveDataSetStore`：`DOMAIN`/`JA4` + `.inDataSet(...)` 原地增量更新）、`LKG` 持久化、主动双向 `TCP RST\|ACK` 干扰、`BPF_PROG_TYPE_SYSCALL`（`BPF_F_SLEEPABLE`）原子 `flow_gen`-checked 驱逐（因 `aya-ebpf 0.3`/`aya 0.16` 尚未提供该程序类型，由 `syscall_evict.rs` 直接组装并经 `SYS_bpf` 调用）、`--watch-dir` 原子热重载、`cli/`/`control_bridge/`（`thiserror` `OverrideError`）/`live_control/`、`clap`/`signal-hook`/`tracing` | 策略零反转、遮蔽检测与不变量证明、实时数据集热切换、内核原子驱逐零 `L1_PKT` 与非法配置保留 LKG 实测通过 |
+| **控制面与运维加固 (`thunderwall-rpc`, `thunderwall-loader`)** | `default = ["server"]` 的 ConnectRPC 0.10 + `buffa` 0.9（`uds`/`tls_token`/`tls_mtls`/受限 `plaintext`）、`subtle` 常值 Bearer RBAC、`hyper` Prometheus `GET /metrics` & `GET /healthz`（默认 loopback）、`rustls`+`ring` 定时/`SIGHUP` mTLS 热轮换（LKG 保护、不断存量流）、`TW-REV-1` 反向出站 HTTP/2 穿 NAT 纳管（`250ms -> 5s` 重连退避）、非标记诊断经 `tracing` 输出至 stderr（保留 runbook 关键 stdout 标记） | 零 `aws-lc`/`openssl`；Debian 13 KVM 实测 Prometheus 指标、热轮换零中断与真实 `iptables MASQUERADE` NAT 反向纳管通过 |
+| **Tier B Wasm 插件 (`thunderwall-wasm`, `plugins/tier-b/`)** | 官方 10 个零导入、无 WASI ABI v1 `.wat` 插件（`zerotier`/`socks5`/`socks4`/`h2c`/`ike`/`smb`/`rdp`/`dhcp`/`llmnr_nbns`/`modbus`）、`tw-wasm-pack`（`--features pack`；`clap`/`sha2`/`tempfile`，产物显式设 `0644` Unix 权限）AOT `.cwasm` 与 `manifest.sha256` 校验、无 Cranelift `thunderwall-loader --features wasm-aot` | `sha256sum -c` 10/10 OK；全部插件实机拦截与恶意 Fuel 耗尽/trap 故障隔离通过 |
+| **Tier C 旁路服务 (`thunderwall-l2`)** | 独立进程订阅 `StreamFlowEvents`（`thunderwall-rpc` 使用 `default-features = false`，零 `thunderwall-policy`/`rustls`/`tokio-rustls`）：`lru` 驱动的双桶滑窗自动升级封禁（`IpAllowlist` 保护）、跨流启发式（`Hll64` 慢速 DNS 隧道 + `NXDOMAIN` 客户端归因、`ExactSet32` `Hysteria2` 跳跃、`PT` 扇出、`VLESS`/`MTProto`、`Stratum`，`--heuristics`/`--heuristics-shadow`）、`hyper` 有界 HTTP/1.1 JSON Webhook（`GET /healthz`、`POST /v1/ban`）、`clap` + `tracing` stderr 诊断 | `SIGKILL` 强杀旁路转发面零中断；自动封禁、白名单 `403`、启发式 Enforce/Shadow 实测零误封通过 |
 | **单口模式 (`host` / `side-router`)** | 纯 Rust 零依赖 `nfqueue_abi` + 零 FFI `NETLINK_NETFILTER` `NfqueueSocket`（`thunderwall-io --features nfqueue`），复用 `InspectionPipeline::inspect_ip_packet`（`NFQA_SKB_CSUMNOTREADY` 仅跳过 L4 校验、仍校验 IPv4 头校验和）；`nftables` 双链 `ct mark`（`priority 0` 检视 + `priority 5` 提交与可选 `TCP RST`）大象流卸载 + 可选 `masquerade` SNAT；`side-router` 强制校验 `ip_forward=1` 与 `send_redirects=0` | `inline`/`span`、`host`、`side-router` 正交解耦；不引入 `XDP_TX + bpf_fib_lookup` 也不自研 NAT/Conntrack；`queue flags bypass` 保证崩溃秒级 Fail-Open |
 
 ### 尚存诚实边界
@@ -469,3 +469,4 @@ flowchart LR
 4. 主动 `send_rst` 属于尽力而为 TCP 干扰（对 QUIC/UDP 无效）；可靠阻断仍须依赖 Tier 1B 串接或上游 ACL/FlowSpec。
 5. `DOMAIN`/`JA4` 实时集合运行在 Stage 1（L1 worker 零堆匹配），而非 eBPF L0 map；L0 继续专注 `IP_TAG_V4_MAP`/`STAGE0_DENY`/`STAGE0_BYPASS` 无状态拦截。
 6. 单口 `side-router` / `host` 模式走 `NFQUEUE` + `nftables ct mark` 而非 `XDP_TX`：崩溃/被 `SIGKILL` 时由 `queue flags bypass` 自动 Fail-Open，但单口旁路由主机**整机掉电或死机没有物理 Bypass**（默认网关指向它时必然断网，生产高可用须配合 Keepalived/VRRP 主备）。
+7. `aya-ebpf 0.3` / `aya 0.16` 尚未提供 `BPF_PROG_TYPE_SYSCALL` 程序类型封装，因此 `thunderwall-loader/src/syscall_evict.rs` 直接组装字节码并通过 `SYS_bpf`（`BPF_PROG_LOAD` + `BPF_PROG_TEST_RUN`）执行原子 `flow_gen`-checked 驱逐（加载失败时打印 `WARN EVICT_PROG` 并回退用户态驱逐）。

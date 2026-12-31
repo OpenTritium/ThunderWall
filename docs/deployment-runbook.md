@@ -145,11 +145,11 @@ sudo systemctl enable --now thunderwall.service
 |  | `--send-rst` | 对策略阻断 TCP 流主动注入双向 `TCP RST\|ACK`（亦支持 Tier 1A `--span --send-rst`；RPC `UpsertFlowOverride(send_rst=true)` 无需此参数） |
 |  | `--no-eager-tls` | 关闭默认开启的空策略 TLS/QUIC 指纹预采集（关闭后空策略存量流无法按 SNI/JA4 回溯驱逐） |
 |  | `--default-action allow\|drop\|shadow` | 设置启动初始策略与 RPC `ApplyRuleSet` 的默认动作（默认 `allow`；`rules.conf` 中的 `@default_action` 会覆盖文件热加载快照） |
-| **Wasm AOT 插件（`--features wasm-aot`）** | `--wasm-plugin <path>` / `--wasm-fuel <n>` / `--wasm-max-mem-kib <n>` | 仅加载由 `tw-wasm-pack` 预编译的信任 `.cwasm` 制品（拒绝原始 `.wasm`），官方 10 插件包见 [plugins/tier-b/](../plugins/tier-b/) |
-| **Prometheus 指标（`--features rpc`）** | `--metrics-bind <addr>` / `--unsafe-allow-metrics-non-loopback` | 默认仅允许 loopback；暴露 `GET /metrics`（`0.0.4` 文本格式）与 `GET /healthz`（`405`/`404`、头上限 `8 KiB`、超时 `5s`、并发 `32`） |
+| **Wasm AOT 插件（`--features wasm-aot`）** | `--wasm-plugin <path>` / `--wasm-fuel <n>` / `--wasm-max-mem-kib <n>` | 仅加载由 `tw-wasm-pack` 预编译的信任 `.cwasm` 制品（拒绝原始 `.wasm`；`tw-wasm-pack` 显式输出 `0644` Unix 权限，便于非 root 账号读取），官方 10 插件包见 [plugins/tier-b/](../plugins/tier-b/) |
+| **Prometheus 指标（`--features rpc`）** | `--metrics-bind <addr>` / `--unsafe-allow-metrics-non-loopback` | 默认仅允许 loopback；基于 `hyper` 暴露 `GET /metrics`（`0.0.4` 文本格式）与 `GET /healthz`（`405`/`404`、头上限 `8 KiB`、超时 `5s`、并发 `32`） |
 | **mTLS 热轮换（`--features rpc`）** | `--rpc-tls-cert` / `--rpc-tls-key` / `--rpc-tls-client-ca` / `--rpc-tls-reload-ms` | 纯 `rustls`+`ring`，定时检测内容指纹变更并响应 **`SIGHUP`** 即时原子热轮换；PEM 损坏保留 LKG 且存量 HTTP/2 流零中断 |
 | **反向出站穿 NAT（`--features rpc`）** | `--reverse-connect <host:port>` / `--reverse-agent-id <id>` / `--reverse-tls-{ca,sni,cert,key}` / `--unsafe-allow-plaintext-reverse` | 默认拒绝非 loopback 明文远端隧道；断线按 `250ms -> 5s` 退避重连，拨号前热重载客户端 TLS 凭证 |
-| **Tier C 旁路（`thunderwall-l2`）** | `--heuristics` / `--heuristics-shadow` / `--webhook-bind <addr>` | 跨流启发式（`Hll64` 慢速 DNS 隧道 + `NXDOMAIN` 客户端归因、`ExactSet32` `Hysteria2` 跳跃、`PT` 扇出、`VLESS`/`MTProto`、`Stratum`）与有界 HTTP/1.1 JSON Webhook（`GET /healthz`、`POST /v1/ban`） |
+| **Tier C 旁路（`thunderwall-l2`）** | `--heuristics` / `--heuristics-shadow` / `--webhook-bind <addr>` | 生产构建经 `thunderwall-rpc`（`default-features = false`）解耦，零 `thunderwall-policy`/`rustls`/`tokio-rustls`；跨流启发式（`lru` + `Hll64` 慢速 DNS 隧道 + `NXDOMAIN` 客户端归因、`ExactSet32` `Hysteria2` 跳跃、`PT` 扇出、`VLESS`/`MTProto`、`Stratum`）与 `hyper` 有界 HTTP/1.1 JSON Webhook（`GET /healthz`、`POST /v1/ban`） |
 
 ---
 
@@ -205,29 +205,46 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 
 ## 4. 运维核查、故障恢复与 KVM 验证注意事项
 
-### 4.1 关键日志标记
+### 4.1 关键日志标记（`stdout` 契约标记 vs `tracing` `stderr` 诊断）
+
+`thunderwall-loader` 与 `thunderwall-l2` 保留运维自动化依赖的 **`stdout` 标记**，其余非标记诊断统一经 `tracing` 写入 **`stderr`**（受 `RUST_LOG` 控制，默认 `info`）。
+
+#### 保留的 `stdout` 标记
 
 | 日志标记 | 含义 |
 | :--- | :--- |
+| `READY ...` | 数据面与控制面就绪（XDP 模式含 `iface_a`/`iface_b`/`mode`/`queues`/`frag_worker`；NFQUEUE 模式含 `mode`/`iface`/`queues`/`nfq_base`/`nft_table`） |
 | `BPF_MAPS dir=<path> pinned=23 reused=<n> created=<m>` | 23 张 `thunderwall-ebpf` maps 的 `bpffs` pinning 创建/复用统计（热重启应为 `reused=23 created=0`） |
 | `XDP_LINK iface=<if> action=<attached\|replaced> ...` | XDP `bpf_link` 首次挂载或 `bpf_link_update` 原地原子替换 |
 | `PROMISC iface=<if> enabled=<bool> already=<bool>` | `PromiscGuard` 自动开启网卡混杂模式 |
 | `CPU_PIN worker=<w> cpu=<n>` | L1 / 分片 worker 线程绑定核（在 Core 0 `tw-core0-rpc` 启动后执行） |
 | `FRAG_WORKER worker=<w> status=ready` | `--frag-worker` 独立跨队列分片收敛线程就绪 |
+| `WASM_PLUGINS loaded=<count> worker=<w>` | Tier B `.cwasm` 插件在 worker 线程加载完成 |
 | `EVICT_PROG mode=bpf_syscall` | `BPF_PROG_TYPE_SYSCALL`（`BPF_F_SLEEPABLE`）内核原子驱逐辅助程序加载成功 |
 | `RST_INJECT sent=<n> reason=<override\|policy>` | 主动发送校验和合法的双方向 `TCP RST\|ACK` 帧 |
 | `RPC_READY addr=<unix://\|http://\|https://...>` | ConnectRPC 监听就绪 |
 | `METRICS_READY addr=http://<bind>` | Prometheus `/metrics` 与 `/healthz` 监听就绪 |
-| `TLS_RELOAD generation=<n> mtls=<bool>` | 服务端 TLS/mTLS 凭证原子热轮换成功（失败打 `WARN TLS_RELOAD ... keeping LKG`） |
 | `REVERSE_READY addr=<addr> agent=<id> tls=<bool>` | 反向出站 ConnectRPC 纳管任务已启动 |
-| `REVERSE_TUNNEL state=<connected\|disconnected> agent=<id> addr=<addr>` | 反向出站隧道连接状态迁移（重连失败打 `WARN REVERSE_TUNNEL ... retry_ms=<n>`） |
-| `WATCH_POLICY rules=<n> default=<allow\|drop\|shadow> evict=<bool> evicted=<m>` | `--watch-dir` 原子热加载 `rules.conf` 成功（失败打 `WARN WATCH_RELOAD ... keeping LKG policy`） |
-| `WATCH_DATASET kind=<IpTagV4\|Stage0DenyCidr> ...` | `--watch-dir` 增量更新 Stage 0 map 成功 |
-| `RPC_DATASET kind=<...> replace_all=<bool> ...` | ConnectRPC `PatchDataSet` 增量或零盲区全量替换成功 |
+| `WATCH_POLICY rules=<n> default=<allow\|drop\|shadow> evict=<bool> evicted=<m>` | `--watch-dir` 原子热加载 `rules.conf` 成功 |
+| `WATCH_DATASET kind=<IpTagV4\|Stage0DenyCidr> upserts=<n> deletes=<m>` | `--watch-dir` 增量更新 Stage 0 map 成功 |
+| `RPC_DATASET kind=<...> replace_all=<bool> upserts=<n> deletes=<m>` | ConnectRPC `PatchDataSet` 增量或零盲区全量替换成功 |
 | `RPC_OVERRIDE_REAP count=<n> mask=0x<hex>` | `OverrideTracker` 回收过期急刹并更新/清零 `override_active_mask` |
 | `L1_FRAG status=reassembled_forward len=<n> frags=<k> ...` | 重组分片按出口 MTU 重分片并原子批量入队 TX |
-| `L2_HEURISTIC_ALERT ... action=<escalate\|shadow>` | `thunderwall-l2` 跨流启发式命中（`--heuristics-shadow` 不写 `OVERRIDE_*`） |
-| `STOP reason=<signal\|timeout> rx=<n> tx=<n> drop=<n> arp=<n>` | 正常退出统计摘要 |
+| `STOP reason=<signal\|timeout> rx=<n> tx=<n> drop=<n> ...` | 正常退出统计摘要（XDP 模式另含 `arp=<n>`） |
+| `L2_READY telemetry=<bool> heuristics=<...> webhook=<...> ...` | `thunderwall-l2` 旁路进程就绪 |
+| `L2_WEBHOOK_BAN target=<ip> source=<...> reason=<...> ttl=<n> override_id=<id>` | Webhook `POST /v1/ban` 成功下发应急封禁 |
+| `L2_STOP reason=signal` | `thunderwall-l2` 旁路进程优雅停止 |
+
+#### `tracing` `stderr` 诊断事件
+
+| 事件 / 消息 | 级别与含义 |
+| :--- | :--- |
+| `TLS_RELOAD credentials rotated` / `TLS_RELOAD failed; keeping LKG` | `info` / `warn`：服务端 TLS/mTLS 凭证原子热轮换成功或保留 LKG（含 `generation`、`mtls`、`error` 结构化字段） |
+| `REVERSE_TUNNEL connected` / `disconnected` / `connect failed; retrying` | `info` / `warn`（配置非法为 `error`）：反向出站隧道状态迁移与退避重连（含 `agent`、`addr`、`retry_ms` 字段） |
+| `L2_ESCALATE` / `L2_ESCALATE failed` | `info` / `warn`：`thunderwall-l2` 自动升级封禁结果（含 `ip`、`ttl`、`score`、`reason`、`override_id` 字段） |
+| `L2_HEURISTIC_ALERT`（`action=shadow`） / `L2_HEURISTIC_ESCALATE`（`action=escalate`） | `info` / `warn`：`thunderwall-l2` 跨流启发式命中（`--heuristics-shadow` 不写 `OVERRIDE_*`） |
+| `RPC_POLICY` / `RPC_OVERRIDE` / `RPC_OVERRIDE_REVOKE` / `ARP_EVENT` | `info`：RPC 策略/急刹变更与 ARP 摘要事件 |
+| `WARN WATCH_RELOAD` / `WARN WATCH_DATASET` / `WARN RPC_DATASET` / `WARN RPC_OVERRIDE` / `WARN RPC_OVERRIDE_REAP` / `WARN EVICT_PROG` / `WARN POLICY_SHADOWED` / `WARN SYSCTL` / `WARN LKG_SAVE` / `WARN NFT_DELETE` / `WARN XDP_LINK` | `warn`：各类可降级告警或策略保留 LKG 提示（按结构化字段输出至 `stderr`） |
 
 ### 4.2 内核与 Map 状态检查
 
@@ -248,13 +265,15 @@ sudo rm -f /sys/fs/bpf/thunderwall/maps/*
 sudo ip link set eth1 promisc off && sudo ip link set eth2 promisc off
 ```
 
-- `rules.conf` 解析/CEL 编译失败或被误删时，`DirReloader` 打印 `WARN WATCH_RELOAD` 并**保留当前 LKG 策略**。
+- `rules.conf` 解析/CEL 编译失败或被误删时，`DirReloader` 经 `tracing::warn!` 向 `stderr` 输出 `WARN WATCH_RELOAD` 并**保留当前 LKG 策略**。
 - `ip_tag_v4.list` / `stage0_deny.list` 解析失败时保持 LKG 条目；文件被明确删除时会增量清空对应 Stage 0 条目。
 
 ### 4.4 Debian 13 KVM 验证与 eBPF 工具注意事项
 
 - **推荐使用 Debian 13 (`trixie`) `nocloud` qcow2 镜像**（Linux `6.12` LTS，自带 BTF 与 `AF_XDP`），搭配 `virtio-net-pci`（支持 `XDP_DRV` + `AF_XDP XDP_COPY`）。
 - **`aya-ebpf 0.3` ELF 段限制**：产出旧式 `maps` ELF 段，`bpftool prog load`（libbpf v1.0+）会拒绝加载；加载与 pin 必须通过 `thunderwall-loader`（`aya 0.16`）。
+- **`aya 0.16` `BPF_PROG_TYPE_SYSCALL` 边界**：`aya-ebpf 0.3` 与 `aya 0.16` 尚未提供 `BPF_PROG_TYPE_SYSCALL` 程序类型封装，因此 `thunderwall-loader/src/syscall_evict.rs` 直接组装可休眠驱逐字节码并通过 `SYS_bpf`（`BPF_PROG_LOAD` + `BPF_PROG_TEST_RUN`）执行原子 `flow_gen`-checked 驱逐；加载失败时输出 `WARN EVICT_PROG` 至 `stderr` 并回退用户态驱逐。
+- **`./scripts/check-all.sh` eBPF 验证**：脚本会自动把 `$HOME/.cargo/bin` 前置到 `PATH`，实跑 `bpfel-unknown-none` 的 `cargo +nightly clippy -- -D warnings`、`--release` ELF 构建，并在存在 `llvm-objdump` 时校验 `xdp` 与 `maps` 段；仅在缺少 `bpf-linker`/nightly 的环境中才应设置 `SKIP_BPF_BUILD=1` 跳过。
 - **`bpftool prog run` `ctx_in`**：Linux `bpf_prog_test_run_xdp` 不会自动填充 `xdp_md.data_end`，须在字节偏移 `4` 写入 `data.len() as u32`，并在偏移 `12`（`ingress_ifindex`）写入客体真实网卡索引（如 `lo=1`）。
 - **`ip netns exec` 私有 `/sys` 挂载**：每次 `ip netns exec` 会创建独立的 `/sys` 挂载命名空间，在测试 netns 内启动 `thunderwall-loader` 时需在同一条命令内先 `mount -t bpf bpffs /sys/fs/bpf && mkdir -p /sys/fs/bpf/thunderwall && exec thunderwall-loader ...`。
 - **测试 `veth` IPv6 噪声**：新建 netns `veth` 会发送 IPv6 RS/NS 帧，编写精确 `L1_PKT` 丢弃断言时建议禁用测试 netns IPv6 并按探测帧长度锚定匹配。
@@ -280,7 +299,7 @@ sudo ip link set eth1 promisc off && sudo ip link set eth2 promisc off
 sudo sysctl -w net.ipv4.ip_forward=1
 sudo sysctl -w net.ipv4.conf.all.send_redirects=0
 sudo sysctl -w net.ipv4.conf.eth0.send_redirects=0
-# 若为严格 rp_filter=1，建议改为松散模式 2（启动会打印 WARN SYSCTL）：
+# 若为严格 rp_filter=1，建议改为松散模式 2（启动会经 tracing 向 stderr 输出 WARN SYSCTL）：
 sudo sysctl -w net.ipv4.conf.all.rp_filter=2
 sudo sysctl -w net.ipv4.conf.eth0.rp_filter=2
 ```
