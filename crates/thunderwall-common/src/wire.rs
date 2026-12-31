@@ -6,7 +6,8 @@ use core::net::{Ipv4Addr, Ipv6Addr};
 
 pub const ETH_HDR_LEN: usize = 14;
 pub const VLAN_HDR_LEN: usize = 4;
-/// Ethernet/IPv4 ARP message with six-byte hardware addresses.
+/// Ethernet/`IPv4` ARP message length per [RFC 826](https://www.rfc-editor.org/rfc/rfc826.html).
+/// The fixed header takes 8 bytes. Sender and target each add a 6-byte MAC and a 4-byte `IPv4` address.
 pub const ARP_IPV4_LEN: usize = 28;
 pub const IPV4_MIN_HDR_LEN: usize = 20;
 pub const IPV4_MAX_HDR_LEN: usize = 60;
