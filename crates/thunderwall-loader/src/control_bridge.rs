@@ -10,35 +10,38 @@
 use std::collections::{HashMap as StdHashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
+use std::ops::{Deref, DerefMut};
 
 use aya::Pod;
 use aya::maps::{HashMap, MapData, PerCpuHashMap};
 use thunderwall_api::{DualTelemetryRing, StatsDeltaTracker};
 use thunderwall_common::{
     AllowFlowVal, BlockFlowVal, CFG_FLAG_IP_TAG_ACTIVE, CFG_FLAG_STAGE0_BYPASS_ACTIVE,
-    CanonicalFlowKey, FlowStats, OVERRIDE_FLAG_BYPASS, OVERRIDE_MASK_CIDR, OVERRIDE_MASK_FLOW,
-    OVERRIDE_MASK_IPV4, OVERRIDE_MASK_IPV6,
+    CanonicalFlowKey, FlowStats, GlobalCfg, OVERRIDE_FLAG_BYPASS, OVERRIDE_MASK_CIDR,
+    OVERRIDE_MASK_FLOW, OVERRIDE_MASK_IPV4, OVERRIDE_MASK_IPV6,
 };
 use thunderwall_engine::{AllowEntry, EvictMapOps};
 
 /// `BlockFlowVal::reason` tag written for emergency control-plane overrides.
 pub const OVERRIDE_REASON_CONTROL: u16 = 3;
 
-/// `Pod` wrapper matching `thunderwall-ebpf`'s `GlobalCfg` (exact 32 bytes).
-#[repr(C)]
+/// `Pod` wrapper around shared [`thunderwall_common::GlobalCfg`] (exact 32 bytes).
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PodGlobalCfg {
-    pub override_active_mask: u32,
-    pub default_fail_mode: u32,
-    pub ifindex_a: u32,
-    pub ifindex_b: u32,
-    pub deploy_mode: u32,
-    pub l2_flags: u32,
-    pub frag_xsk_slot: u32,
-    pub reserved: u32,
+pub struct PodGlobalCfg(pub GlobalCfg);
+impl Deref for PodGlobalCfg {
+    type Target = GlobalCfg;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl DerefMut for PodGlobalCfg {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 const _: () = assert!(core::mem::size_of::<PodGlobalCfg>() == 32);
-// SAFETY: `PodGlobalCfg` is `#[repr(C)]` with only `u32` fields and no padding.
+// SAFETY: `GlobalCfg` is `#[repr(C)]` with only `u32` fields and no padding.
 unsafe impl Pod for PodGlobalCfg {}
 
 /// `Pod` wrapper matching `CanonicalFlowKey` (exact 40 bytes).

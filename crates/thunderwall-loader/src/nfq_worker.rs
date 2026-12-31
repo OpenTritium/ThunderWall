@@ -80,11 +80,11 @@ pub fn spawn_nfq_worker(params: NfqWorkerParams) -> Result<WorkerHandle, String>
 }
 
 fn resolve_nfq_verdict(
-    outcome: PacketOutcome,
+    outcome: &PacketOutcome,
     send_rst: bool,
     allow_gen: u32,
 ) -> (bool, Option<u32>) {
-    match (outcome.verdict, outcome.offload) {
+    match (outcome.verdict, outcome.offload.as_ref()) {
         (
             PacketVerdict::Drop,
             Some(
@@ -128,15 +128,14 @@ fn handle_nfq_packet(
     now_sec: u32,
     counters: &WorkerCounters,
 ) -> (bool, Option<u32>) {
+    // Keep report.decisions bounded in long-running workers; verdict emission reads outcome.decision.
     report.decisions.clear();
     let outcome = pipeline.inspect_ip_packet(pkt.payload, pkt.csum_not_ready(), now_sec, report);
-    let allow_pending = report
-        .decisions
-        .last()
-        .is_some_and(|d| pipeline.is_flow_allow_pending(&d.flow_key));
+    let decision = outcome.decision.as_ref();
+    let allow_pending = decision.is_some_and(|d| pipeline.is_flow_allow_pending(&d.flow_key));
     emit_verdict_if_enabled(
-        outcome,
-        report.decisions.last(),
+        &outcome,
+        decision,
         allow_pending,
         #[cfg(feature = "rpc")]
         params.common.telemetry_ring.as_deref(),
@@ -152,7 +151,7 @@ fn handle_nfq_packet(
     }
 
     let (accept, mark) = resolve_nfq_verdict(
-        outcome,
+        &outcome,
         params.common.send_rst,
         params.allow_gen.load(Ordering::Relaxed),
     );
@@ -271,9 +270,10 @@ mod tests {
     fn resolve_nfq_verdict_maps_all_outcomes() {
         assert_eq!(
             resolve_nfq_verdict(
-                PacketOutcome {
+                &PacketOutcome {
                     verdict: PacketVerdict::Forward,
                     offload: None,
+                    decision: None,
                 },
                 true,
                 5
@@ -282,9 +282,10 @@ mod tests {
         );
         assert_eq!(
             resolve_nfq_verdict(
-                PacketOutcome {
+                &PacketOutcome {
                     verdict: PacketVerdict::Drop,
                     offload: None,
+                    decision: None,
                 },
                 true,
                 5
@@ -293,9 +294,10 @@ mod tests {
         );
         assert_eq!(
             resolve_nfq_verdict(
-                PacketOutcome {
+                &PacketOutcome {
                     verdict: PacketVerdict::Hold,
                     offload: None,
+                    decision: None,
                 },
                 true,
                 5
@@ -305,21 +307,23 @@ mod tests {
         let allow_out = PacketOutcome {
             verdict: PacketVerdict::Forward,
             offload: Some(dummy_offload(RuleAction::Allow, IP_PROTO_TCP)),
+            decision: None,
         };
         assert_eq!(
-            resolve_nfq_verdict(allow_out, true, 5),
+            resolve_nfq_verdict(&allow_out, true, 5),
             (true, Some(0xA000_0005))
         );
         let block_out = PacketOutcome {
             verdict: PacketVerdict::Drop,
             offload: Some(dummy_offload(RuleAction::Drop, IP_PROTO_TCP)),
+            decision: None,
         };
         assert_eq!(
-            resolve_nfq_verdict(block_out, false, 5),
+            resolve_nfq_verdict(&block_out, false, 5),
             (true, Some(NFQ_MARK_BLOCK))
         );
         assert_eq!(
-            resolve_nfq_verdict(block_out, true, 5),
+            resolve_nfq_verdict(&block_out, true, 5),
             (true, Some(NFQ_MARK_BLOCK_RST))
         );
 
@@ -327,9 +331,10 @@ mod tests {
         let udp_block_out = PacketOutcome {
             verdict: PacketVerdict::Drop,
             offload: Some(dummy_offload(RuleAction::Drop, 17)),
+            decision: None,
         };
         assert_eq!(
-            resolve_nfq_verdict(udp_block_out, true, 5),
+            resolve_nfq_verdict(&udp_block_out, true, 5),
             (true, Some(NFQ_MARK_BLOCK))
         );
     }
@@ -339,18 +344,20 @@ mod tests {
         let tcp_block = PacketOutcome {
             verdict: PacketVerdict::Drop,
             offload: Some(dummy_offload(RuleAction::Drop, IP_PROTO_TCP)),
+            decision: None,
         };
         assert_eq!(
-            resolve_nfq_verdict(tcp_block, true, 5),
+            resolve_nfq_verdict(&tcp_block, true, 5),
             (true, Some(NFQ_MARK_BLOCK_RST))
         );
 
         let udp_block = PacketOutcome {
             verdict: PacketVerdict::Drop,
             offload: Some(dummy_offload(RuleAction::Drop, 17)),
+            decision: None,
         };
         assert_eq!(
-            resolve_nfq_verdict(udp_block, true, 5),
+            resolve_nfq_verdict(&udp_block, true, 5),
             (true, Some(NFQ_MARK_BLOCK))
         );
     }

@@ -32,7 +32,7 @@ pub use umem::{FramePool, FramePoolError};
 /// Borrowed single-packet view valid only within the current processing call stack.
 ///
 /// Never cache a `PacketView` across packets or batches; copy cross-packet fields
-/// into `FlowEntry` / `FlowMeta` before returning.
+/// into `FlowEntry` before returning.
 #[derive(Clone, Copy, Debug)]
 pub struct PacketView<'a> {
     pub frame: &'a [u8],

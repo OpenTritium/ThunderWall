@@ -1,7 +1,7 @@
 //! Lazy DPI orchestration, policy evaluation, decision tracking, and helpers.
 
 use thunderwall_common::{
-    DomainHash, EVASION_SIGNAL_DNS_INVALID_PROTO, EVASION_SIGNAL_DNS_MISMATCH,
+    AppProtoId, DomainHash, EVASION_SIGNAL_DNS_INVALID_PROTO, EVASION_SIGNAL_DNS_MISMATCH,
     EVASION_SIGNAL_DPI_TRUNCATED, EVASION_SIGNAL_HTTP_CL_TE_CONFLICT,
     EVASION_SIGNAL_HTTP_HOST_CONFLICT, EVASION_SIGNAL_HTTP_INVALID_CTL,
     EVASION_SIGNAL_HTTP_PATH_TRAVERSAL, EVASION_SIGNAL_NDP_MAC_MISMATCH,
@@ -1190,25 +1190,30 @@ fn collect_evasion_signals(view: &LiveFactView<'_, '_>) -> u32 {
 }
 
 fn classify_app_proto_id(view: &LiveFactView<'_, '_>) -> u16 {
-    if let Some(dns) = view.dns.as_ref()
+    let proto = if let Some(dns) = view.dns.as_ref()
         && dns.valid_proto
     {
-        if dns.is_response { 5 } else { 4 }
+        if dns.is_response {
+            AppProtoId::DnsResponse
+        } else {
+            AppProtoId::DnsQuery
+        }
     } else if view.quic_is_quic {
-        2
+        AppProtoId::Quic
     } else if view.has_ja4 {
-        1
+        AppProtoId::Tls
     } else if view.http.is_some() {
-        3
+        AppProtoId::Http
     } else if view.ssh.is_some() {
-        6
+        AppProtoId::Ssh
     } else if view.wg_kind.is_some() {
-        7
+        AppProtoId::WireGuard
     } else if view.ovpn.is_some() {
-        8
+        AppProtoId::OpenVpn
     } else {
-        0
-    }
+        AppProtoId::Unknown
+    };
+    proto.as_u16()
 }
 
 pub(super) fn evaluate_packet(

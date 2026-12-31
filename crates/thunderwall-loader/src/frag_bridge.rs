@@ -4,6 +4,7 @@
 //! preserves zero-copy `AF_XDP` forwarding. Incomplete, malformed, overlapping, timed-out, or
 //! over-capacity fragments are held or dropped fail-closed without forwarding uninspected bytes.
 
+use thunderwall_common::checksum::ones_complement_checksum;
 use thunderwall_dpi::frag::{
     DEFAULT_FRAG_TIMEOUT_MS, DEFAULT_MAX_DATAGRAM_BYTES, DEFAULT_MAX_DATAGRAMS, FragError,
     FragInput, FragKey, FragStatus, IpFragReasm,
@@ -394,15 +395,7 @@ const fn map_frag_error(err: FragError) -> &'static str {
 }
 
 fn ipv4_hdr_checksum_slice(hdr: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let (chunks, _) = hdr.as_chunks::<2>();
-    for chunk in chunks {
-        sum += u32::from(u16::from_be_bytes(*chunk));
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
+    ones_complement_checksum(0, hdr)
 }
 
 fn ipv4_header_checksum(hdr: &[u8; IPV4_MIN_HDR_LEN]) -> u16 {
@@ -584,32 +577,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thunderwall_common::checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum};
     use thunderwall_io::parse::{IP_PROTO_TCP, ParsedFrame, parse_frame};
 
     const SRC_V4: [u8; 4] = [10, 0, 0, 1];
     const DST_V4: [u8; 4] = [10, 0, 0, 2];
     const SRC_V6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     const DST_V6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
-
-    fn sum_bytes(bytes: &[u8]) -> u32 {
-        let mut sum = 0u32;
-        let (chunks, rem) = bytes.as_chunks::<2>();
-        for chunk in chunks {
-            sum += u32::from(u16::from_be_bytes(*chunk));
-        }
-        if let Some(&last) = rem.first() {
-            sum += u32::from(last) << 8;
-        }
-        sum
-    }
-
-    fn ones_complement_checksum(pseudo_sum: u32, data: &[u8]) -> u16 {
-        let mut sum = pseudo_sum + sum_bytes(data);
-        while (sum >> 16) != 0 {
-            sum = (sum & 0xFFFF) + (sum >> 16);
-        }
-        !(sum as u16)
-    }
 
     fn build_tcp_segment_v4(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut tcp = vec![0u8; IPV4_MIN_HDR_LEN + payload.len()];
@@ -618,10 +592,12 @@ mod tests {
         tcp[12] = 0x50;
         tcp[13] = 0x18; // PSH+ACK
         tcp[IPV4_MIN_HDR_LEN..].copy_from_slice(payload);
-        let pseudo = sum_bytes(&src)
-            + sum_bytes(&dst)
-            + u32::from(IP_PROTO_TCP)
-            + u32::try_from(tcp.len()).expect("tcp len fits u32");
+        let pseudo = ipv4_pseudo_sum(
+            src,
+            dst,
+            IP_PROTO_TCP,
+            u32::try_from(tcp.len()).expect("tcp len fits u32"),
+        );
         let csum = ones_complement_checksum(pseudo, &tcp);
         tcp[16..18].copy_from_slice(&csum.to_be_bytes());
         tcp
@@ -635,11 +611,7 @@ mod tests {
         tcp[13] = 0x18; // PSH+ACK
         tcp[IPV4_MIN_HDR_LEN..].copy_from_slice(payload);
         let len = u32::try_from(tcp.len()).expect("tcp len fits u32");
-        let pseudo = sum_bytes(&src)
-            + sum_bytes(&dst)
-            + (len >> 16)
-            + (len & 0xFFFF)
-            + u32::from(IP_PROTO_TCP);
+        let pseudo = ipv6_pseudo_sum(src, dst, IP_PROTO_TCP, len);
         let csum = ones_complement_checksum(pseudo, &tcp);
         tcp[16..18].copy_from_slice(&csum.to_be_bytes());
         tcp

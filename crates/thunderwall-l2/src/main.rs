@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use thunderwall_api::MAX_OVERRIDE_TTL_SEC;
 use thunderwall_l2::{
     AutoEscalator, ConnectRpcClient, ControlClient, EscalatorConfig, HeuristicConfig,
     HeuristicEngine, IpAllowlist, RpcClientConfig, RpcEndpoint, WebhookConfig, run_telemetry_loop,
@@ -14,7 +15,6 @@ use thunderwall_l2::{
 use tokio::sync::watch;
 
 const DEFAULT_WEBHOOK_TTL_SEC: u32 = 600;
-const MAX_OVERRIDE_TTL_SEC: u32 = 86_400;
 
 struct CliArgs {
     rpc_endpoint: RpcEndpoint,

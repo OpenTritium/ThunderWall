@@ -4,10 +4,11 @@
 //! emergency `UpsertFlowOverride(send_rst = true)` tear-downs.
 
 use thunderwall_common::CanonicalFlowKey;
+use thunderwall_common::checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_checksum};
 use thunderwall_dpi::FixedLruMap;
 use thunderwall_io::parse::{
-    ETH_TYPE_IPV4, ETH_TYPE_IPV6, ETH_TYPE_VLAN, IP_PROTO_TCP, ParsedFrame, TCP_ACK, TCP_FIN,
-    TCP_RST, TCP_SYN, parse_frame,
+    ETH_TYPE_IPV4, ETH_TYPE_IPV6, ETH_TYPE_VLAN, IP_PROTO_TCP, ParsedFrame, ParsedIp, TCP_ACK,
+    TCP_FIN, TCP_RST, TCP_SYN, parse_frame,
 };
 
 use crate::control_bridge::OverrideTargetSpec;
@@ -51,13 +52,24 @@ impl RstMetaCache {
     ///
     /// Ignores non-TCP, malformed, fragmented, or bad-checksum frames.
     pub fn observe_frame(&mut self, frame: &[u8], ingress_is_a: bool) -> Option<CanonicalFlowKey> {
-        let map = self.entries.as_mut()?;
-        if frame.len() < ETH_HDR_LEN {
-            return None;
-        }
+        let eth_addrs = frame.first_chunk::<12>()?;
         let ParsedFrame::Ip(pkt) = parse_frame(frame).ok()? else {
             return None;
         };
+        self.observe_parsed(eth_addrs, &pkt, ingress_is_a)
+    }
+
+    /// Updates bidirectional TCP metadata from an already-parsed [`ParsedIp`] and the outer
+    /// 12-byte `(dst_mac, src_mac)` Ethernet address pair without re-parsing the frame.
+    ///
+    /// Ignores non-TCP, fragmented, bad-checksum, or tunneled packets.
+    pub fn observe_parsed(
+        &mut self,
+        eth_addrs: &[u8; 12],
+        pkt: &ParsedIp<'_>,
+        ingress_is_a: bool,
+    ) -> Option<CanonicalFlowKey> {
+        let map = self.entries.as_mut()?;
         if pkt.ip_proto != IP_PROTO_TCP
             || pkt.is_fragment
             || !pkt.csum_valid
@@ -110,11 +122,11 @@ impl RstMetaCache {
         };
         let mut eth_a_to_b = [0u8; ETH_HDR_LEN];
         if ingress_is_a {
-            eth_a_to_b[0..6].copy_from_slice(&frame[0..6]);
-            eth_a_to_b[6..12].copy_from_slice(&frame[6..12]);
+            eth_a_to_b[0..6].copy_from_slice(&eth_addrs[0..6]);
+            eth_a_to_b[6..12].copy_from_slice(&eth_addrs[6..12]);
         } else {
-            eth_a_to_b[0..6].copy_from_slice(&frame[6..12]);
-            eth_a_to_b[6..12].copy_from_slice(&frame[0..6]);
+            eth_a_to_b[0..6].copy_from_slice(&eth_addrs[6..12]);
+            eth_a_to_b[6..12].copy_from_slice(&eth_addrs[0..6]);
         }
         eth_a_to_b[12..14].copy_from_slice(&inner_ethertype.to_be_bytes());
 
@@ -321,17 +333,16 @@ fn write_rst_frame(buf: &mut [u8; 80], spec: &RstFrameSpec<'_>) -> usize {
     tcp[12] = 0x50;
     tcp[13] = TCP_RST | TCP_ACK;
     let pseudo_sum = if spec.ip_version == 6 {
-        sum_bytes(spec.src_ip)
-            + sum_bytes(spec.dst_ip)
-            + u32::from(IP_PROTO_TCP)
-            + (TCP_HDR_LEN as u32)
+        ipv6_pseudo_sum(*spec.src_ip, *spec.dst_ip, IP_PROTO_TCP, TCP_HDR_LEN as u32)
     } else {
-        sum_bytes(&spec.src_ip[..4])
-            + sum_bytes(&spec.dst_ip[..4])
-            + u32::from(IP_PROTO_TCP)
-            + (TCP_HDR_LEN as u32)
+        ipv4_pseudo_sum(
+            spec.src_ip[..4].try_into().expect("ipv4 src len"),
+            spec.dst_ip[..4].try_into().expect("ipv4 dst len"),
+            IP_PROTO_TCP,
+            TCP_HDR_LEN as u32,
+        )
     };
-    let tcp_csum = finalize_checksum(pseudo_sum + sum_bytes(&tcp));
+    let tcp_csum = ones_complement_checksum(pseudo_sum, &tcp);
     tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
     if spec.ip_version == 6 {
@@ -352,32 +363,13 @@ fn write_rst_frame(buf: &mut [u8; 80], spec: &RstFrameSpec<'_>) -> usize {
         ip[9] = IP_PROTO_TCP;
         ip[12..16].copy_from_slice(&spec.src_ip[..4]);
         ip[16..20].copy_from_slice(&spec.dst_ip[..4]);
-        let ip_csum = finalize_checksum(sum_bytes(&ip));
+        let ip_csum = ones_complement_checksum(0, &ip);
         ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
         buf[l3_off..l4_off].copy_from_slice(&ip);
     }
 
     buf[l4_off..l4_off + TCP_HDR_LEN].copy_from_slice(&tcp);
     l4_off + TCP_HDR_LEN
-}
-
-fn sum_bytes(bytes: &[u8]) -> u32 {
-    let mut sum = 0u32;
-    let (chunks, rem) = bytes.as_chunks::<2>();
-    for chunk in chunks {
-        sum += u32::from(u16::from_be_bytes(*chunk));
-    }
-    if let Some(&last) = rem.first() {
-        sum += u32::from(last) << 8;
-    }
-    sum
-}
-
-const fn finalize_checksum(mut sum: u32) -> u16 {
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
 }
 
 #[cfg(test)]
@@ -412,11 +404,13 @@ mod tests {
         tcp[12] = 0x50;
         tcp[13] = 0x18; // PSH+ACK
         tcp[TCP_HDR_LEN..].copy_from_slice(payload);
-        let pseudo = sum_bytes(&src_ip)
-            + sum_bytes(&dst_ip)
-            + u32::from(IP_PROTO_TCP)
-            + u32::try_from(tcp.len()).unwrap();
-        let tcp_csum = finalize_checksum(pseudo + sum_bytes(&tcp));
+        let pseudo = ipv4_pseudo_sum(
+            src_ip,
+            dst_ip,
+            IP_PROTO_TCP,
+            u32::try_from(tcp.len()).unwrap(),
+        );
+        let tcp_csum = ones_complement_checksum(pseudo, &tcp);
         tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
         let mut ip = [0u8; IPV4_HDR_LEN];
@@ -431,7 +425,7 @@ mod tests {
         ip[9] = IP_PROTO_TCP;
         ip[12..16].copy_from_slice(&src_ip);
         ip[16..20].copy_from_slice(&dst_ip);
-        let ip_csum = finalize_checksum(sum_bytes(&ip));
+        let ip_csum = ones_complement_checksum(0, &ip);
         ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
 
         frame.extend_from_slice(&ip);
@@ -454,11 +448,13 @@ mod tests {
         tcp[12] = 0x50;
         tcp[13] = 0x18;
         tcp[TCP_HDR_LEN..].copy_from_slice(payload);
-        let pseudo = sum_bytes(&src_ip)
-            + sum_bytes(&dst_ip)
-            + u32::from(IP_PROTO_TCP)
-            + u32::try_from(tcp.len()).unwrap();
-        let tcp_csum = finalize_checksum(pseudo + sum_bytes(&tcp));
+        let pseudo = ipv6_pseudo_sum(
+            src_ip,
+            dst_ip,
+            IP_PROTO_TCP,
+            u32::try_from(tcp.len()).unwrap(),
+        );
+        let tcp_csum = ones_complement_checksum(pseudo, &tcp);
         tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
         let mut ip = [0u8; IPV6_HDR_LEN];

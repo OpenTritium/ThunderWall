@@ -8,38 +8,12 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use aya::{Ebpf, EbpfLoader};
+pub use thunderwall_common::PINNED_MAP_NAMES;
 use thunderwall_common::{
-    CFG_FLAG_IP_TAG_ACTIVE, CFG_FLAG_RATE_LIMIT_ACTIVE, CFG_FLAG_STAGE0_BYPASS_ACTIVE,
+    CFG_FLAG_IP_TAG_ACTIVE, CFG_FLAG_RATE_LIMIT_ACTIVE, CFG_FLAG_STAGE0_BYPASS_ACTIVE, GlobalCfg,
 };
 
 use crate::control_bridge::PodGlobalCfg;
-
-/// Exact set of 23 ELF maps emitted by `crates/thunderwall-ebpf/src/main.rs`.
-pub const PINNED_MAP_NAMES: [&str; 23] = [
-    "GLOBAL_CFG",
-    "OVERRIDE_FLOW_MAP",
-    "OVERRIDE_IPV4_MAP",
-    "OVERRIDE_IPV6_MAP",
-    "OVERRIDE_CIDR_V4",
-    "OVERRIDE_CIDR_V6",
-    "BLOCK_FLOW_MAP",
-    "ALLOW_FLOW_MAP",
-    "CTRL_NOTIFY_MAP",
-    "FLOW_STATS_MAP",
-    "STAGE0_DENY_V4",
-    "STAGE0_DENY_V6",
-    "IP_TAG_V4_MAP",
-    "STAGE0_BYPASS_FLOW",
-    "STAGE0_BYPASS_V4",
-    "STAGE0_BYPASS_V6",
-    "RATE_CFG_MAP",
-    "STAGE0_RATE_V4",
-    "QUEUE_TO_WORKER_MAP",
-    "WORKER_STATE_MAP",
-    "DEVMAP",
-    "XSKMAP",
-    "ARP_RINGBUF",
-];
 
 /// Summary of pinned-map reuse versus fresh creation during `EbpfLoader::load`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,11 +136,11 @@ pub fn merge_global_cfg(
     if let Some(prev) = existing {
         l2_flags |= prev.l2_flags & CFG_FLAG_RATE_LIMIT_ACTIVE;
     }
-    PodGlobalCfg {
+    PodGlobalCfg(GlobalCfg {
         override_active_mask: rehydrated_override_mask,
         l2_flags,
-        ..cli
-    }
+        ..cli.0
+    })
 }
 
 #[cfg(test)]
@@ -203,7 +177,7 @@ mod tests {
 
     #[test]
     fn merge_global_cfg_handles_cold_start_hot_restart_and_flag_clearing() {
-        let cli = PodGlobalCfg {
+        let cli = PodGlobalCfg(GlobalCfg {
             override_active_mask: 0,
             default_fail_mode: 2,
             ifindex_a: 11,
@@ -212,7 +186,7 @@ mod tests {
             l2_flags: L2_FLAG_ALLOW_STP_A | CFG_FLAG_IP_TAG_ACTIVE,
             frag_xsk_slot: u32::MAX,
             reserved: 0,
-        };
+        });
 
         // Cold start clears stale CLI tag bit when map is empty.
         let cold = merge_global_cfg(None, cli, 0, false, false, false);
@@ -223,7 +197,7 @@ mod tests {
         assert_eq!(cold.l2_flags, L2_FLAG_ALLOW_STP_A);
 
         // Hot restart preserves rate-limit flag and live override/tag/bypass bits while taking new CLI L2/fail mode.
-        let existing = PodGlobalCfg {
+        let existing = PodGlobalCfg(GlobalCfg {
             override_active_mask: OVERRIDE_MASK_IPV4,
             default_fail_mode: 1,
             ifindex_a: 5,
@@ -232,7 +206,7 @@ mod tests {
             l2_flags: L2_FLAG_ALLOW_LLDP_A | CFG_FLAG_RATE_LIMIT_ACTIVE,
             frag_xsk_slot: 0,
             reserved: 0,
-        };
+        });
         let hot = merge_global_cfg(
             Some(existing),
             cli,

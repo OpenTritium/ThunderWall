@@ -1,5 +1,7 @@
 //! Zero-allocation RFC 4861 `IPv6` Neighbor Discovery (`NDP`) parser.
 
+use thunderwall_common::checksum::{ipv6_pseudo_sum, ones_complement_valid};
+
 /// `ICMPv6` Router Solicitation (`RS`).
 pub const ICMPV6_NDP_RS: u8 = 133;
 /// `ICMPv6` Router Advertisement (`RA`).
@@ -189,35 +191,15 @@ fn format_mac(mac: [u8; 6]) -> [u8; 17] {
     out
 }
 
-fn sum_bytes_be(bytes: &[u8]) -> u32 {
-    let mut sum = 0u32;
-    let (chunks, rem) = bytes.as_chunks::<2>();
-    for chunk in chunks {
-        sum += u32::from(u16::from_be_bytes(*chunk));
-    }
-    if let Some(&last) = rem.first() {
-        sum += u32::from(last) << 8;
-    }
-    sum
-}
-
 fn icmpv6_checksum_valid(src_ip: [u8; 16], dst_ip: [u8; 16], payload: &[u8]) -> bool {
-    let len = payload.len() as u32;
-    let mut sum = sum_bytes_be(&src_ip)
-        + sum_bytes_be(&dst_ip)
-        + (len >> 16)
-        + (len & 0xffff)
-        + 58
-        + sum_bytes_be(payload);
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16) == 0
+    let pseudo = ipv6_pseudo_sum(src_ip, dst_ip, 58, payload.len() as u32);
+    ones_complement_valid(pseudo, payload)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thunderwall_common::checksum::ones_complement_checksum;
 
     const LL_ROUTER: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     const LL_ALL_NODES: [u8; 16] = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -226,28 +208,11 @@ mod tests {
     const MAC_A: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
     const MAC_B: [u8; 6] = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x02];
 
-    fn sum_bytes(bytes: &[u8]) -> u32 {
-        let mut sum = 0u32;
-        let (chunks, rem) = bytes.as_chunks::<2>();
-        for c in chunks {
-            sum += u32::from(u16::from_be_bytes(*c));
-        }
-        if let Some(&last) = rem.first() {
-            sum += u32::from(last) << 8;
-        }
-        sum
-    }
-
     fn sign_icmpv6(src: [u8; 16], dst: [u8; 16], msg: &mut [u8]) {
         msg[2] = 0;
         msg[3] = 0;
-        let len = msg.len() as u32;
-        let mut sum = sum_bytes(&src) + sum_bytes(&dst) + (len >> 16) + (len & 0xffff) + 58;
-        sum += sum_bytes(msg);
-        while (sum >> 16) != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        let csum = !(sum as u16);
+        let pseudo = ipv6_pseudo_sum(src, dst, 58, msg.len() as u32);
+        let csum = ones_complement_checksum(pseudo, msg);
         msg[2..4].copy_from_slice(&csum.to_be_bytes());
     }
 

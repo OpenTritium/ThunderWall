@@ -26,7 +26,7 @@ use thunderwall_engine::{
 };
 use thunderwall_io::afxdp_abi::XdpDesc;
 use thunderwall_io::afxdp_linux::{AfXdpSocket, clock_monotonic_ns, pin_current_thread, poll_fds};
-use thunderwall_io::parse::{IP_PROTO_TCP, ParsedFrame, parse_frame};
+use thunderwall_io::parse::{IP_PROTO_TCP, ParsedFrame, ParsedIp, parse_frame};
 use thunderwall_io::poller::{AdaptivePoller, POLLIN_BIT, PollAction};
 use thunderwall_io::umem::FramePool;
 #[cfg(feature = "rpc")]
@@ -532,7 +532,7 @@ fn apply_offload(
 }
 
 fn resolve_outcome(
-    outcome: PacketOutcome,
+    outcome: &PacketOutcome,
     now_sec: u32,
     allow_map: &mut HashMap<MapData, PodKey, PodAllow>,
     block_map: &mut HashMap<MapData, PodKey, PodBlock>,
@@ -558,7 +558,7 @@ fn resolve_outcome(
 }
 
 fn handle_lifecycle_ctrl(
-    frame: &[u8],
+    pkt: &ParsedIp<'_>,
     was_offloaded_before: bool,
     tracker: &mut LifecycleTracker,
     pipeline: &mut InspectionPipeline,
@@ -569,9 +569,6 @@ fn handle_lifecycle_ctrl(
     if !was_offloaded_before {
         return;
     }
-    let Ok(ParsedFrame::Ip(pkt)) = parse_frame(frame) else {
-        return;
-    };
     if pkt.ip_proto != IP_PROTO_TCP || !pkt.csum_valid || pkt.tunnel.depth > 0 {
         return;
     }
@@ -606,7 +603,7 @@ fn handle_lifecycle_ctrl(
 }
 
 pub(crate) fn emit_verdict_if_enabled(
-    outcome: PacketOutcome,
+    outcome: &PacketOutcome,
     last_decision: Option<&FlowDecision>,
     allow_pending: bool,
     #[cfg(feature = "rpc")] telemetry_ring: Option<&DualTelemetryRing>,
@@ -845,22 +842,59 @@ impl WorkerCore {
         observe_rst_dir: Option<bool>,
     ) -> InspectedFrame {
         let frame = raw_frame.unwrap_or_else(|| &self.frag_bridge.out_frame()[..reasm_len]);
+        // Keep report.decisions bounded in long-running workers; verdict emission reads outcome.decision.
         self.report.decisions.clear();
-        let rst_meta =
-            observe_rst_if_enabled(self.send_rst, &mut self.rst_cache, frame, observe_rst_dir);
-        let outcome = self
-            .pipeline
-            .inspect_frame(frame, now_sec, &mut self.report);
+        let pkt = match parse_frame(frame) {
+            Ok(ParsedFrame::Ip(pkt)) => pkt,
+            Ok(ParsedFrame::Arp(_)) => {
+                self.report.total_packets += 1;
+                self.report.arp_frames += 1;
+                return InspectedFrame {
+                    outcome: PacketOutcome {
+                        verdict: PacketVerdict::Forward,
+                        offload: None,
+                        decision: None,
+                    },
+                    should_forward: true,
+                    label: "pass",
+                    deferred_allow: None,
+                    rst_meta: None,
+                };
+            }
+            Err(_) => {
+                self.report.total_packets += 1;
+                self.report.dropped_malformed += 1;
+                return InspectedFrame {
+                    outcome: PacketOutcome {
+                        verdict: PacketVerdict::Drop,
+                        offload: None,
+                        decision: None,
+                    },
+                    should_forward: false,
+                    label: "drop",
+                    deferred_allow: None,
+                    rst_meta: None,
+                };
+            }
+        };
+        let rst_meta = frame.first_chunk::<12>().and_then(|eth_addrs| {
+            observe_rst_parsed_if_enabled(
+                self.send_rst,
+                &mut self.rst_cache,
+                eth_addrs,
+                &pkt,
+                observe_rst_dir,
+            )
+        });
+        let outcome = self.pipeline.inspect_parsed(pkt, now_sec, &mut self.report);
         let (should_forward, label, deferred_allow) =
-            resolve_outcome(outcome, now_sec, &mut self.allow_map, &mut self.block_map);
-        let allow_pending = self
-            .report
-            .decisions
-            .last()
-            .is_some_and(|d| self.pipeline.is_flow_allow_pending(&d.flow_key));
+            resolve_outcome(&outcome, now_sec, &mut self.allow_map, &mut self.block_map);
+        let decision = outcome.decision.as_ref();
+        let allow_pending =
+            decision.is_some_and(|d| self.pipeline.is_flow_allow_pending(&d.flow_key));
         emit_verdict_if_enabled(
-            outcome,
-            self.report.decisions.last(),
+            &outcome,
+            decision,
             allow_pending,
             #[cfg(feature = "rpc")]
             self.telemetry_ring.as_deref(),
@@ -870,10 +904,11 @@ impl WorkerCore {
             PacketOutcome {
                 verdict: PacketVerdict::Forward,
                 offload: None,
+                ..
             }
         );
         handle_lifecycle_ctrl(
-            frame,
+            &pkt,
             already_allowed,
             &mut self.lifecycle,
             &mut self.pipeline,
@@ -919,7 +954,7 @@ impl WorkerCore {
 
     fn maybe_emit_policy_rst<E: RstEmitter>(
         &self,
-        outcome: PacketOutcome,
+        outcome: &PacketOutcome,
         rst_meta: Option<RstFlowMeta>,
         emitter: &mut E,
         counters: &WorkerCounters,
@@ -1147,7 +1182,7 @@ fn process_l1_rx_desc(
                     pool: &mut params.pool,
                 };
                 core.maybe_emit_policy_rst(
-                    inspected.outcome,
+                    &inspected.outcome,
                     inspected.rst_meta,
                     &mut emitter,
                     counters,
@@ -1408,7 +1443,7 @@ fn process_frag_job(
                 if !inspected.should_forward || core.deploy_mode != 0 {
                     let mut emitter = ChannelRstEmitter { tx_inject_tx };
                     core.maybe_emit_policy_rst(
-                        inspected.outcome,
+                        &inspected.outcome,
                         inspected.rst_meta,
                         &mut emitter,
                         counters,
@@ -1435,6 +1470,24 @@ fn parse_trace_packets_flag(val: Option<&std::ffi::OsStr>) -> bool {
     val.is_some_and(|v| v == "1")
 }
 
+fn observe_rst_parsed_if_enabled(
+    send_rst: bool,
+    rst_cache: &mut RstMetaCache,
+    eth_addrs: &[u8; 12],
+    pkt: &ParsedIp<'_>,
+    observe_rst_dir: Option<bool>,
+) -> Option<RstFlowMeta> {
+    if !(send_rst || cfg!(feature = "rpc")) {
+        return None;
+    }
+    observe_rst_dir.and_then(|is_a| {
+        rst_cache
+            .observe_parsed(eth_addrs, pkt, is_a)
+            .and_then(|k| rst_cache.get(&k))
+    })
+}
+
+#[cfg(test)]
 fn observe_rst_if_enabled(
     send_rst: bool,
     rst_cache: &mut RstMetaCache,
@@ -1504,24 +1557,7 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
 
-    fn sum_bytes(data: &[u8]) -> u32 {
-        let mut sum = 0u32;
-        let (chunks, remainder) = data.as_chunks::<2>();
-        for &c in chunks {
-            sum += u32::from(u16::from_be_bytes(c));
-        }
-        if let Some(&b) = remainder.first() {
-            sum += u32::from(u16::from_be_bytes([b, 0]));
-        }
-        sum
-    }
-
-    fn finalize_checksum(mut sum: u32) -> u16 {
-        while (sum >> 16) != 0 {
-            sum = (sum & 0xFFFF) + (sum >> 16);
-        }
-        !(sum as u16)
-    }
+    use thunderwall_common::checksum::{ipv4_pseudo_sum, ones_complement_checksum};
 
     fn build_valid_tcp_v4_frame() -> Vec<u8> {
         let src_ip = [10, 0, 0, 1];
@@ -1538,11 +1574,8 @@ mod tests {
         tcp[8..12].copy_from_slice(&2u32.to_be_bytes());
         tcp[12] = 0x50;
         tcp[13] = 0x10;
-        let pseudo = sum_bytes(&src_ip)
-            + sum_bytes(&dst_ip)
-            + u32::from(IP_PROTO_TCP)
-            + u32::try_from(tcp.len()).unwrap();
-        let tcp_csum = finalize_checksum(pseudo + sum_bytes(&tcp));
+        let pseudo = ipv4_pseudo_sum(src_ip, dst_ip, IP_PROTO_TCP, tcp.len() as u32);
+        let tcp_csum = ones_complement_checksum(pseudo, &tcp);
         tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
         let mut ip = [0u8; 20];
@@ -1553,7 +1586,7 @@ mod tests {
         ip[9] = IP_PROTO_TCP;
         ip[12..16].copy_from_slice(&src_ip);
         ip[16..20].copy_from_slice(&dst_ip);
-        let ip_csum = finalize_checksum(sum_bytes(&ip));
+        let ip_csum = ones_complement_checksum(0, &ip);
         ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
 
         frame.extend_from_slice(&ip);

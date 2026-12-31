@@ -20,7 +20,7 @@ use aya::programs::{Xdp, XdpMode};
 #[cfg(feature = "rpc")]
 use thunderwall_api::{DualTelemetryRing, StatsDeltaTracker};
 use thunderwall_common::{
-    FRAG_SLOT_INGRESS, L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B, L2_FLAG_ALLOW_STP_A,
+    FRAG_SLOT_INGRESS, GlobalCfg, L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B, L2_FLAG_ALLOW_STP_A,
     L2_FLAG_ALLOW_STP_B, WorkerState,
 };
 use thunderwall_io::afxdp_abi::{AfXdpConfig, MAX_MTU, XdpBindMode};
@@ -445,7 +445,7 @@ fn build_cli_global_cfg(cfg: &Config, ifindex_a: u32, ifindex_b: u32) -> PodGlob
     if cfg.allow_lldp {
         l2_flags |= L2_FLAG_ALLOW_LLDP_A | L2_FLAG_ALLOW_LLDP_B;
     }
-    PodGlobalCfg {
+    PodGlobalCfg(GlobalCfg {
         override_active_mask: 0,
         default_fail_mode: cfg.fail_mode as u32,
         ifindex_a,
@@ -454,7 +454,7 @@ fn build_cli_global_cfg(cfg: &Config, ifindex_a: u32, ifindex_b: u32) -> PodGlob
         l2_flags,
         frag_xsk_slot: FRAG_SLOT_INGRESS,
         reserved: 0,
-    }
+    })
 }
 
 #[cfg(feature = "wasm-aot")]
