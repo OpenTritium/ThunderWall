@@ -461,14 +461,11 @@ fn apply_offload(
 }
 
 fn resolve_outcome(
-    outcome: Option<PacketOutcome>,
+    outcome: PacketOutcome,
     now_sec: u32,
     allow_map: &mut HashMap<MapData, PodKey, PodAllow>,
     block_map: &mut HashMap<MapData, PodKey, PodBlock>,
 ) -> (bool, &'static str, Option<FlowOffload>) {
-    let Some(outcome) = outcome else {
-        return (false, "oob", None);
-    };
     let mut deferred_allow = None;
     let mut offloaded = false;
     if let Some(off) = outcome.offload {
@@ -533,16 +530,14 @@ fn handle_lifecycle_ctrl(
 }
 
 fn emit_verdict_if_enabled(
-    outcome: Option<PacketOutcome>,
+    outcome: PacketOutcome,
     last_decision: Option<&FlowDecision>,
     allow_pending: bool,
     #[cfg(feature = "rpc")] telemetry_ring: Option<&DualTelemetryRing>,
 ) {
     #[cfg(feature = "rpc")]
     if let Some(ring) = telemetry_ring {
-        if let Some(PacketOutcome {
-            offload: Some(off), ..
-        }) = outcome
+        if let Some(off) = outcome.offload
             && off.action == RuleAction::Drop
         {
             live_control::emit_decision_verdict(ring, &off.decision);
@@ -550,7 +545,7 @@ fn emit_verdict_if_enabled(
             && (decision.action == RuleAction::Drop
                 || decision.mode == RuleMode::Shadow
                 || decision.evasion_signals != 0
-                || (!allow_pending && outcome.is_none_or(|o| o.offload.is_none())))
+                || (!allow_pending && outcome.offload.is_none()))
         {
             live_control::emit_decision_verdict(ring, decision);
         }
@@ -594,65 +589,557 @@ fn update_heartbeat(
     Ok(())
 }
 
-#[expect(clippy::too_many_lines)]
+trait RstEmitter {
+    fn emit_rst_pair(&mut self, meta: &RstFlowMeta) -> usize;
+}
+
+struct DirectSocketRstEmitter<'a> {
+    sock_a: &'a mut AfXdpSocket,
+    sock_b: &'a mut AfXdpSocket,
+    pool: &'a mut FramePool,
+}
+
+impl RstEmitter for DirectSocketRstEmitter<'_> {
+    fn emit_rst_pair(&mut self, meta: &RstFlowMeta) -> usize {
+        emit_rst_pair_direct(meta, self.sock_a, self.sock_b, self.pool)
+    }
+}
+
+struct ChannelRstEmitter<'a> {
+    tx_inject_tx: &'a mpsc::SyncSender<TxInjectJob>,
+}
+
+impl RstEmitter for ChannelRstEmitter<'_> {
+    fn emit_rst_pair(&mut self, meta: &RstFlowMeta) -> usize {
+        let (to_b, len_b, to_a, len_a) = build_tcp_rst_pair(meta);
+        let mut sent = 0usize;
+        if self
+            .tx_inject_tx
+            .try_send(TxInjectJob {
+                to_b: true,
+                frames: vec![to_b[..len_b].to_vec()],
+            })
+            .is_ok()
+        {
+            sent += 1;
+        }
+        if self
+            .tx_inject_tx
+            .try_send(TxInjectJob {
+                to_b: false,
+                frames: vec![to_a[..len_a].to_vec()],
+            })
+            .is_ok()
+        {
+            sent += 1;
+        }
+        sent
+    }
+}
+
+struct WorkerCoreInit<'a> {
+    worker_id: u32,
+    cpu_id: Option<usize>,
+    maps_dir: &'a Path,
+    deploy_mode: u32,
+    send_rst: bool,
+    eager_tls_fingerprints: bool,
+    initial_policy: &'a PolicySnapshot,
+    initial_datasets: &'a Arc<LiveDataSetStore>,
+    #[cfg(feature = "rpc")]
+    telemetry_ring: Option<Arc<DualTelemetryRing>>,
+    #[cfg(feature = "wasm-aot")]
+    wasm_plugins: Option<&'a crate::wasm_bridge::WasmPluginBundle>,
+}
+
+struct InspectedFrame {
+    outcome: PacketOutcome,
+    should_forward: bool,
+    label: &'static str,
+    deferred_allow: Option<FlowOffload>,
+    rst_meta: Option<RstFlowMeta>,
+}
+
+struct WorkerCore {
+    worker_id: u32,
+    deploy_mode: u32,
+    send_rst: bool,
+    flow_capacity: usize,
+    ws_map: Array<MapData, PodWorkerState>,
+    allow_map: HashMap<MapData, PodKey, PodAllow>,
+    block_map: HashMap<MapData, PodKey, PodBlock>,
+    pipeline: InspectionPipeline,
+    frag_bridge: FragBridge,
+    lifecycle: LifecycleTracker,
+    rst_cache: RstMetaCache,
+    report: PipelineReport,
+    last_hb: Instant,
+    last_reap: Instant,
+    rx_total: u64,
+    tx_total: u64,
+    drop_total: u64,
+    #[cfg(feature = "rpc")]
+    telemetry_ring: Option<Arc<DualTelemetryRing>>,
+}
+
+impl WorkerCore {
+    fn init(
+        init: &WorkerCoreInit<'_>,
+        pin_err_prefix: &str,
+        counters: &WorkerCounters,
+    ) -> Result<Self, String> {
+        if let Some(cpu_id) = init.cpu_id {
+            pin_current_thread(cpu_id)
+                .map_err(|e| format!("{pin_err_prefix} {}: {e}", init.worker_id))?;
+            println!("CPU_PIN worker={} cpu={cpu_id}", init.worker_id);
+            let _ = std::io::stdout().flush();
+        }
+        let mut ws_map: Array<MapData, PodWorkerState> =
+            open_pinned_array(&init.maps_dir.join("WORKER_STATE_MAP"))?;
+        let allow_map: HashMap<MapData, PodKey, PodAllow> =
+            open_pinned_hash_map(&init.maps_dir.join("ALLOW_FLOW_MAP"))?;
+        let block_map: HashMap<MapData, PodKey, PodBlock> =
+            open_pinned_hash_map(&init.maps_dir.join("BLOCK_FLOW_MAP"))?;
+
+        #[cfg(feature = "rpc")]
+        let eager_fet = init.telemetry_ring.is_some();
+        #[cfg(not(feature = "rpc"))]
+        let eager_fet = false;
+        let pipe_cfg = pipeline_config(init.eager_tls_fingerprints, eager_fet);
+        let mut pipeline = InspectionPipeline::new(init.initial_policy.clone(), &pipe_cfg);
+        pipeline.replace_datasets(Arc::clone(init.initial_datasets));
+        #[cfg(feature = "wasm-aot")]
+        if let Some(bundle) = init.wasm_plugins {
+            let dispatcher = bundle.instantiate_for_worker(pipe_cfg.flow_capacity)?;
+            let count = dispatcher.len();
+            pipeline.set_plugin_dispatcher(Some(Box::new(dispatcher)));
+            println!("WASM_PLUGINS loaded={count} worker={}", init.worker_id);
+            let _ = std::io::stdout().flush();
+        }
+        update_heartbeat(&mut ws_map, init.worker_id, false, counters)?;
+        let now = Instant::now();
+        Ok(Self {
+            worker_id: init.worker_id,
+            deploy_mode: init.deploy_mode,
+            send_rst: init.send_rst,
+            flow_capacity: pipe_cfg.flow_capacity,
+            ws_map,
+            allow_map,
+            block_map,
+            pipeline,
+            frag_bridge: FragBridge::new(),
+            lifecycle: LifecycleTracker::new(LIFECYCLE_CAPACITY),
+            rst_cache: RstMetaCache::new(RST_CACHE_CAPACITY),
+            report: PipelineReport::default(),
+            last_hb: now,
+            last_reap: now,
+            rx_total: 0,
+            tx_total: 0,
+            drop_total: 0,
+            #[cfg(feature = "rpc")]
+            telemetry_ring: init.telemetry_ring.clone(),
+        })
+    }
+
+    fn maybe_heartbeat(
+        &mut self,
+        overloaded: bool,
+        force: bool,
+        counters: &WorkerCounters,
+    ) -> Result<(), String> {
+        if force || self.last_hb.elapsed() >= HEARTBEAT_INTERVAL {
+            update_heartbeat(&mut self.ws_map, self.worker_id, overloaded, counters)?;
+            self.last_hb = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn drain_control<E: RstEmitter>(
+        &mut self,
+        ctrl_rx: &mpsc::Receiver<WorkerControlMsg>,
+        counters: &WorkerCounters,
+        emitter: &mut E,
+    ) {
+        while let Ok(msg) = ctrl_rx.try_recv() {
+            match msg {
+                WorkerControlMsg::SwapPolicy { snapshot, ack } => {
+                    let _ = self.pipeline.replace_policy((*snapshot).clone());
+                    let _ = ack.send(());
+                }
+                WorkerControlMsg::SwapDataSets { datasets, ack } => {
+                    self.pipeline.replace_datasets(datasets);
+                    let _ = ack.send(());
+                }
+                WorkerControlMsg::InjectRst { target, ack } => {
+                    let matches = self
+                        .rst_cache
+                        .matching_target(&target, MAX_OVERRIDE_RST_MATCHES);
+                    let mut sent = 0usize;
+                    for meta in &matches {
+                        sent += emitter.emit_rst_pair(meta);
+                    }
+                    if sent > 0 {
+                        counters.rst_sent.fetch_add(sent as u64, Ordering::Relaxed);
+                        println!("RST_INJECT sent={sent} reason=override");
+                        let _ = std::io::stdout().flush();
+                    }
+                    let _ = ack.send(sent);
+                }
+            }
+        }
+    }
+
+    fn maybe_reap_flows(&mut self, now_sec: u32) {
+        if self.last_reap.elapsed() >= FLOW_REAP_INTERVAL {
+            let _ = self.pipeline.reap_expired_flows(
+                now_sec,
+                FLOW_IDLE_TIMEOUT_SEC,
+                FLOW_REAP_MAX_STEPS,
+            );
+            self.last_reap = Instant::now();
+        }
+    }
+
+    fn reap_expired_frags(&mut self, tick_ns: u64) {
+        let reaped = self.frag_bridge.reap_expired(tick_ns / 1_000_000);
+        if reaped > 0 {
+            println!("L1_FRAG status=drop reason=timeout reaped={reaped}");
+            let _ = std::io::stdout().flush();
+        }
+    }
+
+    fn inspect_frame_common(
+        &mut self,
+        raw_frame: Option<&[u8]>,
+        reasm_len: usize,
+        now_sec: u32,
+        observe_rst_dir: Option<bool>,
+    ) -> InspectedFrame {
+        let frame = raw_frame.unwrap_or_else(|| &self.frag_bridge.out_frame()[..reasm_len]);
+        self.report.decisions.clear();
+        let rst_meta = observe_rst_dir.and_then(|is_a| {
+            self.rst_cache
+                .observe_frame(frame, is_a)
+                .and_then(|k| self.rst_cache.get(&k))
+        });
+        let outcome = self
+            .pipeline
+            .inspect_frame(frame, now_sec, &mut self.report);
+        let (should_forward, label, deferred_allow) =
+            resolve_outcome(outcome, now_sec, &mut self.allow_map, &mut self.block_map);
+        let allow_pending = self
+            .report
+            .decisions
+            .last()
+            .is_some_and(|d| self.pipeline.is_flow_allow_pending(&d.flow_key));
+        emit_verdict_if_enabled(
+            outcome,
+            self.report.decisions.last(),
+            allow_pending,
+            #[cfg(feature = "rpc")]
+            self.telemetry_ring.as_deref(),
+        );
+        let already_allowed = matches!(
+            outcome,
+            PacketOutcome {
+                verdict: PacketVerdict::Forward,
+                offload: None,
+            }
+        );
+        handle_lifecycle_ctrl(
+            frame,
+            already_allowed,
+            &mut self.lifecycle,
+            &mut self.pipeline,
+            &mut self.allow_map,
+            now_sec,
+        );
+        InspectedFrame {
+            outcome,
+            should_forward,
+            label,
+            deferred_allow,
+            rst_meta,
+        }
+    }
+
+    fn inspect_and_classify(
+        &mut self,
+        frame: &[u8],
+        now_sec: u32,
+        observe_rst_dir: Option<bool>,
+    ) -> InspectedFrame {
+        self.inspect_frame_common(Some(frame), 0, now_sec, observe_rst_dir)
+    }
+
+    fn inspect_reassembled(
+        &mut self,
+        len: usize,
+        now_sec: u32,
+        observe_rst_dir: Option<bool>,
+    ) -> InspectedFrame {
+        self.inspect_frame_common(None, len, now_sec, observe_rst_dir)
+    }
+
+    fn commit_deferred_allow(&mut self, off: &FlowOffload, now_sec: u32) {
+        apply_offload(off, now_sec, &mut self.allow_map, &mut self.block_map);
+        emit_allow_verdict_if_enabled(
+            off,
+            #[cfg(feature = "rpc")]
+            self.telemetry_ring.as_deref(),
+        );
+    }
+
+    fn maybe_emit_policy_rst<E: RstEmitter>(
+        &self,
+        outcome: PacketOutcome,
+        rst_meta: Option<RstFlowMeta>,
+        emitter: &mut E,
+        counters: &WorkerCounters,
+    ) {
+        if self.send_rst
+            && outcome.verdict == PacketVerdict::Drop
+            && let Some(meta) = rst_meta
+        {
+            let sent = emitter.emit_rst_pair(&meta);
+            if sent > 0 {
+                counters.rst_sent.fetch_add(sent as u64, Ordering::Relaxed);
+                println!("RST_INJECT sent={sent} reason=policy");
+            }
+        }
+    }
+
+    fn publish_counters(&self, counters: &WorkerCounters) {
+        counters.rx_packets.store(self.rx_total, Ordering::Relaxed);
+        counters.tx_packets.store(self.tx_total, Ordering::Relaxed);
+        counters
+            .drop_packets
+            .store(self.drop_total, Ordering::Relaxed);
+        counters
+            .active_flows
+            .store(self.pipeline.active_flows() as u64, Ordering::Relaxed);
+    }
+}
+
+fn forward_reassembled_l1(
+    core: &mut WorkerCore,
+    len: usize,
+    dir: &str,
+    now_sec: u32,
+    sock_tx: &mut AfXdpSocket,
+    pool: &mut FramePool,
+) {
+    let ipv6_frag_id = core.frag_bridge.last_ipv6_frag_id();
+    let inspected = core.inspect_reassembled(len, now_sec, None);
+    let mut label = inspected.label;
+    if inspected.should_forward && core.deploy_mode == 0 {
+        let mut alloc_addrs = [0u64; MAX_EGRESS_FRAGS];
+        let mut tx_descs = [XdpDesc::default(); MAX_EGRESS_FRAGS];
+        let mut frag_count = 0usize;
+        let mut write_failed = false;
+        let reasm_frame = &core.frag_bridge.out_frame()[..len];
+        let frag_res =
+            fragment_egress_frame(reasm_frame, DEFAULT_EGRESS_L3_MTU, ipv6_frag_id, |frag| {
+                if write_failed || frag_count >= MAX_EGRESS_FRAGS {
+                    write_failed = true;
+                    return;
+                }
+                if frag.len() > sock_tx.umem().max_frame_len() {
+                    write_failed = true;
+                    return;
+                }
+                let Some(base_addr) = pool.alloc() else {
+                    write_failed = true;
+                    return;
+                };
+                // SAFETY: freshly allocated exclusive chunk from this worker's pool.
+                let Some(tx_desc) = (unsafe { sock_tx.umem().write_chunk(base_addr, frag) }) else {
+                    let _ = pool.release_cq_addr(base_addr);
+                    write_failed = true;
+                    return;
+                };
+                alloc_addrs[frag_count] = base_addr;
+                tx_descs[frag_count] = tx_desc;
+                frag_count += 1;
+            });
+        if frag_res.is_ok()
+            && !write_failed
+            && frag_count > 0
+            && sock_tx.tx_enqueue_batch(&tx_descs[..frag_count])
+        {
+            core.tx_total += frag_count as u64;
+            sock_tx.wakeup_tx_if_needed();
+            if let Some(off) = &inspected.deferred_allow {
+                core.commit_deferred_allow(off, now_sec);
+            }
+            println!(
+                "L1_FRAG status=reassembled_forward len={len} frags={frag_count} dir={dir} verdict={label}"
+            );
+            return;
+        }
+        for &addr in &alloc_addrs[..frag_count] {
+            let _ = pool.release_cq_addr(addr);
+        }
+    }
+    core.drop_total += 1;
+    if inspected.deferred_allow.is_some() {
+        label = "drop";
+    }
+    println!("L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}");
+}
+
+fn process_l1_rx_desc(
+    core: &mut WorkerCore,
+    params: &mut L1WorkerParams,
+    dir_is_a: bool,
+    desc: XdpDesc,
+    tick_ns: u64,
+    now_sec: u32,
+    counters: &WorkerCounters,
+) {
+    let dir = if dir_is_a { "A->B" } else { "B->A" };
+    let (sock_rx, sock_tx) = if dir_is_a {
+        (&mut params.sock_a, &mut params.sock_b)
+    } else {
+        (&mut params.sock_b, &mut params.sock_a)
+    };
+    let Some(frame) = sock_rx.umem().slice(desc.addr, desc.len) else {
+        core.drop_total += 1;
+        let _ = params.pool.release_cq_addr(desc.addr);
+        println!("L1_PKT dir={dir} len={} verdict=oob", desc.len);
+        let _ = std::io::stdout().flush();
+        return;
+    };
+
+    if let Some(frag_tx) = params.frag_tx.as_ref()
+        && is_ip_fragment(frame)
+    {
+        let job = FragJob {
+            ingress_is_a: dir_is_a,
+            data: frame.to_vec(),
+        };
+        if frag_tx.try_send(job).is_err() {
+            core.drop_total += 1;
+            println!(
+                "L1_FRAG status=drop reason=queue_full dir={dir} len={}",
+                desc.len
+            );
+            let _ = std::io::stdout().flush();
+        }
+        let _ = params.pool.release_cq_addr(desc.addr);
+        return;
+    }
+
+    let frag_res = if params.frag_tx.is_some() {
+        FragBridgeResult::NotFragment
+    } else {
+        core.frag_bridge.process_frame(frame, tick_ns)
+    };
+    match frag_res {
+        FragBridgeResult::NotFragment => {
+            let inspected = core.inspect_and_classify(frame, now_sec, Some(dir_is_a));
+            let mut label = inspected.label;
+            if inspected.should_forward && core.deploy_mode == 0 && sock_tx.tx_enqueue(desc) {
+                core.tx_total += 1;
+                sock_tx.wakeup_tx_if_needed();
+                if let Some(off) = &inspected.deferred_allow {
+                    core.commit_deferred_allow(off, now_sec);
+                }
+            } else {
+                if inspected.deferred_allow.is_some() {
+                    label = "drop";
+                }
+                core.drop_total += 1;
+                let _ = params.pool.release_cq_addr(desc.addr);
+                let mut emitter = DirectSocketRstEmitter {
+                    sock_a: &mut params.sock_a,
+                    sock_b: &mut params.sock_b,
+                    pool: &mut params.pool,
+                };
+                core.maybe_emit_policy_rst(
+                    inspected.outcome,
+                    inspected.rst_meta,
+                    &mut emitter,
+                    counters,
+                );
+            }
+            println!("L1_PKT dir={dir} len={} verdict={label}", desc.len);
+        }
+        FragBridgeResult::Pending => {
+            core.drop_total += 1;
+            let _ = params.pool.release_cq_addr(desc.addr);
+            println!("L1_FRAG status=pending dir={dir} len={}", desc.len);
+        }
+        FragBridgeResult::Dropped(reason) => {
+            core.drop_total += 1;
+            let _ = params.pool.release_cq_addr(desc.addr);
+            println!(
+                "L1_FRAG status=drop reason={reason} dir={dir} len={}",
+                desc.len
+            );
+        }
+        FragBridgeResult::Reassembled { len } => {
+            let _ = params.pool.release_cq_addr(desc.addr);
+            forward_reassembled_l1(core, len, dir, now_sec, sock_tx, &mut params.pool);
+        }
+    }
+    let _ = std::io::stdout().flush();
+}
+
+fn drain_tx_inject_jobs(core: &mut WorkerCore, params: &mut L1WorkerParams) -> usize {
+    let Some(tx_inject_rx) = params.tx_inject_rx.as_ref() else {
+        return 0;
+    };
+    let mut work = 0usize;
+    while let Ok(job) = tx_inject_rx.try_recv() {
+        work += 1;
+        let sock_tx = if job.to_b {
+            &mut params.sock_b
+        } else {
+            &mut params.sock_a
+        };
+        let sent = inject_raw_batch(sock_tx, &mut params.pool, &job.frames);
+        if sent > 0 {
+            core.tx_total += sent as u64;
+        } else {
+            core.drop_total += 1;
+        }
+    }
+    work
+}
+
 fn run_l1_worker(
     mut params: L1WorkerParams,
     ctrl_rx: &mpsc::Receiver<WorkerControlMsg>,
     counters: &WorkerCounters,
 ) -> Result<(), String> {
-    if let Some(cpu_id) = params.cpu_id {
-        pin_current_thread(cpu_id).map_err(|e| format!("pin worker {}: {e}", params.worker_id))?;
-        println!("CPU_PIN worker={} cpu={cpu_id}", params.worker_id);
-        let _ = std::io::stdout().flush();
-    }
-
-    let mut ws_map: Array<MapData, PodWorkerState> =
-        open_pinned_array(&params.maps_dir.join("WORKER_STATE_MAP"))?;
-    let mut allow_map: HashMap<MapData, PodKey, PodAllow> =
-        open_pinned_hash_map(&params.maps_dir.join("ALLOW_FLOW_MAP"))?;
-    let mut block_map: HashMap<MapData, PodKey, PodBlock> =
-        open_pinned_hash_map(&params.maps_dir.join("BLOCK_FLOW_MAP"))?;
-
-    #[cfg(feature = "rpc")]
-    let eager_fet = params.telemetry_ring.is_some();
-    #[cfg(not(feature = "rpc"))]
-    let eager_fet = false;
-    let pipe_cfg = pipeline_config(params.eager_tls_fingerprints, eager_fet);
-    let mut pipeline = InspectionPipeline::new((*params.initial_policy).clone(), &pipe_cfg);
-    pipeline.replace_datasets(Arc::clone(&params.initial_datasets));
-    #[cfg(feature = "wasm-aot")]
-    if let Some(bundle) = params.wasm_plugins.as_ref() {
-        let dispatcher = bundle.instantiate_for_worker(pipe_cfg.flow_capacity)?;
-        let count = dispatcher.len();
-        pipeline.set_plugin_dispatcher(Some(Box::new(dispatcher)));
-        println!("WASM_PLUGINS loaded={count} worker={}", params.worker_id);
-        let _ = std::io::stdout().flush();
-    }
-    let mut frag_bridge = FragBridge::new();
-    let mut lifecycle = LifecycleTracker::new(LIFECYCLE_CAPACITY);
-    let mut rst_cache = RstMetaCache::new(RST_CACHE_CAPACITY);
+    let mut core = WorkerCore::init(
+        &WorkerCoreInit {
+            worker_id: params.worker_id,
+            cpu_id: params.cpu_id,
+            maps_dir: &params.maps_dir,
+            deploy_mode: params.deploy_mode,
+            send_rst: params.send_rst,
+            eager_tls_fingerprints: params.eager_tls_fingerprints,
+            initial_policy: &params.initial_policy,
+            initial_datasets: &params.initial_datasets,
+            #[cfg(feature = "rpc")]
+            telemetry_ring: params.telemetry_ring.clone(),
+            #[cfg(feature = "wasm-aot")]
+            wasm_plugins: params.wasm_plugins.as_deref(),
+        },
+        "pin worker",
+        counters,
+    )?;
     let mut bp_monitor = BackpressureMonitor::new();
     let mut poller = AdaptivePoller::new(256, 10);
-    let mut report = PipelineReport::default();
-
     let mut inflight_a = 0usize;
     let mut inflight_b = 0usize;
     refill_fill_queue(&mut params.sock_a, &mut params.pool, &mut inflight_a);
     refill_fill_queue(&mut params.sock_b, &mut params.pool, &mut inflight_b);
-    update_heartbeat(&mut ws_map, params.worker_id, false, counters)?;
-    let mut last_hb = Instant::now();
-    let mut last_reap = Instant::now();
     let mut rx_buf = [XdpDesc::default(); BURST];
 
-    let mut rx_total = 0u64;
-    let mut tx_total = 0u64;
-    let mut drop_total = 0u64;
-
-    loop {
-        if params.shutdown.load(Ordering::Relaxed) {
-            break;
-        }
-
+    while !params.shutdown.load(Ordering::Relaxed) {
         let prev_overloaded = bp_monitor.is_overloaded();
         let now_overloaded = bp_monitor.update(&[
             Occupancy {
@@ -663,664 +1150,205 @@ fn run_l1_worker(
                 capacity: params.pool.total_frames(),
             },
             Occupancy {
-                used: pipeline.active_flows(),
-                capacity: pipe_cfg.flow_capacity,
+                used: core.pipeline.active_flows(),
+                capacity: core.flow_capacity,
             },
         ]);
-        if now_overloaded != prev_overloaded || last_hb.elapsed() >= HEARTBEAT_INTERVAL {
-            update_heartbeat(&mut ws_map, params.worker_id, now_overloaded, counters)?;
-            last_hb = Instant::now();
-        }
+        core.maybe_heartbeat(now_overloaded, now_overloaded != prev_overloaded, counters)?;
+        let mut emitter = DirectSocketRstEmitter {
+            sock_a: &mut params.sock_a,
+            sock_b: &mut params.sock_b,
+            pool: &mut params.pool,
+        };
+        core.drain_control(ctrl_rx, counters, &mut emitter);
 
-        while let Ok(msg) = ctrl_rx.try_recv() {
-            match msg {
-                WorkerControlMsg::SwapPolicy { snapshot, ack } => {
-                    let _ = pipeline.replace_policy((*snapshot).clone());
-                    let _ = ack.send(());
-                }
-                WorkerControlMsg::SwapDataSets { datasets, ack } => {
-                    pipeline.replace_datasets(datasets);
-                    let _ = ack.send(());
-                }
-                WorkerControlMsg::InjectRst { target, ack } => {
-                    let matches = rst_cache.matching_target(&target, MAX_OVERRIDE_RST_MATCHES);
-                    let mut sent = 0usize;
-                    for meta in &matches {
-                        sent += emit_rst_pair_direct(
-                            meta,
-                            &mut params.sock_a,
-                            &mut params.sock_b,
-                            &mut params.pool,
-                        );
-                    }
-                    if sent > 0 {
-                        counters.rst_sent.fetch_add(sent as u64, Ordering::Relaxed);
-                        println!("RST_INJECT sent={sent} reason=override");
-                        let _ = std::io::stdout().flush();
-                    }
-                    let _ = ack.send(sent);
-                }
-            }
-        }
-
-        let mut work = 0usize;
-        work += drain_tx_cq(&mut params.sock_a, &mut params.pool);
-        work += drain_tx_cq(&mut params.sock_b, &mut params.pool);
-
-        if let Some(tx_inject_rx) = params.tx_inject_rx.as_ref() {
-            while let Ok(job) = tx_inject_rx.try_recv() {
-                work += 1;
-                let sock_tx = if job.to_b {
-                    &mut params.sock_b
-                } else {
-                    &mut params.sock_a
-                };
-                let sent = inject_raw_batch(sock_tx, &mut params.pool, &job.frames);
-                if sent > 0 {
-                    tx_total += sent as u64;
-                } else {
-                    drop_total += 1;
-                }
-            }
-        }
-
+        let mut work = drain_tx_cq(&mut params.sock_a, &mut params.pool)
+            + drain_tx_cq(&mut params.sock_b, &mut params.pool)
+            + drain_tx_inject_jobs(&mut core, &mut params);
         let tick_ns = clock_monotonic_ns().map_err(|e| format!("clock_monotonic_ns: {e}"))?;
         let now_sec = (tick_ns / 1_000_000_000) as u32;
-        if last_reap.elapsed() >= FLOW_REAP_INTERVAL {
-            let _ =
-                pipeline.reap_expired_flows(now_sec, FLOW_IDLE_TIMEOUT_SEC, FLOW_REAP_MAX_STEPS);
-            last_reap = Instant::now();
-        }
+        core.maybe_reap_flows(now_sec);
         if params.frag_tx.is_none() {
-            let reaped = frag_bridge.reap_expired(tick_ns / 1_000_000);
-            if reaped > 0 {
-                println!("L1_FRAG status=drop reason=timeout reaped={reaped}");
-                let _ = std::io::stdout().flush();
-            }
+            core.reap_expired_frags(tick_ns);
         }
 
         for dir_is_a in [true, false] {
-            let (sock_rx, sock_tx, inflight, dir) = if dir_is_a {
-                (
-                    &mut params.sock_a,
-                    &mut params.sock_b,
-                    &mut inflight_a,
-                    "A->B",
-                )
+            let n = if dir_is_a {
+                params.sock_a.rx_burst(&mut rx_buf)
             } else {
-                (
-                    &mut params.sock_b,
-                    &mut params.sock_a,
-                    &mut inflight_b,
-                    "B->A",
-                )
+                params.sock_b.rx_burst(&mut rx_buf)
             };
-            let n = sock_rx.rx_burst(&mut rx_buf);
             if n == 0 {
                 continue;
             }
+            let inflight = if dir_is_a {
+                &mut inflight_a
+            } else {
+                &mut inflight_b
+            };
             *inflight = inflight.saturating_sub(n);
-            rx_total += n as u64;
+            core.rx_total += n as u64;
             work += n;
             for &desc in &rx_buf[..n] {
-                report.decisions.clear();
-                let Some(frame) = sock_rx.umem().slice(desc.addr, desc.len) else {
-                    drop_total += 1;
-                    let _ = params.pool.release_cq_addr(desc.addr);
-                    println!("L1_PKT dir={dir} len={} verdict=oob", desc.len);
-                    let _ = std::io::stdout().flush();
-                    continue;
-                };
-
-                if let Some(frag_tx) = params.frag_tx.as_ref()
-                    && is_ip_fragment(frame)
-                {
-                    let job = FragJob {
-                        ingress_is_a: dir_is_a,
-                        data: frame.to_vec(),
-                    };
-                    if frag_tx.try_send(job).is_err() {
-                        drop_total += 1;
-                        println!(
-                            "L1_FRAG status=drop reason=queue_full dir={dir} len={}",
-                            desc.len
-                        );
-                        let _ = std::io::stdout().flush();
-                    }
-                    let _ = params.pool.release_cq_addr(desc.addr);
-                    continue;
-                }
-
-                let mut rst_meta = None;
-                let frag_res = if params.frag_tx.is_some() {
-                    FragBridgeResult::NotFragment
-                } else {
-                    frag_bridge.process_frame(frame, tick_ns)
-                };
-                match frag_res {
-                    FragBridgeResult::NotFragment => {
-                        if let Some(key) = rst_cache.observe_frame(frame, dir_is_a) {
-                            rst_meta = rst_cache.get(&key);
-                        }
-                        let outcome = Some(pipeline.inspect_frame(frame, now_sec, &mut report));
-                        let (should_forward, mut label, deferred_allow) =
-                            resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
-                        let allow_pending = report
-                            .decisions
-                            .last()
-                            .is_some_and(|d| pipeline.is_flow_allow_pending(&d.flow_key));
-                        emit_verdict_if_enabled(
-                            outcome,
-                            report.decisions.last(),
-                            allow_pending,
-                            #[cfg(feature = "rpc")]
-                            params.telemetry_ring.as_deref(),
-                        );
-                        let already_allowed = matches!(
-                            outcome,
-                            Some(PacketOutcome {
-                                verdict: PacketVerdict::Forward,
-                                offload: None,
-                            })
-                        );
-                        handle_lifecycle_ctrl(
-                            frame,
-                            already_allowed,
-                            &mut lifecycle,
-                            &mut pipeline,
-                            &mut allow_map,
-                            now_sec,
-                        );
-                        if should_forward && params.deploy_mode == 0 && sock_tx.tx_enqueue(desc) {
-                            tx_total += 1;
-                            sock_tx.wakeup_tx_if_needed();
-                            if let Some(off) = deferred_allow {
-                                apply_offload(&off, now_sec, &mut allow_map, &mut block_map);
-                                emit_allow_verdict_if_enabled(
-                                    &off,
-                                    #[cfg(feature = "rpc")]
-                                    params.telemetry_ring.as_deref(),
-                                );
-                            }
-                        } else {
-                            if deferred_allow.is_some() {
-                                label = "drop";
-                            }
-                            drop_total += 1;
-                            let _ = params.pool.release_cq_addr(desc.addr);
-                            if params.send_rst
-                                && matches!(
-                                    outcome,
-                                    Some(PacketOutcome {
-                                        verdict: PacketVerdict::Drop,
-                                        ..
-                                    })
-                                )
-                                && let Some(meta) = rst_meta
-                            {
-                                let (to_b, len_b, to_a, len_a) = build_tcp_rst_pair(&meta);
-                                let mut sent = 0usize;
-                                if inject_single_frame(
-                                    sock_tx,
-                                    &mut params.pool,
-                                    if dir_is_a {
-                                        &to_b[..len_b]
-                                    } else {
-                                        &to_a[..len_a]
-                                    },
-                                ) {
-                                    sent += 1;
-                                }
-                                if inject_single_frame(
-                                    sock_rx,
-                                    &mut params.pool,
-                                    if dir_is_a {
-                                        &to_a[..len_a]
-                                    } else {
-                                        &to_b[..len_b]
-                                    },
-                                ) {
-                                    sent += 1;
-                                }
-                                if sent > 0 {
-                                    counters.rst_sent.fetch_add(sent as u64, Ordering::Relaxed);
-                                    println!("RST_INJECT sent={sent} reason=policy");
-                                }
-                            }
-                        }
-                        println!("L1_PKT dir={dir} len={} verdict={label}", desc.len);
-                    }
-                    FragBridgeResult::Pending => {
-                        drop_total += 1;
-                        let _ = params.pool.release_cq_addr(desc.addr);
-                        println!("L1_FRAG status=pending dir={dir} len={}", desc.len);
-                    }
-                    FragBridgeResult::Dropped(reason) => {
-                        drop_total += 1;
-                        let _ = params.pool.release_cq_addr(desc.addr);
-                        println!(
-                            "L1_FRAG status=drop reason={reason} dir={dir} len={}",
-                            desc.len
-                        );
-                    }
-                    FragBridgeResult::Reassembled { len } => {
-                        let _ = params.pool.release_cq_addr(desc.addr);
-                        let ipv6_frag_id = frag_bridge.last_ipv6_frag_id();
-                        let reasm_frame = &frag_bridge.out_frame()[..len];
-                        let outcome =
-                            Some(pipeline.inspect_frame(reasm_frame, now_sec, &mut report));
-                        let (should_forward, mut label, deferred_allow) =
-                            resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
-                        let allow_pending = report
-                            .decisions
-                            .last()
-                            .is_some_and(|d| pipeline.is_flow_allow_pending(&d.flow_key));
-                        emit_verdict_if_enabled(
-                            outcome,
-                            report.decisions.last(),
-                            allow_pending,
-                            #[cfg(feature = "rpc")]
-                            params.telemetry_ring.as_deref(),
-                        );
-                        let already_allowed = matches!(
-                            outcome,
-                            Some(PacketOutcome {
-                                verdict: PacketVerdict::Forward,
-                                offload: None,
-                            })
-                        );
-                        handle_lifecycle_ctrl(
-                            reasm_frame,
-                            already_allowed,
-                            &mut lifecycle,
-                            &mut pipeline,
-                            &mut allow_map,
-                            now_sec,
-                        );
-                        if should_forward && params.deploy_mode == 0 {
-                            let mut alloc_addrs = [0u64; MAX_EGRESS_FRAGS];
-                            let mut tx_descs = [XdpDesc::default(); MAX_EGRESS_FRAGS];
-                            let mut frag_count = 0usize;
-                            let mut write_failed = false;
-                            let frag_res = fragment_egress_frame(
-                                reasm_frame,
-                                DEFAULT_EGRESS_L3_MTU,
-                                ipv6_frag_id,
-                                |frag| {
-                                    if write_failed || frag_count >= MAX_EGRESS_FRAGS {
-                                        write_failed = true;
-                                        return;
-                                    }
-                                    if frag.len() > sock_tx.umem().max_frame_len() {
-                                        write_failed = true;
-                                        return;
-                                    }
-                                    let Some(base_addr) = params.pool.alloc() else {
-                                        write_failed = true;
-                                        return;
-                                    };
-                                    // SAFETY: freshly allocated exclusive chunk from this worker's pool.
-                                    let Some(tx_desc) =
-                                        (unsafe { sock_tx.umem().write_chunk(base_addr, frag) })
-                                    else {
-                                        let _ = params.pool.release_cq_addr(base_addr);
-                                        write_failed = true;
-                                        return;
-                                    };
-                                    alloc_addrs[frag_count] = base_addr;
-                                    tx_descs[frag_count] = tx_desc;
-                                    frag_count += 1;
-                                },
-                            );
-                            if frag_res.is_ok()
-                                && !write_failed
-                                && frag_count > 0
-                                && sock_tx.tx_enqueue_batch(&tx_descs[..frag_count])
-                            {
-                                tx_total += frag_count as u64;
-                                sock_tx.wakeup_tx_if_needed();
-                                if let Some(off) = &deferred_allow {
-                                    apply_offload(off, now_sec, &mut allow_map, &mut block_map);
-                                    emit_allow_verdict_if_enabled(
-                                        off,
-                                        #[cfg(feature = "rpc")]
-                                        params.telemetry_ring.as_deref(),
-                                    );
-                                }
-                                println!(
-                                    "L1_FRAG status=reassembled_forward len={len} frags={frag_count} dir={dir} verdict={label}"
-                                );
-                            } else {
-                                for &addr in &alloc_addrs[..frag_count] {
-                                    let _ = params.pool.release_cq_addr(addr);
-                                }
-                                drop_total += 1;
-                                if deferred_allow.is_some() {
-                                    label = "drop";
-                                }
-                                println!(
-                                    "L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}"
-                                );
-                            }
-                        } else {
-                            drop_total += 1;
-                            if deferred_allow.is_some() {
-                                label = "drop";
-                            }
-                            println!(
-                                "L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}"
-                            );
-                        }
-                    }
-                }
-                let _ = std::io::stdout().flush();
+                process_l1_rx_desc(
+                    &mut core,
+                    &mut params,
+                    dir_is_a,
+                    desc,
+                    tick_ns,
+                    now_sec,
+                    counters,
+                );
             }
         }
 
-        counters.rx_packets.store(rx_total, Ordering::Relaxed);
-        counters.tx_packets.store(tx_total, Ordering::Relaxed);
-        counters.drop_packets.store(drop_total, Ordering::Relaxed);
-        counters
-            .active_flows
-            .store(pipeline.active_flows() as u64, Ordering::Relaxed);
-
+        core.publish_counters(counters);
         refill_fill_queue(&mut params.sock_a, &mut params.pool, &mut inflight_a);
         refill_fill_queue(&mut params.sock_b, &mut params.pool, &mut inflight_b);
-
         let tx_full = params.sock_a.tx_is_full() || params.sock_b.tx_is_full();
         if let PollAction::Sleep { events, timeout_ms } = poller.on_iteration(work, tx_full) {
+            let ev = if events == 0 { POLLIN_BIT } else { events };
             let _ = poll_fds(
-                &[
-                    (
-                        params.sock_a.raw_fd(),
-                        if events == 0 { POLLIN_BIT } else { events },
-                    ),
-                    (
-                        params.sock_b.raw_fd(),
-                        if events == 0 { POLLIN_BIT } else { events },
-                    ),
-                ],
+                &[(params.sock_a.raw_fd(), ev), (params.sock_b.raw_fd(), ev)],
                 timeout_ms,
             )
             .map_err(|e| format!("poll worker {}: {e}", params.worker_id))?;
         }
     }
-
     Ok(())
 }
 
-#[expect(clippy::too_many_lines)]
+fn process_frag_job(
+    core: &mut WorkerCore,
+    job: &FragJob,
+    tx_inject_tx: &mpsc::SyncSender<TxInjectJob>,
+    tick_ns: u64,
+    now_sec: u32,
+    counters: &WorkerCounters,
+) {
+    core.rx_total += 1;
+    let dir = if job.ingress_is_a { "A->B" } else { "B->A" };
+    match core.frag_bridge.process_frame(&job.data, tick_ns) {
+        FragBridgeResult::Pending => {
+            core.drop_total += 1;
+            println!("L1_FRAG status=pending dir={dir} len={}", job.data.len());
+        }
+        FragBridgeResult::Dropped(reason) => {
+            core.drop_total += 1;
+            println!(
+                "L1_FRAG status=drop reason={reason} dir={dir} len={}",
+                job.data.len()
+            );
+        }
+        FragBridgeResult::NotFragment => {
+            core.drop_total += 1;
+        }
+        FragBridgeResult::Reassembled { len } => {
+            let ipv6_frag_id = core.frag_bridge.last_ipv6_frag_id();
+            let inspected = core.inspect_reassembled(len, now_sec, Some(job.ingress_is_a));
+            let mut label = inspected.label;
+            let mut forwarded = false;
+            if inspected.should_forward && core.deploy_mode == 0 {
+                let mut frames = Vec::new();
+                let reasm_frame = &core.frag_bridge.out_frame()[..len];
+                let ok = fragment_egress_frame(
+                    reasm_frame,
+                    DEFAULT_EGRESS_L3_MTU,
+                    ipv6_frag_id,
+                    |frag| frames.push(frag.to_vec()),
+                );
+                if let Ok(frags) = ok
+                    && frags > 0
+                    && tx_inject_tx
+                        .try_send(TxInjectJob {
+                            to_b: job.ingress_is_a,
+                            frames,
+                        })
+                        .is_ok()
+                {
+                    core.tx_total += frags as u64;
+                    if let Some(off) = &inspected.deferred_allow {
+                        core.commit_deferred_allow(off, now_sec);
+                    }
+                    println!(
+                        "L1_FRAG status=reassembled_forward len={len} frags={frags} dir={dir} verdict={label}"
+                    );
+                    forwarded = true;
+                }
+            }
+            if !forwarded {
+                core.drop_total += 1;
+                if inspected.deferred_allow.is_some() {
+                    label = "drop";
+                }
+                if !inspected.should_forward || core.deploy_mode != 0 {
+                    let mut emitter = ChannelRstEmitter { tx_inject_tx };
+                    core.maybe_emit_policy_rst(
+                        inspected.outcome,
+                        inspected.rst_meta,
+                        &mut emitter,
+                        counters,
+                    );
+                }
+                println!("L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}");
+            }
+        }
+    }
+    let _ = std::io::stdout().flush();
+    core.publish_counters(counters);
+}
+
 fn run_frag_worker(
     params: &FragWorkerParams,
     ctrl_rx: &mpsc::Receiver<WorkerControlMsg>,
     counters: &WorkerCounters,
 ) -> Result<(), String> {
-    if let Some(cpu_id) = params.cpu_id {
-        pin_current_thread(cpu_id)
-            .map_err(|e| format!("pin frag worker {}: {e}", params.worker_id))?;
-        println!("CPU_PIN worker={} cpu={cpu_id}", params.worker_id);
-    }
-
-    let mut ws_map: Array<MapData, PodWorkerState> =
-        open_pinned_array(&params.maps_dir.join("WORKER_STATE_MAP"))?;
-    let mut allow_map: HashMap<MapData, PodKey, PodAllow> =
-        open_pinned_hash_map(&params.maps_dir.join("ALLOW_FLOW_MAP"))?;
-    let mut block_map: HashMap<MapData, PodKey, PodBlock> =
-        open_pinned_hash_map(&params.maps_dir.join("BLOCK_FLOW_MAP"))?;
-
-    #[cfg(feature = "rpc")]
-    let eager_fet = params.telemetry_ring.is_some();
-    #[cfg(not(feature = "rpc"))]
-    let eager_fet = false;
-    let pipe_cfg = pipeline_config(params.eager_tls_fingerprints, eager_fet);
-    let mut pipeline = InspectionPipeline::new((*params.initial_policy).clone(), &pipe_cfg);
-    pipeline.replace_datasets(Arc::clone(&params.initial_datasets));
-    #[cfg(feature = "wasm-aot")]
-    if let Some(bundle) = params.wasm_plugins.as_ref() {
-        let dispatcher = bundle.instantiate_for_worker(pipe_cfg.flow_capacity)?;
-        let count = dispatcher.len();
-        pipeline.set_plugin_dispatcher(Some(Box::new(dispatcher)));
-        println!("WASM_PLUGINS loaded={count} worker={}", params.worker_id);
-        let _ = std::io::stdout().flush();
-    }
-    let mut frag_bridge = FragBridge::new();
-    let mut lifecycle = LifecycleTracker::new(LIFECYCLE_CAPACITY);
-    let mut rst_cache = RstMetaCache::new(RST_CACHE_CAPACITY);
-    let mut report = PipelineReport::default();
-
-    update_heartbeat(&mut ws_map, params.worker_id, false, counters)?;
-    let mut last_hb = Instant::now();
-    let mut last_reap = Instant::now();
+    let mut core = WorkerCore::init(
+        &WorkerCoreInit {
+            worker_id: params.worker_id,
+            cpu_id: params.cpu_id,
+            maps_dir: &params.maps_dir,
+            deploy_mode: params.deploy_mode,
+            send_rst: params.send_rst,
+            eager_tls_fingerprints: params.eager_tls_fingerprints,
+            initial_policy: &params.initial_policy,
+            initial_datasets: &params.initial_datasets,
+            #[cfg(feature = "rpc")]
+            telemetry_ring: params.telemetry_ring.clone(),
+            #[cfg(feature = "wasm-aot")]
+            wasm_plugins: params.wasm_plugins.as_deref(),
+        },
+        "pin frag worker",
+        counters,
+    )?;
     println!("FRAG_WORKER worker={} status=ready", params.worker_id);
     let _ = std::io::stdout().flush();
 
-    let mut rx_total = 0u64;
-    let mut tx_total = 0u64;
-    let mut drop_total = 0u64;
-
-    loop {
-        if params.shutdown.load(Ordering::Relaxed) {
-            break;
-        }
-        if last_hb.elapsed() >= HEARTBEAT_INTERVAL {
-            update_heartbeat(&mut ws_map, params.worker_id, false, counters)?;
-            last_hb = Instant::now();
-        }
-
-        while let Ok(msg) = ctrl_rx.try_recv() {
-            match msg {
-                WorkerControlMsg::SwapPolicy { snapshot, ack } => {
-                    let _ = pipeline.replace_policy((*snapshot).clone());
-                    let _ = ack.send(());
-                }
-                WorkerControlMsg::SwapDataSets { datasets, ack } => {
-                    pipeline.replace_datasets(datasets);
-                    let _ = ack.send(());
-                }
-                WorkerControlMsg::InjectRst { target, ack } => {
-                    let matches = rst_cache.matching_target(&target, MAX_OVERRIDE_RST_MATCHES);
-                    let mut sent = 0usize;
-                    for meta in &matches {
-                        let (to_b, len_b, to_a, len_a) = build_tcp_rst_pair(meta);
-                        if params
-                            .tx_inject_tx
-                            .try_send(TxInjectJob {
-                                to_b: true,
-                                frames: vec![to_b[..len_b].to_vec()],
-                            })
-                            .is_ok()
-                        {
-                            sent += 1;
-                        }
-                        if params
-                            .tx_inject_tx
-                            .try_send(TxInjectJob {
-                                to_b: false,
-                                frames: vec![to_a[..len_a].to_vec()],
-                            })
-                            .is_ok()
-                        {
-                            sent += 1;
-                        }
-                    }
-                    if sent > 0 {
-                        counters.rst_sent.fetch_add(sent as u64, Ordering::Relaxed);
-                        println!("RST_INJECT sent={sent} reason=override");
-                        let _ = std::io::stdout().flush();
-                    }
-                    let _ = ack.send(sent);
-                }
-            }
-        }
-
+    while !params.shutdown.load(Ordering::Relaxed) {
+        core.maybe_heartbeat(false, false, counters)?;
+        let mut emitter = ChannelRstEmitter {
+            tx_inject_tx: &params.tx_inject_tx,
+        };
+        core.drain_control(ctrl_rx, counters, &mut emitter);
         let tick_ns = clock_monotonic_ns().map_err(|e| format!("clock_monotonic_ns: {e}"))?;
         let now_sec = (tick_ns / 1_000_000_000) as u32;
-        if last_reap.elapsed() >= FLOW_REAP_INTERVAL {
-            let _ =
-                pipeline.reap_expired_flows(now_sec, FLOW_IDLE_TIMEOUT_SEC, FLOW_REAP_MAX_STEPS);
-            last_reap = Instant::now();
-        }
-        let reaped = frag_bridge.reap_expired(tick_ns / 1_000_000);
-        if reaped > 0 {
-            println!("L1_FRAG status=drop reason=timeout reaped={reaped}");
-            let _ = std::io::stdout().flush();
-        }
+        core.maybe_reap_flows(now_sec);
+        core.reap_expired_frags(tick_ns);
 
         match params.frag_rx.recv_timeout(FRAG_WORKER_IDLE_SLEEP) {
             Ok(job) => {
-                rx_total += 1;
-                let dir = if job.ingress_is_a { "A->B" } else { "B->A" };
-                match frag_bridge.process_frame(&job.data, tick_ns) {
-                    FragBridgeResult::Pending => {
-                        drop_total += 1;
-                        println!("L1_FRAG status=pending dir={dir} len={}", job.data.len());
-                    }
-                    FragBridgeResult::Dropped(reason) => {
-                        drop_total += 1;
-                        println!(
-                            "L1_FRAG status=drop reason={reason} dir={dir} len={}",
-                            job.data.len()
-                        );
-                    }
-                    FragBridgeResult::NotFragment => {
-                        drop_total += 1;
-                    }
-                    FragBridgeResult::Reassembled { len } => {
-                        report.decisions.clear();
-                        let ipv6_frag_id = frag_bridge.last_ipv6_frag_id();
-                        let reasm_frame = &frag_bridge.out_frame()[..len];
-                        let rst_meta = rst_cache
-                            .observe_frame(reasm_frame, job.ingress_is_a)
-                            .and_then(|k| rst_cache.get(&k));
-                        let outcome =
-                            Some(pipeline.inspect_frame(reasm_frame, now_sec, &mut report));
-                        let (should_forward, mut label, deferred_allow) =
-                            resolve_outcome(outcome, now_sec, &mut allow_map, &mut block_map);
-                        let allow_pending = report
-                            .decisions
-                            .last()
-                            .is_some_and(|d| pipeline.is_flow_allow_pending(&d.flow_key));
-                        emit_verdict_if_enabled(
-                            outcome,
-                            report.decisions.last(),
-                            allow_pending,
-                            #[cfg(feature = "rpc")]
-                            params.telemetry_ring.as_deref(),
-                        );
-                        let already_allowed = matches!(
-                            outcome,
-                            Some(PacketOutcome {
-                                verdict: PacketVerdict::Forward,
-                                offload: None,
-                            })
-                        );
-                        handle_lifecycle_ctrl(
-                            reasm_frame,
-                            already_allowed,
-                            &mut lifecycle,
-                            &mut pipeline,
-                            &mut allow_map,
-                            now_sec,
-                        );
-                        if should_forward && params.deploy_mode == 0 {
-                            let mut frames = Vec::new();
-                            let ok = fragment_egress_frame(
-                                reasm_frame,
-                                DEFAULT_EGRESS_L3_MTU,
-                                ipv6_frag_id,
-                                |frag| frames.push(frag.to_vec()),
-                            );
-                            if let Ok(frags) = ok
-                                && frags > 0
-                                && params
-                                    .tx_inject_tx
-                                    .try_send(TxInjectJob {
-                                        to_b: job.ingress_is_a,
-                                        frames,
-                                    })
-                                    .is_ok()
-                            {
-                                tx_total += frags as u64;
-                                if let Some(off) = &deferred_allow {
-                                    apply_offload(off, now_sec, &mut allow_map, &mut block_map);
-                                    emit_allow_verdict_if_enabled(
-                                        off,
-                                        #[cfg(feature = "rpc")]
-                                        params.telemetry_ring.as_deref(),
-                                    );
-                                }
-                                println!(
-                                    "L1_FRAG status=reassembled_forward len={len} frags={frags} dir={dir} verdict={label}"
-                                );
-                            } else {
-                                drop_total += 1;
-                                if deferred_allow.is_some() {
-                                    label = "drop";
-                                }
-                                println!(
-                                    "L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}"
-                                );
-                            }
-                        } else {
-                            drop_total += 1;
-                            if deferred_allow.is_some() {
-                                label = "drop";
-                            }
-                            if params.send_rst
-                                && matches!(
-                                    outcome,
-                                    Some(PacketOutcome {
-                                        verdict: PacketVerdict::Drop,
-                                        ..
-                                    })
-                                )
-                                && let Some(meta) = rst_meta
-                            {
-                                let (to_b, len_b, to_a, len_a) = build_tcp_rst_pair(&meta);
-                                let mut sent = 0usize;
-                                if params
-                                    .tx_inject_tx
-                                    .try_send(TxInjectJob {
-                                        to_b: true,
-                                        frames: vec![to_b[..len_b].to_vec()],
-                                    })
-                                    .is_ok()
-                                {
-                                    sent += 1;
-                                }
-                                if params
-                                    .tx_inject_tx
-                                    .try_send(TxInjectJob {
-                                        to_b: false,
-                                        frames: vec![to_a[..len_a].to_vec()],
-                                    })
-                                    .is_ok()
-                                {
-                                    sent += 1;
-                                }
-                                if sent > 0 {
-                                    counters.rst_sent.fetch_add(sent as u64, Ordering::Relaxed);
-                                    println!("RST_INJECT sent={sent} reason=policy");
-                                }
-                            }
-                            println!(
-                                "L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}"
-                            );
-                        }
-                    }
-                }
-                let _ = std::io::stdout().flush();
-                counters.rx_packets.store(rx_total, Ordering::Relaxed);
-                counters.tx_packets.store(tx_total, Ordering::Relaxed);
-                counters.drop_packets.store(drop_total, Ordering::Relaxed);
-                counters
-                    .active_flows
-                    .store(pipeline.active_flows() as u64, Ordering::Relaxed);
+                process_frag_job(
+                    &mut core,
+                    &job,
+                    &params.tx_inject_tx,
+                    tick_ns,
+                    now_sec,
+                    counters,
+                );
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-
     Ok(())
 }
