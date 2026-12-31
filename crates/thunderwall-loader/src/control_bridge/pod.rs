@@ -4,7 +4,9 @@ use std::ops::{Deref, DerefMut};
 
 use aya::Pod;
 use thunderwall_api::{DualTelemetryRing, StatsDeltaTracker};
-use thunderwall_common::{AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FlowStats, GlobalCfg};
+use thunderwall_common::{
+    AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FlowStats, GlobalCfg, WireFlowKey,
+};
 
 /// `Pod` wrapper around shared [`thunderwall_common::GlobalCfg`] (exact 32 bytes).
 #[repr(transparent)]
@@ -25,12 +27,35 @@ const _: () = assert!(core::mem::size_of::<PodGlobalCfg>() == 32);
 // SAFETY: `GlobalCfg` is `#[repr(C)]` with only `u32` fields and no padding.
 unsafe impl Pod for PodGlobalCfg {}
 
-/// `Pod` wrapper matching `CanonicalFlowKey` (exact 40 bytes).
+/// `Pod` wrapper matching `WireFlowKey` (exact 40 bytes).
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct PodKey(pub CanonicalFlowKey);
+pub struct PodKey(WireFlowKey);
+
+impl From<CanonicalFlowKey> for PodKey {
+    fn from(key: CanonicalFlowKey) -> Self {
+        Self(key.to_wire())
+    }
+}
+
+impl PodKey {
+    /// Validate family, padding and canonical order before using a key read from a map.
+    ///
+    /// # Errors
+    /// Returns an error for malformed or noncanonical data in an existing map.
+    pub fn decode(self) -> Result<CanonicalFlowKey, &'static str> {
+        self.0
+            .decode()
+            .ok_or("invalid canonical flow key in BPF map")
+    }
+
+    pub fn flow_id(&self) -> u64 {
+        self.0.flow_id()
+    }
+}
+
 const _: () = assert!(core::mem::size_of::<PodKey>() == 40);
-// SAFETY: `CanonicalFlowKey` is `#[repr(C)]` 40 bytes with fixed integer/array fields and no padding.
+// SAFETY: `WireFlowKey` is `#[repr(C)]` 40 bytes with fixed integer/array fields and no padding.
 unsafe impl Pod for PodKey {}
 
 /// `Pod` wrapper matching `AllowFlowVal` (exact 64 bytes, 64-byte aligned).
@@ -83,4 +108,26 @@ pub fn record_stats_sample(
     };
     evt.timestamp_unix_ms = now_unix_ms;
     ring.push_low(evt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn pod_keys_validate_map_bytes_before_exposing_flows() {
+        assert!(PodKey::default().decode().is_err());
+        let (key, _) = CanonicalFlowKey::from_ipv6(
+            Ipv6Addr::LOCALHOST,
+            Ipv6Addr::UNSPECIFIED,
+            1234,
+            443,
+            6,
+            7,
+        );
+        let stored = PodKey::from(key);
+        assert_eq!(stored.decode(), Ok(key));
+        assert_eq!(stored.flow_id(), key.flow_id());
+    }
 }

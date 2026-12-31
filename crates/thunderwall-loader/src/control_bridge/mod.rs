@@ -18,6 +18,3 @@ pub use override_tracker::{
 pub use pod::{
     PodAllow, PodBlock, PodFlowStats, PodGlobalCfg, PodKey, record_stats_sample, sum_per_cpu_stats,
 };
-
-/// `BlockFlowVal::reason` tag written for emergency control-plane overrides.
-pub const OVERRIDE_REASON_CONTROL: u16 = 3;

@@ -1713,6 +1713,7 @@ name = "thunderwall-loader"
 version = "0.1.0"
 dependencies = [
  "aya",
+ "aya-obj",
  "buffa",
  "clap",
  "connectrpc",
@@ -1777,6 +1778,7 @@ dependencies = [
  "clap",
  "sha2",
  "tempfile",
+ "thunderwall-common",
  "thunderwall-dpi",
  "thunderwall-engine",
  "thunderwall-policy",

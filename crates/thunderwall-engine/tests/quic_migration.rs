@@ -9,12 +9,12 @@
 
 pub mod support;
 
+use std::net::Ipv4Addr;
 use support::internet_checksum;
+use support::quic::{crypto_frame, seal_initial_packet};
+use thunderwall_common::hash::{extract_etld1, fnv1a_64_ascii_lower};
 use thunderwall_common::{CanonicalFlowKey, PortRange};
-use thunderwall_dpi::hash::{extract_etld1, fnv1a_64_ascii_lower};
-use thunderwall_dpi::{
-    Aes128, QUIC_VERSION_1, QUIC_VERSION_2, QuicCid, QuicInitialKeys, QuicVersion,
-};
+use thunderwall_dpi::QuicVersion;
 use thunderwall_engine::{
     FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport,
 };
@@ -22,105 +22,14 @@ use thunderwall_policy::{
     LiveDataSetKind, LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec,
 };
 
-const CLIENT_A: [u8; 4] = [10, 0, 0, 10];
-const CLIENT_NAT: [u8; 4] = [10, 0, 0, 99];
-const SERVER: [u8; 4] = [10, 0, 0, 2];
-const OTHER_SERVER: [u8; 4] = [10, 0, 0, 3];
-
-const GHASH_R: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
-const AEAD_TAG_LEN: usize = 16;
-const HP_SAMPLE_LEN: usize = 16;
-const HP_SAMPLE_OFFSET: usize = 4;
-
-fn gf128_mul(x: u128, y: u128) -> u128 {
-    let mut z = 0u128;
-    let mut v = y;
-    for i in 0..128 {
-        let bit = (x >> (127 - i)) & 1;
-        let mask = 0u128.wrapping_sub(bit);
-        z ^= v & mask;
-        let lsb = v & 1;
-        let r_mask = 0u128.wrapping_sub(lsb);
-        v = (v >> 1) ^ (GHASH_R & r_mask);
-    }
-    z
-}
-
-fn ghash_update_padded(acc: &mut u128, subkey: u128, data: &[u8]) {
-    let (chunks, remainder) = data.as_chunks::<16>();
-    for chunk in chunks {
-        *acc ^= u128::from_be_bytes(*chunk);
-        *acc = gf128_mul(*acc, subkey);
-    }
-    if !remainder.is_empty() {
-        let mut block = [0u8; 16];
-        block[..remainder.len()].copy_from_slice(remainder);
-        *acc ^= u128::from_be_bytes(block);
-        *acc = gf128_mul(*acc, subkey);
-    }
-}
-
-fn inc32(block: &mut [u8; 16]) {
-    let ctr = u32::from_be_bytes([block[12], block[13], block[14], block[15]]);
-    block[12..16].copy_from_slice(&ctr.wrapping_add(1).to_be_bytes());
-}
-
-fn aes128_gcm_encrypt_in_place(
-    key: &[u8; 16],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    buf: &mut [u8],
-) -> [u8; 16] {
-    let cipher = Aes128::new(key);
-    let subkey = u128::from_be_bytes(cipher.encrypt_block([0u8; 16]));
-    let mut j0 = [0u8; 16];
-    j0[..12].copy_from_slice(nonce);
-    j0[15] = 1;
-    let mut ctr = j0;
-    inc32(&mut ctr);
-    let (chunks, remainder) = buf.as_chunks_mut::<16>();
-    for chunk in chunks {
-        let ks = cipher.encrypt_block(ctr);
-        for (b, &k) in chunk.iter_mut().zip(ks.iter()) {
-            *b ^= k;
-        }
-        inc32(&mut ctr);
-    }
-    if !remainder.is_empty() {
-        let ks = cipher.encrypt_block(ctr);
-        for (b, &k) in remainder.iter_mut().zip(ks.iter()) {
-            *b ^= k;
-        }
-    }
-    let mut acc = 0u128;
-    ghash_update_padded(&mut acc, subkey, aad);
-    ghash_update_padded(&mut acc, subkey, buf);
-    let mut len_block = [0u8; 16];
-    len_block[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
-    len_block[8..].copy_from_slice(&((buf.len() as u64) * 8).to_be_bytes());
-    acc ^= u128::from_be_bytes(len_block);
-    acc = gf128_mul(acc, subkey);
-    let mut tag = acc.to_be_bytes();
-    let j0_mask = cipher.encrypt_block(j0);
-    for (t, &m) in tag.iter_mut().zip(j0_mask.iter()) {
-        *t ^= m;
-    }
-    tag
-}
-
-fn encode_varint(val: u64, out: &mut Vec<u8>) {
-    if val < (1 << 6) {
-        out.push(val as u8);
-    } else if val < (1 << 14) {
-        out.extend_from_slice(&((val as u16) | 0x4000).to_be_bytes());
-    } else {
-        panic!("test varint out of range");
-    }
-}
+const CLIENT_A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 10);
+const CLIENT_NAT: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 99);
+const SERVER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+const OTHER_SERVER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 3);
 
 fn udp_frame(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
     src_port: u16,
     dst_port: u16,
     payload: &[u8],
@@ -133,8 +42,8 @@ fn udp_frame(
     frame[16..18].copy_from_slice(&total_len.to_be_bytes());
     frame[22] = 64;
     frame[23] = 17;
-    frame[26..30].copy_from_slice(&src_ip);
-    frame[30..34].copy_from_slice(&dst_ip);
+    frame[26..30].copy_from_slice(&src_ip.octets());
+    frame[30..34].copy_from_slice(&dst_ip.octets());
     let csum = internet_checksum(&frame[14..34]);
     frame[24..26].copy_from_slice(&csum.to_be_bytes());
     frame[34..36].copy_from_slice(&src_port.to_be_bytes());
@@ -179,74 +88,20 @@ fn client_hello_handshake(sni: &str) -> Vec<u8> {
     hs
 }
 
-fn seal_client_initial(version: u32, dcid: &[u8], scid: &[u8], sni: &str) -> Vec<u8> {
-    let hs = client_hello_handshake(sni);
-    let mut frames = vec![0x06];
-    encode_varint(0, &mut frames);
-    encode_varint(hs.len() as u64, &mut frames);
-    frames.extend_from_slice(&hs);
-
-    let type_bits = match version {
-        QUIC_VERSION_1 => 0u8,
-        QUIC_VERSION_2 => 1u8,
-        _ => panic!("unsupported version"),
-    };
-    let keys = QuicInitialKeys::derive(
-        QuicVersion::from_raw(version).expect("valid version"),
-        QuicCid::parse(dcid).expect("valid dcid"),
-    );
-    let pn_len = 2usize;
-    let pn = 1u64;
-
-    let mut payload = frames;
-    let mut hdr_prefix = vec![0xc0 | (type_bits << 4) | ((pn_len as u8) - 1)];
-    hdr_prefix.extend_from_slice(&version.to_be_bytes());
-    hdr_prefix.push(dcid.len() as u8);
-    hdr_prefix.extend_from_slice(dcid);
-    hdr_prefix.push(scid.len() as u8);
-    hdr_prefix.extend_from_slice(scid);
-    encode_varint(0, &mut hdr_prefix);
-
-    let min_pkt = hdr_prefix.len() + 2 + pn_len + payload.len() + AEAD_TAG_LEN;
-    if min_pkt < 1200 {
-        payload.resize(payload.len() + (1200 - min_pkt), 0x00);
-    }
-    let length = (pn_len + payload.len() + AEAD_TAG_LEN) as u64;
-    hdr_prefix.extend_from_slice(&((length as u16) | 0x4000).to_be_bytes());
-    let pn_offset = hdr_prefix.len();
-    let pn_be = pn.to_be_bytes();
-    hdr_prefix.extend_from_slice(&pn_be[8 - pn_len..]);
-
-    let mut nonce = keys.iv;
-    for i in 0..8 {
-        nonce[4 + i] ^= pn_be[i];
-    }
-    let tag = aes128_gcm_encrypt_in_place(&keys.key, &nonce, &hdr_prefix, &mut payload);
-    let mut packet = hdr_prefix;
-    packet.extend_from_slice(&payload);
-    packet.extend_from_slice(&tag);
-    let sample: [u8; HP_SAMPLE_LEN] = packet
-        [pn_offset + HP_SAMPLE_OFFSET..pn_offset + HP_SAMPLE_OFFSET + HP_SAMPLE_LEN]
-        .try_into()
-        .expect("sample");
-    let mask = Aes128::new(&keys.hp).encrypt_block(sample);
-    packet[0] ^= mask[0] & 0x0f;
-    for i in 0..pn_len {
-        packet[pn_offset + i] ^= mask[1 + i];
-    }
-    packet
+fn seal_client_initial(version: QuicVersion, dcid: &[u8], scid: &[u8], sni: &str) -> Vec<u8> {
+    let frames = crypto_frame(0, &client_hello_handshake(sni));
+    seal_initial_packet(version, dcid, scid, 1, 2, &frames)
 }
 
-fn server_long_hdr(version: u32, is_handshake: bool, dcid: &[u8], scid: &[u8]) -> Vec<u8> {
+fn server_long_hdr(version: QuicVersion, is_handshake: bool, dcid: &[u8], scid: &[u8]) -> Vec<u8> {
     let type_bits = match (version, is_handshake) {
-        (QUIC_VERSION_1, false) => 0u8,
-        (QUIC_VERSION_1, true) => 2u8,
-        (QUIC_VERSION_2, false) => 1u8,
-        (QUIC_VERSION_2, true) => 3u8,
-        _ => panic!("unsupported version"),
+        (QuicVersion::V1, false) => 0u8,
+        (QuicVersion::V1, true) => 2u8,
+        (QuicVersion::V2, false) => 1u8,
+        (QuicVersion::V2, true) => 3u8,
     };
     let mut pkt = vec![0xc0 | (type_bits << 4)];
-    pkt.extend_from_slice(&version.to_be_bytes());
+    pkt.extend_from_slice(&version.as_u32().to_be_bytes());
     pkt.push(dcid.len() as u8);
     pkt.extend_from_slice(dcid);
     pkt.push(scid.len() as u8);
@@ -301,7 +156,7 @@ fn quic_bidirectional_confirm_and_nat_rebinding_preserves_hashes() {
     let cscid = [0x01, 0x02, 0x03, 0x04];
     let sscid = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02];
 
-    let init = seal_client_initial(QUIC_VERSION_1, &odcid, &cscid, "cdn.example.com");
+    let init = seal_client_initial(QuicVersion::V1, &odcid, &cscid, "cdn.example.com");
     let o1 = p.inspect_frame(
         &udp_frame(CLIENT_A, SERVER, 50_001, 443, &init),
         10,
@@ -310,7 +165,7 @@ fn quic_bidirectional_confirm_and_nat_rebinding_preserves_hashes() {
     assert_eq!(o1.verdict(), PacketVerdict::Forward);
     assert!(o1.offload().is_none());
 
-    let srv_hs = server_long_hdr(QUIC_VERSION_1, true, &cscid, &sscid);
+    let srv_hs = server_long_hdr(QuicVersion::V1, true, &cscid, &sscid);
     let o2 = p.inspect_frame(
         &udp_frame(SERVER, CLIENT_A, 443, 50_001, &srv_hs),
         10,
@@ -370,7 +225,7 @@ fn quic_hotswap_policy_and_domain_deny_block_migrated_short_header() {
     let odcid = [0x21; 8];
     let cscid = [0x22; 4];
     let sscid = [0x23; 8];
-    let init = seal_client_initial(QUIC_VERSION_1, &odcid, &cscid, "retro-q.example");
+    let init = seal_client_initial(QuicVersion::V1, &odcid, &cscid, "retro-q.example");
     let o1 = p.inspect_frame(
         &udp_frame(CLIENT_A, SERVER, 51_001, 443, &init),
         20,
@@ -382,7 +237,7 @@ fn quic_hotswap_policy_and_domain_deny_block_migrated_short_header() {
         "eager QUIC initial still confirms bidirectionally"
     );
 
-    let srv = server_long_hdr(QUIC_VERSION_1, false, &cscid, &sscid);
+    let srv = server_long_hdr(QuicVersion::V1, false, &cscid, &sscid);
     let o2 = p.inspect_frame(
         &udp_frame(SERVER, CLIENT_A, 443, 51_001, &srv),
         20,
@@ -427,7 +282,7 @@ fn quic_hotswap_policy_and_domain_deny_block_migrated_short_header() {
     let odcid2 = [0x31; 8];
     let cscid2 = [0x32; 4];
     let sscid2 = [0x33; 8];
-    let init2 = seal_client_initial(QUIC_VERSION_1, &odcid2, &cscid2, "ds-blocked.example");
+    let init2 = seal_client_initial(QuicVersion::V1, &odcid2, &cscid2, "ds-blocked.example");
     assert!(
         p2.inspect_frame(
             &udp_frame(CLIENT_A, SERVER, 51_002, 443, &init2),
@@ -437,7 +292,7 @@ fn quic_hotswap_policy_and_domain_deny_block_migrated_short_header() {
         .offload()
         .is_none()
     );
-    let srv2 = server_long_hdr(QUIC_VERSION_1, true, &cscid2, &sscid2);
+    let srv2 = server_long_hdr(QuicVersion::V1, true, &cscid2, &sscid2);
     assert_eq!(
         p2.inspect_frame(
             &udp_frame(SERVER, CLIENT_A, 443, 51_002, &srv2),
@@ -500,7 +355,7 @@ fn install_snapshot_reset_flow_and_lru_eviction_clear_pending_quic_allow() {
     let odcid = [0x41; 8];
     let cscid = [0x42; 4];
     let sscid = [0x43; 8];
-    let init = seal_client_initial(QUIC_VERSION_1, &odcid, &cscid, "switch.example");
+    let init = seal_client_initial(QuicVersion::V1, &odcid, &cscid, "switch.example");
     assert!(
         p.inspect_frame(
             &udp_frame(CLIENT_A, SERVER, 52_001, 443, &init),
@@ -525,7 +380,7 @@ fn install_snapshot_reset_flow_and_lru_eviction_clear_pending_quic_allow() {
         p.snapshot().with_policy(stricter),
         FlowInvalidation::PendingAllows,
     );
-    let srv = server_long_hdr(QUIC_VERSION_1, false, &cscid, &sscid);
+    let srv = server_long_hdr(QuicVersion::V1, false, &cscid, &sscid);
     assert!(
         p.inspect_frame(
             &udp_frame(SERVER, CLIENT_A, 443, 52_001, &srv),
@@ -648,7 +503,7 @@ fn blocked_client_initial_caches_odcid_and_drops_port_hopped_short_header() {
     let mut rep = PipelineReport::default();
     let odcid = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04];
     let cscid = [0x55; 4];
-    let init = seal_client_initial(QUIC_VERSION_1, &odcid, &cscid, "blocked.example");
+    let init = seal_client_initial(QuicVersion::V1, &odcid, &cscid, "blocked.example");
 
     let o1 = p.inspect_frame(
         &udp_frame(CLIENT_A, SERVER, 53_001, 443, &init),
@@ -749,7 +604,7 @@ fn orphan_short_header_drops_statelessly_and_allows_same_port_rehandshake() {
     );
 
     // 3. Same-port re-handshake Initial succeeds and confirms bidirectionally.
-    let init = seal_client_initial(QUIC_VERSION_1, &odcid, &cscid, "rehandshake.example");
+    let init = seal_client_initial(QuicVersion::V1, &odcid, &cscid, "rehandshake.example");
     let o_init = p.inspect_frame(
         &udp_frame(CLIENT_A, SERVER, 54_321, 443, &init),
         61,
@@ -758,7 +613,7 @@ fn orphan_short_header_drops_statelessly_and_allows_same_port_rehandshake() {
     assert_eq!(o_init.verdict(), PacketVerdict::Forward);
     assert!(o_init.offload().is_none());
 
-    let srv = server_long_hdr(QUIC_VERSION_1, false, &cscid, &sscid);
+    let srv = server_long_hdr(QuicVersion::V1, false, &cscid, &sscid);
     let o_srv = p.inspect_frame(
         &udp_frame(SERVER, CLIENT_A, 443, 54_321, &srv),
         61,
@@ -803,7 +658,7 @@ fn quic_v2_bidirectional_confirm_and_migration() {
     let cscid = [0x82; 4];
     let sscid = [0x83; 8];
 
-    let init = seal_client_initial(QUIC_VERSION_2, &odcid, &cscid, "v2.example.org");
+    let init = seal_client_initial(QuicVersion::V2, &odcid, &cscid, "v2.example.org");
     assert!(
         p.inspect_frame(
             &udp_frame(CLIENT_A, SERVER, 55_001, 443, &init),
@@ -814,7 +669,7 @@ fn quic_v2_bidirectional_confirm_and_migration() {
         .is_none()
     );
     // v2 Handshake uses long-header type 3.
-    let srv_hs = server_long_hdr(QUIC_VERSION_2, true, &cscid, &sscid);
+    let srv_hs = server_long_hdr(QuicVersion::V2, true, &cscid, &sscid);
     let o_srv = p.inspect_frame(
         &udp_frame(SERVER, CLIENT_A, 443, 55_001, &srv_hs),
         70,
@@ -852,7 +707,7 @@ fn dataset_only_refresh_prevents_pending_quic_confirmation() {
         SERVER,
         52001,
         443,
-        &seal_client_initial(QUIC_VERSION_1, &[0x41; 8], &scid, "switch.example"),
+        &seal_client_initial(QuicVersion::V1, &[0x41; 8], &scid, "switch.example"),
     );
     let first = p.inspect_frame(&client, 30, &mut report);
     assert_eq!(first.verdict(), PacketVerdict::Forward);
@@ -873,7 +728,7 @@ fn dataset_only_refresh_prevents_pending_quic_confirmation() {
         CLIENT_A,
         443,
         52001,
-        &server_long_hdr(QUIC_VERSION_1, false, &scid, &[0x43; 8]),
+        &server_long_hdr(QuicVersion::V1, false, &scid, &[0x43; 8]),
     );
     let response = p.inspect_frame(&peer, 31, &mut report);
     assert!(response.offload().is_none(), "{response:?}");

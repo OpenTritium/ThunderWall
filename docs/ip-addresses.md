@@ -1,0 +1,51 @@
+# IP 地址与流键
+
+业务代码用标准库的 `Ipv4Addr`、`Ipv6Addr` 和 `IpAddr`。`no_std` 代码从 `core::net` 导入，用户态也可以从 `std::net` 导入。两种路径指向同一组类型。
+
+## 选用类型
+
+| 场景 | 类型和约束 |
+| --- | --- |
+| 单个地址 | 已知地址族时用 `Ipv4Addr` 或 `Ipv6Addr`。允许两种地址族时用 `IpAddr`。缺失值用 `Option<IpAddr>`，保留全零地址本身的含义 |
+| 同一层 IP 报头 | [`IpAddrPair`](../crates/thunderwall-common/src/ip.rs) 的 `V4` 和 `V6` 分支各持有两个同族的标准库地址。`version()` 从分支推导版本 |
+| 网段 | [`Ipv4Cidr`、`Ipv6Cidr`、`IpCidr`](../crates/thunderwall-common/src/cidr.rs) 在构造时规范化网络地址，匹配使用 `contains` |
+| 报文和遥测 | [`PacketMeta`](../crates/thunderwall-common/src/flow_key.rs) 按报文方向保存地址和端口。`ParsedIp::packet_meta()` 可恢复原始方向 |
+| 双向流 | `CanonicalFlowKey` 按地址、端口依次排序，方向单独返回。`ips()` 和 `ports()` 只读，首项都指向端点 0 |
+| DNS 缓存 | 客户端和应答地址各用一个 `IpAddr`。同一条记录可包含两种地址族，例如 IPv4 客户端收到 AAAA 应答 |
+
+## 从报文到双向流
+
+`PacketMeta` 和 `CanonicalFlowKey` 的 `from_ipv4`、`from_ipv6` 参数顺序一致。两个地址之后依次传源端口、目的端口、协议号和 VLAN。
+
+```rust
+use std::net::Ipv4Addr;
+use thunderwall_common::{CanonicalFlowKey, IpProto, PacketMeta};
+
+let packet = PacketMeta::from_ipv4(
+    Ipv4Addr::new(192, 0, 2, 10),
+    Ipv4Addr::new(192, 0, 2, 1),
+    50_000, 443, IpProto::TCP.raw(), 42,
+);
+let (flow, forward) = CanonicalFlowKey::from_packet(packet);
+assert!(!forward);
+assert_eq!(flow.ports(), [443, 50_000]);
+assert_eq!(PacketMeta::from_flow(&flow, forward), packet);
+assert_eq!(CanonicalFlowKey::from_packet(packet.reversed()).0, flow);
+assert_eq!(flow.to_wire().decode(), Some(flow));
+```
+
+## 编码边界
+
+- **报头** 的 IPv4 和 IPv6 地址位置由 [`common::wire`](../crates/thunderwall-common/src/wire.rs) 维护。XDP、普通解析器和分片重组分别验证报头长度，再调用 `ipv4_addresses` 或 `ipv6_addresses`。
+- **BPF** 使用 [`WireFlowKey`](../crates/thunderwall-common/src/flow_key.rs)。每个地址占 16 字节。IPv4 写在前 4 字节，尾部清零，版本字段区分地址族。端口与 VLAN 按本机字节序存储。`decode()` 拒绝未知版本、错误的 IPv4 填充和乱序端点。只有这个固定布局可以用作 BPF 流键。
+- **流 ID 和隧道 ID** 通过 `flow_id()` 和 [`hash::tunnel_identity`](../crates/thunderwall-common/src/hash.rs) 计算。稳定 ID 使用约定的字段顺序和网络字节序。Rust 内存布局和 `Hash` 实现可独立演进。
+- **RPC** 的 [`FlowKey`](../crates/thunderwall-rpc/src/flow.rs) 仍用 4 或 16 字节的原始网络序地址。`FlowKey::from(packet)` 负责编码，`PacketMeta::try_from(&key)` 调用 `common` 的地址解码器并检查端口、协议号和 VLAN。控制面返回校验错误，L2 忽略无效流键。
+- **DNS** 的 [64 字节缓存槽](../crates/thunderwall-dpi/src/dns_cache.rs) 通过 `common::ip::{ip_to_words, ip_from_words}` 存取地址。两个独立的版本字节可区分 `192.0.2.1`、`c000:201::` 和 `::ffff:192.0.2.1`。空槽的版本为零。
+- **ARP** 的 [`ArpInfo`](../crates/thunderwall-common/src/arp.rs) 在 XDP 与用户态共用报头解码。写入环形缓冲区时用 `to_wire()` 转成 20 字节的 `ArpSummaryEvent`。
+
+## Rust 调用方迁移
+
+- 从 `thunderwall_common` 导入 `PacketMeta`、`IpVersion` 和 `ArpInfo`。遥测中的 `TelemetryFlowKey` 已由 `PacketMeta` 取代。
+- 从 `PacketMeta.ips` 读取 `src()`、`dst()` 与 `version()`。`FactView::get_ip` 返回 `Option<IpAddr>`。插件通过 `AppPluginInput::new(IpVersion)` 指定版本。
+- `OverrideTarget::from_flow_bytes` 已移除。RPC 消息先解码成 `PacketMeta`，再用 `CanonicalFlowKey::from_packet` 生成 `OverrideTarget::Flow` 所需的键。
+- `DnsEntry.flags` 从 `u32` 缩为 `u16`，高位空间用于独立的地址族标记。调用方无需设置有效位。`PipelineConfig.trusted_dns_servers` 使用 `HashSet<IpAddr>`。

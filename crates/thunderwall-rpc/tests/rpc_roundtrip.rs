@@ -12,11 +12,11 @@ use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
-    Action, BindMode, BindValidationError, DEFAULT_ENGINE_VERSION, DataSetDelta, DataSetEntry,
-    DataSetKind, FirewallControlClient, FirewallTelemetryClient, FlowEvent, FlowEventBatch,
-    FlowKey, FlowOverrideRequest, FlowSummary, FlowVerdict, MAX_OVERRIDE_TTL_SEC, PortRange, Rule,
-    RuleMode, RuleSetSnapshot, StatusRequest, TelemetrySubscribe, ThunderwallRpcService,
-    build_router, build_router_for_service, serve_uds,
+    Action, BindMode, BindValidationError, DataSetDelta, DataSetEntry, DataSetKind,
+    FirewallControlClient, FirewallTelemetryClient, FlowEvent, FlowEventBatch, FlowKey,
+    FlowOverrideRequest, FlowSummary, FlowVerdict, PortRange, Rule, RuleMode, RuleSetSnapshot,
+    StatusRequest, TelemetrySubscribe, ThunderwallRpcService, build_router,
+    build_router_for_service, serve_uds,
 };
 use tokio::sync::oneshot;
 
@@ -296,7 +296,7 @@ async fn assert_upsert_flow_override_rejects(control: &SharedControlClient) {
             "revoke with send_rst",
         ),
         (
-            MAX_OVERRIDE_TTL_SEC + 1,
+            thunderwall_api::OverrideTtl::MAX_SEC + 1,
             false,
             Some(OverrideTarget::Ip("192.0.2.1".to_owned())),
             "ttl too large",
@@ -380,7 +380,7 @@ async fn assert_upsert_flow_override_accepts(
         .upsert_flow_override(FlowOverrideRequest {
             target: Some(OverrideTarget::Cidr("2001:db8::/32".to_owned())),
             action: EnumValue::Known(Action::ACTION_DROP),
-            ttl_sec: MAX_OVERRIDE_TTL_SEC,
+            ttl_sec: thunderwall_api::OverrideTtl::MAX_SEC,
             ..FlowOverrideRequest::default()
         })
         .await
@@ -417,7 +417,7 @@ async fn assert_engine_status(control: &SharedControlClient) {
         .await
         .expect("get_engine_status RPC")
         .into_owned();
-    assert_eq!(status.engine_version, DEFAULT_ENGINE_VERSION);
+    assert_eq!(status.engine_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(status.active_policy_version, "2026.12.30-r1");
     assert_eq!(status.policy_generation, 1);
     assert!(!status.degraded);
@@ -587,7 +587,7 @@ async fn uds_server_roundtrip_and_cleanup() {
         .await
         .expect("UDS GetEngineStatus")
         .into_owned();
-    assert_eq!(status.engine_version, DEFAULT_ENGINE_VERSION);
+    assert_eq!(status.engine_version, env!("CARGO_PKG_VERSION"));
 
     let _ = shutdown_tx.send(());
     task.await
@@ -703,7 +703,7 @@ async fn apply_rule_set_compiles_cel_and_preserves_previous_snapshot_on_failure(
         .active_policy()
         .expect("compiled policy snapshot should be stored");
     assert_eq!(initial_snapshot.rule_count(), 1);
-    assert_ne!(initial_snapshot.all_needed_facts(), 0);
+    assert!(!initial_snapshot.all_needed_facts().is_empty());
 
     assert_invalid_cel_preserves_snapshot(&control, &server.state, &initial_snapshot).await;
     assert_invalid_argument_rules_rejected(&control).await;

@@ -21,6 +21,7 @@ wasm = ["wasm-aot", "thunderwall-wasm/compile"]
 
 [dependencies]
 aya.workspace = true
+aya-obj.workspace = true
 buffa = { workspace = true, optional = true }
 clap.workspace = true
 connectrpc = { workspace = true, features = ["json", "server"], optional = true }

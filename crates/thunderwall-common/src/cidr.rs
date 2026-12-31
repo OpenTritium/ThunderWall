@@ -1,6 +1,7 @@
 //! Zero-allocation `#![no_std]` IPv4/IPv6 CIDR types enforcing valid prefix lengths and
 //! zeroed host bits at construction time.
 
+use crate::IpVersion;
 use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::str::FromStr;
@@ -15,7 +16,10 @@ pub enum CidrParseError {
     /// Prefix length was empty, contained non-ASCII-digit bytes, or overflowed `u8`.
     InvalidPrefix,
     /// Prefix length exceeded `32` (IPv4) or `128` (IPv6).
-    PrefixOutOfRange { ip_version: u8, prefix_len: u8 },
+    PrefixOutOfRange {
+        ip_version: IpVersion,
+        prefix_len: u8,
+    },
 }
 
 impl fmt::Display for CidrParseError {
@@ -29,7 +33,7 @@ impl fmt::Display for CidrParseError {
                 prefix_len,
             } => write!(
                 f,
-                "prefix length {prefix_len} out of range for IPv{ip_version}"
+                "prefix length {prefix_len} out of range for {ip_version}"
             ),
         }
     }
@@ -67,14 +71,14 @@ fn parse_prefix_len(prefix_str: &str) -> Result<u8, CidrParseError> {
 /// Canonical masked IPv4 CIDR prefix (`prefix_len <= 32`, host bits always zero).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ipv4Cidr {
-    network: u32,
+    network: Ipv4Addr,
     prefix_len: u8,
 }
 
 impl Ipv4Cidr {
     /// Matches every IPv4 address (`0.0.0.0/0`).
     pub const ALL: Self = Self {
-        network: 0,
+        network: Ipv4Addr::UNSPECIFIED,
         prefix_len: 0,
     };
 
@@ -83,16 +87,16 @@ impl Ipv4Cidr {
     /// # Errors
     /// Returns [`CidrParseError::PrefixOutOfRange`] if `prefix_len > 32`.
     #[inline]
-    pub const fn new(octets: [u8; 4], prefix_len: u8) -> Result<Self, CidrParseError> {
+    pub const fn new(addr: Ipv4Addr, prefix_len: u8) -> Result<Self, CidrParseError> {
         if prefix_len > 32 {
             return Err(CidrParseError::PrefixOutOfRange {
-                ip_version: 4,
+                ip_version: IpVersion::V4,
                 prefix_len,
             });
         }
         let mask = mask_u32_for(prefix_len);
         Ok(Self {
-            network: u32::from_be_bytes(octets) & mask,
+            network: Ipv4Addr::from_bits(addr.to_bits() & mask),
             prefix_len,
         })
     }
@@ -101,7 +105,7 @@ impl Ipv4Cidr {
     #[inline]
     pub const fn from_addr(addr: Ipv4Addr) -> Self {
         Self {
-            network: u32::from_be_bytes(addr.octets()),
+            network: addr,
             prefix_len: 32,
         }
     }
@@ -116,7 +120,7 @@ impl Ipv4Cidr {
             .parse::<Ipv4Addr>()
             .map_err(|_| CidrParseError::InvalidIp)?;
         let prefix_len = parse_prefix_len(prefix_str)?;
-        Self::new(addr.octets(), prefix_len)
+        Self::new(addr, prefix_len)
     }
 
     /// Parses either a strict IPv4 CIDR or a bare IPv4 address (interpreted as `/32`).
@@ -137,31 +141,13 @@ impl Ipv4Cidr {
     /// Returns the masked network address.
     #[inline]
     pub const fn network(self) -> Ipv4Addr {
-        Ipv4Addr::from_bits(self.network)
-    }
-
-    /// Returns the masked network address in host byte order.
-    #[inline]
-    pub const fn network_u32(self) -> u32 {
         self.network
-    }
-
-    /// Returns the masked network octets.
-    #[inline]
-    pub const fn octets(self) -> [u8; 4] {
-        self.network.to_be_bytes()
     }
 
     /// Returns the network mask in host byte order.
     #[inline]
     pub const fn mask_u32(self) -> u32 {
         mask_u32_for(self.prefix_len)
-    }
-
-    /// Returns the network mask bytes in network order.
-    #[inline]
-    pub const fn mask_bytes(self) -> [u8; 4] {
-        self.mask_u32().to_be_bytes()
     }
 
     /// Returns the validated prefix length in `0..=32`.
@@ -173,20 +159,14 @@ impl Ipv4Cidr {
     /// Returns `true` if `ip` falls inside this prefix.
     #[inline]
     pub const fn contains(self, ip: Ipv4Addr) -> bool {
-        (u32::from_be_bytes(ip.octets()) & self.mask_u32()) == self.network
-    }
-
-    /// Returns `true` if raw network-order IPv4 octets fall inside this prefix.
-    #[inline]
-    pub const fn matches_bytes(self, ip: [u8; 4]) -> bool {
-        (u32::from_be_bytes(ip) & self.mask_u32()) == self.network
+        (ip.to_bits() & self.mask_u32()) == self.network.to_bits()
     }
 
     /// Returns the inclusive `(start, end)` host-endian address range covered by this prefix.
     #[inline]
     pub const fn range(self) -> (u32, u32) {
-        let start = self.network;
-        let end = self.network | !self.mask_u32();
+        let start = self.network.to_bits();
+        let end = start | !self.mask_u32();
         (start, end)
     }
 
@@ -199,7 +179,7 @@ impl Ipv4Cidr {
             other.prefix_len
         };
         let mask = mask_u32_for(min_prefix);
-        (self.network & mask) == (other.network & mask)
+        (self.network.to_bits() & mask) == (other.network.to_bits() & mask)
     }
 }
 
@@ -220,14 +200,14 @@ impl fmt::Display for Ipv4Cidr {
 /// Canonical masked IPv6 CIDR prefix (`prefix_len <= 128`, host bits always zero).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ipv6Cidr {
-    network: u128,
+    network: Ipv6Addr,
     prefix_len: u8,
 }
 
 impl Ipv6Cidr {
     /// Matches every IPv6 address (`::/0`).
     pub const ALL: Self = Self {
-        network: 0,
+        network: Ipv6Addr::UNSPECIFIED,
         prefix_len: 0,
     };
 
@@ -236,16 +216,16 @@ impl Ipv6Cidr {
     /// # Errors
     /// Returns [`CidrParseError::PrefixOutOfRange`] if `prefix_len > 128`.
     #[inline]
-    pub const fn new(octets: [u8; 16], prefix_len: u8) -> Result<Self, CidrParseError> {
+    pub const fn new(addr: Ipv6Addr, prefix_len: u8) -> Result<Self, CidrParseError> {
         if prefix_len > 128 {
             return Err(CidrParseError::PrefixOutOfRange {
-                ip_version: 6,
+                ip_version: IpVersion::V6,
                 prefix_len,
             });
         }
         let mask = mask_u128_for(prefix_len);
         Ok(Self {
-            network: u128::from_be_bytes(octets) & mask,
+            network: Ipv6Addr::from_bits(addr.to_bits() & mask),
             prefix_len,
         })
     }
@@ -254,7 +234,7 @@ impl Ipv6Cidr {
     #[inline]
     pub const fn from_addr(addr: Ipv6Addr) -> Self {
         Self {
-            network: u128::from_be_bytes(addr.octets()),
+            network: addr,
             prefix_len: 128,
         }
     }
@@ -269,7 +249,7 @@ impl Ipv6Cidr {
             .parse::<Ipv6Addr>()
             .map_err(|_| CidrParseError::InvalidIp)?;
         let prefix_len = parse_prefix_len(prefix_str)?;
-        Self::new(addr.octets(), prefix_len)
+        Self::new(addr, prefix_len)
     }
 
     /// Parses either a strict IPv6 CIDR or a bare IPv6 address (interpreted as `/128`).
@@ -290,31 +270,13 @@ impl Ipv6Cidr {
     /// Returns the masked network address.
     #[inline]
     pub const fn network(self) -> Ipv6Addr {
-        Ipv6Addr::from_bits(self.network)
-    }
-
-    /// Returns the masked network address in host byte order.
-    #[inline]
-    pub const fn network_u128(self) -> u128 {
         self.network
-    }
-
-    /// Returns the masked network octets.
-    #[inline]
-    pub const fn octets(self) -> [u8; 16] {
-        self.network.to_be_bytes()
     }
 
     /// Returns the network mask in host byte order.
     #[inline]
     pub const fn mask_u128(self) -> u128 {
         mask_u128_for(self.prefix_len)
-    }
-
-    /// Returns the network mask bytes in network order.
-    #[inline]
-    pub const fn mask_bytes(self) -> [u8; 16] {
-        self.mask_u128().to_be_bytes()
     }
 
     /// Returns the validated prefix length in `0..=128`.
@@ -326,20 +288,14 @@ impl Ipv6Cidr {
     /// Returns `true` if `ip` falls inside this prefix.
     #[inline]
     pub const fn contains(self, ip: Ipv6Addr) -> bool {
-        (u128::from_be_bytes(ip.octets()) & self.mask_u128()) == self.network
-    }
-
-    /// Returns `true` if raw network-order IPv6 octets fall inside this prefix.
-    #[inline]
-    pub const fn matches_bytes(self, ip: [u8; 16]) -> bool {
-        (u128::from_be_bytes(ip) & self.mask_u128()) == self.network
+        (ip.to_bits() & self.mask_u128()) == self.network.to_bits()
     }
 
     /// Returns the inclusive `(start, end)` host-endian address range covered by this prefix.
     #[inline]
     pub const fn range(self) -> (u128, u128) {
-        let start = self.network;
-        let end = self.network | !self.mask_u128();
+        let start = self.network.to_bits();
+        let end = start | !self.mask_u128();
         (start, end)
     }
 
@@ -352,7 +308,7 @@ impl Ipv6Cidr {
             other.prefix_len
         };
         let mask = mask_u128_for(min_prefix);
-        (self.network & mask) == (other.network & mask)
+        (self.network.to_bits() & mask) == (other.network.to_bits() & mask)
     }
 }
 
@@ -422,11 +378,11 @@ impl IpCidr {
     /// Returns [`CidrParseError::PrefixOutOfRange`] if `prefix_len` exceeds the family width.
     pub const fn from_ip_and_prefix(ip: IpAddr, prefix_len: u8) -> Result<Self, CidrParseError> {
         match ip {
-            IpAddr::V4(v4) => match Ipv4Cidr::new(v4.octets(), prefix_len) {
+            IpAddr::V4(v4) => match Ipv4Cidr::new(v4, prefix_len) {
                 Ok(c) => Ok(Self::V4(c)),
                 Err(e) => Err(e),
             },
-            IpAddr::V6(v6) => match Ipv6Cidr::new(v6.octets(), prefix_len) {
+            IpAddr::V6(v6) => match Ipv6Cidr::new(v6, prefix_len) {
                 Ok(c) => Ok(Self::V6(c)),
                 Err(e) => Err(e),
             },
@@ -444,10 +400,10 @@ impl IpCidr {
 
     /// Returns `4` for IPv4 or `6` for IPv6.
     #[inline]
-    pub const fn ip_version(self) -> u8 {
+    pub const fn ip_version(self) -> IpVersion {
         match self {
-            Self::V4(_) => 4,
-            Self::V6(_) => 6,
+            Self::V4(_) => IpVersion::V4,
+            Self::V6(_) => IpVersion::V6,
         }
     }
 
@@ -472,46 +428,12 @@ impl IpCidr {
         matches!(self, Self::V6(_))
     }
 
-    /// Returns the masked network address padded into 16 bytes (IPv4 in `[0..4]`, zero tail).
-    #[inline]
-    pub const fn network_bytes_16(self) -> [u8; 16] {
-        match self {
-            Self::V4(c) => {
-                let b = c.octets();
-                [b[0], b[1], b[2], b[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-            }
-            Self::V6(c) => c.octets(),
-        }
-    }
-
-    /// Returns the network mask padded into 16 bytes (IPv4 in `[0..4]`, zero tail).
-    #[inline]
-    pub const fn mask_bytes_16(self) -> [u8; 16] {
-        match self {
-            Self::V4(c) => {
-                let m = c.mask_bytes();
-                [m[0], m[1], m[2], m[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-            }
-            Self::V6(c) => c.mask_bytes(),
-        }
-    }
-
     /// Returns `true` if `ip` matches both address family and prefix bits.
     #[inline]
     pub const fn contains(self, ip: IpAddr) -> bool {
         match (self, ip) {
             (Self::V4(c), IpAddr::V4(v4)) => c.contains(v4),
             (Self::V6(c), IpAddr::V6(v6)) => c.contains(v6),
-            _ => false,
-        }
-    }
-
-    /// Returns `true` if raw 16-byte address (IPv4 in `[0..4]`) with `ip_version` matches.
-    #[inline]
-    pub const fn matches_bytes(self, ip: &[u8; 16], ip_version: u8) -> bool {
-        match (self, ip_version) {
-            (Self::V4(c), 4) => c.matches_bytes([ip[0], ip[1], ip[2], ip[3]]),
-            (Self::V6(c), 6) => c.matches_bytes(*ip),
             _ => false,
         }
     }
@@ -594,7 +516,7 @@ mod tests {
         assert!(
             !IpCidr::parse("10.0.0.0/8")
                 .unwrap()
-                .matches_bytes(&[10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 6)
+                .contains("a00:1::".parse().unwrap())
         );
 
         for bad in [

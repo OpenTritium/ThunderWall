@@ -13,9 +13,7 @@ use foldhash::fast::RandomState;
 use thunderwall_common::{CanonicalFlowKey, MonotonicSec};
 
 use crate::flow::FlowEntry;
-use crate::types::{FlowIdx, Stage2Idx};
-
-const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
+use crate::types::{FlowIdx, Stage2Idx, probe_table_len, slot_count};
 
 /// Metadata returned when [`FlowSlab::insert_or_evict`] evicts the least-recently-used flow
 /// or a caller retires a slot via [`FlowSlab::remove`] or [`FlowSlab::pop_expired_tail`].
@@ -64,24 +62,14 @@ impl FlowSlab {
     /// Panics if `capacity == 0`, `capacity >= u32::MAX as usize`, or the power-of-two
     /// open-addressing index table size overflows `usize`.
     pub fn new(capacity: usize) -> Self {
-        assert!(capacity > 0, "FlowSlab capacity must be at least 1");
-        assert!(
-            capacity <= MAX_CAPACITY,
-            "FlowSlab capacity exceeds u32 index space"
-        );
-
-        // Keep load factor <= 0.5 so linear probing always encounters an empty slot.
-        let index_len = capacity
-            .checked_mul(2)
-            .and_then(usize::checked_next_power_of_two)
-            .expect("FlowSlab index table size overflow");
-
+        let count = slot_count(capacity);
+        let index_len = probe_table_len(capacity);
         let entries = vec![FlowEntry::default(); capacity].into_boxed_slice();
         let in_use = vec![false; capacity].into_boxed_slice();
         let index_slots = vec![None; index_len].into_boxed_slice();
-        let free_list: Box<[FlowIdx]> = (0..capacity)
+        let free_list: Box<[FlowIdx]> = (0..count)
             .rev()
-            .map(|idx| FlowIdx::new(idx as u32).expect("capacity bounded by MAX_CAPACITY"))
+            .map(|idx| FlowIdx::new(idx).expect("validated slot count"))
             .collect();
 
         Self {
@@ -379,11 +367,7 @@ impl Stage2Slab {
     /// # Panics
     /// Panics if `capacity >= u32::MAX as usize`.
     pub fn new(capacity: usize) -> Self {
-        assert!(
-            capacity <= MAX_CAPACITY,
-            "slab pool capacity exceeds u32 index space"
-        );
-        let free_list: Box<[u32]> = (0..capacity).rev().map(|idx| idx as u32).collect();
+        let free_list: Box<[u32]> = (0..slot_count(capacity)).rev().collect();
         let allocated = vec![0u64; capacity.div_ceil(64)].into_boxed_slice();
         Self {
             free_list,
@@ -452,8 +436,14 @@ mod tests {
         let port = 1024 + (id & 0x7fff) as u16;
         let octet2 = ((id >> 8) & 0xff) as u8;
         let octet3 = (id & 0xff) as u8;
-        let (k, _) =
-            CanonicalFlowKey::from_ipv4([10, 0, octet2, octet3], [1, 1, 1, 1], port, 443, 6, 0);
+        let (k, _) = CanonicalFlowKey::from_ipv4(
+            [10, 0, octet2, octet3].into(),
+            [1, 1, 1, 1].into(),
+            port,
+            443,
+            6,
+            0,
+        );
         k
     }
 

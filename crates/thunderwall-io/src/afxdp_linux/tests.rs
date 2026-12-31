@@ -1,13 +1,12 @@
 use std::io;
 use std::mem::{size_of, zeroed};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use super::cpu::cpu_set_capacity;
-use super::netdev::{promisc_transition, validate_iface_name};
+use super::netdev::{poll_rings, promisc_transition, validate_iface_name};
 use super::umem::validate_ring_offsets;
 use super::*;
-use crate::afxdp_abi::{AfXdpConfig, RingDepth, ValidatedAfXdpConfig, XdpDesc, XdpRingOffset};
-use crate::poller::POLLIN_BIT;
+use crate::afxdp_abi::{AfXdpConfig, RingDepth, ValidatedAfXdpConfig, XdpDesc};
 use crate::umem::{CqFrameAddr, FramePool};
 
 fn test_config() -> ValidatedAfXdpConfig {
@@ -274,7 +273,7 @@ fn iface_mtu_reads_loopback_and_rejects_invalid_names() {
 
 #[test]
 fn validate_ring_offsets_accepts_valid_and_rejects_invalid() {
-    let valid = XdpRingOffset {
+    let valid = libc::xdp_ring_offset {
         producer: 0,
         consumer: 4,
         flags: 8,
@@ -285,7 +284,7 @@ fn validate_ring_offsets_accepts_valid_and_rejects_invalid() {
         (0, 4, 8, 16)
     );
     // Exact boundary for metadata words and desc_off == map_len.
-    let boundary = XdpRingOffset {
+    let boundary = libc::xdp_ring_offset {
         producer: 12,
         consumer: 12,
         flags: 12,
@@ -303,33 +302,33 @@ fn validate_ring_offsets_accepts_valid_and_rejects_invalid() {
 
     // OOB producer, consumer, flags, and desc offsets (including overflow).
     let oob_cases = [
-        XdpRingOffset {
+        libc::xdp_ring_offset {
             producer: 13,
             ..valid
         },
-        XdpRingOffset {
+        libc::xdp_ring_offset {
             producer: 16,
             ..valid
         },
-        XdpRingOffset {
+        libc::xdp_ring_offset {
             producer: u64::MAX,
             ..valid
         },
-        XdpRingOffset {
+        libc::xdp_ring_offset {
             consumer: 16,
             ..valid
         },
-        XdpRingOffset {
+        libc::xdp_ring_offset {
             consumer: u64::MAX,
             ..valid
         },
-        XdpRingOffset { flags: 16, ..valid },
-        XdpRingOffset {
+        libc::xdp_ring_offset { flags: 16, ..valid },
+        libc::xdp_ring_offset {
             flags: u64::MAX,
             ..valid
         },
-        XdpRingOffset { desc: 24, ..valid },
-        XdpRingOffset {
+        libc::xdp_ring_offset { desc: 24, ..valid },
+        libc::xdp_ring_offset {
             desc: u64::MAX,
             ..valid
         },
@@ -344,16 +343,16 @@ fn validate_ring_offsets_accepts_valid_and_rejects_invalid() {
 
     // Misaligned offsets.
     let misaligned_cases = [
-        XdpRingOffset {
+        libc::xdp_ring_offset {
             producer: 2,
             ..valid
         },
-        XdpRingOffset {
+        libc::xdp_ring_offset {
             consumer: 1,
             ..valid
         },
-        XdpRingOffset { flags: 6, ..valid },
-        XdpRingOffset { desc: 12, ..valid },
+        libc::xdp_ring_offset { flags: 6, ..valid },
+        libc::xdp_ring_offset { desc: 12, ..valid },
     ];
     for bad in misaligned_cases {
         assert_eq!(
@@ -365,7 +364,7 @@ fn validate_ring_offsets_accepts_valid_and_rejects_invalid() {
 }
 
 #[test]
-fn poll_fds_handles_stack_and_heap_paths() {
+fn poll_rings_only_requests_writability_for_full_tx_rings() {
     let mut sv = [0 as libc::c_int; 2];
     // SAFETY: `sv` is a valid 2-element output array for `socketpair`.
     let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) };
@@ -374,26 +373,19 @@ fn poll_fds_handles_stack_and_heap_paths() {
     let r_fd = unsafe { OwnedFd::from_raw_fd(sv[0]) };
     let w_fd = unsafe { OwnedFd::from_raw_fd(sv[1]) };
 
-    assert_eq!(poll_fds(&[], 0).unwrap(), 0);
-    assert_eq!(poll_fds(&[(r_fd.as_raw_fd(), POLLIN_BIT)], 0).unwrap(), 0);
+    let (r, w) = (r_fd.as_raw_fd(), w_fd.as_raw_fd());
+    // Both endpoints are writable, neither is readable.
+    assert_eq!(poll_rings([(r, false), (w, false)], 0).unwrap(), 0);
+    assert_eq!(poll_rings([(r, true), (w, false)], 0).unwrap(), 1);
+    assert_eq!(poll_rings([(r, false), (w, true)], 0).unwrap(), 1);
+    assert_eq!(poll_rings([(r, true), (w, true)], 0).unwrap(), 2);
 
     let byte = [0x42u8; 1];
     // SAFETY: `w_fd` is valid and `byte` holds 1 readable byte.
     let written = unsafe { libc::write(w_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
     assert_eq!(written, 1);
 
-    // Stack path (<= 8 fds).
-    assert_eq!(poll_fds(&[(r_fd.as_raw_fd(), POLLIN_BIT)], 100).unwrap(), 1);
-
-    // Heap fallback path (> 8 fds).
-    let many: Vec<(RawFd, i16)> = (0..9)
-        .map(|i| {
-            if i == 8 {
-                (r_fd.as_raw_fd(), POLLIN_BIT)
-            } else {
-                (w_fd.as_raw_fd(), POLLIN_BIT)
-            }
-        })
-        .collect();
-    assert_eq!(poll_fds(&many, 100).unwrap(), 1);
+    assert_eq!(poll_rings([(r, false)], 100).unwrap(), 1);
+    assert_eq!(poll_rings([(r, false), (w, false)], 100).unwrap(), 1);
+    assert_eq!(poll_rings([(r, false), (w, true)], 100).unwrap(), 2);
 }

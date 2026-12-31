@@ -1,5 +1,4 @@
 use crate::crypto::{Aes128, aes128_gcm_decrypt_in_place, hkdf_expand_label, hkdf_extract};
-use crate::quic_cid::QUIC_MAX_CID_LEN;
 
 use super::{
     AEAD_TAG_LEN, HP_SAMPLE_LEN, HP_SAMPLE_OFFSET, MAX_INITIAL_PACKET_BYTES,
@@ -135,7 +134,7 @@ pub fn parse_initial_header<'s>(packet: &[u8]) -> Result<InitialHeader, QuicInit
         return Err(QuicInitialOutcome::NotQuic);
     };
     let dcid_len = usize::from(packet[5]);
-    if dcid_len > QUIC_MAX_CID_LEN {
+    if dcid_len > QuicCid::MAX_LEN {
         return Err(QuicInitialOutcome::NotQuic);
     }
     let Some((dcid, after_dcid)) = QuicCid::parse_prefixed(&packet[5..]) else {
@@ -144,7 +143,7 @@ pub fn parse_initial_header<'s>(packet: &[u8]) -> Result<InitialHeader, QuicInit
     let Some(&scid_len_u8) = after_dcid.first() else {
         return Err(QuicInitialOutcome::Truncated);
     };
-    if usize::from(scid_len_u8) > QUIC_MAX_CID_LEN {
+    if usize::from(scid_len_u8) > QuicCid::MAX_LEN {
         return Err(QuicInitialOutcome::NotQuic);
     }
     let Some((_src_cid, after_src)) = QuicCid::parse_prefixed(after_dcid) else {

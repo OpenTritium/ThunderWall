@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use thunderwall_common::{IpCidr, PortRange};
+use thunderwall_common::{IpAddrPair, IpCidr, PortRange};
 
 use crate::compiler::PolicySnapshot;
 use crate::ir::{CompiledRule, rule_dst_cidrs, rule_dst_ports, rule_ip_protos, rule_src_cidrs};
@@ -19,17 +19,15 @@ pub enum CoverOutcome {
 }
 
 pub trait IpSpaceAddr: Ord + Copy {
-    const IP_VERSION: u8;
     const ZERO: Self;
     const MAX: Self;
 
     fn cidr_range(cidr: &IpCidr) -> Option<(Self, Self)>;
     fn checked_next(self) -> Option<Self>;
-    fn to_ip_bytes(self) -> [u8; 16];
+    fn pair(src: Self, dst: Self) -> IpAddrPair;
 }
 
 impl IpSpaceAddr for u32 {
-    const IP_VERSION: u8 = 4;
     const ZERO: Self = 0;
     const MAX: Self = Self::MAX;
 
@@ -44,15 +42,12 @@ impl IpSpaceAddr for u32 {
         self.checked_add(1)
     }
 
-    fn to_ip_bytes(self) -> [u8; 16] {
-        let mut buf = [0u8; 16];
-        buf[..4].copy_from_slice(&self.to_be_bytes());
-        buf
+    fn pair(src: Self, dst: Self) -> IpAddrPair {
+        IpAddrPair::V4(src.into(), dst.into())
     }
 }
 
 impl IpSpaceAddr for u128 {
-    const IP_VERSION: u8 = 6;
     const ZERO: Self = 0;
     const MAX: Self = Self::MAX;
 
@@ -67,8 +62,8 @@ impl IpSpaceAddr for u128 {
         self.checked_add(1)
     }
 
-    fn to_ip_bytes(self) -> [u8; 16] {
-        self.to_be_bytes()
+    fn pair(src: Self, dst: Self) -> IpAddrPair {
+        IpAddrPair::V6(src.into(), dst.into())
     }
 }
 
@@ -230,9 +225,7 @@ pub fn verify_invariant_space<A: IpSpaceAddr>(
                         check_cell_invariant(snapshot, hits, expectation)
                     {
                         return InvariantResult::Violated(PolicyCounterexample {
-                            ip_version: A::IP_VERSION,
-                            src_ip: src.to_ip_bytes(),
-                            dst_ip: dst.to_ip_bytes(),
+                            ips: A::pair(src, dst),
                             ip_proto: proto,
                             dst_port: port,
                             matched_rule_id,

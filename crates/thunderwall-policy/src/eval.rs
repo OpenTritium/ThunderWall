@@ -3,9 +3,11 @@
 use crate::RuleAction;
 use crate::RuleMode;
 use crate::compiler::PolicySnapshot;
-use crate::index::PacketMeta;
 use crate::ir::{ExprNode, FactView, FieldId, StrOp, rule_matches_l3_l4};
 use crate::logic::{self, BoolStep};
+use std::net::IpAddr;
+use thunderwall_common::FactMask;
+use thunderwall_common::PacketMeta;
 
 /// Result of evaluating a packet/flow against a [`PolicySnapshot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,8 +18,8 @@ pub struct EvalOutcome {
     /// Look up the rule there for its string ID and priority.
     pub matched_rule_index: Option<usize>,
     pub candidates_checked: usize,
-    pub facts_requested: u32,
-    pub pending_facts: u32,
+    pub facts_requested: FactMask,
+    pub pending_facts: FactMask,
 }
 
 impl EvalOutcome {
@@ -33,8 +35,8 @@ impl EvalOutcome {
 /// Result of lazily extracting missing DPI facts for a candidate rule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FactEnsureOutcome {
-    pub provided: u32,
-    pub pending: u32,
+    pub provided: FactMask,
+    pub pending: FactMask,
 }
 
 impl PolicySnapshot {
@@ -47,7 +49,7 @@ impl PolicySnapshot {
     /// reports a protocol absent on the current packet.
     ///
     /// Callers that already populated `meta` from L3/L4 headers should include
-    /// `thunderwall_common::FACT_L3_L4` in `current_facts`.
+    /// `thunderwall_common::FactMask::L3_L4` in `current_facts`.
     ///
     /// Matching a [`RuleMode::Shadow`] rule returns its [`EvalOutcome`] directly so callers
     /// decide whether to enforce or log-and-continue.
@@ -55,16 +57,16 @@ impl PolicySnapshot {
         &self,
         meta: &PacketMeta,
         view: &mut V,
-        current_facts: u32,
+        current_facts: FactMask,
         mut ensure_facts: F,
     ) -> EvalOutcome
     where
         V: FactView,
-        F: FnMut(u32, &mut V) -> u32,
+        F: FnMut(FactMask, &mut V) -> FactMask,
     {
         self.eval_lazy_checked(meta, view, current_facts, |missing, v| FactEnsureOutcome {
             provided: ensure_facts(missing, v),
-            pending: 0,
+            pending: FactMask::EMPTY,
         })
     }
 
@@ -78,17 +80,17 @@ impl PolicySnapshot {
         &self,
         meta: &PacketMeta,
         view: &mut V,
-        current_facts: u32,
+        current_facts: FactMask,
         mut ensure_facts: F,
     ) -> EvalOutcome
     where
         V: FactView,
-        F: FnMut(u32, &mut V) -> FactEnsureOutcome,
+        F: FnMut(FactMask, &mut V) -> FactEnsureOutcome,
     {
         let mut candidates = self.index().candidates(meta);
         let mut attempted_facts = current_facts;
-        let mut pending_facts = 0u32;
-        let mut facts_requested = 0u32;
+        let mut pending_facts = FactMask::EMPTY;
+        let mut facts_requested = FactMask::EMPTY;
         let mut candidates_checked = 0usize;
         let default_mode = if self.default_action() == RuleAction::ShadowLog {
             RuleMode::Shadow
@@ -100,15 +102,15 @@ impl PolicySnapshot {
             let rule = &self.rules()[rule_idx];
             candidates_checked += 1;
 
-            let missing = rule.needed_facts & !attempted_facts;
-            if missing != 0 {
+            let missing = rule.needed_facts.without(attempted_facts);
+            if !missing.is_empty() {
                 facts_requested |= missing;
                 let res = ensure_facts(missing, view);
                 attempted_facts |= missing | res.provided;
                 pending_facts |= res.pending;
             }
 
-            if (rule.needed_facts & pending_facts) != 0 {
+            if rule.needed_facts.intersects(pending_facts) {
                 return EvalOutcome {
                     action: self.default_action(),
                     mode: default_mode,
@@ -218,26 +220,15 @@ impl PolicySnapshot {
                 let set_id = &self.arena().str_pool[set_range.clone()];
                 view.in_dataset(set_id, *field, view.get_str(*field))
             }
-            ExprNode::CmpIp {
-                field,
-                eq,
-                addr,
-                ip_version,
-            } => {
-                let (ip, actual_ver) = read_ip(*field, meta, view);
-                let matches = actual_ver == *ip_version
-                    && if *ip_version == 4 {
-                        ip[..4] == addr[..4]
-                    } else {
-                        ip[..] == addr[..]
-                    };
-                matches == *eq
+            ExprNode::CmpIp { field, eq, addr } => {
+                (read_ip(*field, meta, view) == Some(*addr)) == *eq
             }
             ExprNode::InCidrList { field, range } => {
-                let (ip, actual_ver) = read_ip(*field, meta, view);
-                self.arena().cidr_pool[range.clone()]
-                    .iter()
-                    .any(|cidr| cidr.matches_bytes(&ip, actual_ver))
+                read_ip(*field, meta, view).is_some_and(|ip| {
+                    self.arena().cidr_pool[range.clone()]
+                        .iter()
+                        .any(|cidr| cidr.contains(ip))
+                })
             }
             ExprNode::Not(_) | ExprNode::And(_, _) | ExprNode::Or(_, _) => unreachable!(),
         }
@@ -256,10 +247,10 @@ fn read_u64<V: FactView>(field: FieldId, meta: &PacketMeta, view: &V) -> u64 {
 }
 
 #[inline]
-fn read_ip<V: FactView>(field: FieldId, meta: &PacketMeta, view: &V) -> ([u8; 16], u8) {
+fn read_ip<V: FactView>(field: FieldId, meta: &PacketMeta, view: &V) -> Option<IpAddr> {
     match field {
-        FieldId::SrcIp => (meta.src_ip, meta.ip_version),
-        FieldId::DstIp => (meta.dst_ip, meta.ip_version),
+        FieldId::SrcIp => Some(meta.ips.src()),
+        FieldId::DstIp => Some(meta.ips.dst()),
         other => view.get_ip(other),
     }
 }

@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "rpc")]
 use thunderwall_api::TelemetryHub;
+use thunderwall_common::{IpProto, MonotonicNs};
 use thunderwall_engine::InspectionSnapshot;
 use thunderwall_io::afxdp_linux::clock_monotonic_ns;
-use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP};
 use thunderwall_loader::cli::Config;
 use thunderwall_loader::file_reload::DirReloader;
 use thunderwall_loader::live_control::{self, ControlBackend, Coordinator};
@@ -21,8 +21,7 @@ use thunderwall_loader::map_pin;
 use thunderwall_loader::nft::{NftTableName, delete_nft_table};
 #[cfg(feature = "rpc")]
 use thunderwall_loader::rpc_runtime::{
-    ChannelControlHook, ControlCmd, DEFAULT_CMD_QUEUE_CAPACITY, DEFAULT_CMD_TIMEOUT,
-    RpcRuntimeConfig, RpcRuntimeHandle, spawn_rpc_runtime,
+    ChannelControlHook, ControlCmd, RpcRuntimeConfig, RpcRuntimeHandle, spawn_rpc_runtime,
 };
 #[cfg(feature = "wasm-aot")]
 use thunderwall_loader::wasm_bridge::WasmPluginBundle;
@@ -35,14 +34,11 @@ use thunderwall_policy::{
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::{BindMode, EngineState, FlowStatsStatus, RuntimeStatus, WorkerStatus};
 
-pub const RING_DEPTH: u32 = 256;
-pub const UMEM_FRAMES: u32 = 2048; // 4 * 2 * 256
 pub const CONTROL_TICK_INTERVAL: Duration = Duration::from_millis(250);
 pub const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub const COORDINATOR_SLEEP: Duration = Duration::from_millis(10);
 #[cfg(feature = "rpc")]
 const TELEMETRY_RING_CAPACITY: usize = 1024;
-pub const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
 
 pub fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -80,17 +76,9 @@ fn deny_rule(
     cel_expr: String,
 ) -> RuleSpec {
     RuleSpec {
-        priority,
-        id,
-        src_cidrs: Vec::new(),
-        dst_cidrs: Vec::new(),
         ip_protos,
         dst_ports,
-        cel_expr,
-        action: RuleAction::Drop,
-        mode: RuleMode::Enforce,
-        max_packets: 16,
-        max_bytes: 16_384,
+        ..RuleSpec::new(priority, id, cel_expr, RuleAction::Drop, RuleMode::Enforce)
     }
 }
 
@@ -165,7 +153,7 @@ fn compile_policy(
         rules.push(deny_rule(
             (idx as u32) + 10,
             format!("deny-sni-{idx}"),
-            vec![IP_PROTO_TCP, IP_PROTO_UDP],
+            vec![IpProto::TCP.raw(), IpProto::UDP.raw()],
             vec![PortRange::single(443)],
             format!("tls.sni == '{sni}'"),
         ));
@@ -174,7 +162,7 @@ fn compile_policy(
         rules.push(deny_rule(
             1_000,
             "deny-ssh".to_string(),
-            vec![IP_PROTO_TCP],
+            vec![IpProto::TCP.raw()],
             Vec::new(),
             "ssh.present".to_string(),
         ));
@@ -202,8 +190,8 @@ fn start_rpc_session(
     initial: &InspectionSnapshot,
     maps: Option<&LiveControlMaps>,
 ) -> Result<RpcSession, Box<dyn std::error::Error>> {
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel(DEFAULT_CMD_QUEUE_CAPACITY);
-    let hook = Arc::new(ChannelControlHook::new(cmd_tx, DEFAULT_CMD_TIMEOUT));
+    let (hook, cmd_rx) = ChannelControlHook::channel();
+    let hook = Arc::new(hook);
     let ring = Arc::new(TelemetryHub::new(worker_count, TELEMETRY_RING_CAPACITY));
     let state = Arc::new(
         EngineState::default()
@@ -287,7 +275,7 @@ pub fn load_wasm_bundle(
 fn build_worker_statuses(
     session: &RpcSession,
     workers: &[WorkerHandle],
-    tick_ns: u64,
+    tick_ns: MonotonicNs,
 ) -> Vec<WorkerStatus> {
     workers
         .iter()
@@ -297,7 +285,7 @@ fn build_worker_statuses(
             WorkerStatus {
                 worker_id: w.worker_id,
                 snapshot_generation: w.counters.snapshot_generation.load(Ordering::Acquire),
-                last_heartbeat_age_ms: tick_ns.saturating_sub(hb) / 1_000_000,
+                last_heartbeat_age_ms: tick_ns.elapsed_ms_since(MonotonicNs::new(hb)),
                 overloaded: w.counters.overloaded.load(Ordering::Relaxed),
                 rx_packets: w.counters.rx_packets.load(Ordering::Relaxed),
                 tx_packets: w.counters.tx_packets.load(Ordering::Relaxed),
@@ -327,7 +315,7 @@ impl RpcSession {
         &mut self,
         control: &Coordinator<impl ControlBackend>,
         watch: Option<&WatchLoop>,
-        tick_ns: u64,
+        tick_ns: MonotonicNs,
     ) {
         let generation = control.generation();
         let degraded = control.is_degraded()
@@ -411,7 +399,7 @@ pub fn init_dir_reloader(
         last_poll: Instant::now(),
         failed: false,
     };
-    let now_sec = (clock_monotonic_ns()? / 1_000_000_000) as u32;
+    let now_sec = clock_monotonic_ns()?.as_sec().raw();
     watch.apply(control, now_sec)?;
     if control.installation_pending() {
         return Err("initial file policy is still awaiting installation or eviction".into());
@@ -423,9 +411,9 @@ pub fn drive_control(
     control: &mut Coordinator<impl ControlBackend>,
     watch: &mut Option<WatchLoop>,
     #[cfg(feature = "rpc")] session: Option<&mut RpcSession>,
-    tick_ns: u64,
+    tick_ns: MonotonicNs,
 ) {
-    let now_sec = (tick_ns / 1_000_000_000) as u32;
+    let now_sec = tick_ns.as_sec().raw();
     control.reconcile(now_sec);
     #[cfg(feature = "rpc")]
     if let Some(session) = session.as_deref() {
@@ -587,19 +575,13 @@ mod tests {
     use super::*;
 
     fn wildcard_rule(priority: u32, id: &str, action: RuleAction) -> RuleSpec {
-        RuleSpec {
+        RuleSpec::new(
             priority,
-            id: id.to_owned(),
-            src_cidrs: Vec::new(),
-            dst_cidrs: Vec::new(),
-            ip_protos: Vec::new(),
-            dst_ports: Vec::new(),
-            cel_expr: "true".to_owned(),
+            id.to_owned(),
+            "true".to_owned(),
             action,
-            mode: RuleMode::Enforce,
-            max_packets: 16,
-            max_bytes: 16_384,
-        }
+            RuleMode::Enforce,
+        )
     }
 
     #[test]
@@ -645,7 +627,7 @@ mod tests {
         std::fs::create_dir_all(&maps_dir).unwrap();
         let pin_a = base.join("xdp_a");
         let pin_b = base.join("xdp_b");
-        let map_file = maps_dir.join("GLOBAL_CFG");
+        let map_file = maps_dir.join(thunderwall_common::PinnedMap::GLOBAL_CFG.name());
         std::fs::write(&pin_a, b"a").unwrap();
         std::fs::write(&pin_b, b"b").unwrap();
         std::fs::write(&map_file, b"m").unwrap();

@@ -13,15 +13,6 @@ use crate::tls;
 #[cfg(doc)]
 use crate::EngineState;
 
-/// Default engine version reported by `GetEngineStatus`.
-pub const DEFAULT_ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Maximum allowed TTL (in seconds) for an emergency flow override (24 hours).
-pub use thunderwall_api::MAX_OVERRIDE_TTL_SEC;
-
-/// Default bounded capacity of the telemetry broadcast channel.
-pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
-
 /// Selectable RPC listener mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BindMode {

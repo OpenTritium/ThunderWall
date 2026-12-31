@@ -35,13 +35,10 @@ use std::num::NonZeroUsize;
 
 use crate::InspectionSnapshot;
 use thunderwall_common::{
-    AllowFlowVal, AppProtoId, BlockFlowVal, CanonicalFlowKey, DomainHash, Etld1Hash,
-    FLOW_STATE_ALLOW, IpCidr, Ja4Hash, MonotonicSec, NO_MATCHED_RULE,
+    AllowFlowState, AllowFlowVal, AppProtoId, BlockFlowVal, BlockReason, CanonicalFlowKey,
+    DomainHash, Etld1Hash, IpAddrPair, IpCidr, Ja4Hash, MonotonicSec, NO_MATCHED_RULE, PacketMeta,
 };
 use thunderwall_policy::{DenyLists, EstablishedFingerprint};
-
-/// `BlockFlowVal::reason` tag emitted for Core 0 policy-triggered established-flow evictions.
-const EVICT_BLOCK_REASON: u16 = 2;
 
 /// Single key/value record copied out of L0 `ALLOW_FLOW_MAP` during a batch scan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,7 +54,7 @@ pub struct EvictionReport {
     pub scanned: u64,
     /// Number of [`EvictMapOps::scan_allow_batch`] calls performed.
     pub batches: u64,
-    /// Entries in [`FLOW_STATE_ALLOW`] that matched a drop rule or reserved deny list.
+    /// Entries in [`AllowFlowState::ALLOW`] that matched a drop rule or reserved deny list.
     pub matched: u64,
     /// Matched entries successfully moved to `BLOCK_FLOW_MAP` and deleted from `ALLOW_FLOW_MAP`.
     pub evicted: u64,
@@ -137,13 +134,7 @@ pub(crate) const fn fingerprint(
     app_proto_id: u16,
 ) -> EstablishedFingerprint {
     EstablishedFingerprint {
-        src_ip: key.ep0_ip,
-        dst_ip: key.ep1_ip,
-        ip_version: key.ip_version,
-        ip_proto: key.ip_proto,
-        src_port: key.ep0_port,
-        dst_port: key.ep1_port,
-        vlan_id: key.vlan_id,
+        meta: PacketMeta::from_flow(key, true),
         sni_hash,
         etld1_hash,
         ja4_hash,
@@ -153,10 +144,7 @@ pub(crate) const fn fingerprint(
 
 const fn swap_endpoints(fp: EstablishedFingerprint) -> EstablishedFingerprint {
     EstablishedFingerprint {
-        src_ip: fp.dst_ip,
-        dst_ip: fp.src_ip,
-        src_port: fp.dst_port,
-        dst_port: fp.src_port,
+        meta: fp.meta.reversed(),
         ..fp
     }
 }
@@ -260,7 +248,7 @@ fn scan(
         }
         for entry in &scratch[..batch.written] {
             progress.scanned += 1;
-            if entry.val.state != FLOW_STATE_ALLOW {
+            if entry.val.state != AllowFlowState::ALLOW {
                 continue;
             }
             let Some(revocation) = check(entry) else {
@@ -272,7 +260,7 @@ fn scan(
                 expire_sec,
                 rule_id: revocation.rule_index.unwrap_or(NO_MATCHED_RULE),
                 flow_gen: entry.val.flow_gen,
-                reason: EVICT_BLOCK_REASON,
+                reason: BlockReason::EVICTION,
                 flags: 0,
             };
             match ops.block_and_delete_if_gen_matches(&entry.key, entry.val.flow_gen, &block) {
@@ -330,15 +318,13 @@ impl FromIterator<IpCidr> for Stage0Targets {
 
 impl Stage0Targets {
     fn matches(&self, key: &CanonicalFlowKey) -> bool {
-        let endpoints = [key.ep0_ip, key.ep1_ip];
-        match key.ip_version {
-            4 => endpoints
-                .iter()
-                .any(|ip| contains(&self.v4, u32::from_be_bytes([ip[0], ip[1], ip[2], ip[3]]))),
-            6 => endpoints
+        match key.ips() {
+            IpAddrPair::V4(a, b) => [a, b]
                 .into_iter()
-                .any(|ip| contains(&self.v6, u128::from_be_bytes(ip))),
-            _ => false,
+                .any(|ip| contains(&self.v4, ip.to_bits())),
+            IpAddrPair::V6(a, b) => [a, b]
+                .into_iter()
+                .any(|ip| contains(&self.v6, ip.to_bits())),
         }
     }
 }
@@ -369,9 +355,10 @@ pub fn run_stage0_dataset_eviction_scan(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::net::Ipv4Addr;
 
     use thunderwall_common::hash::fnv1a_64_ascii_lower;
-    use thunderwall_common::{FLOW_STATE_CLOSING, FLOW_STATE_PROBING, Ipv4Cidr, Ipv6Cidr};
+    use thunderwall_common::{AllowFlowState, Ipv4Cidr, Ipv6Cidr};
     use thunderwall_policy::{LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
     use super::*;
@@ -498,8 +485,8 @@ mod tests {
     }
 
     fn make_entry(
-        src: ([u8; 4], u16),
-        dst: ([u8; 4], u16),
+        src: (Ipv4Addr, u16),
+        dst: (Ipv4Addr, u16),
         sni: &str,
         etld1: &str,
         ja4: &str,
@@ -518,7 +505,7 @@ mod tests {
             etld1_hash: hash_opt(etld1),
             ja4_hash: hash_opt(ja4),
             flow_gen,
-            state: FLOW_STATE_ALLOW,
+            state: AllowFlowState::ALLOW,
             ..AllowFlowVal::default()
         };
         (key, val)
@@ -527,40 +514,40 @@ mod tests {
     fn multi_batch_entries() -> [(CanonicalFlowKey, AllowFlowVal); 5] {
         [
             make_entry(
-                ([10, 0, 0, 1], 50001),
-                ([93, 184, 216, 1], 443),
+                ([10, 0, 0, 1].into(), 50001),
+                ([93, 184, 216, 1].into(), 443),
                 "exact.bad.org",
                 "bad.org",
                 "other",
                 11,
             ),
             make_entry(
-                ([10, 0, 0, 2], 50002),
-                ([93, 184, 216, 2], 443),
+                ([10, 0, 0, 2].into(), 50002),
+                ([93, 184, 216, 2].into(), 443),
                 "c2.evil.com",
                 "evil.com",
                 "other",
                 22,
             ),
             make_entry(
-                ([10, 0, 0, 3], 50003),
-                ([93, 184, 216, 3], 443),
+                ([10, 0, 0, 3].into(), 50003),
+                ([93, 184, 216, 3].into(), 443),
                 "ok.example",
                 "ok.example",
                 "t13d1516h2_8daaf6152771_b186095e22b6",
                 33,
             ),
             make_entry(
-                ([10, 0, 0, 4], 50004),
-                ([93, 184, 216, 4], 443),
+                ([10, 0, 0, 4].into(), 50004),
+                ([93, 184, 216, 4].into(), 443),
                 "safe.evil.com",
                 "evil.com",
                 "other",
                 44,
             ),
             make_entry(
-                ([10, 0, 0, 5], 50005),
-                ([93, 184, 216, 5], 443),
+                ([10, 0, 0, 5].into(), 50005),
+                ([93, 184, 216, 5].into(), 443),
                 "cdn.good.org",
                 "good.org",
                 "other",
@@ -637,7 +624,7 @@ mod tests {
                 expire_sec: 1_300,
                 rule_id: 1,
                 flow_gen: 11,
-                reason: 2,
+                reason: BlockReason::EVICTION,
                 flags: 0,
             }
         );
@@ -661,15 +648,18 @@ mod tests {
         // Canonical key sorts `10.0.0.1` into `ep0` and `198.51.100.42` into `ep1`,
         // so only the reversed `(ep1 -> ep0)` orientation matches `src_cidrs`.
         let entry = make_entry(
-            ([198, 51, 100, 42], 52000),
-            ([10, 0, 0, 1], 443),
+            ([198, 51, 100, 42].into(), 52000),
+            ([10, 0, 0, 1].into(), 443),
             "a.example",
             "a.example",
             "",
             7,
         );
-        assert_eq!(entry.0.ep0_ip[..4], [10, 0, 0, 1]);
-        assert_eq!(entry.0.ep1_ip[..4], [198, 51, 100, 42]);
+        assert_eq!(entry.0.ips().src(), std::net::IpAddr::from([10, 0, 0, 1]));
+        assert_eq!(
+            entry.0.ips().dst(),
+            std::net::IpAddr::from([198, 51, 100, 42])
+        );
 
         let mut map = FakeMap::new(vec![entry]);
         let report = run_eviction_scan(
@@ -707,8 +697,8 @@ mod tests {
         let snapshot =
             PolicyCompiler::compile(&[allow_rule, drop_rule], RuleAction::Allow).expect("compile");
         let entry = make_entry(
-            ([198, 51, 100, 42], 52000),
-            ([10, 0, 0, 1], 443),
+            ([198, 51, 100, 42].into(), 52000),
+            ([10, 0, 0, 1].into(), 443),
             "",
             "",
             "",
@@ -787,8 +777,8 @@ mod tests {
         .expect("compile");
 
         let entry = make_entry(
-            ([10, 0, 0, 9], 44444),
-            ([203, 0, 113, 9], 443),
+            ([10, 0, 0, 9].into(), 44444),
+            ([203, 0, 113, 9].into(), 443),
             "stale.bad",
             "stale.bad",
             "",
@@ -835,24 +825,24 @@ mod tests {
         .expect("compile");
 
         let mut probing = make_entry(
-            ([10, 0, 0, 1], 40001),
-            ([198, 51, 100, 1], 443),
+            ([10, 0, 0, 1].into(), 40001),
+            ([198, 51, 100, 1].into(), 443),
             "bad.example",
             "bad.example",
             "",
             1,
         );
-        probing.1.state = FLOW_STATE_PROBING;
+        probing.1.state = AllowFlowState::PROBING;
 
         let mut closing = make_entry(
-            ([10, 0, 0, 2], 40002),
-            ([198, 51, 100, 2], 443),
+            ([10, 0, 0, 2].into(), 40002),
+            ([198, 51, 100, 2].into(), 443),
             "bad.example",
             "bad.example",
             "",
             2,
         );
-        closing.1.state = FLOW_STATE_CLOSING;
+        closing.1.state = AllowFlowState::CLOSING;
 
         let mut map = FakeMap::new(vec![probing, closing]);
         let report = run_eviction_scan(
@@ -923,8 +913,8 @@ mod tests {
         .expect("compile");
 
         let entry = make_entry(
-            ([10, 0, 0, 1], 40001),
-            ([198, 51, 100, 1], 443),
+            ([10, 0, 0, 1].into(), 40001),
+            ([198, 51, 100, 1].into(), 443),
             "ok.example",
             "ok.example",
             "",
@@ -976,8 +966,8 @@ mod tests {
         let mut entries = multi_batch_entries().to_vec();
         for (port, sni) in [(52001, "evil.com"), (52002, "")] {
             entries.push(make_entry(
-                ([10, 0, 0, 7], port),
-                ([192, 0, 2, 7], 443),
+                ([10, 0, 0, 7].into(), port),
+                ([192, 0, 2, 7].into(), 443),
                 sni,
                 if sni.is_empty() { "" } else { "evil.com" },
                 "",
@@ -1067,8 +1057,10 @@ mod tests {
     fn stage0_interval_union_matches_linear_lookup_at_prefix_boundaries() {
         let mut targets = Vec::new();
         for n in 0..=u8::MAX {
-            targets.push(IpCidr::V4(Ipv4Cidr::new([192, n, n, n], 24).unwrap()));
-            targets.push(IpCidr::V6(Ipv6Cidr::new([n; 16], 120).unwrap()));
+            targets.push(IpCidr::V4(
+                Ipv4Cidr::new([192, n, n, n].into(), 24).unwrap(),
+            ));
+            targets.push(IpCidr::V6(Ipv6Cidr::new([n; 16].into(), 120).unwrap()));
         }
         for s in [
             "192.0.0.0/9",
@@ -1113,31 +1105,32 @@ mod tests {
     #[test]
     fn run_stage0_dataset_eviction_scan_evicts_matching_v4_v6_cidrs_and_ip_tags() {
         let e_v4_ip = make_entry(
-            ([10, 0, 0, 1], 40001),
-            ([203, 0, 113, 9], 443),
+            ([10, 0, 0, 1].into(), 40001),
+            ([203, 0, 113, 9].into(), 443),
             "",
             "",
             "",
             1,
         );
         let e_v4_cidr = make_entry(
-            ([198, 51, 100, 42], 40002),
-            ([10, 0, 0, 2], 443),
+            ([198, 51, 100, 42].into(), 40002),
+            ([10, 0, 0, 2].into(), 443),
             "",
             "",
             "",
             1,
         );
-        let v6_key = CanonicalFlowKey::from_endpoints(
+        let v6_key = CanonicalFlowKey::from_ipv6(
             [
                 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
-            ],
+            ]
+            .into(),
             [
                 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02,
-            ],
+            ]
+            .into(),
             50000,
             443,
-            6,
             6,
             0,
         )
@@ -1145,12 +1138,19 @@ mod tests {
         let e_v6 = (
             v6_key,
             AllowFlowVal {
-                state: FLOW_STATE_ALLOW,
+                state: AllowFlowState::ALLOW,
                 flow_gen: 1,
                 ..AllowFlowVal::default()
             },
         );
-        let e_clean = make_entry(([10, 0, 0, 9], 40009), ([1, 1, 1, 1], 443), "", "", "", 1);
+        let e_clean = make_entry(
+            ([10, 0, 0, 9].into(), 40009),
+            ([1, 1, 1, 1].into(), 443),
+            "",
+            "",
+            "",
+            1,
+        );
         let mut map = FakeMap::new(vec![e_v4_ip, e_v4_cidr, e_v6, e_clean]);
 
         let empty =
@@ -1162,9 +1162,9 @@ mod tests {
         let v6_prefix = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let report = run_stage0_dataset_eviction_scan(
             [
-                IpCidr::V4(Ipv4Cidr::new([198, 51, 100, 0], 24).unwrap()),
-                IpCidr::V6(Ipv6Cidr::new(v6_prefix, 32).unwrap()),
-                IpCidr::V4(Ipv4Cidr::new([203, 0, 113, 9], 32).unwrap()),
+                IpCidr::V4(Ipv4Cidr::new([198, 51, 100, 0].into(), 24).unwrap()),
+                IpCidr::V6(Ipv6Cidr::new(v6_prefix.into(), 32).unwrap()),
+                IpCidr::V4(Ipv4Cidr::new([203, 0, 113, 9].into(), 32).unwrap()),
             ],
             &mut map,
             NonZeroUsize::new(2).unwrap(),

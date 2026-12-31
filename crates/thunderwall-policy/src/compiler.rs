@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use thunderwall_common::{IpCidr, PortRange};
+use thunderwall_common::{FactMask, IpCidr, PortRange};
 
 use crate::evict::{EvictionIndex, build_eviction_index};
 use crate::index::BitVectorIndex;
@@ -25,6 +25,32 @@ pub struct RuleSpec {
     pub mode: RuleMode,
     pub max_packets: u32,
     pub max_bytes: u32,
+}
+
+impl RuleSpec {
+    /// Starts a rule with unrestricted selectors and the default inspection budget.
+    /// Explicit budgets from RPC and saved snapshots are preserved by their decoders.
+    pub fn new(
+        priority: u32,
+        id: String,
+        cel_expr: String,
+        action: RuleAction,
+        mode: RuleMode,
+    ) -> Self {
+        Self {
+            priority,
+            id,
+            src_cidrs: Vec::new(),
+            dst_cidrs: Vec::new(),
+            ip_protos: Vec::new(),
+            dst_ports: Vec::new(),
+            cel_expr,
+            action,
+            mode,
+            max_packets: 16,
+            max_bytes: 16 * 1024,
+        }
+    }
 }
 
 /// Deterministic error classification returned to Core 0 for `NACK` responses.
@@ -92,7 +118,7 @@ struct CompiledPolicy {
     arena: ExprArena,
     eviction: EvictionIndex,
     default_action: RuleAction,
-    all_needed_facts: u32,
+    all_needed_facts: FactMask,
 }
 
 impl PolicySnapshot {
@@ -121,8 +147,8 @@ impl PolicySnapshot {
         self.0.default_action
     }
 
-    /// Returns the union of all `FACT_*` bits referenced by any rule in this snapshot.
-    pub fn all_needed_facts(&self) -> u32 {
+    /// Returns the union of all `FactMask` bits referenced by any rule in this snapshot.
+    pub fn all_needed_facts(&self) -> FactMask {
         self.0.all_needed_facts
     }
 
@@ -177,7 +203,7 @@ impl PolicyCompiler {
         let mut compiled_rules = Vec::with_capacity(rules.len());
         let mut index = BitVectorIndex::new();
         let mut arena = ExprArena::default();
-        let mut all_needed_facts = 0u32;
+        let mut all_needed_facts = FactMask::EMPTY;
 
         for (bit_idx, orig_idx) in order.into_iter().enumerate() {
             let spec = &rules[orig_idx];
@@ -186,7 +212,7 @@ impl PolicyCompiler {
             let dst_cidrs = parse_cidrs(&spec.dst_cidrs, spec, orig_idx, "dst_cidrs")?;
 
             let (root_expr, needed_facts) = if spec.cel_expr.trim().is_empty() {
-                (None, 0)
+                (None, FactMask::EMPTY)
             } else {
                 let (root, needed) =
                     parse_into_arena(&spec.cel_expr, &mut arena).map_err(|err| CompileError {

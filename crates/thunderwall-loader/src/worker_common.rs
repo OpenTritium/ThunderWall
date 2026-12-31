@@ -16,7 +16,9 @@ use thunderwall_policy::{RuleAction, RuleMode};
 use crate::live_control;
 use crate::worker::CommonWorkerConfig;
 
-pub const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
+/// Common lifetime for flow reaping, refreshable allow entries and fixed-expiry blocks.
+/// Both direct verdicts and control-plane eviction must use the same block lifetime.
+pub(crate) const FLOW_TIMEOUT_SEC: u32 = 300;
 const FLOW_REAP_INTERVAL: Duration = Duration::from_secs(1);
 const FLOW_REAP_MAX_STEPS: usize = 32;
 const STAGE2_REAP_MAX_STEPS: usize = 320;
@@ -66,7 +68,7 @@ pub fn reap_worker_pipeline(
     now_sec: u32,
 ) {
     if last_reap.elapsed() >= FLOW_REAP_INTERVAL {
-        let _ = pipeline.reap_expired_flows(now_sec, FLOW_IDLE_TIMEOUT_SEC, FLOW_REAP_MAX_STEPS);
+        let _ = pipeline.reap_expired_flows(now_sec, FLOW_TIMEOUT_SEC, FLOW_REAP_MAX_STEPS);
         let _ = pipeline.reap_stale_stage2(now_sec, STAGE2_REAP_MAX_STEPS);
         *last_reap = Instant::now();
     }
@@ -82,7 +84,7 @@ pub fn emit_verdict_if_enabled(
         && let Some(decision) = outcome.decision()
         && (decision.action == RuleAction::Drop
             || decision.mode == RuleMode::Shadow
-            || decision.evasion_signals != 0
+            || !decision.evasion_signals.is_empty()
             || (outcome.offload().is_none() && !pipeline.is_flow_allow_pending(&decision.flow_key)))
     {
         live_control::emit_decision_verdict(ring, decision, pipeline.snapshot());

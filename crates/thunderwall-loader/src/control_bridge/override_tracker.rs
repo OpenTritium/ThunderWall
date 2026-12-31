@@ -3,12 +3,7 @@
 use std::collections::HashMap as StdHashMap;
 
 use thunderwall_api::{OverrideOp, OverrideTarget, OverrideTtl};
-use thunderwall_common::{
-    BlockFlowVal, OVERRIDE_FLAG_BYPASS, OVERRIDE_MASK_CIDR, OVERRIDE_MASK_FLOW, OVERRIDE_MASK_IPV4,
-    OVERRIDE_MASK_IPV6,
-};
-
-use super::OVERRIDE_REASON_CONTROL;
+use thunderwall_common::{BlockFlowVal, BlockReason, OverrideMap, OverrideMask};
 
 /// Abstraction over L0 emergency override maps and `GLOBAL_CFG.override_active_mask`.
 pub trait OverrideOps {
@@ -28,36 +23,28 @@ pub trait OverrideOps {
     ///
     /// # Errors
     /// Returns an error if reading `GLOBAL_CFG` fails.
-    fn get_override_mask(&self) -> Result<u32, String>;
+    fn get_override_mask(&self) -> Result<OverrideMask, String>;
 
     /// Updates `GLOBAL_CFG.override_active_mask`.
     ///
     /// # Errors
     /// Returns an error if writing `GLOBAL_CFG` fails.
-    fn set_override_mask(&mut self, mask: u32) -> Result<(), String>;
+    fn set_override_mask(&mut self, mask: OverrideMask) -> Result<(), String>;
 }
 
-/// Computes `GLOBAL_CFG.override_active_mask` from per-map entry counts indexed by
-/// [`OverrideTarget::category_slot`] (`[flow, ipv4, ipv6, cidr]`).
-pub const fn recompute_override_mask(counts: &[usize; 4]) -> u32 {
-    let mut mask = 0u32;
-    if counts[0] > 0 {
-        mask |= OVERRIDE_MASK_FLOW;
-    }
-    if counts[1] > 0 {
-        mask |= OVERRIDE_MASK_IPV4;
-    }
-    if counts[2] > 0 {
-        mask |= OVERRIDE_MASK_IPV6;
-    }
-    if counts[3] > 0 {
-        mask |= OVERRIDE_MASK_CIDR;
+/// Maps non-empty tracker slots to the corresponding XDP activity bits.
+pub fn recompute_override_mask(counts: &[usize; OverrideMap::ALL.len()]) -> OverrideMask {
+    let mut mask = OverrideMask::EMPTY;
+    for map in OverrideMap::ALL {
+        if counts[map as usize] != 0 {
+            mask |= map.mask();
+        }
     }
     mask
 }
 
 /// Inserts a TTL-bounded emergency override entry using `CLOCK_MONOTONIC` seconds and enables
-/// its `OVERRIDE_MASK_*` bit only after the map write succeeds.
+/// its `OverrideMask` bit only after the map write succeeds.
 ///
 /// # Errors
 /// Returns an error if the map write fails or reading/updating `GLOBAL_CFG.override_active_mask`
@@ -69,18 +56,18 @@ pub fn apply_override(
     ttl: OverrideTtl,
     now_mono_sec: u32,
     rule_id: u32,
-) -> Result<u32, String> {
+) -> Result<OverrideMask, String> {
     let val = BlockFlowVal {
         flow_id: 0,
         expire_sec: now_mono_sec.saturating_add(ttl.get()),
         rule_id,
         flow_gen: 0,
-        reason: OVERRIDE_REASON_CONTROL,
-        flags: if bypass { OVERRIDE_FLAG_BYPASS } else { 0 },
+        reason: BlockReason::CONTROL,
+        flags: if bypass { BlockFlowVal::BYPASS } else { 0 },
     };
 
     ops.put_override(target, &val)?;
-    let new_mask = ops.get_override_mask()? | target.mask_bit();
+    let new_mask = ops.get_override_mask()? | target.map().mask();
     ops.set_override_mask(new_mask)?;
     Ok(new_mask)
 }
@@ -114,7 +101,7 @@ pub enum OverrideError {
 #[derive(Debug, Default)]
 pub struct OverrideTracker {
     entries: StdHashMap<OverrideTarget, TrackedOverride>,
-    category_counts: [usize; 4],
+    category_counts: [usize; OverrideMap::ALL.len()],
 }
 
 impl OverrideTracker {
@@ -135,13 +122,13 @@ impl OverrideTracker {
             )
             .is_none()
         {
-            self.category_counts[key.category_slot()] += 1;
+            self.category_counts[key.map() as usize] += 1;
         }
     }
 
     fn untrack(&mut self, key: &OverrideTarget) {
         if self.entries.remove(key).is_some() {
-            self.category_counts[key.category_slot()] -= 1;
+            self.category_counts[key.map() as usize] -= 1;
         }
     }
 
@@ -171,7 +158,7 @@ impl OverrideTracker {
     }
 
     /// Computes `GLOBAL_CFG.override_active_mask` from the tracker's per-map occupancy.
-    pub const fn active_mask(&self) -> u32 {
+    pub fn active_mask(&self) -> OverrideMask {
         recompute_override_mask(&self.category_counts)
     }
 
@@ -193,7 +180,7 @@ impl OverrideTracker {
         op: OverrideOp,
         now_mono_sec: u32,
         rule_id: u32,
-    ) -> Result<u32, String> {
+    ) -> Result<OverrideMask, String> {
         self.apply_and_track_with_priority(ops, target, op, now_mono_sec, rule_id, 0)
             .map_err(|err| err.to_string())
     }
@@ -212,7 +199,7 @@ impl OverrideTracker {
         now_mono_sec: u32,
         rule_id: u32,
         priority: u32,
-    ) -> Result<u32, OverrideError> {
+    ) -> Result<OverrideMask, OverrideError> {
         self.check_priority(&target, priority, now_mono_sec)?;
         let Some(ttl) = op.ttl() else {
             return Err(OverrideError::InvalidArgument(
@@ -226,7 +213,7 @@ impl OverrideTracker {
     }
 
     /// Explicitly revokes an existing override entry if `priority` is permitted, clearing its
-    /// `OVERRIDE_MASK_*` bit when that target map becomes empty.
+    /// `OverrideMask` bit when that target map becomes empty.
     ///
     /// # Errors
     /// Returns an error if an unexpired entry has higher priority or deleting/updating
@@ -237,7 +224,7 @@ impl OverrideTracker {
         target: OverrideTarget,
         priority: u32,
         now_mono_sec: u32,
-    ) -> Result<(bool, u32), OverrideError> {
+    ) -> Result<(bool, OverrideMask), OverrideError> {
         self.check_priority(&target, priority, now_mono_sec)?;
         let removed = ops
             .delete_override(&target)
@@ -266,7 +253,7 @@ impl OverrideTracker {
         &mut self,
         ops: &mut impl OverrideOps,
         now_mono_sec: u32,
-    ) -> Result<(usize, u32), String> {
+    ) -> Result<(usize, OverrideMask), String> {
         let expired: Vec<OverrideTarget> = self
             .entries
             .iter()

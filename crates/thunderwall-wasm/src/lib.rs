@@ -13,13 +13,11 @@ mod filter;
 mod runtime;
 
 pub use abi::{
-    ABI_VERSION, INPUT_HEADER_LEN, MAX_DETAIL_LEN, MAX_PAYLOAD_BYTES, MAX_PROTO_NAME_LEN,
-    OUTPUT_FACTS_LEN, PluginFacts, PluginInputMeta, PluginStatus, decode_output_facts,
-    encode_input_header,
+    ABI_VERSION, INPUT_HEADER_LEN, MAX_PAYLOAD_BYTES, OUTPUT_FACTS_LEN, PluginFacts,
+    PluginInputMeta, PluginStatus, decode_output_facts, encode_input_header,
 };
 pub use filter::{PluginFilter, WasmFuel, WasmMemoryLimit};
 pub use runtime::{
-    CompiledPlugin, FlowPluginState, MAX_PLUGINS, PluginError, PluginInstance, PluginMatch,
-    PluginName, PluginRegistry, SandboxConfig, WasmPluginDispatcher, WasmPluginRuntime,
-    load_plugin_file,
+    CompiledPlugin, FlowPluginState, PluginError, PluginInstance, PluginMatch, PluginName,
+    PluginRegistry, SandboxConfig, WasmPluginDispatcher, WasmPluginRuntime, load_plugin_file,
 };

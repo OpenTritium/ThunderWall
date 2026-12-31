@@ -1,10 +1,8 @@
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::num::NonZeroU32;
 use thunderwall_api::{DeltaSummary, PatchMode, Stage0Map, Stage0Maps, Stage0Patch};
-use thunderwall_common::{
-    CFG_FLAG_IP_TAG_ACTIVE, CFG_FLAG_STAGE0_BYPASS_ACTIVE, IpCidr, Ipv4Cidr, Ipv6Cidr,
-    L2_FLAG_ALLOW_STP_A,
-};
+use thunderwall_common::{ConfigFlags, IpCidr, Ipv4Cidr, Ipv6Cidr};
 
 struct FakeMap<K> {
     rows: BTreeMap<K, u32>,
@@ -37,10 +35,10 @@ impl<K: Copy + Ord> Stage0Map<K> for FakeMap<K> {
 
 #[derive(Default)]
 struct FakeDataSetOps {
-    ip_tags: FakeMap<[u8; 4]>,
+    ip_tags: FakeMap<Ipv4Addr>,
     deny: FakeMap<IpCidr>,
     bypass: FakeMap<IpCidr>,
-    l2_flags: u32,
+    flags: ConfigFlags,
     fail_flag: bool,
 }
 
@@ -56,7 +54,7 @@ impl FakeDataSetOps {
 }
 
 impl Stage0Maps for FakeDataSetOps {
-    fn ip_tags(&mut self) -> &mut impl Stage0Map<[u8; 4]> {
+    fn ip_tags(&mut self) -> &mut impl Stage0Map<Ipv4Addr> {
         &mut self.ip_tags
     }
     fn deny(&mut self) -> &mut impl Stage0Map<IpCidr> {
@@ -65,22 +63,18 @@ impl Stage0Maps for FakeDataSetOps {
     fn bypass(&mut self) -> &mut impl Stage0Map<IpCidr> {
         &mut self.bypass
     }
-    fn set_active(&mut self, flag: u32, active: bool) -> Result<(), String> {
+    fn set_active(&mut self, flag: ConfigFlags, active: bool) -> Result<(), String> {
         if self.fail_flag {
             return Err("config write failed".into());
         }
-        self.l2_flags = if active {
-            self.l2_flags | flag
-        } else {
-            self.l2_flags & !flag
-        };
+        self.flags.set(flag, active);
         Ok(())
     }
 }
 #[test]
 fn apply_ip_tag_v4_delta_toggles_flag_and_rejects_zero_tag_atomically() {
     let mut ops = FakeDataSetOps {
-        l2_flags: L2_FLAG_ALLOW_STP_A,
+        flags: ConfigFlags::ALLOW_STP_A,
         ..FakeDataSetOps::default()
     };
 
@@ -91,7 +85,7 @@ fn apply_ip_tag_v4_delta_toggles_flag_and_rejects_zero_tag_atomically() {
     );
     assert_eq!(ops.mutations(), 0);
     assert!(ops.ip_tags.rows.is_empty());
-    assert_eq!(ops.l2_flags, L2_FLAG_ALLOW_STP_A);
+    assert_eq!(ops.flags, ConfigFlags::ALLOW_STP_A);
 
     let sum = Stage0Patch::ip_tags([("10.0.0.1", 7), ("10.0.0.2", 9)], [])
         .and_then(|patch| patch.apply(&mut ops, PatchMode::Merge))
@@ -104,7 +98,10 @@ fn apply_ip_tag_v4_delta_toggles_flag_and_rejects_zero_tag_atomically() {
             applied_deletes: 0,
         }
     );
-    assert_eq!(ops.l2_flags, L2_FLAG_ALLOW_STP_A | CFG_FLAG_IP_TAG_ACTIVE);
+    assert_eq!(
+        ops.flags,
+        ConfigFlags::ALLOW_STP_A | ConfigFlags::IP_TAG_ACTIVE
+    );
 
     // Missing delete returns 0; deleting one of two entries keeps flag enabled.
     let sum = Stage0Patch::ip_tags([], ["10.0.0.99", "10.0.0.1"])
@@ -118,7 +115,10 @@ fn apply_ip_tag_v4_delta_toggles_flag_and_rejects_zero_tag_atomically() {
             applied_deletes: 1,
         }
     );
-    assert_eq!(ops.l2_flags, L2_FLAG_ALLOW_STP_A | CFG_FLAG_IP_TAG_ACTIVE);
+    assert_eq!(
+        ops.flags,
+        ConfigFlags::ALLOW_STP_A | ConfigFlags::IP_TAG_ACTIVE
+    );
 
     // Upsert + delete of same IP matches `InMemoryControlSink`: delete wins and clears flag.
     let sum = Stage0Patch::ip_tags([("10.0.0.2", 12)], ["10.0.0.2"])
@@ -133,7 +133,7 @@ fn apply_ip_tag_v4_delta_toggles_flag_and_rejects_zero_tag_atomically() {
         }
     );
     assert!(ops.ip_tags.rows.is_empty());
-    assert_eq!(ops.l2_flags, L2_FLAG_ALLOW_STP_A);
+    assert_eq!(ops.flags, ConfigFlags::ALLOW_STP_A);
 }
 
 #[test]
@@ -195,7 +195,7 @@ fn apply_stage0_deny_cidr_delta_validates_all_before_mutating() {
 #[test]
 fn apply_stage0_bypass_cidr_delta_validates_all_and_toggles_flag() {
     let mut ops = FakeDataSetOps {
-        l2_flags: L2_FLAG_ALLOW_STP_A,
+        flags: ConfigFlags::ALLOW_STP_A,
         ..FakeDataSetOps::default()
     };
 
@@ -210,7 +210,7 @@ fn apply_stage0_bypass_cidr_delta_validates_all_and_toggles_flag() {
             .is_err()
     );
     assert_eq!(ops.mutations(), 0);
-    assert_eq!(ops.l2_flags, L2_FLAG_ALLOW_STP_A);
+    assert_eq!(ops.flags, ConfigFlags::ALLOW_STP_A);
 
     let sum = Stage0Patch::bypass([("10.0.0.9/24", 0b01), ("2001:db8::5/64", 0b10)], [])
         .and_then(|patch| patch.apply(&mut ops, PatchMode::Merge))
@@ -232,8 +232,8 @@ fn apply_stage0_bypass_cidr_delta_validates_all_and_toggles_flag() {
         0b10
     );
     assert_eq!(
-        ops.l2_flags,
-        L2_FLAG_ALLOW_STP_A | CFG_FLAG_STAGE0_BYPASS_ACTIVE
+        ops.flags,
+        ConfigFlags::ALLOW_STP_A | ConfigFlags::STAGE0_BYPASS_ACTIVE
     );
 
     let sum = Stage0Patch::bypass([], ["10.0.0.250/24"])
@@ -241,25 +241,25 @@ fn apply_stage0_bypass_cidr_delta_validates_all_and_toggles_flag() {
         .expect("del v4");
     assert_eq!(sum.applied_deletes, 1);
     assert_eq!(
-        ops.l2_flags,
-        L2_FLAG_ALLOW_STP_A | CFG_FLAG_STAGE0_BYPASS_ACTIVE
+        ops.flags,
+        ConfigFlags::ALLOW_STP_A | ConfigFlags::STAGE0_BYPASS_ACTIVE
     );
 
     let sum = Stage0Patch::bypass([], ["2001:db8::99/64"])
         .and_then(|patch| patch.apply(&mut ops, PatchMode::Merge))
         .expect("del v6");
     assert_eq!(sum.applied_deletes, 1);
-    assert_eq!(ops.l2_flags, L2_FLAG_ALLOW_STP_A);
+    assert_eq!(ops.flags, ConfigFlags::ALLOW_STP_A);
 }
 
 #[test]
 fn apply_ip_tag_v4_replace_prunes_stale_after_upserts_and_rejects_bad_input_atomically() {
     let mut ops = FakeDataSetOps {
-        l2_flags: L2_FLAG_ALLOW_STP_A | CFG_FLAG_IP_TAG_ACTIVE,
+        flags: ConfigFlags::ALLOW_STP_A | ConfigFlags::IP_TAG_ACTIVE,
         ..FakeDataSetOps::default()
     };
-    ops.ip_tags.rows.insert([10, 0, 0, 1], 1);
-    ops.ip_tags.rows.insert([10, 0, 0, 2], 2);
+    ops.ip_tags.rows.insert(Ipv4Addr::new(10, 0, 0, 1), 1);
+    ops.ip_tags.rows.insert(Ipv4Addr::new(10, 0, 0, 2), 2);
 
     // Invalid zero tag rejects without mutating existing map entries or flags.
     assert!(
@@ -269,7 +269,10 @@ fn apply_ip_tag_v4_replace_prunes_stale_after_upserts_and_rejects_bad_input_atom
     );
     assert_eq!(ops.mutations(), 0);
     assert_eq!(ops.ip_tags.rows.len(), 2);
-    assert_eq!(ops.l2_flags, L2_FLAG_ALLOW_STP_A | CFG_FLAG_IP_TAG_ACTIVE);
+    assert_eq!(
+        ops.flags,
+        ConfigFlags::ALLOW_STP_A | ConfigFlags::IP_TAG_ACTIVE
+    );
 
     // Replace keeps 10.0.0.2 (updated), adds 10.0.0.3, prunes 10.0.0.1, and deletes 10.0.0.4
     // (explicit delete wins even if also in upserts). Upserts must precede deletes.
@@ -290,20 +293,23 @@ fn apply_ip_tag_v4_replace_prunes_stale_after_upserts_and_rejects_bad_input_atom
     assert_eq!(
         ops.ip_tags.writes,
         [
-            (true, [10, 0, 0, 2]),
-            (true, [10, 0, 0, 3]),
-            (true, [10, 0, 0, 4]),
-            (false, [10, 0, 0, 1]),
-            (false, [10, 0, 0, 4])
+            (true, Ipv4Addr::new(10, 0, 0, 2)),
+            (true, Ipv4Addr::new(10, 0, 0, 3)),
+            (true, Ipv4Addr::new(10, 0, 0, 4)),
+            (false, Ipv4Addr::new(10, 0, 0, 1)),
+            (false, Ipv4Addr::new(10, 0, 0, 4))
         ]
     );
-    assert_eq!(ops.ip_tags.rows.get(&[10, 0, 0, 2]), Some(&22));
-    assert_eq!(ops.ip_tags.rows.get(&[10, 0, 0, 3]), Some(&33));
-    assert!(!ops.ip_tags.rows.contains_key(&[10, 0, 0, 1]));
-    assert!(!ops.ip_tags.rows.contains_key(&[10, 0, 0, 4]));
-    assert_eq!(ops.l2_flags, L2_FLAG_ALLOW_STP_A | CFG_FLAG_IP_TAG_ACTIVE);
+    assert_eq!(ops.ip_tags.rows.get(&Ipv4Addr::new(10, 0, 0, 2)), Some(&22));
+    assert_eq!(ops.ip_tags.rows.get(&Ipv4Addr::new(10, 0, 0, 3)), Some(&33));
+    assert!(!ops.ip_tags.rows.contains_key(&Ipv4Addr::new(10, 0, 0, 1)));
+    assert!(!ops.ip_tags.rows.contains_key(&Ipv4Addr::new(10, 0, 0, 4)));
+    assert_eq!(
+        ops.flags,
+        ConfigFlags::ALLOW_STP_A | ConfigFlags::IP_TAG_ACTIVE
+    );
 
-    // Empty upsert clears all entries and clears CFG_FLAG_IP_TAG_ACTIVE.
+    // Empty upsert clears all entries and clears ConfigFlags::IP_TAG_ACTIVE.
     let cleared = Stage0Patch::ip_tags([], [])
         .and_then(|patch| patch.apply(&mut ops, PatchMode::Replace))
         .expect("clear");
@@ -316,7 +322,7 @@ fn apply_ip_tag_v4_replace_prunes_stale_after_upserts_and_rejects_bad_input_atom
         }
     );
     assert!(ops.ip_tags.rows.is_empty());
-    assert_eq!(ops.l2_flags, L2_FLAG_ALLOW_STP_A);
+    assert_eq!(ops.flags, ConfigFlags::ALLOW_STP_A);
 }
 
 #[test]
@@ -353,7 +359,7 @@ fn apply_stage0_deny_and_bypass_replace_prune_stale_and_validate_atomically() {
     Stage0Patch::bypass([("10.10.0.0/16", 1), ("2001:db8:a::/48", 2)], [])
         .and_then(|patch| patch.apply(&mut bops, PatchMode::Merge))
         .expect("seed bypass");
-    assert_eq!(bops.l2_flags, CFG_FLAG_STAGE0_BYPASS_ACTIVE);
+    assert_eq!(bops.flags, ConfigFlags::STAGE0_BYPASS_ACTIVE);
     bops.reset_log();
 
     assert!(
@@ -376,7 +382,7 @@ fn apply_stage0_deny_and_bypass_replace_prune_stale_and_validate_atomically() {
         }
     );
     assert_eq!(bops.bypass.rows.len(), 1);
-    assert_eq!(bops.l2_flags, CFG_FLAG_STAGE0_BYPASS_ACTIVE);
+    assert_eq!(bops.flags, ConfigFlags::STAGE0_BYPASS_ACTIVE);
 
     let bclear = Stage0Patch::bypass([], [])
         .and_then(|patch| patch.apply(&mut bops, PatchMode::Replace))
@@ -390,7 +396,7 @@ fn apply_stage0_deny_and_bypass_replace_prune_stale_and_validate_atomically() {
         }
     );
     assert_eq!(bops.bypass.rows.len(), 0);
-    assert_eq!(bops.l2_flags, 0);
+    assert!(bops.flags.is_empty());
 }
 
 #[test]
@@ -466,12 +472,12 @@ fn activation_error_is_visible_and_retry_reconciles_the_flag() {
     };
     let patch = Stage0Patch::ip_tags([("192.0.2.1", 7)], []).unwrap();
     assert!(patch.apply(&mut maps, PatchMode::Replace).is_err());
-    assert_eq!(maps.l2_flags, 0);
+    assert!(maps.flags.is_empty());
     assert_eq!(maps.ip_tags.rows.len(), 1);
     maps.fail_flag = false;
     let applied = patch.apply(&mut maps, PatchMode::Replace).unwrap();
     assert_eq!(applied.set_len, 1);
-    assert_eq!(maps.l2_flags, CFG_FLAG_IP_TAG_ACTIVE);
+    assert_eq!(maps.flags, ConfigFlags::IP_TAG_ACTIVE);
 }
 
 #[test]

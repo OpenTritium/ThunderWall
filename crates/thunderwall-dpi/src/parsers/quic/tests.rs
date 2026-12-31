@@ -5,15 +5,7 @@ use crate::parsers::tls::{
     parse_tls_client_hello_buffered,
 };
 
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[usize::from(b >> 4)] as char);
-        out.push(HEX[usize::from(b & 0x0f)] as char);
-    }
-    out
-}
+use crate::hex::encode as hex_encode;
 
 fn encode_varint(val: u64, out: &mut Vec<u8>) {
     if val < (1 << 6) {
@@ -237,8 +229,8 @@ fn rfc_9001_and_rfc_9369_appendix_a1_key_derivation() {
     assert_eq!(hex_encode(&keys_v2.key), "8b1a0bc121284290a29e0971b5cd045d");
     assert_eq!(hex_encode(&keys_v2.iv), "91f73e2351d8fa91660e909f");
     assert_eq!(hex_encode(&keys_v2.hp), "45b95e15235d6f45a6b19cbcb0294ba9");
-    assert_eq!(QuicVersion::from_raw(QUIC_VERSION_1), Some(QuicVersion::V1));
-    assert_eq!(QuicVersion::from_raw(QUIC_VERSION_2), Some(QuicVersion::V2));
+    assert_eq!(QuicVersion::from_raw(1), Some(QuicVersion::V1));
+    assert_eq!(QuicVersion::from_raw(0x6b33_43cf), Some(QuicVersion::V2));
     assert_eq!(QuicVersion::from_raw(0xdead_beef), None);
 }
 
@@ -507,7 +499,7 @@ fn detects_conflicting_crypto_overlap_and_allows_identical_retransmit() {
 fn enforces_packet_and_buffer_limits_and_rejects_malformed_frames() {
     let mut reasm = QuicCryptoReasm::new();
     assert_eq!(
-        reasm.push_crypto(MAX_QUIC_CRYPTO_BYTES - 2, b"abcd"),
+        reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 2, b"abcd"),
         Err(QuicError::Truncated)
     );
     assert!(reasm.is_truncated());
@@ -517,7 +509,7 @@ fn enforces_packet_and_buffer_limits_and_rejects_malformed_frames() {
     let pkt = seal_initial_packet(QuicVersion::V1, &dcid, &[], &[], 0, 1, &[0x01], true);
     reasm.reset();
     let mut scratch = TlsScratch::new();
-    for _ in 0..MAX_QUIC_INITIAL_PACKETS {
+    for _ in 0..QuicCryptoReasm::MAX_PACKETS {
         assert_eq!(
             reasm.process_initial(&pkt, &mut scratch),
             QuicInitialOutcome::NeedMore
@@ -834,10 +826,13 @@ fn retry_dcid_change_rejects_second_dcid_change() {
 #[test]
 fn push_crypto_reports_overlap_before_truncated() {
     let mut reasm = QuicCryptoReasm::new();
-    assert_eq!(reasm.push_crypto(MAX_QUIC_CRYPTO_BYTES - 4, b"abcd"), Ok(0));
-    // Conflicting byte inside MAX_QUIC_CRYPTO_BYTES padded past the limit must still surface OverlapDetected.
     assert_eq!(
-        reasm.push_crypto(MAX_QUIC_CRYPTO_BYTES - 4, b"abXdYYYY"),
+        reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 4, b"abcd"),
+        Ok(0)
+    );
+    // Conflicting byte inside QuicCryptoReasm::MAX_BYTES padded past the limit must still surface OverlapDetected.
+    assert_eq!(
+        reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 4, b"abXdYYYY"),
         Err(QuicError::OverlapDetected)
     );
     assert!(reasm.has_overlap());
@@ -845,9 +840,12 @@ fn push_crypto_reports_overlap_before_truncated() {
 
     // Non-conflicting oversized write still reports Truncated.
     reasm.reset();
-    assert_eq!(reasm.push_crypto(MAX_QUIC_CRYPTO_BYTES - 4, b"abcd"), Ok(0));
     assert_eq!(
-        reasm.push_crypto(MAX_QUIC_CRYPTO_BYTES - 4, b"abcdYYYY"),
+        reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 4, b"abcd"),
+        Ok(0)
+    );
+    assert_eq!(
+        reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 4, b"abcdYYYY"),
         Err(QuicError::Truncated)
     );
     assert!(reasm.is_truncated());
@@ -1022,4 +1020,28 @@ fn malformed_trailing_frame_with_changed_dcid_preserves_state_and_retry_budget()
         panic!("expected valid Retry DCID2 to succeed after rejected malformed DCID2");
     };
     assert_eq!(retried.sni, Some("retry-valid.example.com"));
+}
+
+#[test]
+fn ordered_crypto_appends_preserve_overlap_checks_and_out_of_order_gaps() {
+    let mut reasm = QuicCryptoReasm::new();
+    let bytes: Vec<_> = (0..QuicCryptoReasm::MAX_BYTES).map(|i| i as u8).collect();
+    let mut start = 0;
+    for end in [1, 63, 64, 65, 191, 192, 195] {
+        assert_eq!(reasm.push_crypto(start, &bytes[start..end]), Ok(end));
+        start = end;
+    }
+    assert_eq!(reasm.push_crypto(256, &bytes[256..300]), Ok(195));
+    assert_eq!(reasm.push_crypto(195, &bytes[195..256]), Ok(300));
+    assert_eq!(reasm.push_crypto(300, &bytes[300..]), Ok(bytes.len()));
+    assert_eq!(reasm.contiguous_bytes(), &bytes);
+    assert_eq!(reasm.push_crypto(0, &bytes), Ok(bytes.len()));
+    assert_eq!(
+        reasm.push_crypto(bytes.len(), b"x"),
+        Err(QuicError::Truncated)
+    );
+    assert_eq!(
+        reasm.push_crypto(64, &[bytes[64] ^ 1]),
+        Err(QuicError::OverlapDetected)
+    );
 }

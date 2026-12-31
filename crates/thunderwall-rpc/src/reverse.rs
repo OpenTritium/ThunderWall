@@ -20,7 +20,8 @@ use tokio::sync::{Notify, watch};
 use tokio_rustls::TlsConnector;
 
 use crate::EngineState;
-use crate::tls::{HotReloadClientTls, HotReloadServerTls, TlsClientConfig};
+use crate::connection::ReconnectBackoff;
+use crate::tls::{HotReloadClientTls, HotReloadServerTls, TLS_HANDSHAKE_TIMEOUT, TlsClientConfig};
 use crate::transport::one_shot_connector;
 
 const PREAMBLE_PREFIX: &str = "TW-REV-1 ";
@@ -29,9 +30,6 @@ const MAX_PREAMBLE_BYTES: usize = 128;
 const PREAMBLE_BUF_CAPACITY: usize = 256;
 const MAX_AGENT_ID_LEN: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
-const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Validated reverse-tunnel agent identifier (`1..=64` printable ASCII bytes without whitespace).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -370,7 +368,7 @@ pub async fn run_reverse_agent(
     let server = Server::new(router)
         .with_http2_keepalive_interval(cfg.keepalive_interval)
         .with_http2_keepalive_timeout(cfg.keepalive_timeout);
-    let mut backoff = INITIAL_BACKOFF;
+    let mut backoff = ReconnectBackoff::default();
     let mut ever_connected = false;
 
     loop {
@@ -420,7 +418,7 @@ pub async fn run_reverse_agent(
 
         match connect_res {
             Ok(stream) => {
-                backoff = INITIAL_BACKOFF;
+                backoff.reset();
                 if ever_connected {
                     state.inc_reverse_tunnel_reconnects();
                 }
@@ -467,18 +465,17 @@ pub async fn run_reverse_agent(
                 tracing::warn!(
                     agent = %cfg.agent_id,
                     error = %err,
-                    retry_ms = backoff.as_millis(),
+                    retry_ms = backoff.delay().as_millis(),
                     "REVERSE_TUNNEL connect failed; retrying"
                 );
             }
         }
 
         tokio::select! {
-            () = tokio::time::sleep(backoff) => {}
+            () = tokio::time::sleep(backoff.next_delay()) => {}
             () = reload_notify.notified() => {}
             _ = shutdown.changed() => return,
         }
-        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 

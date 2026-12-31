@@ -15,7 +15,7 @@ mod tests;
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use thunderwall_common::IpAddrPair;
 
 use thunderwall_common::{IpCidr, PortRange};
 
@@ -111,9 +111,7 @@ pub struct PolicyInvariant {
 /// Concrete packet witness disproving a [`PolicyInvariant`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyCounterexample {
-    pub ip_version: u8,
-    pub src_ip: [u8; 16],
-    pub dst_ip: [u8; 16],
+    pub ips: IpAddrPair,
     pub ip_proto: u8,
     pub dst_port: u16,
     pub matched_rule_id: Option<String>,
@@ -129,33 +127,15 @@ impl fmt::Display for PolicyCounterexample {
         } else {
             "unconditional"
         };
-        if self.ip_version == 4 {
-            let src = Ipv4Addr::new(
-                self.src_ip[0],
-                self.src_ip[1],
-                self.src_ip[2],
-                self.src_ip[3],
-            );
-            let dst = Ipv4Addr::new(
-                self.dst_ip[0],
-                self.dst_ip[1],
-                self.dst_ip[2],
-                self.dst_ip[3],
-            );
-            write!(
-                f,
-                "v4 {src} -> {dst} proto={} dport={} matched={rule} ({qual})",
-                self.ip_proto, self.dst_port
-            )
-        } else {
-            let src = Ipv6Addr::from(self.src_ip);
-            let dst = Ipv6Addr::from(self.dst_ip);
-            write!(
-                f,
-                "v6 {src} -> {dst} proto={} dport={} matched={rule} ({qual})",
-                self.ip_proto, self.dst_port
-            )
-        }
+        write!(
+            f,
+            "v{} {} -> {} proto={} dport={} matched={rule} ({qual})",
+            self.ips.version().as_u8(),
+            self.ips.src(),
+            self.ips.dst(),
+            self.ip_proto,
+            self.dst_port
+        )
     }
 }
 

@@ -27,43 +27,46 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thunderwall_common::PortRange;
 use thunderwall_common::hash::fnv1a_64;
 
-use crate::dataset::{
-    DEFAULT_MAX_DATASET_ENTRIES, LiveDataSetKind, LiveDataSetPatch, LiveDataSetStore,
-};
+use crate::dataset::{LiveDataSetKind, LiveDataSetPatch, LiveDataSetStore};
 use crate::{CandidateMask2048, RuleAction, RuleMode, RuleSpec};
 
-/// Binary magic header identifying a Thunderwall LKG snapshot.
-pub const LKG_MAGIC: &[u8; 8] = b"TWLKG001";
+/// The encoder, bounded file reader and decoder must use the same format.
+#[derive(Clone, Copy)]
+struct Format {
+    magic: [u8; 8],
+    version: u32,
+    max_bytes: usize,
+    label: &'static str,
+}
 
-/// Current binary LKG format version.
-pub const LKG_FORMAT_VERSION: u32 = 1;
+impl Format {
+    const RULES: Self = Self {
+        magic: *b"TWLKG001",
+        version: 1,
+        max_bytes: 16 * 1024 * 1024,
+        label: "snapshot",
+    };
 
-/// Binary magic header identifying a Thunderwall companion dataset LKG snapshot.
-pub const LKG_DATASET_MAGIC: &[u8; 8] = b"TWLKGDS1";
+    const DATASETS: Self = Self {
+        magic: *b"TWLKGDS1",
+        version: 1,
+        max_bytes: 32 * 1024 * 1024,
+        label: "dataset snapshot",
+    };
+}
 
-/// Current binary dataset LKG format version.
-pub const LKG_DATASET_FORMAT_VERSION: u32 = 1;
-
-/// Fixed byte length of the LKG envelope header.
-const HEADER_LEN: usize = 24;
-
-/// Fixed byte length of the trailing FNV-1a 64-bit checksum.
-const CHECKSUM_LEN: usize = 8;
-
-/// Maximum permitted rule count in an LKG snapshot.
-pub const MAX_LKG_RULES: usize = CandidateMask2048::MAX_RULES;
-
-/// Maximum permitted serialized LKG file size (16 MiB).
-pub const MAX_LKG_FILE_BYTES: usize = 16 * 1024 * 1024;
-
-/// Maximum permitted serialized dataset LKG file size (32 MiB).
-pub const MAX_LKG_DATASET_BYTES: usize = 32 * 1024 * 1024;
+// The encoded body length follows the magic and format version. The final
+// header field belongs to the selected format and is covered by the checksum.
+type HeaderTail = [u8; 8];
+const BODY_LEN_OFFSET: usize = size_of::<[u8; 8]>() + size_of::<u32>();
+const HEADER_LEN: usize = BODY_LEN_OFFSET + size_of::<u32>() + size_of::<HeaderTail>();
+const CHECKSUM_LEN: usize = size_of::<u64>();
 
 /// Maximum permitted byte length for any single encoded string field (64 KiB).
-pub const MAX_LKG_STRING_BYTES: usize = 64 * 1024;
+const MAX_LKG_STRING_BYTES: usize = 64 * 1024;
 
 /// Maximum permitted element count for any single encoded list field.
-pub const MAX_LKG_LIST_ITEMS: usize = 4096;
+const MAX_LKG_LIST_ITEMS: usize = 4096;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -155,13 +158,7 @@ fn checked_len(label: &str, len: usize, limit: usize) -> Result<u32, LkgError> {
 /// # Errors
 /// Returns [`LkgError`] if the snapshot is truncated, corrupted, oversized, or malformed.
 pub fn decode_lkg(bytes: &[u8]) -> Result<LkgRuleSet, LkgError> {
-    let (header_tail, body) = validate_envelope(
-        bytes,
-        *LKG_MAGIC,
-        LKG_FORMAT_VERSION,
-        MAX_LKG_FILE_BYTES,
-        "snapshot",
-    )?;
+    let (header_tail, body) = Format::RULES.validate(bytes)?;
     let mut tail = Reader {
         buf: &header_tail,
         pos: 0,
@@ -173,7 +170,7 @@ pub fn decode_lkg(bytes: &[u8]) -> Result<LkgRuleSet, LkgError> {
         ));
     }
     let rule_count = tail.read_u32()? as usize;
-    checked_len("rule count", rule_count, MAX_LKG_RULES)?;
+    checked_len("rule count", rule_count, CandidateMask2048::MAX_RULES)?;
 
     let mut reader = Reader { buf: body, pos: 0 };
 
@@ -205,83 +202,85 @@ pub fn decode_lkg(bytes: &[u8]) -> Result<LkgRuleSet, LkgError> {
     })
 }
 
-fn validate_envelope<'a>(
-    bytes: &'a [u8],
-    magic: [u8; 8],
-    version: u32,
-    max_bytes: usize,
-    label: &str,
-) -> Result<([u8; 8], &'a [u8]), LkgError> {
-    if bytes.len() > max_bytes {
-        return Err(LkgError::LimitExceeded(format!(
-            "{label} size {} exceeds maximum {max_bytes}",
-            bytes.len()
-        )));
-    }
-    let min_len = HEADER_LEN + CHECKSUM_LEN;
-    if bytes.len() < min_len {
-        return Err(LkgError::Truncated {
-            expected_min: min_len,
-            actual: bytes.len(),
-        });
+impl Format {
+    fn validate(self, bytes: &[u8]) -> Result<(HeaderTail, &[u8]), LkgError> {
+        let Self {
+            magic,
+            version,
+            max_bytes,
+            label,
+        } = self;
+        if bytes.len() > max_bytes {
+            return Err(LkgError::LimitExceeded(format!(
+                "{label} size {} exceeds maximum {max_bytes}",
+                bytes.len()
+            )));
+        }
+        let min_len = HEADER_LEN + CHECKSUM_LEN;
+        if bytes.len() < min_len {
+            return Err(LkgError::Truncated {
+                expected_min: min_len,
+                actual: bytes.len(),
+            });
+        }
+
+        let mut header = Reader {
+            buf: &bytes[..HEADER_LEN],
+            pos: 0,
+        };
+        let actual_magic = header.read_array::<8>()?;
+        if actual_magic != magic {
+            return Err(LkgError::BadMagic(actual_magic));
+        }
+
+        let format_version = header.read_u32()?;
+        if format_version != version {
+            return Err(LkgError::UnsupportedVersion(format_version));
+        }
+
+        let body_len = header.read_u32()? as usize;
+        let header_tail = header.read_array::<8>()?;
+        let expected_total = HEADER_LEN
+            .checked_add(body_len)
+            .and_then(|v| v.checked_add(CHECKSUM_LEN))
+            .ok_or_else(|| LkgError::LimitExceeded(format!("{label} body length overflow")))?;
+        if bytes.len() < expected_total {
+            return Err(LkgError::Truncated {
+                expected_min: expected_total,
+                actual: bytes.len(),
+            });
+        }
+        if bytes.len() != expected_total {
+            return Err(LkgError::LengthMismatch {
+                expected: expected_total,
+                actual: bytes.len(),
+            });
+        }
+
+        let payload_end = HEADER_LEN + body_len;
+        let expected_checksum = fnv1a_64(&bytes[..payload_end]);
+        let mut trailer = Reader {
+            buf: &bytes[payload_end..payload_end + CHECKSUM_LEN],
+            pos: 0,
+        };
+        let actual_checksum = u64::from_le_bytes(trailer.read_array::<8>()?);
+        if actual_checksum != expected_checksum {
+            return Err(LkgError::ChecksumMismatch {
+                expected: expected_checksum,
+                actual: actual_checksum,
+            });
+        }
+
+        Ok((header_tail, &bytes[HEADER_LEN..payload_end]))
     }
 
-    let mut header = Reader {
-        buf: &bytes[..HEADER_LEN],
-        pos: 0,
-    };
-    let actual_magic = header.read_array::<8>()?;
-    if actual_magic != magic {
-        return Err(LkgError::BadMagic(actual_magic));
+    fn read(self, path: &Path) -> Result<Vec<u8>, LkgError> {
+        let file = File::open(path)?;
+        let limit = (self.max_bytes as u64).saturating_add(1);
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
-
-    let format_version = header.read_u32()?;
-    if format_version != version {
-        return Err(LkgError::UnsupportedVersion(format_version));
-    }
-
-    let body_len = header.read_u32()? as usize;
-    let header_tail = header.read_array::<8>()?;
-    let expected_total = HEADER_LEN
-        .checked_add(body_len)
-        .and_then(|v| v.checked_add(CHECKSUM_LEN))
-        .ok_or_else(|| LkgError::LimitExceeded(format!("{label} body length overflow")))?;
-    if bytes.len() < expected_total {
-        return Err(LkgError::Truncated {
-            expected_min: expected_total,
-            actual: bytes.len(),
-        });
-    }
-    if bytes.len() != expected_total {
-        return Err(LkgError::LengthMismatch {
-            expected: expected_total,
-            actual: bytes.len(),
-        });
-    }
-
-    let payload_end = HEADER_LEN + body_len;
-    let expected_checksum = fnv1a_64(&bytes[..payload_end]);
-    let mut trailer = Reader {
-        buf: &bytes[payload_end..payload_end + CHECKSUM_LEN],
-        pos: 0,
-    };
-    let actual_checksum = u64::from_le_bytes(trailer.read_array::<8>()?);
-    if actual_checksum != expected_checksum {
-        return Err(LkgError::ChecksumMismatch {
-            expected: expected_checksum,
-            actual: actual_checksum,
-        });
-    }
-
-    Ok((header_tail, &bytes[HEADER_LEN..payload_end]))
-}
-
-fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, LkgError> {
-    let file = File::open(path)?;
-    let limit = (max_bytes as u64).saturating_add(1);
-    let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes)?;
-    Ok(bytes)
 }
 
 /// Atomically writes an LKG snapshot to `path` via a unique sibling temp file, `sync_all()`,
@@ -356,13 +355,13 @@ where
     })))
 }
 
-/// Reads an LKG snapshot from `path` (bounded by `MAX_LKG_FILE_BYTES`) and validates it via
+/// Reads an LKG snapshot from `path` within the rule snapshot size limit and validates it via
 /// [`decode_lkg`].
 ///
 /// # Errors
 /// Returns [`LkgError`] on I/O errors, oversized files, or invalid/corrupted contents.
 pub fn load_lkg_file(path: &Path) -> Result<LkgRuleSet, LkgError> {
-    let bytes = read_bounded_file(path, MAX_LKG_FILE_BYTES)?;
+    let bytes = Format::RULES.read(path)?;
     decode_lkg(&bytes)
 }
 
@@ -372,13 +371,7 @@ pub fn load_lkg_file(path: &Path) -> Result<LkgRuleSet, LkgError> {
 /// # Errors
 /// Returns [`LkgError`] if the snapshot is truncated, corrupted, oversized, or malformed.
 pub fn decode_datasets_lkg(bytes: &[u8]) -> Result<LiveDataSetStore, LkgError> {
-    let (header_tail, body) = validate_envelope(
-        bytes,
-        *LKG_DATASET_MAGIC,
-        LKG_DATASET_FORMAT_VERSION,
-        MAX_LKG_DATASET_BYTES,
-        "dataset snapshot",
-    )?;
+    let (header_tail, body) = Format::DATASETS.validate(bytes)?;
     let mut tail = Reader {
         buf: &header_tail,
         pos: 0,
@@ -389,7 +382,11 @@ pub fn decode_datasets_lkg(bytes: &[u8]) -> Result<LiveDataSetStore, LkgError> {
             "non-zero reserved dataset header bytes".to_string(),
         ));
     }
-    checked_len("dataset count", set_count, DEFAULT_MAX_DATASET_ENTRIES)?;
+    checked_len(
+        "dataset count",
+        set_count,
+        LiveDataSetStore::DEFAULT_MAX_ENTRIES,
+    )?;
     let mut reader = Reader { buf: body, pos: 0 };
     let mut store = LiveDataSetStore::new();
     let mut total_seen = 0usize;
@@ -416,7 +413,7 @@ pub fn decode_datasets_lkg(bytes: &[u8]) -> Result<LiveDataSetStore, LkgError> {
         checked_len(
             "dataset total entries",
             total_seen,
-            DEFAULT_MAX_DATASET_ENTRIES,
+            LiveDataSetStore::DEFAULT_MAX_ENTRIES,
         )?;
         let mut entries = Vec::with_capacity(entry_count);
         for _ in 0..entry_count {
@@ -451,7 +448,7 @@ pub fn save_datasets_lkg_atomic(path: &Path, datasets: &LiveDataSetStore) -> Res
 /// # Errors
 /// Returns [`LkgError`] on I/O errors, oversized files, or invalid/corrupted contents.
 pub fn load_datasets_lkg_file(path: &Path) -> Result<LiveDataSetStore, LkgError> {
-    let bytes = read_bounded_file(path, MAX_LKG_DATASET_BYTES)?;
+    let bytes = Format::DATASETS.read(path)?;
     decode_datasets_lkg(&bytes)
 }
 
@@ -667,6 +664,8 @@ mod tests {
         let encoded1 = encode_datasets_lkg(&store).unwrap();
         let encoded2 = encode_datasets_lkg(&store).unwrap();
         assert_eq!(encoded1, encoded2);
+        assert_eq!(&encoded1[..12], b"TWLKGDS1\x01\0\0\0");
+        assert!(matches!(decode_lkg(&encoded1), Err(LkgError::BadMagic(_))));
         let decoded = decode_datasets_lkg(&encoded1).unwrap();
         assert_eq!(decoded, store);
         assert!(decoded.matches_domain("domain_deny", "a.sub.bad.org"));
@@ -843,7 +842,7 @@ mod tests {
         rule.src_cidrs.clear();
         rule.ip_protos.push(17);
         rejected(&rule);
-        let too_many = vec![test_rule(); MAX_LKG_RULES + 1];
+        let too_many = vec![test_rule(); CandidateMask2048::MAX_RULES + 1];
         assert!(matches!(
             encode_lkg("v1", RuleAction::Allow, &too_many),
             Err(LkgError::LimitExceeded(_))

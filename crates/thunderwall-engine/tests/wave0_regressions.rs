@@ -5,17 +5,15 @@
 pub mod support;
 
 use support::tcp_frame;
-use thunderwall_common::PortRange;
+use thunderwall_common::{PortRange, TcpFlags};
 use thunderwall_engine::{
     FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport,
 };
-use thunderwall_io::parse::{TCP_ACK, TCP_PSH};
 use thunderwall_policy::{
     LiveDataSetKind, LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec,
 };
 
-const CLIENT: [u8; 4] = [10, 0, 0, 10];
-const SERVER: [u8; 4] = [93, 184, 216, 34];
+use support::{CLIENT, SERVER};
 
 fn client_hello_record(sni: &str) -> Vec<u8> {
     support::client_hello_record_with_random(sni, 0x42)
@@ -59,7 +57,16 @@ fn split_tcp_tls_need_more_blocks_lower_priority_allow_rule() {
     let hello = client_hello_record("blocked.example");
     let (seg1, seg2) = hello.split_at(5);
 
-    let f1 = tcp_frame(CLIENT, SERVER, 51001, 443, 1, 1, TCP_PSH | TCP_ACK, seg1);
+    let f1 = tcp_frame(
+        CLIENT,
+        SERVER,
+        51001,
+        443,
+        1,
+        1,
+        TcpFlags::PSH.with(TcpFlags::ACK),
+        seg1,
+    );
     let out1 = pipeline.inspect_frame(&f1, 1, &mut report);
     assert!(
         report.decisions().is_empty(),
@@ -75,7 +82,7 @@ fn split_tcp_tls_need_more_blocks_lower_priority_allow_rule() {
         443,
         1 + seg1.len() as u32,
         1,
-        TCP_PSH | TCP_ACK,
+        TcpFlags::PSH.with(TcpFlags::ACK),
         seg2,
     );
     let out2 = pipeline.inspect_frame(&f2, 1, &mut report);
@@ -107,7 +114,16 @@ fn split_tcp_http_and_ssh_need_more_block_lower_priority_allow_rules() {
 
     let req = b"GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n";
     let (h1, h2) = req.split_at(22);
-    let hp1 = tcp_frame(CLIENT, SERVER, 51002, 80, 1, 1, TCP_PSH | TCP_ACK, h1);
+    let hp1 = tcp_frame(
+        CLIENT,
+        SERVER,
+        51002,
+        80,
+        1,
+        1,
+        TcpFlags::PSH.with(TcpFlags::ACK),
+        h1,
+    );
     let ho1 = http_pipe.inspect_frame(&hp1, 1, &mut http_rep);
     assert!(
         http_rep.decisions().is_empty(),
@@ -123,7 +139,7 @@ fn split_tcp_http_and_ssh_need_more_block_lower_priority_allow_rules() {
         80,
         1 + h1.len() as u32,
         1,
-        TCP_PSH | TCP_ACK,
+        TcpFlags::PSH.with(TcpFlags::ACK),
         h2,
     );
     let ho2 = http_pipe.inspect_frame(&hp2, 1, &mut http_rep);
@@ -146,7 +162,16 @@ fn split_tcp_http_and_ssh_need_more_block_lower_priority_allow_rules() {
 
     let banner = b"SSH-2.0-OpenSSH_9.6\r\n";
     let (s1, s2) = banner.split_at(5);
-    let sp1 = tcp_frame(CLIENT, SERVER, 51003, 22, 1, 1, TCP_PSH | TCP_ACK, s1);
+    let sp1 = tcp_frame(
+        CLIENT,
+        SERVER,
+        51003,
+        22,
+        1,
+        1,
+        TcpFlags::PSH.with(TcpFlags::ACK),
+        s1,
+    );
     let so1 = ssh_pipe.inspect_frame(&sp1, 1, &mut ssh_rep);
     assert!(
         ssh_rep.decisions().is_empty(),
@@ -162,7 +187,7 @@ fn split_tcp_http_and_ssh_need_more_block_lower_priority_allow_rules() {
         22,
         1 + s1.len() as u32,
         1,
-        TCP_PSH | TCP_ACK,
+        TcpFlags::PSH.with(TcpFlags::ACK),
         s2,
     );
     let so2 = ssh_pipe.inspect_frame(&sp2, 1, &mut ssh_rep);
@@ -203,7 +228,7 @@ fn domain_deny_override_clears_allow_matched_rule_index() {
         443,
         1,
         1,
-        TCP_PSH | TCP_ACK,
+        TcpFlags::PSH.with(TcpFlags::ACK),
         &client_hello_record("blocked.example"),
     );
     let out = pipeline.inspect_frame(&frame, 1, &mut report);

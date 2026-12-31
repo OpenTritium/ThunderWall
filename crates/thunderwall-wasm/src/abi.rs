@@ -17,9 +17,9 @@
 //! - `[1]`: `done: u8` (`!= 0`, plugin requests self-unregister for this flow)
 //! - `[2..4]`: `tag_id: u16`
 //! - `[4..8]`: `aux_u32: u32`
-//! - `[8]`: `proto_name_len: u8` (clamped to [`MAX_PROTO_NAME_LEN`])
+//! - `[8]`: `proto_name_len: u8` (clamped to [`PluginFacts::MAX_PROTO_NAME_LEN`])
 //! - `[9..32]`: `proto_name` printable ASCII bytes
-//! - `[32]`: `detail_len: u8` (clamped to [`MAX_DETAIL_LEN`])
+//! - `[32]`: `detail_len: u8` (clamped to [`PluginFacts::MAX_DETAIL_LEN`])
 //! - `[33..64]`: `detail` printable ASCII bytes
 
 use thunderwall_dpi::InlineStr;
@@ -36,11 +36,9 @@ pub const INPUT_HEADER_LEN: usize = 24;
 /// Fixed byte length of the plugin output facts struct.
 pub const OUTPUT_FACTS_LEN: usize = 64;
 
-/// Maximum printable ASCII bytes in [`PluginFacts::proto_name`].
-pub const MAX_PROTO_NAME_LEN: usize = thunderwall_dpi::MAX_PLUGIN_PROTO_LEN;
-
-/// Maximum printable ASCII bytes in [`PluginFacts::detail`].
-pub const MAX_DETAIL_LEN: usize = thunderwall_dpi::MAX_PLUGIN_DETAIL_LEN;
+// Changing a host string capacity must not silently shift the v1 guest ABI.
+const _: () = assert!(9 + PluginFacts::MAX_PROTO_NAME_LEN == 32);
+const _: () = assert!(33 + PluginFacts::MAX_DETAIL_LEN == OUTPUT_FACTS_LEN);
 
 /// Packet/flow metadata encoded into the input header for each plugin call.
 pub type PluginInputMeta = thunderwall_dpi::AppPluginInput;
@@ -57,7 +55,7 @@ pub fn encode_input_header(meta: &PluginInputMeta, payload_len: u32) -> [u8; INP
     hdr[0..2].copy_from_slice(&meta.src_port.to_le_bytes());
     hdr[2..4].copy_from_slice(&meta.dst_port.to_le_bytes());
     hdr[4] = meta.ip_proto;
-    hdr[5] = meta.ip_version;
+    hdr[5] = meta.ip_version.as_u8();
     hdr[6] = u8::from(meta.is_reverse);
     hdr[8..12].copy_from_slice(&payload_len.to_le_bytes());
     hdr[12..16].copy_from_slice(&meta.call_index.to_le_bytes());
@@ -73,10 +71,13 @@ pub fn decode_output_facts(raw: &[u8; OUTPUT_FACTS_LEN]) -> PluginFacts {
         tag_id: u16::from_le_bytes([raw[2], raw[3]]),
         aux_u32: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
         proto_name: InlineStr::from_printable_ascii_clamped(
-            &raw[9..9 + MAX_PROTO_NAME_LEN],
+            &raw[9..9 + PluginFacts::MAX_PROTO_NAME_LEN],
             raw[8],
         ),
-        detail: InlineStr::from_printable_ascii_clamped(&raw[33..33 + MAX_DETAIL_LEN], raw[32]),
+        detail: InlineStr::from_printable_ascii_clamped(
+            &raw[33..33 + PluginFacts::MAX_DETAIL_LEN],
+            raw[32],
+        ),
     }
 }
 
@@ -106,18 +107,21 @@ mod tests {
         assert_eq!(facts.proto_name(), " a~z");
         assert_eq!(facts.detail(), "");
 
-        // Lengths above field capacity clamp to MAX_PROTO_NAME_LEN / MAX_DETAIL_LEN.
+        // Lengths above field capacity clamp to PluginFacts::MAX_PROTO_NAME_LEN / PluginFacts::MAX_DETAIL_LEN.
         let mut clamped = [0u8; OUTPUT_FACTS_LEN];
         clamped[8] = u8::MAX;
-        clamped[9..9 + MAX_PROTO_NAME_LEN].fill(b'p');
+        clamped[9..9 + PluginFacts::MAX_PROTO_NAME_LEN].fill(b'p');
         clamped[32] = u8::MAX;
-        clamped[33..33 + MAX_DETAIL_LEN].fill(b'd');
+        clamped[33..33 + PluginFacts::MAX_DETAIL_LEN].fill(b'd');
         let clamped_facts = decode_output_facts(&clamped);
         assert_eq!(
             clamped_facts.proto_name().as_bytes(),
-            &[b'p'; MAX_PROTO_NAME_LEN]
+            &[b'p'; PluginFacts::MAX_PROTO_NAME_LEN]
         );
-        assert_eq!(clamped_facts.detail().as_bytes(), &[b'd'; MAX_DETAIL_LEN]);
+        assert_eq!(
+            clamped_facts.detail().as_bytes(),
+            &[b'd'; PluginFacts::MAX_DETAIL_LEN]
+        );
 
         // Non-printable bytes inside the clamped length clear only that field.
         for bad in [0x00u8, 0x1f, 0x7f, 0x80] {

@@ -462,15 +462,7 @@ mod tests {
         }
     }
 
-    fn hex_encode(bytes: &[u8]) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for &b in bytes {
-            out.push(HEX[usize::from(b >> 4)] as char);
-            out.push(HEX[usize::from(b & 0x0f)] as char);
-        }
-        out
-    }
+    use crate::hex::encode as hex_encode;
 
     #[test]
     fn fips_197_appendix_b_aes128_vector() {

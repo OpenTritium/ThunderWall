@@ -16,7 +16,7 @@ use thunderwall_api::{
     Action as ApiAction, AuthError, ControlError, ControlMethod, OverrideOp, OverrideTarget,
     TokenAuthorizer, ValidatedOverride,
 };
-use thunderwall_common::PortRange;
+use thunderwall_common::{CanonicalFlowKey, PacketMeta, PortRange};
 use thunderwall_policy::{RuleAction, RuleMode as PolicyRuleMode, RuleSpec};
 use tokio::sync::broadcast;
 use tokio_stream::Stream;
@@ -60,15 +60,10 @@ pub fn parse_override_request(req: &FlowOverrideRequest) -> Result<ValidatedOver
         Some(ProtoOverrideTarget::Cidr(cidr)) => {
             OverrideTarget::parse_cidr(cidr).map_err(control_error_detail)?
         }
-        Some(ProtoOverrideTarget::Flow(flow)) => OverrideTarget::from_flow_bytes(
-            &flow.src_ip,
-            &flow.dst_ip,
-            flow.src_port,
-            flow.dst_port,
-            flow.ip_proto,
-            flow.vlan_id,
-        )
-        .map_err(control_error_detail)?,
+        Some(ProtoOverrideTarget::Flow(flow)) => {
+            let packet = PacketMeta::try_from(flow.as_ref())?;
+            OverrideTarget::Flow(CanonicalFlowKey::from_packet(packet).0)
+        }
     };
     Ok(ValidatedOverride {
         target,

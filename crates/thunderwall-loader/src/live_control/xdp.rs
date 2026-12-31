@@ -18,6 +18,7 @@ use super::maps::LiveControlMaps;
 use crate::control_bridge::OverrideError;
 use crate::control_bridge::{EbpfEvictOps, OverrideTracker, PodAllow, PodBlock, PodKey};
 use crate::syscall_evict::SyscallEvictProg;
+use crate::worker_common::FLOW_TIMEOUT_SEC;
 use thunderwall_api::{DeltaSummary, PatchMode, Stage0Patch};
 
 const EVICT_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(64).unwrap();
@@ -29,14 +30,12 @@ pub struct XdpBackend {
     pub syscall_prog: Option<SyscallEvictProg>,
     pub allow_map: HashMap<MapData, PodKey, PodAllow>,
     pub block_map: HashMap<MapData, PodKey, PodBlock>,
-    pub block_ttl_sec: u32,
 }
 
 impl std::fmt::Debug for XdpBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("XdpBackend")
             .field("syscall_prog", &self.syscall_prog.is_some())
-            .field("block_ttl_sec", &self.block_ttl_sec)
             .finish_non_exhaustive()
     }
 }
@@ -60,7 +59,7 @@ impl ControlBackend for XdpBackend {
             &mut ops,
             EVICT_BATCH_SIZE,
             now_sec,
-            self.block_ttl_sec,
+            FLOW_TIMEOUT_SEC,
         )
         .map(|report| CommitReport {
             evicted_flows: report.evicted,
@@ -101,7 +100,7 @@ impl ControlBackend for XdpBackend {
                 &mut ops,
                 EVICT_BATCH_SIZE,
                 now_sec,
-                self.block_ttl_sec,
+                FLOW_TIMEOUT_SEC,
             ) {
                 Ok(report) => report.evicted,
                 Err(err) => {
@@ -144,7 +143,7 @@ impl ControlBackend for XdpBackend {
                         tracing::info!(
                             removed,
                             priority = cmd.priority,
-                            mask = format_args!("0x{mask:x}"),
+                            mask = format_args!("0x{:x}", mask.bits()),
                             "RPC_OVERRIDE_REVOKE"
                         );
                     }
@@ -169,7 +168,7 @@ impl ControlBackend for XdpBackend {
                             send_rst = op.send_rst(),
                             ttl = op.ttl_sec(),
                             priority = cmd.priority,
-                            mask = format_args!("0x{mask:x}"),
+                            mask = format_args!("0x{:x}", mask.bits()),
                             "RPC_OVERRIDE"
                         );
                     }

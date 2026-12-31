@@ -6,23 +6,20 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
+use crate::connection::http1;
 use bytes::Bytes;
 use http::header::{CONNECTION, CONTENT_TYPE};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 
 use crate::{EngineState, WorkerStatus};
 
-const MAX_HEADER_BYTES: usize = 8 * 1024;
-const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_CONNS: usize = 32;
 
 /// Bind configuration for the Prometheus metrics listener.
@@ -385,11 +382,7 @@ async fn handle_metrics_conn(stream: TcpStream, state: Arc<EngineState>) {
         let state = Arc::clone(&state);
         async move { Ok::<_, Infallible>(handle_metrics_request(&req, &state)) }
     });
-    let _ = http1::Builder::new()
-        .max_buf_size(MAX_HEADER_BYTES)
-        .header_read_timeout(READ_TIMEOUT)
-        .timer(TokioTimer::new())
-        .keep_alive(false)
+    let _ = http1::single_request()
         .serve_connection(TokioIo::new(stream), service)
         .await;
 }

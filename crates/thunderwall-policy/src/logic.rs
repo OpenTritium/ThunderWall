@@ -5,9 +5,9 @@
 
 /// Fixed evaluation stack capacity (zero recursion, zero heap allocation).
 ///
-/// Parser caps combined paren and unary `!` nesting at `MAX_EXPR_DEPTH = 32`,
-/// bounding maximum active frames to `<= 2 * (32 + 1) = 66`.
-const EVAL_STACK_CAP: usize = 128;
+/// Each parser nesting level may leave two frames active. Include the root
+/// and round up to a power of two for the fixed stack.
+const EVAL_STACK_CAP: usize = (2 * (crate::parser::MAX_EXPR_DEPTH + 1)).next_power_of_two();
 
 /// Classification of an expression arena node for [`eval_bool_tree`].
 pub enum BoolStep<'a, N> {

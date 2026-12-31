@@ -1,12 +1,10 @@
 //! Non-blocking telemetry verdict emission onto `DualTelemetryRing` (`--features rpc`).
 
-use thunderwall_api::{
-    Action as ApiAction, DualTelemetryRing, FlowEventKind, FlowEventRecord, TelemetryFlowKey,
-};
+use thunderwall_api::{Action as ApiAction, DualTelemetryRing, FlowEventKind, FlowEventRecord};
 use thunderwall_engine::{FlowDecision, InspectionSnapshot};
 use thunderwall_policy::{RuleAction, RuleMode};
 
-use super::{flow_key_to_id, now_unix_ms};
+use super::now_unix_ms;
 
 /// Emits a compact `FlowEventKind::Verdict` event onto `ring` without blocking L1.
 pub fn emit_decision_verdict(
@@ -23,22 +21,12 @@ pub fn emit_decision_verdict(
             RuleAction::ShadowLog => ApiAction::ShadowLog,
         }
     };
-    let (src_ip, dst_ip, src_port, dst_port) = decision.directional_endpoints();
-    let key = TelemetryFlowKey {
-        src_ip,
-        dst_ip,
-        src_port,
-        dst_port,
-        vlan_id: decision.flow_key.vlan_id,
-        ip_proto: decision.flow_key.ip_proto,
-        ip_version: decision.flow_key.ip_version,
-    };
     let evt = FlowEventRecord {
-        flow_id: flow_key_to_id(&decision.flow_key),
+        flow_id: decision.flow_key.flow_id(),
         timestamp_unix_ms: now_unix_ms(),
         kind: FlowEventKind::Verdict {
             policy_version: snapshot.policy_version.clone(),
-            key: Some(key),
+            key: Some(decision.packet_meta()),
             action,
             rule_index: decision.matched_rule_index,
             app_proto_id: decision.app_proto_id,
@@ -60,7 +48,7 @@ pub fn emit_decision_verdict(
             evasion_signals: decision.evasion_signals,
         },
     };
-    if action == ApiAction::Allow && decision.evasion_signals == 0 {
+    if action == ApiAction::Allow && decision.evasion_signals.is_empty() {
         let _ = ring.push_low(evt);
     } else {
         let _ = ring.push_high(evt);

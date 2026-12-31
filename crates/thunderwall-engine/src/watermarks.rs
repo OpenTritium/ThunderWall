@@ -8,15 +8,6 @@
 //! - Preserves the previous state inside `[50%, 80%]` inclusive to eliminate flapping,
 //!   and also preserves the previous state when no sample has `capacity > 0`.
 
-/// Numerator of the high-watermark threshold (`4/5 = 80%`, triggered strictly above).
-pub const OVERLOAD_HIGH_NUM: u64 = 4;
-/// Denominator of the high-watermark threshold (`4/5 = 80%`, triggered strictly above).
-pub const OVERLOAD_HIGH_DEN: u64 = 5;
-/// Numerator of the low-watermark threshold (`1/2 = 50%`, cleared strictly below).
-pub const OVERLOAD_LOW_NUM: u64 = 1;
-/// Denominator of the low-watermark threshold (`1/2 = 50%`, cleared strictly below).
-pub const OVERLOAD_LOW_DEN: u64 = 2;
-
 /// Point-in-time occupancy sample for a single bounded ring or slab pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Occupancy {
@@ -41,31 +32,20 @@ impl BackpressureMonitor {
     /// Samples with `capacity == 0` are ignored. Uses overflow-free `u128` cross-multiplication.
     /// When `samples` contains no entry with `capacity > 0`, the current state is preserved.
     pub fn update(&mut self, samples: &[Occupancy]) -> bool {
-        let mut any_valid = false;
-        let mut any_high = false;
-        let mut all_low = true;
-
-        for sample in samples {
-            if sample.capacity == 0 {
-                continue;
-            }
-            any_valid = true;
-            let used = sample.used as u128;
-            let capacity = sample.capacity as u128;
-            if used * u128::from(OVERLOAD_HIGH_DEN) > capacity * u128::from(OVERLOAD_HIGH_NUM) {
-                any_high = true;
-            }
-            if used * u128::from(OVERLOAD_LOW_DEN) >= capacity * u128::from(OVERLOAD_LOW_NUM) {
-                all_low = false;
-            }
+        let mut valid = samples
+            .iter()
+            .filter(|sample| sample.capacity != 0)
+            .peekable();
+        if valid.peek().is_some() {
+            // Compare to exact integer cutoffs without multiplying untrusted sizes.
+            // An overloaded worker stays overloaded if any pool is at least half full.
+            self.overloaded = if self.overloaded {
+                valid.any(|sample| sample.used >= sample.capacity.div_ceil(2))
+            } else {
+                // Strictly above 80%, including capacities not divisible by five.
+                valid.any(|sample| sample.used > sample.capacity - sample.capacity.div_ceil(5))
+            };
         }
-
-        if any_high {
-            self.overloaded = true;
-        } else if any_valid && all_low {
-            self.overloaded = false;
-        }
-
         self.overloaded
     }
 
@@ -201,7 +181,20 @@ mod tests {
     }
 
     #[test]
-    fn cross_multiplication_does_not_overflow_at_usize_max() {
+    fn rounded_cutoffs_preserve_strict_ratios_for_small_pools() {
+        for capacity in 1..=128 {
+            for used in 0..=capacity + 1 {
+                let sample = Occupancy { used, capacity };
+                let mut healthy = BackpressureMonitor::new();
+                let mut overloaded = BackpressureMonitor { overloaded: true };
+                assert_eq!(healthy.update(&[sample]), 5 * used > 4 * capacity);
+                assert_eq!(overloaded.update(&[sample]), 2 * used >= capacity);
+            }
+        }
+    }
+
+    #[test]
+    fn thresholds_do_not_overflow_at_usize_max() {
         let mut mon = BackpressureMonitor::new();
         assert!(mon.update(&[Occupancy {
             used: usize::MAX,

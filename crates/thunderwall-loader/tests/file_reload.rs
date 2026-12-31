@@ -1,17 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::time::Duration;
 use thunderwall_api::Stage0Patch;
 use thunderwall_common::IpCidr;
 
 use tempfile::TempDir;
+use thunderwall_common::PacketMeta;
 use thunderwall_loader::file_reload::{
     DirReloader, FileReloadEvent, ReloadAck, parse_cidr_list_file, parse_ip_tag_v4_file,
     parse_rules_file,
 };
-use thunderwall_policy::{FactView, FieldId, PacketMeta, RuleAction, RuleMode};
+use thunderwall_policy::{FactView, FieldId, RuleAction, RuleMode};
 
 fn poll_applied(reloader: &mut DirReloader) -> std::io::Result<Option<FileReloadEvent>> {
     Ok(reloader.poll()?.map(|pending| {
@@ -174,11 +176,21 @@ fn parse_rules_file_supports_directives_multi_proto_port_ranges_and_cel_with_spa
     assert!(rules[1].root_expr.is_none());
 
     let eval_with = |proto: u8, port: u16, sni: &str| {
-        let meta = PacketMeta::from_ipv4([10, 0, 0, 1], [10, 0, 0, 2], proto, 12345, port, 0);
+        let meta = PacketMeta::from_ipv4(
+            [10, 0, 0, 1].into(),
+            [10, 0, 0, 2].into(),
+            12345,
+            port,
+            proto,
+            0,
+        );
         let mut view = StaticSniView { sni };
-        parsed
-            .snapshot
-            .eval_lazy(&meta, &mut view, 0, |provided, _| provided)
+        parsed.snapshot.eval_lazy(
+            &meta,
+            &mut view,
+            thunderwall_common::FactMask::EMPTY,
+            |provided, _| provided,
+        )
     };
 
     // Priority 10 `deny-tls` uses `any any` and preserves CEL spacing inside quotes.
@@ -350,8 +362,8 @@ fn ip_tag_v4_tracks_add_update_delete_preserves_lkg_and_handles_file_removal() {
     assert_eq!(
         parsed,
         BTreeMap::from([
-            ([10, 0, 0, 1], NonZeroU32::MIN),
-            ([10, 0, 0, 2], NonZeroU32::new(42).unwrap())
+            ([10, 0, 0, 1].into(), NonZeroU32::MIN),
+            ([10, 0, 0, 2].into(), NonZeroU32::new(42).unwrap())
         ])
     );
     assert!(parse_ip_tag_v4_file("2001:db8::1 1\n").is_err());
@@ -461,10 +473,10 @@ fn csum16(bytes: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn build_ipv4_l4(src: [u8; 4], dst: [u8; 4], proto: u8, l4: &mut [u8]) -> Vec<u8> {
+fn build_ipv4_l4(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4: &mut [u8]) -> Vec<u8> {
     let mut pseudo = Vec::with_capacity(12 + l4.len());
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
     pseudo.extend_from_slice(&[0, proto]);
     pseudo.extend_from_slice(&(l4.len() as u16).to_be_bytes());
     pseudo.extend_from_slice(l4);
@@ -481,8 +493,8 @@ fn build_ipv4_l4(src: [u8; 4], dst: [u8; 4], proto: u8, l4: &mut [u8]) -> Vec<u8
     ip[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = proto;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let ip_sum = csum16(&ip);
     ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
 
@@ -495,7 +507,7 @@ fn build_ipv4_l4(src: [u8; 4], dst: [u8; 4], proto: u8, l4: &mut [u8]) -> Vec<u8
     frame
 }
 
-fn build_tcp_eth(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+fn build_tcp_eth(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
     let mut tcp = vec![0u8; 20 + payload.len()];
     tcp[0..2].copy_from_slice(&sp.to_be_bytes());
     tcp[2..4].copy_from_slice(&dp.to_be_bytes());
@@ -507,7 +519,7 @@ fn build_tcp_eth(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -
     build_ipv4_l4(src, dst, 6, &mut tcp)
 }
 
-fn build_udp_eth(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+fn build_udp_eth(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
     let len = (8 + payload.len()) as u16;
     let mut udp = vec![0u8; 8 + payload.len()];
     udp[0..2].copy_from_slice(&sp.to_be_bytes());
@@ -518,12 +530,12 @@ fn build_udp_eth(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -
 }
 
 fn build_ipv6_ndp_eth(src_mac: [u8; 6], hop_limit: u8, icmpv6: &[u8]) -> Vec<u8> {
-    let src_ip = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-    let dst_ip = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let src_ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+    let dst_ip = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
     let mut msg = icmpv6.to_vec();
     let mut pseudo = Vec::with_capacity(40 + msg.len());
-    pseudo.extend_from_slice(&src_ip);
-    pseudo.extend_from_slice(&dst_ip);
+    pseudo.extend_from_slice(&src_ip.octets());
+    pseudo.extend_from_slice(&dst_ip.octets());
     pseudo.extend_from_slice(&(msg.len() as u32).to_be_bytes());
     pseudo.extend_from_slice(&[0, 0, 0, 58]);
     pseudo.extend_from_slice(&msg);
@@ -538,8 +550,8 @@ fn build_ipv6_ndp_eth(src_mac: [u8; 6], hop_limit: u8, icmpv6: &[u8]) -> Vec<u8>
     frame.extend_from_slice(&(msg.len() as u16).to_be_bytes());
     frame.push(58);
     frame.push(hop_limit);
-    frame.extend_from_slice(&src_ip);
-    frame.extend_from_slice(&dst_ip);
+    frame.extend_from_slice(&src_ip.octets());
+    frame.extend_from_slice(&dst_ip.octets());
     frame.extend_from_slice(&msg);
     frame
 }
@@ -547,10 +559,7 @@ fn build_ipv6_ndp_eth(src_mac: [u8; 6], hop_limit: u8, icmpv6: &[u8]) -> Vec<u8>
 #[test]
 #[expect(clippy::too_many_lines)]
 fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
-    use thunderwall_common::{
-        EVASION_SIGNAL_DNS_INVALID_PROTO, EVASION_SIGNAL_HTTP_CL_TE_CONFLICT,
-        EVASION_SIGNAL_HTTP_PATH_TRAVERSAL, EVASION_SIGNAL_NDP_MAC_MISMATCH,
-    };
+    use thunderwall_common::EvasionSignals;
     use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 
     let shadow_src = fs::read_to_string(concat!(
@@ -571,8 +580,8 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
     assert!(!shadow.evict_existing);
     assert!(!enforce.evict_existing);
 
-    let client = [10, 1, 0, 10];
-    let server = [10, 1, 0, 2];
+    let client = Ipv4Addr::new(10, 1, 0, 10);
+    let server = Ipv4Addr::new(10, 1, 0, 2);
 
     let benign_http = build_tcp_eth(
         client,
@@ -583,7 +592,7 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
     );
     let benign_dns = build_udp_eth(
         client,
-        [8, 8, 8, 8],
+        [8, 8, 8, 8].into(),
         50002,
         53,
         b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01",
@@ -618,7 +627,7 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
     );
     let attack_dns = build_udp_eth(
         client,
-        [8, 8, 8, 8],
+        [8, 8, 8, 8].into(),
         51003,
         53,
         b"\xde\xad\xbe\xef\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x01\x02\x03\x04",
@@ -634,7 +643,12 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
     );
     let mut gre_payload = vec![0x00, 0x00, 0x08, 0x00];
     gre_payload.extend_from_slice(&gre_inner[14..]);
-    let attack_gre = build_ipv4_l4([172, 16, 0, 1], [172, 16, 0, 2], 47, &mut gre_payload);
+    let attack_gre = build_ipv4_l4(
+        [172, 16, 0, 1].into(),
+        [172, 16, 0, 2].into(),
+        47,
+        &mut gre_payload,
+    );
 
     let mut p_shadow = InspectionPipeline::new(shadow.snapshot, &PipelineConfig::default());
     let mut p_enforce = InspectionPipeline::new(enforce.snapshot, &PipelineConfig::default());
@@ -652,11 +666,11 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
     }
 
     for (attack, expected_sig) in [
-        (&attack_clte, EVASION_SIGNAL_HTTP_CL_TE_CONFLICT),
-        (&attack_trav, EVASION_SIGNAL_HTTP_PATH_TRAVERSAL),
-        (&attack_dns, EVASION_SIGNAL_DNS_INVALID_PROTO),
-        (&attack_ndp_spoof, EVASION_SIGNAL_NDP_MAC_MISMATCH),
-        (&attack_gre, 0),
+        (&attack_clte, EvasionSignals::HTTP_CL_TE_CONFLICT),
+        (&attack_trav, EvasionSignals::HTTP_PATH_TRAVERSAL),
+        (&attack_dns, EvasionSignals::DNS_INVALID_PROTO),
+        (&attack_ndp_spoof, EvasionSignals::NDP_MAC_MISMATCH),
+        (&attack_gre, EvasionSignals::EMPTY),
     ] {
         rep.clear_decisions();
         let o_s = p_shadow.inspect_frame(attack, 10, &mut rep);
@@ -668,8 +682,8 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
         let d_s = rep.decisions().last().expect("shadow decision");
         assert_eq!(d_s.mode, RuleMode::Shadow);
         assert_eq!(d_s.action, RuleAction::Drop);
-        if expected_sig != 0 {
-            assert_ne!(d_s.evasion_signals & expected_sig, 0);
+        if !expected_sig.is_empty() {
+            assert!(d_s.evasion_signals.intersects(expected_sig));
         }
 
         rep.clear_decisions();
@@ -678,7 +692,7 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
     }
 }
 
-fn build_tcp_syn_eth(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16) -> Vec<u8> {
+fn build_tcp_syn_eth(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16) -> Vec<u8> {
     let mut tcp = vec![0u8; 20];
     tcp[0..2].copy_from_slice(&sp.to_be_bytes());
     tcp[2..4].copy_from_slice(&dp.to_be_bytes());
@@ -689,7 +703,7 @@ fn build_tcp_syn_eth(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16) -> Vec<u8> {
     build_ipv4_l4(src, dst, 6, &mut tcp)
 }
 
-fn build_icmp_eth(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
+fn build_icmp_eth(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
     let mut icmp = vec![8u8, 0, 0, 0, 0, 1, 0, 1];
     let sum = csum16(&icmp);
     icmp[2..4].copy_from_slice(&sum.to_be_bytes());
@@ -730,10 +744,7 @@ fn parse_rules_file_supports_and_validates_default_action_and_duplicate_directiv
 #[test]
 #[expect(clippy::too_many_lines)]
 fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and_attacks() {
-    use thunderwall_common::{
-        EVASION_SIGNAL_DNS_INVALID_PROTO, EVASION_SIGNAL_HTTP_CL_TE_CONFLICT,
-        EVASION_SIGNAL_HTTP_PATH_TRAVERSAL, EVASION_SIGNAL_NDP_MAC_MISMATCH,
-    };
+    use thunderwall_common::EvasionSignals;
     use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 
     let shadow_src = fs::read_to_string(concat!(
@@ -767,12 +778,12 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
         .collect();
     assert_eq!(shadow_ids, enforce_ids);
 
-    let client = [10, 1, 0, 10];
-    let server = [10, 1, 0, 2];
+    let client = Ipv4Addr::new(10, 1, 0, 10);
+    let server = Ipv4Addr::new(10, 1, 0, 2);
 
     let benign_dns = build_udp_eth(
         client,
-        [8, 8, 8, 8],
+        [8, 8, 8, 8].into(),
         50002,
         53,
         b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01",
@@ -784,7 +795,7 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
         443,
         b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00",
     );
-    let benign_time_sync = build_udp_eth(client, [129, 6, 15, 28], 50004, 123, &[0x1b; 48]);
+    let benign_time_sync = build_udp_eth(client, [129, 6, 15, 28].into(), 50004, 123, &[0x1b; 48]);
     let benign_icmp = build_icmp_eth(client, server);
     let benign_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
     let mut benign_ra = vec![
@@ -860,7 +871,7 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
     );
     let attack_dns = build_udp_eth(
         client,
-        [8, 8, 8, 8],
+        [8, 8, 8, 8].into(),
         51003,
         53,
         b"\xde\xad\xbe\xef\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x01\x02\x03\x04",
@@ -876,14 +887,19 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
     );
     let mut gre_payload = vec![0x00, 0x00, 0x08, 0x00];
     gre_payload.extend_from_slice(&gre_inner[14..]);
-    let attack_gre = build_ipv4_l4([172, 16, 0, 1], [172, 16, 0, 2], 47, &mut gre_payload);
+    let attack_gre = build_ipv4_l4(
+        [172, 16, 0, 1].into(),
+        [172, 16, 0, 2].into(),
+        47,
+        &mut gre_payload,
+    );
 
     for (attack, expected_sig) in [
-        (&attack_clte, EVASION_SIGNAL_HTTP_CL_TE_CONFLICT),
-        (&attack_trav, EVASION_SIGNAL_HTTP_PATH_TRAVERSAL),
-        (&attack_dns, EVASION_SIGNAL_DNS_INVALID_PROTO),
-        (&attack_ndp_spoof, EVASION_SIGNAL_NDP_MAC_MISMATCH),
-        (&attack_gre, 0),
+        (&attack_clte, EvasionSignals::HTTP_CL_TE_CONFLICT),
+        (&attack_trav, EvasionSignals::HTTP_PATH_TRAVERSAL),
+        (&attack_dns, EvasionSignals::DNS_INVALID_PROTO),
+        (&attack_ndp_spoof, EvasionSignals::NDP_MAC_MISMATCH),
+        (&attack_gre, EvasionSignals::EMPTY),
     ] {
         rep.clear_decisions();
         let o_s = p_shadow.inspect_frame(attack, 10, &mut rep);
@@ -895,8 +911,8 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
         let d_s = rep.decisions().last().expect("shadow decision");
         assert_eq!(d_s.mode, RuleMode::Shadow);
         assert_eq!(d_s.action, RuleAction::Drop);
-        if expected_sig != 0 {
-            assert_ne!(d_s.evasion_signals & expected_sig, 0);
+        if !expected_sig.is_empty() {
+            assert!(d_s.evasion_signals.intersects(expected_sig));
         }
 
         rep.clear_decisions();

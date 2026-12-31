@@ -1,15 +1,11 @@
 //! Zero-allocation `FoxIO` `JA4T` TCP `SYN` stack fingerprinter.
 
-use thunderwall_common::InlineStr;
+use thunderwall_common::{InlineStr, TcpFlags, wire::TCP_MAX_OPTIONS_LEN};
 
-use crate::hash::fnv1a_32;
+use thunderwall_common::hash::fnv1a_32;
 
 /// Maximum formatted `JA4T` string length (`<win>_<opts>_<mss>_<wscale>`).
 pub const MAX_JA4T_LEN: usize = 128;
-
-const TCP_SYN: u8 = 0x02;
-const TCP_RST: u8 = 0x04;
-const TCP_ACK: u8 = 0x10;
 
 /// Objective TCP `SYN` fingerprint extracted per `FoxIO` `JA4T`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,15 +30,15 @@ impl Ja4tFacts {
 /// Rejects non-pure `SYN` packets (e.g., `SYN+ACK`, `SYN+RST`), option sections exceeding
 /// 40 bytes, and malformed option lengths. Stops at the first EOL (`0`) option per the
 /// `FoxIO` `JA4T` specification.
-pub fn parse_ja4t(tcp_flags: u8, tcp_window: u16, tcp_options: &[u8]) -> Option<Ja4tFacts> {
-    if (tcp_flags & (TCP_SYN | TCP_ACK | TCP_RST)) != TCP_SYN {
+pub fn parse_ja4t(tcp_flags: TcpFlags, tcp_window: u16, tcp_options: &[u8]) -> Option<Ja4tFacts> {
+    if !tcp_flags.is_syn() || tcp_flags.is_ack() || tcp_flags.is_rst() {
         return None;
     }
-    if tcp_options.len() > 40 {
+    if tcp_options.len() > TCP_MAX_OPTIONS_LEN {
         return None;
     }
 
-    let mut kinds = [0u8; 40];
+    let mut kinds = [0u8; TCP_MAX_OPTIONS_LEN];
     let mut kinds_len = 0usize;
     let mut mss: Option<u16> = None;
     let mut wscale: Option<u8> = None;
@@ -172,7 +168,7 @@ mod tests {
         let linux_opts = [
             2, 4, 0x05, 0xb4, 4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 7,
         ];
-        let linux = parse_ja4t(TCP_SYN, 64240, &linux_opts).expect("linux syn");
+        let linux = parse_ja4t(TcpFlags::SYN, 64240, &linux_opts).expect("linux syn");
         assert_eq!(linux.fingerprint(), "64240_2-4-8-1-3_1460_7");
         assert_eq!(linux.window, 64240);
         assert_eq!(linux.mss, Some(1460));
@@ -183,22 +179,22 @@ mod tests {
         let mac_opts = [
             2, 4, 0x05, 0xb4, 1, 3, 3, 6, 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 4, 2, 0, 99,
         ];
-        let mac = parse_ja4t(TCP_SYN, 65535, &mac_opts).expect("macos syn");
+        let mac = parse_ja4t(TcpFlags::SYN, 65535, &mac_opts).expect("macos syn");
         assert_eq!(mac.fingerprint(), "65535_2-1-3-1-1-8-4_1460_6");
 
         // Windows: MSS(1460), NOP, WS(8), NOP, NOP, SACK
         let win_opts = [2, 4, 0x05, 0xb4, 1, 3, 3, 8, 1, 1, 4, 2];
-        let win = parse_ja4t(TCP_SYN, 64240, &win_opts).expect("windows syn");
+        let win = parse_ja4t(TcpFlags::SYN, 64240, &win_opts).expect("windows syn");
         assert_eq!(win.fingerprint(), "64240_2-1-3-1-1-4_1460_8");
 
         // Empty options => 00 placeholders
-        let empty = parse_ja4t(TCP_SYN, 1024, &[]).expect("empty syn");
+        let empty = parse_ja4t(TcpFlags::SYN, 1024, &[]).expect("empty syn");
         assert_eq!(empty.fingerprint(), "1024_00_00_00");
         assert_eq!(empty.mss, None);
         assert_eq!(empty.wscale, None);
 
         // Explicit wscale=0 formats as "0", distinct from missing "00"
-        let ws0 = parse_ja4t(TCP_SYN, 8192, &[2, 4, 0x05, 0xb4, 3, 3, 0]).expect("ws0 syn");
+        let ws0 = parse_ja4t(TcpFlags::SYN, 8192, &[2, 4, 0x05, 0xb4, 3, 3, 0]).expect("ws0 syn");
         assert_eq!(ws0.fingerprint(), "8192_2-3_1460_0");
         assert_eq!(ws0.wscale, Some(0));
     }
@@ -206,22 +202,22 @@ mod tests {
     #[test]
     fn rejects_non_pure_syn_and_malformed_options() {
         let valid = [2, 4, 0x05, 0xb4];
-        assert!(parse_ja4t(TCP_SYN | TCP_ACK, 64240, &valid).is_none());
-        assert!(parse_ja4t(TCP_SYN | TCP_RST, 64240, &valid).is_none());
-        assert!(parse_ja4t(TCP_ACK, 64240, &valid).is_none());
-        assert!(parse_ja4t(0, 64240, &valid).is_none());
+        assert!(parse_ja4t(TcpFlags::SYN.with(TcpFlags::ACK), 64240, &valid).is_none());
+        assert!(parse_ja4t(TcpFlags::SYN.with(TcpFlags::RST), 64240, &valid).is_none());
+        assert!(parse_ja4t(TcpFlags::ACK, 64240, &valid).is_none());
+        assert!(parse_ja4t(TcpFlags::EMPTY, 64240, &valid).is_none());
 
         // >40 option bytes
-        assert!(parse_ja4t(TCP_SYN, 1000, &[1u8; 41]).is_none());
+        assert!(parse_ja4t(TcpFlags::SYN, 1000, &[1u8; 41]).is_none());
         // Truncated option header (missing len)
-        assert!(parse_ja4t(TCP_SYN, 1000, &[2]).is_none());
+        assert!(parse_ja4t(TcpFlags::SYN, 1000, &[2]).is_none());
         // Option length 0 / 1 (loop guard)
-        assert!(parse_ja4t(TCP_SYN, 1000, &[4, 0]).is_none());
-        assert!(parse_ja4t(TCP_SYN, 1000, &[4, 1]).is_none());
+        assert!(parse_ja4t(TcpFlags::SYN, 1000, &[4, 0]).is_none());
+        assert!(parse_ja4t(TcpFlags::SYN, 1000, &[4, 1]).is_none());
         // Overrun option length
-        assert!(parse_ja4t(TCP_SYN, 1000, &[2, 4, 0x05]).is_none());
+        assert!(parse_ja4t(TcpFlags::SYN, 1000, &[2, 4, 0x05]).is_none());
         // Wrong MSS / WS lengths
-        assert!(parse_ja4t(TCP_SYN, 1000, &[2, 3, 0x05]).is_none());
-        assert!(parse_ja4t(TCP_SYN, 1000, &[3, 2]).is_none());
+        assert!(parse_ja4t(TcpFlags::SYN, 1000, &[2, 3, 0x05]).is_none());
+        assert!(parse_ja4t(TcpFlags::SYN, 1000, &[3, 2]).is_none());
     }
 }

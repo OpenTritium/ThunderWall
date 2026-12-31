@@ -3,11 +3,11 @@
 use std::io::Write;
 use std::sync::atomic::Ordering;
 
-use thunderwall_common::XdpDeployMode;
+use thunderwall_common::{MonotonicNs, XdpDeployMode};
 use thunderwall_engine::{BackpressureMonitor, Occupancy, PacketVerdict};
 use thunderwall_io::afxdp_abi::XdpDesc;
-use thunderwall_io::afxdp_linux::{AfXdpSocket, clock_monotonic_ns, poll_fds};
-use thunderwall_io::poller::{AdaptivePoller, POLLIN_BIT, PollAction};
+use thunderwall_io::afxdp_linux::{AfXdpSocket, clock_monotonic_ns};
+use thunderwall_io::poller::{AdaptivePoller, PollAction};
 use thunderwall_io::umem::{ChunkBaseAddr, CqFrameAddr, FramePool};
 
 use super::frag::{Datagram, FragmentPort, Ingress};
@@ -111,7 +111,7 @@ struct Burst<'a> {
     ports: PortPair<'a>,
     core: &'a mut WorkerCore,
     counters: &'a WorkerCounters,
-    tick_ns: u64,
+    tick_ns: MonotonicNs,
     now_sec: u32,
     wake_a: bool,
     wake_b: bool,
@@ -304,7 +304,7 @@ pub fn run_l1_worker(
         };
         core.drain_control(&mut inbox, counters, &mut ports);
         let tick_ns = clock_monotonic_ns().map_err(|e| format!("clock_monotonic_ns: {e}"))?;
-        let now_sec = (tick_ns / 1_000_000_000) as u32;
+        let now_sec = tick_ns.as_sec().raw();
         core.maybe_reap_flows(now_sec);
         params.fragments.reap(tick_ns, counters);
         let mut work = drain_tx_cq(ports.sock_a, ports.pool, &mut core, now_sec, counters)
@@ -360,14 +360,11 @@ fn maybe_sleep_l1_worker(
     poller: &mut AdaptivePoller,
     work: usize,
 ) -> Result<(), String> {
-    let tx_full = params.sock_a.tx_is_full() || params.sock_b.tx_is_full();
-    if let PollAction::Sleep { events, timeout_ms } = poller.on_iteration(work, tx_full) {
-        let ev = if events == 0 { POLLIN_BIT } else { events };
-        let _ = poll_fds(
-            &[(params.sock_a.raw_fd(), ev), (params.sock_b.raw_fd(), ev)],
-            timeout_ms,
-        )
-        .map_err(|e| format!("poll worker {}: {e}", params.common.worker_id))?;
+    if let PollAction::Sleep { timeout_ms } = poller.on_iteration(work) {
+        params
+            .sock_a
+            .poll_pair(&params.sock_b, timeout_ms)
+            .map_err(|e| format!("poll worker {}: {e}", params.common.worker_id))?;
     }
     Ok(())
 }

@@ -9,8 +9,7 @@ use core::hash::{BuildHasher, Hash};
 
 use foldhash::fast::RandomState;
 
-const NONE_IDX: u32 = u32::MAX;
-const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
+use crate::types::{NO_SLOT, probe_table_len, slot_count};
 
 #[derive(Clone)]
 struct LruSlot<K, V> {
@@ -23,8 +22,8 @@ impl<K, V> Default for LruSlot<K, V> {
     fn default() -> Self {
         Self {
             entry: None,
-            prev: NONE_IDX,
-            next: NONE_IDX,
+            prev: NO_SLOT,
+            next: NO_SLOT,
         }
     }
 }
@@ -71,21 +70,11 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
     /// # Panics
     /// Panics if `capacity == 0`, exceeds `u32::MAX - 1`, or the index table overflows `usize`.
     pub fn with_hasher(capacity: usize, hasher: S) -> Self {
-        assert!(capacity > 0, "FixedLruMap capacity must be at least 1");
-        assert!(
-            capacity <= MAX_CAPACITY,
-            "FixedLruMap capacity exceeds u32 index space"
-        );
-        let cap_u32 =
-            u32::try_from(capacity).expect("FixedLruMap capacity exceeds u32 index space");
-        // Keep load factor <= 0.5 so linear probing always encounters an empty slot.
-        let index_len = capacity
-            .checked_mul(2)
-            .and_then(usize::checked_next_power_of_two)
-            .expect("FixedLruMap index table size overflow");
+        let count = slot_count(capacity);
+        let index_len = probe_table_len(capacity);
         let slots: Box<[LruSlot<K, V>]> = (0..capacity).map(|_| LruSlot::default()).collect();
-        let index_slots = vec![NONE_IDX; index_len].into_boxed_slice();
-        let free_list: Box<[u32]> = (0..cap_u32).rev().collect();
+        let index_slots = vec![NO_SLOT; index_len].into_boxed_slice();
+        let free_list: Box<[u32]> = (0..count).rev().collect();
         Self {
             slots,
             index_slots,
@@ -93,8 +82,8 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
             free_list,
             free_top: capacity,
             len: 0,
-            head: NONE_IDX,
-            tail: NONE_IDX,
+            head: NO_SLOT,
+            tail: NO_SLOT,
             hasher,
         }
     }
@@ -169,7 +158,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
             (self.free_list[self.free_top], None)
         } else {
             let victim_idx = self.tail;
-            debug_assert_ne!(victim_idx, NONE_IDX);
+            debug_assert_ne!(victim_idx, NO_SLOT);
             let victim_pos = {
                 let (victim_key, _) = self.slots[victim_idx as usize]
                     .entry
@@ -191,8 +180,8 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
         self.insert_into_index(idx, &key);
         self.slots[idx as usize] = LruSlot {
             entry: Some((key, value)),
-            prev: NONE_IDX,
-            next: NONE_IDX,
+            prev: NO_SLOT,
+            next: NO_SLOT,
         };
         self.len += 1;
         self.push_front(idx);
@@ -222,7 +211,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
     /// Returns a reference to the least-recently-used entry at the tail, if non-empty.
     #[inline]
     pub fn peek_lru(&self) -> Option<(&K, &V)> {
-        if self.tail == NONE_IDX {
+        if self.tail == NO_SLOT {
             return None;
         }
         let (key, value) = self.slots[self.tail as usize].entry.as_ref()?;
@@ -234,7 +223,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
     /// # Panics
     /// Panics only if the internal open-addressing index invariant is violated.
     pub fn pop_lru(&mut self) -> Option<(K, V)> {
-        if self.tail == NONE_IDX {
+        if self.tail == NO_SLOT {
             return None;
         }
         let idx = self.tail;
@@ -301,7 +290,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
         let mut pos = self.bucket_for_key(key);
         loop {
             let slot_idx = self.index_slots[pos];
-            if slot_idx == NONE_IDX {
+            if slot_idx == NO_SLOT {
                 return None;
             }
             if let Some((slot_key, _)) = &self.slots[slot_idx as usize].entry
@@ -316,7 +305,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
     fn insert_into_index(&mut self, slot_idx: u32, key: &K) {
         let mut pos = self.bucket_for_key(key);
         loop {
-            if self.index_slots[pos] == NONE_IDX {
+            if self.index_slots[pos] == NO_SLOT {
                 self.index_slots[pos] = slot_idx;
                 return;
             }
@@ -330,8 +319,8 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
         let mut next = (hole + 1) & mask;
         loop {
             let slot_idx = self.index_slots[next];
-            if slot_idx == NONE_IDX {
-                self.index_slots[hole] = NONE_IDX;
+            if slot_idx == NO_SLOT {
+                self.index_slots[hole] = NO_SLOT;
                 return;
             }
             let (slot_key, _) = self.slots[slot_idx as usize]
@@ -351,9 +340,9 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
 
     fn push_front(&mut self, idx: u32) {
         let slot = &mut self.slots[idx as usize];
-        slot.prev = NONE_IDX;
+        slot.prev = NO_SLOT;
         slot.next = self.head;
-        if self.head == NONE_IDX {
+        if self.head == NO_SLOT {
             self.tail = idx;
         } else {
             self.slots[self.head as usize].prev = idx;
@@ -364,19 +353,19 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
     fn unlink(&mut self, idx: u32) {
         let prev = self.slots[idx as usize].prev;
         let next = self.slots[idx as usize].next;
-        if prev == NONE_IDX {
+        if prev == NO_SLOT {
             self.head = next;
         } else {
             self.slots[prev as usize].next = next;
         }
-        if next == NONE_IDX {
+        if next == NO_SLOT {
             self.tail = prev;
         } else {
             self.slots[next as usize].prev = prev;
         }
         let slot = &mut self.slots[idx as usize];
-        slot.prev = NONE_IDX;
-        slot.next = NONE_IDX;
+        slot.prev = NO_SLOT;
+        slot.next = NO_SLOT;
     }
 }
 
@@ -402,7 +391,7 @@ impl<'a, K, V, S> Iterator for FixedLruIter<'a, K, V, S> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.cur == NONE_IDX {
+        if self.cur == NO_SLOT {
             return None;
         }
         let slot = &self.map.slots[self.cur as usize];
@@ -454,14 +443,14 @@ mod tests {
     }
 
     fn assert_invariants<K: Eq + Hash, V, S: BuildHasher>(map: &FixedLruMap<K, V, S>) {
-        let occupied = map.index_slots.iter().filter(|&&s| s != NONE_IDX).count();
+        let occupied = map.index_slots.iter().filter(|&&s| s != NO_SLOT).count();
         assert_eq!(occupied, map.len);
         assert_eq!(map.free_top + map.len, map.capacity());
 
         let mut forward = Vec::with_capacity(map.len);
         let mut cur = map.head;
-        let mut prev = NONE_IDX;
-        while cur != NONE_IDX {
+        let mut prev = NO_SLOT;
+        while cur != NO_SLOT {
             assert_eq!(map.slots[cur as usize].prev, prev);
             forward.push(cur);
             assert!(forward.len() <= map.len);
@@ -473,8 +462,8 @@ mod tests {
 
         let mut backward = Vec::with_capacity(map.len);
         let mut cur = map.tail;
-        let mut next = NONE_IDX;
-        while cur != NONE_IDX {
+        let mut next = NO_SLOT;
+        while cur != NO_SLOT {
             assert_eq!(map.slots[cur as usize].next, next);
             backward.push(cur);
             assert!(backward.len() <= map.len);

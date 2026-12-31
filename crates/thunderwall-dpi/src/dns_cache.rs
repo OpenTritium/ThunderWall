@@ -12,43 +12,43 @@
 use core::hash::BuildHasher;
 use core::hint::spin_loop;
 use core::mem::{align_of, size_of};
+use core::net::IpAddr;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
+use thunderwall_common::ip::{ip_from_words, ip_to_words};
 
 use foldhash::fast::RandomState;
 use thunderwall_common::{DomainHash, Etld1Hash, MonotonicSec};
 
 const WAYS: usize = 4;
 const MAX_READ_RETRIES: usize = 2;
-const FLAG_VALID: u32 = 1 << 0;
 
 /// Decoded DNS causal correlation record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DnsEntry {
-    pub client_ip: [u8; 16],
-    pub resolved_ip: [u8; 16],
+    pub client_ip: IpAddr,
+    pub resolved_ip: IpAddr,
     pub domain_hash: DomainHash,
     pub etld1_hash: Etld1Hash,
     pub expire_sec: MonotonicSec,
-    pub flags: u32,
+    pub flags: u16,
 }
 
 impl DnsEntry {
     #[inline]
     fn encode(self) -> [u64; 7] {
-        let mut c0 = [0u8; 8];
-        let mut c1 = [0u8; 8];
-        let mut r0 = [0u8; 8];
-        let mut r1 = [0u8; 8];
-        c0.copy_from_slice(&self.client_ip[..8]);
-        c1.copy_from_slice(&self.client_ip[8..16]);
-        r0.copy_from_slice(&self.resolved_ip[..8]);
-        r1.copy_from_slice(&self.resolved_ip[8..16]);
-        let meta = u64::from(self.expire_sec.raw()) | (u64::from(self.flags | FLAG_VALID) << 32);
+        let (client, [c0, c1]) = ip_to_words(self.client_ip);
+        let (resolved, [r0, r1]) = ip_to_words(self.resolved_ip);
+        // A response may return an AAAA record over IPv4, or A over IPv6.
+        // The two independent tags also distinguish empty (all-zero) slots.
+        let meta = u64::from(self.expire_sec.raw())
+            | (u64::from(self.flags) << 32)
+            | (u64::from(client.as_u8()) << 48)
+            | (u64::from(resolved.as_u8()) << 56);
         [
-            u64::from_ne_bytes(c0),
-            u64::from_ne_bytes(c1),
-            u64::from_ne_bytes(r0),
-            u64::from_ne_bytes(r1),
+            c0,
+            c1,
+            r0,
+            r1,
             self.domain_hash.raw(),
             self.etld1_hash.raw(),
             meta,
@@ -56,28 +56,16 @@ impl DnsEntry {
     }
 
     #[inline]
-    fn decode(raw: [u64; 7]) -> Self {
-        let mut client_ip = [0u8; 16];
-        let mut resolved_ip = [0u8; 16];
-        client_ip[..8].copy_from_slice(&raw[0].to_ne_bytes());
-        client_ip[8..16].copy_from_slice(&raw[1].to_ne_bytes());
-        resolved_ip[..8].copy_from_slice(&raw[2].to_ne_bytes());
-        resolved_ip[8..16].copy_from_slice(&raw[3].to_ne_bytes());
-        let expire_sec = MonotonicSec::new(raw[6] as u32);
-        let flags = (raw[6] >> 32) as u32;
-        Self {
-            client_ip,
-            resolved_ip,
-            domain_hash: DomainHash::new(raw[4]),
-            etld1_hash: Etld1Hash::new(raw[5]),
-            expire_sec,
-            flags,
-        }
-    }
-
-    #[inline]
-    fn is_valid_at(self, now_sec: MonotonicSec) -> bool {
-        (self.flags & FLAG_VALID) != 0 && self.expire_sec > now_sec
+    fn decode(raw: [u64; 7]) -> Option<Self> {
+        let [c0, c1, r0, r1, domain, etld1, meta] = raw;
+        Some(Self {
+            client_ip: ip_from_words((meta >> 48) as u8, [c0, c1])?,
+            resolved_ip: ip_from_words((meta >> 56) as u8, [r0, r1])?,
+            domain_hash: DomainHash::new(domain),
+            etld1_hash: Etld1Hash::new(etld1),
+            expire_sec: MonotonicSec::new(meta as u32),
+            flags: (meta >> 32) as u16,
+        })
     }
 }
 
@@ -193,7 +181,7 @@ impl DnsCache {
     }
 
     #[inline]
-    fn set_base(&self, client_ip: &[u8; 16], resolved_ip: &[u8; 16]) -> usize {
+    fn set_base(&self, client_ip: &IpAddr, resolved_ip: &IpAddr) -> usize {
         let hash = self.hasher.hash_one((client_ip, resolved_ip)) ^ self.seed;
         ((hash as usize) & self.set_mask) * WAYS
     }
@@ -201,8 +189,8 @@ impl DnsCache {
     /// Looks up `(client_ip, resolved_ip)` without blocking or mutating cache lines.
     pub fn lookup(
         &self,
-        client_ip: [u8; 16],
-        resolved_ip: [u8; 16],
+        client_ip: IpAddr,
+        resolved_ip: IpAddr,
         now_sec: MonotonicSec,
     ) -> Option<DnsEntry> {
         let base = self.set_base(&client_ip, &resolved_ip);
@@ -210,8 +198,8 @@ impl DnsCache {
             let Some(raw) = slot.try_read() else {
                 continue;
             };
-            let entry = DnsEntry::decode(raw);
-            if entry.is_valid_at(now_sec)
+            if let Some(entry) = DnsEntry::decode(raw)
+                && entry.expire_sec > now_sec
                 && entry.client_ip == client_ip
                 && entry.resolved_ip == resolved_ip
             {
@@ -234,25 +222,19 @@ impl DnsCache {
             let Some(raw) = self.slots[idx].try_read() else {
                 continue;
             };
-            let cur = DnsEntry::decode(raw);
-            if cur.is_valid_at(now_sec)
-                && cur.client_ip == entry.client_ip
-                && cur.resolved_ip == entry.resolved_ip
-            {
-                let remaining = cur.expire_sec.elapsed_since(now_sec);
-                if cur.domain_hash == entry.domain_hash
-                    && cur.etld1_hash == entry.etld1_hash
-                    && cur.flags == (entry.flags | FLAG_VALID)
-                    && cur.expire_sec == entry.expire_sec
-                    && remaining > ttl_sec / 2
-                {
+            let Some(cur) = DnsEntry::decode(raw) else {
+                victim_idx = idx;
+                victim_expire = MonotonicSec::ZERO;
+                continue;
+            };
+            if cur.expire_sec <= now_sec {
+                victim_idx = idx;
+                victim_expire = MonotonicSec::ZERO;
+            } else if cur.client_ip == entry.client_ip && cur.resolved_ip == entry.resolved_ip {
+                if cur == entry && cur.expire_sec.elapsed_since(now_sec) > ttl_sec / 2 {
                     return false;
                 }
                 return self.slots[idx].try_write(entry.encode());
-            }
-            if !cur.is_valid_at(now_sec) {
-                victim_idx = idx;
-                victim_expire = MonotonicSec::ZERO;
             } else if cur.expire_sec < victim_expire {
                 victim_idx = idx;
                 victim_expire = cur.expire_sec;
@@ -270,10 +252,34 @@ mod tests {
 
     use super::*;
 
-    fn ip4(last: u8) -> [u8; 16] {
-        let mut ip = [0u8; 16];
-        ip[..4].copy_from_slice(&[10, 0, 0, last]);
-        ip
+    fn ip4(last: u8) -> IpAddr {
+        IpAddr::from([10, 0, 0, last])
+    }
+
+    #[test]
+    fn all_client_and_answer_family_combinations_remain_distinct_in_one_set() {
+        let v4 = IpAddr::from([192, 0, 2, 1]);
+        let v6 = "c000:201::".parse::<IpAddr>().unwrap();
+        let cache = DnsCache::new(1, 42);
+        let now = MonotonicSec::new(100);
+        let cases = [(v4, v4), (v4, v6), (v6, v4), (v6, v6)];
+        for (i, (client_ip, resolved_ip)) in cases.into_iter().enumerate() {
+            assert!(cache.lookup(client_ip, resolved_ip, now).is_none());
+            let entry = DnsEntry {
+                client_ip,
+                resolved_ip,
+                domain_hash: DomainHash::new(i as u64),
+                etld1_hash: Etld1Hash::new(1),
+                expire_sec: MonotonicSec::new(160),
+                flags: u16::MAX,
+            };
+            assert!(cache.insert(entry, now, 60));
+        }
+        for (i, (client, resolved)) in cases.into_iter().enumerate() {
+            let hit = cache.lookup(client, resolved, now).unwrap();
+            assert_eq!(hit.domain_hash, DomainHash::new(i as u64));
+            assert_eq!(hit.flags, u16::MAX);
+        }
     }
 
     #[test]
@@ -368,7 +374,7 @@ mod tests {
         let got = cache
             .lookup(ip4(1), ip4(2), MonotonicSec::new(110))
             .unwrap();
-        assert_eq!(got.flags, 0x04 | FLAG_VALID);
+        assert_eq!(got.flags, 0x04);
 
         // Unchanged entry with >50% TTL left is still skipped.
         assert!(!cache.insert(flagged, MonotonicSec::new(115), 60));
@@ -383,6 +389,6 @@ mod tests {
             .lookup(ip4(1), ip4(2), MonotonicSec::new(115))
             .unwrap();
         assert_eq!(got.expire_sec, MonotonicSec::new(190));
-        assert_eq!(got.flags, 0x04 | FLAG_VALID);
+        assert_eq!(got.flags, 0x04);
     }
 }

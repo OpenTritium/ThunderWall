@@ -4,6 +4,7 @@
 pub mod support;
 
 use std::io::Cursor;
+use std::net::Ipv4Addr;
 use support::internet_checksum;
 
 use thunderwall_common::PortRange;
@@ -12,8 +13,8 @@ use thunderwall_io::{PcapIo, write_pcap};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
 fn build_eth_ipv4_tcp(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
     src_port: u16,
     dst_port: u16,
     seq: u32,
@@ -31,8 +32,8 @@ fn build_eth_ipv4_tcp(
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 6;
-    ip[12..16].copy_from_slice(&src_ip);
-    ip[16..20].copy_from_slice(&dst_ip);
+    ip[12..16].copy_from_slice(&src_ip.octets());
+    ip[16..20].copy_from_slice(&dst_ip.octets());
     let ip_csum = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
     frame.extend_from_slice(&ip);
@@ -48,8 +49,8 @@ fn build_eth_ipv4_tcp(
     tcp[20..].copy_from_slice(payload);
 
     let mut pseudo = Vec::with_capacity(12 + tcp_len);
-    pseudo.extend_from_slice(&src_ip);
-    pseudo.extend_from_slice(&dst_ip);
+    pseudo.extend_from_slice(&src_ip.octets());
+    pseudo.extend_from_slice(&dst_ip.octets());
     pseudo.push(0);
     pseudo.push(6);
     pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
@@ -161,8 +162,8 @@ fn flow_slab_flood_lru_eviction_releases_stage2_and_reasm_without_leaks() {
             (
                 1_000_000_000 + u64::from(i) * 1_000,
                 build_eth_ipv4_tcp(
-                    [10, 0, 0, (i as u8) + 1],
-                    [93, 184, 216, 34],
+                    [10, 0, 0, (i as u8) + 1].into(),
+                    [93, 184, 216, 34].into(),
                     40_000 + i,
                     443,
                     1,
@@ -190,8 +191,8 @@ fn flow_slab_flood_lru_eviction_releases_stage2_and_reasm_without_leaks() {
             (
                 2_000_000_000 + u64::from(i) * 1_000,
                 build_eth_ipv4_tcp(
-                    [10, 0, 0, (i as u8) + 1],
-                    [93, 184, 216, 34],
+                    [10, 0, 0, (i as u8) + 1].into(),
+                    [93, 184, 216, 34].into(),
                     40_000 + i,
                     443,
                     1 + split as u32,
@@ -232,8 +233,8 @@ fn stage2_slab_exhaustion_fails_closed_with_truncated_drop() {
     let ch = build_tls_client_hello("pending.example.com");
     let split = 24;
     let pkt1 = build_eth_ipv4_tcp(
-        [10, 0, 1, 1],
-        [1, 1, 1, 1],
+        [10, 0, 1, 1].into(),
+        [1, 1, 1, 1].into(),
         50_001,
         443,
         1,
@@ -241,8 +242,8 @@ fn stage2_slab_exhaustion_fails_closed_with_truncated_drop() {
         &ch[..split],
     );
     let pkt2 = build_eth_ipv4_tcp(
-        [10, 0, 1, 2],
-        [1, 1, 1, 1],
+        [10, 0, 1, 2].into(),
+        [1, 1, 1, 1].into(),
         50_002,
         443,
         1,
@@ -260,15 +261,15 @@ fn stage2_slab_exhaustion_fails_closed_with_truncated_drop() {
     assert_eq!(report.decisions()[0].action, RuleAction::Drop);
     assert!(report.decisions()[0].flags.dpi_truncated());
     assert_eq!(report.decisions()[0].matched_rule_index, Some(0));
-    assert_eq!(report.decisions()[0].flow_key.ep1_port, 50_002);
+    assert_eq!(report.decisions()[0].flow_key.ports()[1], 50_002);
     assert_eq!(pipeline.active_flows(), 2);
     assert_eq!(pipeline.free_stage2_slots(), 0);
     assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages - 1);
 
     // Follow-up segment on already-decided flow #2 must short-circuit without re-evaluating.
     let pkt2_cont = build_eth_ipv4_tcp(
-        [10, 0, 1, 2],
-        [1, 1, 1, 1],
+        [10, 0, 1, 2].into(),
+        [1, 1, 1, 1].into(),
         50_002,
         443,
         1 + split as u32,
@@ -281,8 +282,8 @@ fn stage2_slab_exhaustion_fails_closed_with_truncated_drop() {
 
     // Finishing flow #1 releases the sole Stage2Slab slot and ReasmSlab page.
     let pkt1_cont = build_eth_ipv4_tcp(
-        [10, 0, 1, 1],
-        [1, 1, 1, 1],
+        [10, 0, 1, 1].into(),
+        [1, 1, 1, 1].into(),
         50_001,
         443,
         1 + split as u32,
@@ -322,8 +323,8 @@ fn reasm_pool_exhaustion_fails_closed_and_frees_stage2() {
             (
                 1_000_000_000,
                 build_eth_ipv4_tcp(
-                    [10, 0, 2, 1],
-                    [1, 1, 1, 1],
+                    [10, 0, 2, 1].into(),
+                    [1, 1, 1, 1].into(),
                     51_001,
                     443,
                     1,
@@ -334,8 +335,8 @@ fn reasm_pool_exhaustion_fails_closed_and_frees_stage2() {
             (
                 1_000_001_000,
                 build_eth_ipv4_tcp(
-                    [10, 0, 2, 2],
-                    [1, 1, 1, 1],
+                    [10, 0, 2, 2].into(),
+                    [1, 1, 1, 1].into(),
                     51_002,
                     443,
                     1,
@@ -379,8 +380,8 @@ fn reasm_source_quota_exhaustion_fails_closed_and_frees_stage2() {
             (
                 1_000_000_000,
                 build_eth_ipv4_tcp(
-                    [10, 0, 3, 1],
-                    [1, 1, 1, 1],
+                    [10, 0, 3, 1].into(),
+                    [1, 1, 1, 1].into(),
                     52_001,
                     443,
                     1,
@@ -391,8 +392,8 @@ fn reasm_source_quota_exhaustion_fails_closed_and_frees_stage2() {
             (
                 1_000_001_000,
                 build_eth_ipv4_tcp(
-                    [10, 0, 3, 1],
-                    [1, 1, 1, 1],
+                    [10, 0, 3, 1].into(),
+                    [1, 1, 1, 1].into(),
                     52_002,
                     443,
                     1,
@@ -431,10 +432,18 @@ fn decided_benign_tls_flow_releases_stage2_and_reasm_with_zero_leak() {
     let mut pipeline = InspectionPipeline::new(snapshot, &config);
 
     let ch = build_tls_client_hello("benign.example.com");
-    let pkt1 = build_eth_ipv4_tcp([10, 0, 4, 1], [93, 184, 216, 34], 53_001, 443, 1, 0x18, &ch);
+    let pkt1 = build_eth_ipv4_tcp(
+        [10, 0, 4, 1].into(),
+        [93, 184, 216, 34].into(),
+        53_001,
+        443,
+        1,
+        0x18,
+        &ch,
+    );
     let pkt2 = build_eth_ipv4_tcp(
-        [10, 0, 4, 1],
-        [93, 184, 216, 34],
+        [10, 0, 4, 1].into(),
+        [93, 184, 216, 34].into(),
         53_001,
         443,
         1 + ch.len() as u32,
@@ -457,7 +466,7 @@ fn decided_benign_tls_flow_releases_stage2_and_reasm_with_zero_leak() {
     assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages);
 }
 
-fn build_eth_ipv4_udp(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+fn build_eth_ipv4_udp(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
     let udp_len = (8 + payload.len()) as u16;
     let mut udp = vec![0u8; 8 + payload.len()];
     udp[0..2].copy_from_slice(&sp.to_be_bytes());
@@ -466,8 +475,8 @@ fn build_eth_ipv4_udp(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u
     udp[8..].copy_from_slice(payload);
 
     let mut pseudo = Vec::with_capacity(12 + udp.len());
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
     pseudo.extend_from_slice(&[0, 17]);
     pseudo.extend_from_slice(&udp_len.to_be_bytes());
     pseudo.extend_from_slice(&udp);
@@ -480,8 +489,8 @@ fn build_eth_ipv4_udp(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u
     ip[2..4].copy_from_slice(&ip_len.to_be_bytes());
     ip[8] = 64;
     ip[9] = 17;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let ip_sum = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
 
@@ -513,8 +522,8 @@ fn reap_expired_flows_releases_stage2_reasm_pending_dns_and_bounds_steps() {
     // Open 5 half-open undecided TCP flows at t=10..14 (each pinning Stage2 + Reasm page).
     for i in 0u8..5 {
         let pkt = build_eth_ipv4_tcp(
-            [10, 0, 5, 1 + i],
-            [1, 1, 1, 1],
+            [10, 0, 5, 1 + i].into(),
+            [1, 1, 1, 1].into(),
             54_000 + u16::from(i),
             443,
             1,
@@ -525,8 +534,8 @@ fn reap_expired_flows_releases_stage2_reasm_pending_dns_and_bounds_steps() {
     }
     // Insert 1 fresh half-open TCP flow at t=80 that must survive reaping at t=100 with ttl=30.
     let fresh_pkt = build_eth_ipv4_tcp(
-        [10, 0, 5, 99],
-        [1, 1, 1, 1],
+        [10, 0, 5, 99].into(),
+        [1, 1, 1, 1].into(),
         54_099,
         443,
         1,
@@ -538,7 +547,13 @@ fn reap_expired_flows_releases_stage2_reasm_pending_dns_and_bounds_steps() {
     // Record 1 DNS query at t=10 (pending_dns expires at t=20).
     let dns_query =
         b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
-    let dns_frame = build_eth_ipv4_udp([10, 0, 5, 1], [8, 8, 8, 8], 55_001, 53, dns_query);
+    let dns_frame = build_eth_ipv4_udp(
+        [10, 0, 5, 1].into(),
+        [8, 8, 8, 8].into(),
+        55_001,
+        53,
+        dns_query,
+    );
     let _ = pipeline.inspect_frame(&dns_frame, 10, &mut report);
 
     assert_eq!(pipeline.active_flows(), 6);
@@ -581,8 +596,8 @@ fn stage2_independent_timeout_reaps_stalled_tcp_and_fails_closed() {
     let mut report = thunderwall_engine::PipelineReport::recording();
 
     let seg1 = build_eth_ipv4_tcp(
-        [10, 0, 9, 1],
-        [1, 1, 1, 1],
+        [10, 0, 9, 1].into(),
+        [1, 1, 1, 1].into(),
         56_001,
         443,
         1,
@@ -590,8 +605,8 @@ fn stage2_independent_timeout_reaps_stalled_tcp_and_fails_closed() {
         &ch[..split],
     );
     let seg2 = build_eth_ipv4_tcp(
-        [10, 0, 9, 1],
-        [1, 1, 1, 1],
+        [10, 0, 9, 1].into(),
+        [1, 1, 1, 1].into(),
         56_001,
         443,
         1 + split as u32,
@@ -634,7 +649,15 @@ fn stage2_independent_timeout_reaps_stalled_tcp_and_fails_closed() {
     assert_eq!(disabled.active_stage2_slots(), 1);
 
     // Already-decided flow is unaffected by Stage2 timeout reaping.
-    let full = build_eth_ipv4_tcp([10, 0, 9, 2], [1, 1, 1, 1], 56_002, 443, 1, 0x18, &ch);
+    let full = build_eth_ipv4_tcp(
+        [10, 0, 9, 2].into(),
+        [1, 1, 1, 1].into(),
+        56_002,
+        443,
+        1,
+        0x18,
+        &ch,
+    );
     let o_full = pipeline.inspect_frame(&full, 20, &mut report);
     assert_eq!(o_full.verdict(), thunderwall_engine::PacketVerdict::Forward);
     assert_eq!(pipeline.active_stage2_slots(), 0);
@@ -664,8 +687,8 @@ fn reassembly_quota_distinguishes_binary_ip_octets_and_still_limits_one_host() {
     let hello = build_tls_client_hello("quota.example.com");
     let partial = |octet, port| {
         build_eth_ipv4_tcp(
-            [10, 0, 0, octet],
-            [192, 0, 2, 1],
+            [10, 0, 0, octet].into(),
+            [192, 0, 2, 1].into(),
             port,
             443,
             1,
@@ -706,7 +729,15 @@ fn cached_decisions_do_not_hold_overload_after_reassembly_drains() {
     let mut report = PipelineReport::default();
     let hello = build_tls_client_hello("cached.example");
     let frame = |port, payload: &[u8], seq| {
-        build_eth_ipv4_tcp([10, 0, 0, 1], [192, 0, 2, 1], port, 443, seq, 0x10, payload)
+        build_eth_ipv4_tcp(
+            [10, 0, 0, 1].into(),
+            [192, 0, 2, 1].into(),
+            port,
+            443,
+            seq,
+            0x10,
+            payload,
+        )
     };
     let mut pressure = BackpressureMonitor::new();
     for port in 52_001..=52_008 {
@@ -747,8 +778,8 @@ fn page_pressure_triggers_independently_and_releases_on_expiry() {
     );
     let hello = build_tls_client_hello("pending.example");
     let frame = build_eth_ipv4_tcp(
-        [10, 0, 0, 1],
-        [192, 0, 2, 1],
+        [10, 0, 0, 1].into(),
+        [192, 0, 2, 1].into(),
         52001,
         443,
         1,

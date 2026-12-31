@@ -19,9 +19,6 @@ use thunderwall_wasm::{
     PluginFilter, PluginName, SandboxConfig, WasmFuel, WasmMemoryLimit, WasmPluginRuntime,
 };
 
-const DEFAULT_FUEL: u64 = WasmFuel::DEFAULT.get();
-const DEFAULT_MAX_MEM_KIB: usize = WasmMemoryLimit::DEFAULT.get() / 1024;
-const MIN_MAX_MEM_KIB: usize = WasmMemoryLimit::MIN.get() / 1024;
 const MANIFEST_NAME: &str = "manifest.sha256";
 
 #[derive(Debug, Parser)]
@@ -36,35 +33,16 @@ struct Cli {
 
 #[derive(Debug, Args)]
 struct RuntimeArgs {
-    /// Per-call fuel quota (must be >= 1).
+    /// Per-call fuel quota (must be positive).
+    #[arg(long, default_value_t)]
+    fuel: WasmFuel,
+    /// Linear memory limit in KiB.
     #[arg(
-        long,
-        default_value_t = DEFAULT_FUEL,
-        value_parser = clap::value_parser!(u64).range(1..)
+        long = "max-mem-kib",
+        default_value = WasmMemoryLimit::DEFAULT.as_kib().to_string(),
+        value_parser = WasmMemoryLimit::parse_kib
     )]
-    fuel: u64,
-    /// Linear memory limit in KiB (must be >= 64).
-    #[arg(
-        long,
-        default_value_t = DEFAULT_MAX_MEM_KIB,
-        value_parser = parse_max_mem_kib
-    )]
-    max_mem_kib: usize,
-}
-
-impl RuntimeArgs {
-    fn fuel(&self) -> Result<WasmFuel, String> {
-        WasmFuel::new(self.fuel).ok_or_else(|| "--fuel must be >= 1".to_owned())
-    }
-
-    fn max_mem_bytes(&self) -> Result<WasmMemoryLimit, String> {
-        let bytes = self
-            .max_mem_kib
-            .checked_mul(1024)
-            .ok_or_else(|| "--max-mem-kib overflow".to_owned())?;
-        WasmMemoryLimit::new(bytes)
-            .ok_or_else(|| format!("--max-mem-kib must be >= {MIN_MAX_MEM_KIB}"))
-    }
+    max_memory: WasmMemoryLimit,
 }
 
 #[derive(Debug, Subcommand)]
@@ -87,18 +65,6 @@ enum Command {
         #[command(flatten)]
         runtime: RuntimeArgs,
     },
-}
-
-fn parse_max_mem_kib(raw: &str) -> Result<usize, String> {
-    let kib = raw
-        .parse::<usize>()
-        .map_err(|err| format!("invalid --max-mem-kib value {raw:?}: {err}"))?;
-    if kib < MIN_MAX_MEM_KIB {
-        return Err(format!("--max-mem-kib must be >= {MIN_MAX_MEM_KIB}"));
-    }
-    kib.checked_mul(1024)
-        .ok_or_else(|| "--max-mem-kib overflow".to_owned())?;
-    Ok(kib)
 }
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -330,16 +296,14 @@ fn main() -> ExitCode {
             out_dir,
             runtime,
             emit_wasm,
-        } => runtime
-            .fuel()
-            .and_then(|fuel| runtime.max_mem_bytes().map(|mem| (fuel, mem)))
-            .and_then(|(fuel, max_mem_bytes)| {
-                run_build(&input_dir, &out_dir, fuel, max_mem_bytes, emit_wasm)
-            }),
-        Command::Verify { dir, runtime } => runtime
-            .fuel()
-            .and_then(|fuel| runtime.max_mem_bytes().map(|mem| (fuel, mem)))
-            .and_then(|(fuel, max_mem_bytes)| run_verify(&dir, fuel, max_mem_bytes)),
+        } => run_build(
+            &input_dir,
+            &out_dir,
+            runtime.fuel,
+            runtime.max_memory,
+            emit_wasm,
+        ),
+        Command::Verify { dir, runtime } => run_verify(&dir, runtime.fuel, runtime.max_memory),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -374,12 +338,8 @@ mod tests {
             } => {
                 assert_eq!(input_dir, PathBuf::from("/in"));
                 assert_eq!(out_dir, PathBuf::from("/out"));
-                assert_eq!(runtime.fuel().expect("fuel").get(), DEFAULT_FUEL);
-                assert_eq!(runtime.max_mem_kib, DEFAULT_MAX_MEM_KIB);
-                assert_eq!(
-                    runtime.max_mem_bytes().expect("bytes").get(),
-                    DEFAULT_MAX_MEM_KIB * 1024
-                );
+                assert_eq!(runtime.fuel, WasmFuel::DEFAULT);
+                assert_eq!(runtime.max_memory, WasmMemoryLimit::DEFAULT);
                 assert!(!emit_wasm);
             }
             Command::Verify { .. } => panic!("expected build subcommand"),
@@ -403,9 +363,9 @@ mod tests {
             Command::Build {
                 runtime, emit_wasm, ..
             } => {
-                assert_eq!(runtime.fuel().expect("fuel").get(), 1234);
-                assert_eq!(runtime.max_mem_kib, 128);
-                assert_eq!(runtime.max_mem_bytes().expect("bytes").get(), 128 * 1024);
+                assert_eq!(runtime.fuel.get(), 1234);
+                assert_eq!(runtime.max_memory.as_kib(), 128);
+                assert_eq!(runtime.max_memory.get(), 128 * 1024);
                 assert!(emit_wasm);
             }
             Command::Verify { .. } => panic!("expected build subcommand"),
@@ -419,8 +379,8 @@ mod tests {
         match cli.command {
             Command::Verify { dir, runtime } => {
                 assert_eq!(dir, PathBuf::from("/bundle"));
-                assert_eq!(runtime.fuel().expect("fuel").get(), DEFAULT_FUEL);
-                assert_eq!(runtime.max_mem_kib, DEFAULT_MAX_MEM_KIB);
+                assert_eq!(runtime.fuel, WasmFuel::DEFAULT);
+                assert_eq!(runtime.max_memory, WasmMemoryLimit::DEFAULT);
             }
             Command::Build { .. } => panic!("expected verify subcommand"),
         }
@@ -438,9 +398,9 @@ mod tests {
         .expect("parse verify min bounds");
         match cli.command {
             Command::Verify { runtime, .. } => {
-                assert_eq!(runtime.fuel().expect("fuel").get(), 1);
-                assert_eq!(runtime.max_mem_kib, 64);
-                assert_eq!(runtime.max_mem_bytes().expect("bytes").get(), 64 * 1024);
+                assert_eq!(runtime.fuel.get(), 1);
+                assert_eq!(runtime.max_memory.as_kib(), 64);
+                assert_eq!(runtime.max_memory.get(), 64 * 1024);
             }
             Command::Build { .. } => panic!("expected verify subcommand"),
         }

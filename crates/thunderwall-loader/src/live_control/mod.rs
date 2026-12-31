@@ -4,8 +4,6 @@
 #[cfg(feature = "rpc")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(feature = "rpc")]
-use thunderwall_common::CanonicalFlowKey;
 use thunderwall_policy::PolicySnapshot;
 
 mod coordinator;
@@ -25,18 +23,6 @@ pub use maps::LiveControlMaps;
 #[cfg(feature = "rpc")]
 pub use telemetry::emit_decision_verdict;
 pub use xdp::XdpBackend;
-
-/// Deterministic 64-bit FNV-1a flow identifier derived from a canonical 5-tuple key.
-#[cfg(feature = "rpc")]
-pub fn flow_key_to_id(key: &CanonicalFlowKey) -> u64 {
-    let mut hash = thunderwall_common::FNV1A_64_OFFSET;
-    hash = thunderwall_common::fnv1a_64_update(hash, &key.ep0_ip);
-    hash = thunderwall_common::fnv1a_64_update(hash, &key.ep1_ip);
-    hash = thunderwall_common::fnv1a_64_update(hash, &key.ep0_port.to_be_bytes());
-    hash = thunderwall_common::fnv1a_64_update(hash, &key.ep1_port.to_be_bytes());
-    hash = thunderwall_common::fnv1a_64_update(hash, &key.vlan_id.to_be_bytes());
-    thunderwall_common::fnv1a_64_update(hash, &[key.ip_proto, key.ip_version])
-}
 
 /// Returns current wall-clock time in Unix epoch milliseconds.
 #[cfg(feature = "rpc")]

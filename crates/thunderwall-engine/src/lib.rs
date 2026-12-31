@@ -14,7 +14,4 @@ pub use pipeline::{
     InspectionPipeline, InspectionSnapshot, NormalizationConfig, PacketOutcome, PacketVerdict,
     PipelineConfig, PipelineReport,
 };
-pub use watermarks::{
-    BackpressureMonitor, OVERLOAD_HIGH_DEN, OVERLOAD_HIGH_NUM, OVERLOAD_LOW_DEN, OVERLOAD_LOW_NUM,
-    Occupancy,
-};
+pub use watermarks::{BackpressureMonitor, Occupancy};

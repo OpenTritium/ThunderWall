@@ -6,18 +6,17 @@ mod providers;
 #[cfg(test)]
 mod tests;
 
-use thunderwall_common::{
-    AppProtoId, DomainHash, Etld1Hash, FACT_DPI_TRUNCATED, FACT_TCP_OVERLAP, Ja4Hash, MonotonicSec,
-};
+use thunderwall_common::PacketMeta;
+use thunderwall_common::hash::tunnel_identity;
+use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, FactMask, Ja4Hash, MonotonicSec};
 use thunderwall_dpi::flow::FlowEntry;
-use thunderwall_dpi::hash::fnv1a_64;
 use thunderwall_dpi::parsers::ja4t::Ja4tFacts;
 use thunderwall_dpi::parsers::quic::QuicCryptoReasm;
 use thunderwall_dpi::parsers::tls::TlsScratch;
 use thunderwall_dpi::quic_cid::QuicCidEntry;
 use thunderwall_dpi::{AppPluginDispatcher, DnsCache, FlowIdx, Stage2Idx};
 use thunderwall_io::parse::{L4Header, ParsedIp, TunnelMeta};
-use thunderwall_policy::{LiveDataSetStore, PacketMeta, PolicySnapshot};
+use thunderwall_policy::{LiveDataSetStore, PolicySnapshot};
 
 use super::fact_view::DnsView;
 use super::quic::{QuicEvalMeta, UdpQuicCtx};
@@ -252,16 +251,16 @@ struct EvalState {
     quic_phase: QuicPhase,
     quic_slot: Option<(FlowIdx, Option<Stage2Idx>)>,
     quic_meta: Option<QuicEvalMeta>,
-    total_facts_requested: u32,
+    total_facts_requested: FactMask,
 }
 
 #[derive(Default)]
 struct PassFlags {
     need_more: bool,
-    pending_facts: u32,
+    pending_facts: FactMask,
     newly_flagged_overlap: bool,
     newly_flagged_truncated: bool,
-    pass_attempted: u32,
+    pass_attempted: FactMask,
 }
 
 struct EvalRunner<'r, 'p, 'd, 'a, 'q> {
@@ -287,7 +286,7 @@ impl EvalRunner<'_, '_, '_, '_, '_> {
             || pass.newly_flagged_truncated
     }
 
-    const fn mark_need_more(&self, pass: &mut PassFlags, facts: u32) {
+    fn mark_need_more(&self, pass: &mut PassFlags, facts: FactMask) {
         pass.need_more = true;
         if !self.pending_suppressed(pass) {
             pass.pending_facts |= facts;
@@ -309,7 +308,7 @@ pub fn evaluate_packet(
         quic_phase: QuicPhase::Uninspected,
         quic_slot: None,
         quic_meta: None,
-        total_facts_requested: 0,
+        total_facts_requested: FactMask::EMPTY,
     };
     let (mut view, mut initial_bits) = init_eval_view(ctx.datasets, pkt, spec, &mut state);
     let mut runner = EvalRunner {
@@ -344,11 +343,11 @@ pub fn evaluate_packet(
         {
             if pass.newly_flagged_truncated {
                 runner.state.cur_truncated = true;
-                initial_bits |= FACT_DPI_TRUNCATED;
+                initial_bits |= FactMask::DPI_TRUNCATED;
             }
             if pass.newly_flagged_overlap {
                 runner.state.cur_overlap = true;
-                initial_bits |= FACT_TCP_OVERLAP;
+                initial_bits |= FactMask::TCP_OVERLAP;
             }
             continue;
         }
@@ -369,48 +368,10 @@ pub fn tunnel_identity_hash(tunnel: Option<&TunnelMeta>) -> u64 {
     let Some(tunnel) = tunnel else {
         return 0;
     };
-    if tunnel.depth == 0 {
-        return 0;
-    }
-    let (ep0, ep1) = if tunnel.outer_src_ip <= tunnel.outer_dst_ip {
-        (&tunnel.outer_src_ip, &tunnel.outer_dst_ip)
-    } else {
-        (&tunnel.outer_dst_ip, &tunnel.outer_src_ip)
-    };
-    let mut buf = [0u8; 40];
-    buf[0] = tunnel.depth;
-    buf[1] = tunnel.outer_proto.raw();
-    buf[2] = tunnel.outer_ip_version.as_u8();
-    buf[3] = u8::from(tunnel.gre_key.is_some());
-    buf[4..20].copy_from_slice(ep0);
-    buf[20..36].copy_from_slice(ep1);
-    buf[36..40].copy_from_slice(&tunnel.gre_key.unwrap_or(0).to_be_bytes());
-    fnv1a_64(&buf) | 1
-}
-
-pub fn packet_meta_from_parsed(pkt: &ParsedIp<'_>) -> PacketMeta {
-    let (src_ip, dst_ip, src_port, dst_port) = if pkt.is_forward {
-        (
-            pkt.flow_key.ep0_ip,
-            pkt.flow_key.ep1_ip,
-            pkt.flow_key.ep0_port,
-            pkt.flow_key.ep1_port,
-        )
-    } else {
-        (
-            pkt.flow_key.ep1_ip,
-            pkt.flow_key.ep0_ip,
-            pkt.flow_key.ep1_port,
-            pkt.flow_key.ep0_port,
-        )
-    };
-    PacketMeta {
-        src_ip,
-        dst_ip,
-        ip_version: pkt.ip_version.as_u8(),
-        ip_proto: pkt.ip_proto.raw(),
-        src_port,
-        dst_port,
-        vlan_id: pkt.vlan_id.raw(),
-    }
+    tunnel_identity(
+        tunnel.outer_ips,
+        tunnel.outer_proto,
+        tunnel.depth,
+        tunnel.gre_key,
+    )
 }

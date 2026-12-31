@@ -2,6 +2,7 @@
 
 pub mod support;
 
+use std::net::{Ipv4Addr, Ipv6Addr};
 use support::{client_hello_record, internet_checksum};
 use thunderwall_common::{CanonicalFlowKey, PortRange};
 use thunderwall_engine::{
@@ -10,12 +11,11 @@ use thunderwall_engine::{
 };
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
-const CLIENT: [u8; 4] = [10, 0, 0, 10];
-const SERVER: [u8; 4] = [93, 184, 216, 34];
+use support::{CLIENT, SERVER};
 
 fn tcp_frame(
-    src: [u8; 4],
-    dst: [u8; 4],
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
     sp: u16,
     dp: u16,
     seq: u32,
@@ -32,8 +32,8 @@ fn tcp_frame(
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 6;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let c = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&c.to_be_bytes());
     f.extend_from_slice(&ip);
@@ -47,8 +47,8 @@ fn tcp_frame(
     tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
     tcp[20..].copy_from_slice(payload);
     let mut pseudo = Vec::new();
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
     pseudo.push(0);
     pseudo.push(6);
     pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
@@ -139,8 +139,8 @@ fn denied_sni_drops_and_offloads_block_then_later_packets_drop_without_reoffload
 
 #[expect(clippy::too_many_arguments)]
 fn tcp_ack_frame(
-    src: [u8; 4],
-    dst: [u8; 4],
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
     sp: u16,
     dp: u16,
     seq: u32,
@@ -158,8 +158,8 @@ fn tcp_ack_frame(
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 6;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let c = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&c.to_be_bytes());
     f.extend_from_slice(&ip);
@@ -174,8 +174,8 @@ fn tcp_ack_frame(
     tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
     tcp[20..].copy_from_slice(payload);
     let mut pseudo = Vec::new();
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
     pseudo.push(0);
     pseudo.push(6);
     pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
@@ -411,7 +411,7 @@ fn ssh_banner_rule_drops_via_tunnel_parser_on_live_path() {
     assert_eq!(out2.verdict(), PacketVerdict::Forward);
 }
 
-fn udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+fn udp_frame(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
     let udp_len = 8 + payload.len();
     let ip_len = 20 + udp_len;
     let mut f = Vec::new();
@@ -423,8 +423,8 @@ fn udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Ve
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 17;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let c = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&c.to_be_bytes());
     f.extend_from_slice(&ip);
@@ -434,8 +434,8 @@ fn udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Ve
     udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
     udp[8..].copy_from_slice(payload);
     let mut pseudo = Vec::new();
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
     pseudo.push(0);
     pseudo.push(17);
     pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
@@ -574,7 +574,7 @@ fn build_dns_query(txid: u16, qname: &str) -> Vec<u8> {
     out
 }
 
-fn build_dns_a_response(txid: u16, qname: &str, ip: [u8; 4], ttl: u32) -> Vec<u8> {
+fn build_dns_a_response(txid: u16, qname: &str, ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&txid.to_be_bytes());
     out.extend_from_slice(&0x8180u16.to_be_bytes());
@@ -594,8 +594,53 @@ fn build_dns_a_response(txid: u16, qname: &str, ip: [u8; 4], ttl: u32) -> Vec<u8
     out.extend_from_slice(&1u16.to_be_bytes());
     out.extend_from_slice(&ttl.to_be_bytes());
     out.extend_from_slice(&4u16.to_be_bytes());
-    out.extend_from_slice(&ip);
+    out.extend_from_slice(&ip.octets());
     out
+}
+
+#[test]
+fn trusted_dns_servers_distinguish_ipv4_from_ipv6_with_the_same_prefix() {
+    use std::net::IpAddr;
+
+    let query = udp_frame(
+        CLIENT,
+        SERVER,
+        53000,
+        53,
+        &build_dns_query(0x4242, "corp.test"),
+    );
+    let response = udp_frame(
+        SERVER,
+        CLIENT,
+        53,
+        53000,
+        &build_dns_a_response(0x4242, "corp.test", SERVER, 60),
+    );
+    let policy = PolicyCompiler::compile(&[], RuleAction::Allow).unwrap();
+    // 5db8:d822:: shares its first four octets with 93.184.216.34.
+    let v4 = SERVER;
+    for (resolver, expected) in [
+        (IpAddr::V4(v4), 1),
+        ("5db8:d822::".parse().unwrap(), 0),
+        (IpAddr::V6(v4.to_ipv6_mapped()), 0),
+    ] {
+        let config = PipelineConfig {
+            trusted_dns_servers: [resolver].into(),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = InspectionPipeline::new(policy.clone(), &config);
+        let mut report = PipelineReport::default();
+        for frame in [&query, &response] {
+            assert_eq!(
+                pipeline.inspect_frame(frame, 100, &mut report).verdict(),
+                PacketVerdict::Forward
+            );
+        }
+        assert_eq!(
+            report.dns_cache_inserts, expected,
+            "trusted resolver {resolver}"
+        );
+    }
 }
 
 #[test]
@@ -736,7 +781,7 @@ fn build_dnssec_query(txid: u16, qname: &str, qtype: u16, cd: bool, do_bit: bool
 fn build_dnssec_a_response(
     txid: u16,
     qname: &str,
-    ip: [u8; 4],
+    ip: Ipv4Addr,
     ad: bool,
     with_rrsig: bool,
     do_bit: bool,
@@ -763,7 +808,7 @@ fn build_dnssec_a_response(
     out.extend_from_slice(&1u16.to_be_bytes());
     out.extend_from_slice(&120u32.to_be_bytes());
     out.extend_from_slice(&4u16.to_be_bytes());
-    out.extend_from_slice(&ip);
+    out.extend_from_slice(&ip.octets());
     if with_rrsig {
         out.extend_from_slice(&[0xc0, 0x0c]);
         out.extend_from_slice(&46u16.to_be_bytes()); // RRSIG
@@ -1083,8 +1128,8 @@ fn plugin_dispatcher_is_lazy_supports_udp_drop_tcp_need_more_and_reset_flow() {
 
 #[expect(clippy::too_many_arguments)]
 fn tcp_syn_frame_with_opts(
-    src: [u8; 4],
-    dst: [u8; 4],
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
     sp: u16,
     dp: u16,
     seq: u32,
@@ -1104,8 +1149,8 @@ fn tcp_syn_frame_with_opts(
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 6;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let c = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&c.to_be_bytes());
     f.extend_from_slice(&ip);
@@ -1119,8 +1164,8 @@ fn tcp_syn_frame_with_opts(
     tcp[20..20 + opts.len()].copy_from_slice(opts);
     tcp[20 + opts.len()..].copy_from_slice(payload);
     let mut pseudo = Vec::new();
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
     pseudo.push(0);
     pseudo.push(6);
     pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
@@ -1133,8 +1178,8 @@ fn tcp_syn_frame_with_opts(
 
 fn ipv6_icmpv6_frame(
     src_mac: [u8; 6],
-    src_ip: [u8; 16],
-    dst_ip: [u8; 16],
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
     hop_limit: u8,
     mut icmp_msg: Vec<u8>,
 ) -> Vec<u8> {
@@ -1142,8 +1187,8 @@ fn ipv6_icmpv6_frame(
     icmp_msg[3] = 0;
     let len = icmp_msg.len() as u32;
     let mut pseudo = Vec::new();
-    pseudo.extend_from_slice(&src_ip);
-    pseudo.extend_from_slice(&dst_ip);
+    pseudo.extend_from_slice(&src_ip.octets());
+    pseudo.extend_from_slice(&dst_ip.octets());
     pseudo.extend_from_slice(&len.to_be_bytes());
     pseudo.extend_from_slice(&[0, 0, 0, 58]);
     pseudo.extend_from_slice(&icmp_msg);
@@ -1158,13 +1203,13 @@ fn ipv6_icmpv6_frame(
     f.extend_from_slice(&(icmp_msg.len() as u16).to_be_bytes());
     f.push(58);
     f.push(hop_limit);
-    f.extend_from_slice(&src_ip);
-    f.extend_from_slice(&dst_ip);
+    f.extend_from_slice(&src_ip.octets());
+    f.extend_from_slice(&dst_ip.octets());
     f.extend_from_slice(&icmp_msg);
     f
 }
 
-fn wrap_ipv4_tunnel(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> Vec<u8> {
+fn wrap_ipv4_tunnel(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, payload: &[u8]) -> Vec<u8> {
     let ip_len = 20 + payload.len();
     let mut f = Vec::new();
     f.extend_from_slice(&[0xaa; 6]);
@@ -1175,8 +1220,8 @@ fn wrap_ipv4_tunnel(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> Ve
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = proto;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let c = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&c.to_be_bytes());
     f.extend_from_slice(&ip);
@@ -1232,7 +1277,7 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
     assert_eq!(out_good.verdict(), PacketVerdict::Forward);
     assert!(out_good.offload().is_none());
 
-    // 2. Priority inversion guard: p10 allows vip.test (FACT_TLS), p20 drops linux JA4T.
+    // 2. Priority inversion guard: p10 allows vip.test (FactMask::TLS), p20 drops linux JA4T.
     // On bare SYN, p10 cannot be decided yet => MUST stay Pending instead of matching p20 DROP!
     let mut p_prio = pipeline(&[
         RuleSpec {
@@ -1410,7 +1455,7 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
         PacketVerdict::Forward
     );
 
-    // 5. SYN flood skip when policy does NOT reference FACT_JA4T: 0 FlowSlab allocations.
+    // 5. SYN flood skip when policy does NOT reference FactMask::JA4T: 0 FlowSlab allocations.
     let mut p_no_ja4t = pipeline(&[spec(
         "deny-sni",
         443,
@@ -1433,8 +1478,8 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
 fn ndp_rogue_ra_mac_spoof_slaac_rdnss_target_ip_and_redirect() {
     let auth_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
     let rogue_mac = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x99];
-    let router_ip = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-    let all_nodes = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let router_ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+    let all_nodes = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
     let target_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x55];
     let dns_ip = [
         0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53,
@@ -1566,8 +1611,8 @@ fn ndp_rogue_ra_mac_spoof_slaac_rdnss_target_ip_and_redirect() {
 #[test]
 #[expect(clippy::too_many_lines)]
 fn gre_ipip_decapsulation_suppresses_l0_offload_and_drops_three_layer_tunnels() {
-    let outer_a = [172, 16, 0, 1];
-    let outer_b = [172, 16, 0, 2];
+    let outer_a = Ipv4Addr::new(172, 16, 0, 1);
+    let outer_b = Ipv4Addr::new(172, 16, 0, 2);
     let rule_any = |prio: u32, id: &str, expr: &str| RuleSpec {
         priority: prio,
         id: id.to_string(),
@@ -1652,7 +1697,7 @@ fn gre_ipip_decapsulation_suppresses_l0_offload_and_drops_three_layer_tunnels() 
     );
 
     // Outer source CIDR match dropped
-    let ipip_bad_src = wrap_ipv4_tunnel([198, 51, 100, 9], outer_b, 4, good_ip);
+    let ipip_bad_src = wrap_ipv4_tunnel([198, 51, 100, 9].into(), outer_b, 4, good_ip);
     assert_eq!(
         p.inspect_frame(&ipip_bad_src, 10, &mut rep).verdict(),
         PacketVerdict::Drop
@@ -1660,7 +1705,7 @@ fn gre_ipip_decapsulation_suppresses_l0_offload_and_drops_three_layer_tunnels() 
 
     // 2-layer GRE-in-IPIP caught by tunnel.depth > 1
     let inner_gre = gre_wrap_ip(None, good_ip);
-    let mid = wrap_ipv4_tunnel([10, 9, 0, 1], [10, 9, 0, 2], 47, &inner_gre);
+    let mid = wrap_ipv4_tunnel([10, 9, 0, 1].into(), [10, 9, 0, 2].into(), 47, &inner_gre);
     let two_layer = wrap_ipv4_tunnel(outer_a, outer_b, 4, &mid[14..]);
     assert_eq!(
         p.inspect_frame(&two_layer, 10, &mut rep).verdict(),
@@ -1669,7 +1714,7 @@ fn gre_ipip_decapsulation_suppresses_l0_offload_and_drops_three_layer_tunnels() 
 
     // 3-layer tunnel fails closed even under allow-all policy
     let mut p_allow = pipeline(&[]);
-    let l2 = wrap_ipv4_tunnel([10, 8, 0, 1], [10, 8, 0, 2], 4, &mid[14..]);
+    let l2 = wrap_ipv4_tunnel([10, 8, 0, 1].into(), [10, 8, 0, 2].into(), 4, &mid[14..]);
     let l3 = wrap_ipv4_tunnel(outer_a, outer_b, 4, &l2[14..]);
     let o_l3 = p_allow.inspect_frame(&l3, 10, &mut rep);
     assert_eq!(o_l3.verdict(), PacketVerdict::Drop);
@@ -1724,10 +1769,7 @@ fn gre_ipip_decapsulation_suppresses_l0_offload_and_drops_three_layer_tunnels() 
 
 #[test]
 fn http_smuggling_signals_keepalive_req2_and_directional_endpoints() {
-    use thunderwall_common::{
-        EVASION_SIGNAL_HTTP_CL_TE_CONFLICT, EVASION_SIGNAL_HTTP_HOST_CONFLICT,
-        EVASION_SIGNAL_HTTP_INVALID_CTL, EVASION_SIGNAL_HTTP_PATH_TRAVERSAL,
-    };
+    use thunderwall_common::EvasionSignals;
 
     let mut p = pipeline(&[spec(
         "drop-http-smuggling",
@@ -1748,7 +1790,7 @@ fn http_smuggling_signals_keepalive_req2_and_directional_endpoints() {
     assert_eq!(o_benign.verdict(), PacketVerdict::Forward);
     assert!(o_benign.offload().is_none());
     let d_benign = rep.decisions().last().expect("benign decision");
-    assert_eq!(d_benign.evasion_signals, 0);
+    assert!(d_benign.evasion_signals.is_empty());
 
     // 2. HTTP/1.1 Keep-Alive Request #2 CL.TE smuggling is caught on the same TCP flow.
     let smuggle_clte = b"POST /x HTTP/1.1\r\nHost: app.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
@@ -1767,26 +1809,27 @@ fn http_smuggling_signals_keepalive_req2_and_directional_endpoints() {
     );
     assert_eq!(o_req2.verdict(), PacketVerdict::Drop);
     let d_req2 = rep.decisions().last().expect("req2 decision");
-    assert_ne!(
-        d_req2.evasion_signals & EVASION_SIGNAL_HTTP_CL_TE_CONFLICT,
-        0
+    assert!(
+        d_req2
+            .evasion_signals
+            .intersects(EvasionSignals::HTTP_CL_TE_CONFLICT)
     );
 
     // 3. Host conflict, invalid CTL, and path traversal signals all drop with exact bitmasks.
-    let cases: [(&[u8], u32, u16); 3] = [
+    let cases: [(&[u8], EvasionSignals, u16); 3] = [
         (
             b"GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n",
-            EVASION_SIGNAL_HTTP_HOST_CONFLICT,
+            EvasionSignals::HTTP_HOST_CONFLICT,
             56002,
         ),
         (
             b"GET /ok HTTP/1.1\r\nHost: a.test\r\nX-Fold: a\r\n b\r\n\r\n",
-            EVASION_SIGNAL_HTTP_INVALID_CTL,
+            EvasionSignals::HTTP_INVALID_CTL,
             56003,
         ),
         (
             b"GET /api/%2e%2e/%2e%2e/etc/passwd HTTP/1.1\r\nHost: a.test\r\n\r\n",
-            EVASION_SIGNAL_HTTP_PATH_TRAVERSAL,
+            EvasionSignals::HTTP_PATH_TRAVERSAL,
             56004,
         ),
     ];
@@ -1798,12 +1841,12 @@ fn http_smuggling_signals_keepalive_req2_and_directional_endpoints() {
         );
         assert_eq!(out.verdict(), PacketVerdict::Drop);
         let d = rep.decisions().last().expect("smuggle decision");
-        assert_ne!(d.evasion_signals & expected_bit, 0);
+        assert!(d.evasion_signals.intersects(expected_bit));
     }
 
     // 4. Reverse endpoint ordering (src_ip > dst_ip): directional_endpoints() preserves attacker.
-    let rev_src = [198, 51, 100, 77];
-    let rev_dst = [10, 0, 0, 5];
+    let rev_src = Ipv4Addr::new(198, 51, 100, 77);
+    let rev_dst = Ipv4Addr::new(10, 0, 0, 5);
     let rev_req = b"GET /../secret HTTP/1.1\r\nHost: srv.test\r\n\r\n";
     let out_rev = p.inspect_frame(
         &tcp_frame(rev_src, rev_dst, 49000, 80, 1, rev_req, false),
@@ -1813,18 +1856,19 @@ fn http_smuggling_signals_keepalive_req2_and_directional_endpoints() {
     assert_eq!(out_rev.verdict(), PacketVerdict::Drop);
     let d_rev = rep.decisions().last().expect("reverse decision");
     assert!(!d_rev.src_is_ep0);
-    let (s_ip, d_ip, s_port, d_port) = d_rev.directional_endpoints();
-    assert_eq!(&s_ip[..4], &rev_src);
-    assert_eq!(&d_ip[..4], &rev_dst);
-    assert_eq!(s_port, 49000);
-    assert_eq!(d_port, 80);
-    assert_ne!(
-        d_rev.evasion_signals & EVASION_SIGNAL_HTTP_PATH_TRAVERSAL,
-        0
+    let meta = d_rev.packet_meta();
+    assert_eq!(meta.ips.src(), std::net::IpAddr::from(rev_src));
+    assert_eq!(meta.ips.dst(), std::net::IpAddr::from(rev_dst));
+    assert_eq!(meta.src_port, 49000);
+    assert_eq!(meta.dst_port, 80);
+    assert!(
+        d_rev
+            .evasion_signals
+            .intersects(EvasionSignals::HTTP_PATH_TRAVERSAL)
     );
 }
 
-fn icmpv4_echo_frame(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
+fn icmpv4_echo_frame(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
     let mut icmp = [8u8, 0, 0, 0, 0, 1, 0, 1];
     let csum = internet_checksum(&icmp);
     icmp[2..4].copy_from_slice(&csum.to_be_bytes());
@@ -1834,8 +1878,8 @@ fn icmpv4_echo_frame(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 1;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let ip_sum = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
     let mut f = Vec::with_capacity(14 + ip_len);
@@ -1909,7 +1953,8 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
     assert_eq!(d_23.matched_rule_index, None);
 
     // 2. Bare SYN to port 80 from unauthorized src.ip drops immediately on pure L3/L4 evaluation.
-    let syn_80_bad = tcp_syn_frame_with_opts([10, 0, 0, 99], SERVER, 50002, 80, 1, 64240, &[], &[]);
+    let syn_80_bad =
+        tcp_syn_frame_with_opts([10, 0, 0, 99].into(), SERVER, 50002, 80, 1, 64240, &[], &[]);
     let out_80_bad = p_drop.inspect_frame(&syn_80_bad, 10, &mut rep);
     assert_eq!(out_80_bad.verdict(), PacketVerdict::Drop);
     assert!(out_80_bad.offload().is_none());
@@ -1966,7 +2011,7 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
     assert_eq!(
         p_drop
             .inspect_frame(
-                &udp_frame(CLIENT, [8, 8, 8, 8], 50006, 53, &dns_q),
+                &udp_frame(CLIENT, [8, 8, 8, 8].into(), 50006, 53, &dns_q),
                 10,
                 &mut rep
             )
@@ -2113,7 +2158,7 @@ fn inspect_ip_packet_mirrors_frame_verdicts_and_partial_l4_csum() {
 }
 
 fn custom_tcp_frame(
-    addrs: ([u8; 4], [u8; 4]),
+    addrs: (Ipv4Addr, Ipv4Addr),
     ports: (u16, u16),
     ttl: u8,
     ip_opts: &[u8],
@@ -2137,8 +2182,8 @@ fn custom_tcp_frame(
     tcp[20..tcp_hdr_len].copy_from_slice(tcp_opts);
     tcp[tcp_hdr_len..].copy_from_slice(payload);
     let mut pseudo = Vec::new();
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
     pseudo.extend_from_slice(&[0, 6]);
     pseudo.extend_from_slice(&(tcp.len() as u16).to_be_bytes());
     pseudo.extend_from_slice(&tcp);
@@ -2152,8 +2197,8 @@ fn custom_tcp_frame(
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = ttl;
     ip[9] = 6;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     ip[20..ip_hdr_len].copy_from_slice(ip_opts);
     let ip_csum = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());

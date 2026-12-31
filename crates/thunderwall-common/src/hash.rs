@@ -4,16 +4,16 @@
 //! file watching, TLS credential fingerprinting, and Tier C sidecar heuristics.
 
 /// Standard FNV-1a 32-bit offset basis.
-pub const FNV1A_32_OFFSET: u32 = 0x811c_9dc5;
+const FNV1A_32_OFFSET: u32 = 0x811c_9dc5;
 /// Standard FNV-1a 32-bit prime.
-pub const FNV1A_32_PRIME: u32 = 0x0100_0193;
+const FNV1A_32_PRIME: u32 = 0x0100_0193;
 /// Standard FNV-1a 64-bit offset basis.
-pub const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 /// Standard FNV-1a 64-bit prime.
-pub const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Common two-part public suffixes handled by [`extract_etld1`].
-pub const TWO_PART_SUFFIXES: [&str; 16] = [
+const TWO_PART_SUFFIXES: [&str; 16] = [
     "co.uk", "org.uk", "gov.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
     "com.au", "co.jp", "co.kr", "com.br", "com.hk", "com.tw", "com.sg",
 ];
@@ -31,22 +31,47 @@ pub const fn fnv1a_32(bytes: &[u8]) -> u32 {
     hash
 }
 
-/// Extends an existing 64-bit FNV-1a hash state with `bytes`.
-#[inline]
-pub const fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    let mut idx = 0;
-    while idx < bytes.len() {
-        hash ^= bytes[idx] as u64;
-        hash = hash.wrapping_mul(FNV1A_64_PRIME);
-        idx += 1;
+/// Incremental FNV-1a for non-contiguous input such as files and flow keys.
+#[derive(Clone, Copy, Debug)]
+pub struct Fnv1a64(u64);
+
+impl Default for Fnv1a64 {
+    fn default() -> Self {
+        Self::new()
     }
-    hash
+}
+
+impl Fnv1a64 {
+    pub const fn new() -> Self {
+        Self(FNV1A_64_OFFSET)
+    }
+
+    #[inline]
+    const fn push(&mut self, byte: u8) {
+        self.0 = (self.0 ^ byte as u64).wrapping_mul(FNV1A_64_PRIME);
+    }
+
+    #[inline]
+    pub const fn update(&mut self, bytes: &[u8]) {
+        let mut idx = 0;
+        while idx < bytes.len() {
+            self.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+
+    #[inline]
+    pub const fn finish(self) -> u64 {
+        self.0
+    }
 }
 
 /// Computes the 64-bit FNV-1a hash of `bytes`.
 #[inline]
 pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
-    fnv1a_64_update(FNV1A_64_OFFSET, bytes)
+    let mut hash = Fnv1a64::new();
+    hash.update(bytes);
+    hash.finish()
 }
 
 /// Computes the 64-bit FNV-1a hash over ASCII-lowercased `bytes` (e.g., DNS names / SNI).
@@ -54,17 +79,16 @@ pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// Trailing dots are hashed verbatim; callers that normalize FQDNs should trim `.` first.
 #[inline]
 pub const fn fnv1a_64_ascii_lower(bytes: &[u8]) -> u64 {
-    let mut hash = FNV1A_64_OFFSET;
+    let mut hash = Fnv1a64::new();
     let mut idx = 0;
     while idx < bytes.len() {
-        hash ^= bytes[idx].to_ascii_lowercase() as u64;
-        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+        hash.push(bytes[idx].to_ascii_lowercase());
         idx += 1;
     }
-    hash
+    hash.finish()
 }
 
-/// Returns `true` when `suffix` matches one of [`TWO_PART_SUFFIXES`] ASCII case-insensitively.
+/// Returns `true` when `suffix` matches a supported two-part public suffix, ignoring ASCII case.
 #[inline]
 pub fn is_two_part_suffix(suffix: &str) -> bool {
     TWO_PART_SUFFIXES
@@ -74,7 +98,7 @@ pub fn is_two_part_suffix(suffix: &str) -> bool {
 
 /// Extracts the registrable domain (`eTLD+1`) as a subslice of `domain`.
 ///
-/// Trims trailing `.` characters, matches [`TWO_PART_SUFFIXES`] case-insensitively, and
+/// Trims trailing `.` characters, uses [`is_two_part_suffix`], and
 /// preserves the original casing of the returned subslice.
 pub fn extract_etld1(domain: &str) -> &str {
     let trimmed = domain.trim_end_matches('.');
@@ -101,9 +125,58 @@ pub fn extract_etld1(domain: &str) -> &str {
     last_two
 }
 
+/// Stable, direction-independent tunnel identity. Zero is reserved for an absent tunnel.
+/// Address fields use the same right-padded encoding as the pinned flow key.
+pub fn tunnel_identity(
+    ips: crate::IpAddrPair,
+    proto: crate::IpProto,
+    depth: u8,
+    gre_key: Option<u32>,
+) -> u64 {
+    use crate::ip::FlowIpBytes;
+    if depth == 0 {
+        return 0;
+    }
+    let ordered = if ips.src() <= ips.dst() {
+        ips
+    } else {
+        ips.reversed()
+    };
+    let mut hash = Fnv1a64::new();
+    hash.update(&[
+        depth,
+        proto.raw(),
+        ips.version().as_u8(),
+        u8::from(gre_key.is_some()),
+    ]);
+    hash.update(FlowIpBytes::encode(ordered.src()).octets());
+    hash.update(FlowIpBytes::encode(ordered.dst()).octets());
+    hash.update(&gre_key.unwrap_or_default().to_be_bytes());
+    hash.finish() | 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_ids_preserve_direction_independence_and_gre_key_presence() {
+        use crate::{IpAddrPair, IpProto};
+        let ips = IpAddrPair::V6(
+            "2001:db8::1".parse().unwrap(),
+            "2001:db8::2".parse().unwrap(),
+        );
+        assert_eq!(tunnel_identity(ips, IpProto::GRE, 0, None), 0);
+        for (gre_key, expected) in [
+            (None, 0x4716_c0f7_64d2_4891),
+            (Some(0), 0xcaf9_a748_de86_d5ef),
+            (Some(0x1234_5678), 0xf212_0fbd_cfdd_c38f),
+        ] {
+            for pair in [ips, ips.reversed()] {
+                assert_eq!(tunnel_identity(pair, IpProto::GRE, 2, gre_key), expected);
+            }
+        }
+    }
 
     #[test]
     fn fnv1a_vectors_and_streaming_update() {
@@ -112,8 +185,10 @@ mod tests {
         assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
-        let inc = fnv1a_64_update(fnv1a_64_update(FNV1A_64_OFFSET, b"foo"), b"bar");
-        assert_eq!(inc, fnv1a_64(b"foobar"));
+        let mut inc = Fnv1a64::new();
+        inc.update(b"foo");
+        inc.update(b"bar");
+        assert_eq!(inc.finish(), fnv1a_64(b"foobar"));
         assert_eq!(
             fnv1a_64_ascii_lower(b"Example.COM"),
             fnv1a_64(b"example.com")

@@ -4,13 +4,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use thunderwall_common::{
-    CanonicalFlowKey, DomainHash, Etld1Hash, FACT_JA4T, IpProto, Ja4Hash, MonotonicNs, MonotonicSec,
+    CanonicalFlowKey, DomainHash, Etld1Hash, FactMask, IpProto, Ja4Hash, MonotonicNs, MonotonicSec,
 };
 use thunderwall_dpi::flow::FlowEntry;
 use thunderwall_dpi::flow_slab::EvictedFlow;
 use thunderwall_dpi::parsers::ja4t::parse_ja4t;
 use thunderwall_dpi::parsers::quic::QuicCryptoReasm;
-use thunderwall_dpi::reasm::DEFAULT_MAX_FLOW_BYTES;
+use thunderwall_dpi::reasm::ReasmStream;
 use thunderwall_dpi::{AppPluginDispatcher, DnsCache, FlowIdx, parsers::tls::TlsScratch};
 use thunderwall_io::parse::{
     L4Header, ParsedFrame, ParsedIp, parse_frame, parse_ip_packet_with_l4_csum,
@@ -18,7 +18,7 @@ use thunderwall_io::parse::{
 use thunderwall_io::{IoError, PacketIo};
 use thunderwall_policy::{LiveDataSetStore, PolicySnapshot, RuleAction, RuleMode};
 
-use eval::{EvalCtx, EvalInput, evaluate_packet, packet_meta_from_parsed, tunnel_identity_hash};
+use eval::{EvalCtx, EvalInput, evaluate_packet, tunnel_identity_hash};
 
 macro_rules! eval_ctx {
     ($self:expr, $now:expr) => {
@@ -127,7 +127,7 @@ pub struct InspectionPipeline {
     eager_quic: QuicCryptoReasm,
     store: FlowStore,
     dns_cache: DnsCache,
-    trusted_dns_servers: HashSet<[u8; 16]>,
+    trusted_dns_servers: HashSet<std::net::IpAddr>,
     pending_dns: PendingDnsTable,
     scratch: Box<[u8]>,
     tls_scratch: TlsScratch,
@@ -163,7 +163,7 @@ impl InspectionPipeline {
             dns_cache,
             trusted_dns_servers: config.trusted_dns_servers.clone(),
             pending_dns,
-            scratch: vec![0u8; DEFAULT_MAX_FLOW_BYTES].into_boxed_slice(),
+            scratch: vec![0u8; ReasmStream::MAX_BYTES].into_boxed_slice(),
             tls_scratch: TlsScratch::new(),
             plugin_dispatcher: None,
         }
@@ -582,7 +582,7 @@ impl InspectionPipeline {
                 self.store.flows.touch(idx, now);
             }
         }
-        let meta = packet_meta_from_parsed(pkt);
+        let meta = pkt.packet_meta();
         if bypass {
             // A different tunnel or the peer of an invalidated allow must
             // not seed reassembly, decide the flow, or populate the L0 maps.
@@ -596,9 +596,13 @@ impl InspectionPipeline {
                 && flags.is_syn()
                 && !flags.is_ack()
                 && !flags.is_rst()
-                && (self.snapshot.policy.all_needed_facts() & FACT_JA4T) != 0
+                && self
+                    .snapshot
+                    .policy
+                    .all_needed_facts()
+                    .intersects(FactMask::JA4T)
             {
-                parse_ja4t(flags.bits(), window, options)
+                parse_ja4t(flags, window, options)
             } else {
                 None
             };

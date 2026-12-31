@@ -1,16 +1,13 @@
-use thunderwall_dpi::{
-    DEFAULT_FRAG_TIMEOUT_MS, DEFAULT_MAX_DATAGRAM_BYTES, DEFAULT_MAX_DATAGRAMS, FragAddrs,
-    FragError, FragInput, FragKey, FragStatus, IpFragReasm,
-};
+use thunderwall_dpi::{FragAddrs, FragError, FragInput, FragKey, FragStatus, IpFragReasm};
 
 fn v4_key(ident: u16) -> FragKey {
-    FragKey::ipv4([10, 0, 0, 1], [10, 0, 0, 2], ident, 17, 0)
+    FragKey::ipv4([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), ident, 17, 0)
 }
 
 fn v6_key(ident: u32) -> FragKey {
     FragKey::ipv6(
-        [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-        [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+        [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1].into(),
+        [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2].into(),
         ident,
         17,
         10,
@@ -30,12 +27,9 @@ fn frag(key: FragKey, offset: u16, mf: bool, payload: &[u8], now_ms: u64) -> Fra
 #[test]
 fn defaults_match_spec() {
     let reasm = IpFragReasm::new();
-    assert_eq!(reasm.max_datagrams(), DEFAULT_MAX_DATAGRAMS);
-    assert_eq!(reasm.max_datagram_bytes(), DEFAULT_MAX_DATAGRAM_BYTES);
-    assert_eq!(reasm.timeout_ms(), DEFAULT_FRAG_TIMEOUT_MS);
-    assert_eq!(DEFAULT_MAX_DATAGRAMS, 64);
-    assert_eq!(DEFAULT_MAX_DATAGRAM_BYTES, 16_384);
-    assert_eq!(DEFAULT_FRAG_TIMEOUT_MS, 50);
+    assert_eq!(reasm.max_datagrams(), 64);
+    assert_eq!(reasm.max_datagram_bytes(), 16_384);
+    assert_eq!(reasm.timeout_ms(), 50);
     assert_eq!(reasm.active_datagrams(), 0);
 }
 
@@ -260,17 +254,17 @@ fn alignment_empty_and_size_bounds_rejected() {
         FragStatus::Rejected(FragError::Malformed)
     );
     // Typed FragAddrs keeps IPv4 and IPv6 shapes distinct and prevents mismatched versions.
-    assert_eq!(key.ip_version(), 4);
-    assert!(matches!(
+    assert_eq!(key.ip_version(), thunderwall_common::IpVersion::V4);
+    assert_eq!(
         key.addrs,
         FragAddrs::V4 {
-            src: [10, 0, 0, 1],
-            dst: [10, 0, 0, 2],
+            src: [10, 0, 0, 1].into(),
+            dst: [10, 0, 0, 2].into(),
             ident: 0x6666,
         }
-    ));
+    );
     let k6 = v6_key(0x0001_6666);
-    assert_eq!(k6.ip_version(), 6);
+    assert_eq!(k6.ip_version(), thunderwall_common::IpVersion::V6);
     assert!(matches!(
         k6.addrs,
         FragAddrs::V6 {

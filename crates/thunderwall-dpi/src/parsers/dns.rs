@@ -1,10 +1,11 @@
 //! Zero-allocation DNS wire parser extracting objective atomic fields.
 
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use core::net::{IpAddr, Ipv4Addr};
 
 use thunderwall_common::{InlineStr, InlineVec};
 
-use crate::hash::extract_etld1;
+use thunderwall_common::hash::extract_etld1;
+use thunderwall_common::ip::parse_ip_bytes;
 
 const DNS_HEADER_LEN: usize = 12;
 const MAX_QUESTIONS: u16 = 4;
@@ -375,16 +376,10 @@ impl RrCursor<'_> {
 }
 
 fn decode_answer_ip(rtype: u16, rdata: &[u8]) -> Option<IpAddr> {
-    if rtype == RTYPE_A && rdata.len() == 4 {
-        Some(IpAddr::V4(Ipv4Addr::new(
-            rdata[0], rdata[1], rdata[2], rdata[3],
-        )))
-    } else if rtype == RTYPE_AAAA && rdata.len() == 16 {
-        let mut octets = [0u8; 16];
-        octets.copy_from_slice(rdata);
-        Some(IpAddr::V6(Ipv6Addr::from(octets)))
-    } else {
-        None
+    match rtype {
+        RTYPE_A => parse_ip_bytes(rdata).filter(IpAddr::is_ipv4),
+        RTYPE_AAAA => parse_ip_bytes(rdata).filter(IpAddr::is_ipv6),
+        _ => None,
     }
 }
 
@@ -471,6 +466,23 @@ fn decode_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::net::Ipv6Addr;
+
+    #[test]
+    fn dns_answer_family_must_match_the_record_type() {
+        let v4 = Ipv4Addr::UNSPECIFIED.octets();
+        let v6 = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+        assert_eq!(decode_answer_ip(RTYPE_A, &v6.octets()), None);
+        assert_eq!(decode_answer_ip(RTYPE_AAAA, &v4), None);
+        assert_eq!(
+            decode_answer_ip(RTYPE_AAAA, &v6.octets()),
+            Some(IpAddr::V6(v6))
+        );
+        assert_eq!(
+            decode_answer_ip(RTYPE_A, &v4),
+            Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        );
+    }
 
     fn push_name(buf: &mut Vec<u8>, name: &str) {
         for label in name.split('.') {

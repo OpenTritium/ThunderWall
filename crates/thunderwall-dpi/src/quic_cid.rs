@@ -4,20 +4,11 @@
 use core::fmt;
 use core::net::IpAddr;
 
-use thunderwall_common::{DomainHash, Etld1Hash, InlineStr, Ja4Hash, MonotonicSec};
+use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash, MonotonicSec};
 
 use crate::lru_map::FixedLruMap;
-use crate::parsers::quic::{TrackedQuicCid, is_quic_short_header};
-use crate::parsers::tls::{Ja4Fingerprint, SniField};
-
-/// Minimum Connection ID length accepted into [`QuicCidTable`] to limit accidental collisions.
-pub const QUIC_MIN_TRACKED_CID_LEN: usize = 4;
-/// Maximum QUIC Connection ID length defined by RFC 9000 §17.2.
-pub const QUIC_MAX_CID_LEN: usize = 20;
-/// Default fixed slot capacity of [`QuicCidTable`].
-pub const DEFAULT_QUIC_CID_CAPACITY: usize = 1_024;
-/// Default lazy expiry TTL (seconds) for entries in [`QuicCidTable`].
-pub const DEFAULT_QUIC_CID_TTL_SEC: u32 = 300;
+use crate::parsers::quic::{QuicVersion, TrackedQuicCid, is_quic_short_header};
+use crate::parsers::tls::{Alpn, Ja4Fingerprint, SniField};
 
 /// Server transport endpoint scoping a [`QuicCidKey`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -41,7 +32,7 @@ impl QuicCidKey {
     }
 
     /// Builds a validated [`QuicCidKey`], returning `None` if `raw_cid.len()` is outside
-    /// `QUIC_MIN_TRACKED_CID_LEN..=QUIC_MAX_CID_LEN`.
+    /// `TrackedQuicCid::MIN_LEN..=QuicCid::MAX_LEN`.
     #[inline]
     pub fn from_slice(server: ServerEndpoint, raw_cid: &[u8]) -> Option<Self> {
         let cid = TrackedQuicCid::parse(raw_cid)?;
@@ -62,12 +53,12 @@ impl QuicCidKey {
 }
 
 /// Cached handshake facts and verdict state carried across passive QUIC CID migration.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuicCidEntry {
-    pub version: u32,
+    pub version: QuicVersion,
     pub sni: SniField,
     pub has_ech: bool,
-    pub alpn: InlineStr<255>,
+    pub alpn: Alpn,
     pub ja4: Option<Ja4Fingerprint>,
     pub sni_hash: DomainHash,
     pub etld1_hash: Etld1Hash,
@@ -77,6 +68,22 @@ pub struct QuicCidEntry {
 }
 
 impl QuicCidEntry {
+    /// Starts a cache entry for a supported wire version with no handshake facts yet.
+    pub const fn new(version: QuicVersion) -> Self {
+        Self {
+            version,
+            sni: SniField::Absent,
+            has_ech: false,
+            alpn: Alpn::EMPTY,
+            ja4: None,
+            sni_hash: DomainHash::ZERO,
+            etld1_hash: Etld1Hash::ZERO,
+            ja4_hash: Ja4Hash::ZERO,
+            blocked: false,
+            last_seen_sec: MonotonicSec::ZERO,
+        }
+    }
+
     /// Returns the cached SNI slice when present and valid `UTF-8`.
     #[inline]
     pub fn sni(&self) -> Option<&str> {
@@ -103,6 +110,11 @@ pub struct QuicCidTable {
 }
 
 impl QuicCidTable {
+    /// Default maximum number of tracked connection IDs.
+    pub const DEFAULT_CAPACITY: usize = 1_024;
+    /// Default lazy expiry interval in seconds.
+    pub const DEFAULT_TTL_SEC: u32 = 300;
+
     /// Allocates a new fixed-capacity table; no heap allocation occurs on insert or lookup.
     ///
     /// # Panics
@@ -248,16 +260,15 @@ mod tests {
 
     use super::*;
 
-    fn ep4(ip: [u8; 4], port: u16) -> ServerEndpoint {
+    fn ep4(ip: Ipv4Addr, port: u16) -> ServerEndpoint {
         ServerEndpoint {
-            ip: IpAddr::V4(Ipv4Addr::from(ip)),
+            ip: IpAddr::V4(ip),
             port,
         }
     }
 
     fn sample_entry(sni: &str, blocked: bool, now_sec: u32) -> QuicCidEntry {
         QuicCidEntry {
-            version: 1,
             sni: SniField::from_raw(sni.as_bytes()),
             ja4: Ja4Fingerprint::try_from_bytes(b"q13d0304h3_000000000000_000000000000"),
             sni_hash: DomainHash::new(0x1234),
@@ -265,7 +276,7 @@ mod tests {
             ja4_hash: Ja4Hash::new(0x9abc),
             blocked,
             last_seen_sec: MonotonicSec::new(now_sec),
-            ..QuicCidEntry::default()
+            ..QuicCidEntry::new(QuicVersion::V1)
         }
     }
 
@@ -278,7 +289,7 @@ mod tests {
 
     #[test]
     fn validates_cid_bounds_and_active_len_mask() {
-        let srv = ep4([10, 0, 0, 2], 443);
+        let srv = ep4([10, 0, 0, 2].into(), 443);
         let srv_v6 = ServerEndpoint {
             ip: IpAddr::V6(Ipv4Addr::new(10, 0, 0, 2).to_ipv6_mapped()),
             port: 443,
@@ -317,7 +328,7 @@ mod tests {
         assert!(
             table
                 .lookup_short_header(
-                    ep4([10, 0, 0, 3], 443),
+                    ep4([10, 0, 0, 3].into(), 443),
                     &short_pkt(&[1, 2, 3, 4, 9, 9, 9, 9]),
                     MonotonicSec::new(15),
                 )
@@ -326,7 +337,7 @@ mod tests {
         assert!(
             table
                 .lookup_short_header(
-                    ep4([10, 0, 0, 2], 8443),
+                    ep4([10, 0, 0, 2].into(), 8443),
                     &short_pkt(&[1, 2, 3, 4, 9, 9, 9, 9]),
                     MonotonicSec::new(15),
                 )
@@ -369,7 +380,7 @@ mod tests {
         let unparsed_entry = QuicCidEntry {
             sni: SniField::PresentUnparsed,
             last_seen_sec: MonotonicSec::new(10),
-            ..QuicCidEntry::default()
+            ..QuicCidEntry::new(QuicVersion::V1)
         };
         assert!(!table.insert(k_unparsed, unparsed_entry));
         let got_unparsed = table.lookup(&k_unparsed, MonotonicSec::new(11)).unwrap();
@@ -381,7 +392,7 @@ mod tests {
 
     #[test]
     fn enforces_lru_eviction_updates_len_mask_and_lazy_ttl_expiry() {
-        let srv = ep4([10, 1, 0, 2], 443);
+        let srv = ep4([10, 1, 0, 2].into(), 443);
         let mut table = QuicCidTable::new(2, 30);
         let k_a = QuicCidKey::from_slice(srv, &[0xa1, 0xa2, 0xa3, 0xa4]).unwrap();
         let k_b =
@@ -421,7 +432,7 @@ mod tests {
 
     #[test]
     fn reap_expired_clears_stale_tail_and_updates_active_len_mask() {
-        let srv = ep4([10, 2, 0, 2], 443);
+        let srv = ep4([10, 2, 0, 2].into(), 443);
         let mut table = QuicCidTable::new(4, 30);
         let k4 = QuicCidKey::from_slice(srv, &[1, 2, 3, 4]).unwrap();
         let k8 = QuicCidKey::from_slice(srv, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();

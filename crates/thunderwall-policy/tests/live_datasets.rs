@@ -1,7 +1,8 @@
-use thunderwall_common::{FACT_DNS, FACT_TLS};
+use thunderwall_common::FactMask;
+use thunderwall_common::PacketMeta;
 use thunderwall_policy::{
-    FactView, FieldId, LiveDataSetKind, LiveDataSetStore, PacketMeta, PolicyCompiler, PortRange,
-    RuleAction, RuleMode, RuleSpec,
+    FactView, FieldId, LiveDataSetKind, LiveDataSetStore, PolicyCompiler, PortRange, RuleAction,
+    RuleMode, RuleSpec,
 };
 
 struct TestView<'a> {
@@ -85,9 +86,9 @@ fn cel_in_dataset_matches_domains_and_ja4_and_tracks_needed_facts() {
         },
     ];
     let snap = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
-    assert_ne!(snap.rules()[0].needed_facts & FACT_TLS, 0);
-    assert_ne!(snap.rules()[1].needed_facts & FACT_TLS, 0);
-    assert_ne!(snap.rules()[2].needed_facts & FACT_DNS, 0);
+    assert!(snap.rules()[0].needed_facts.intersects(FactMask::TLS));
+    assert!(snap.rules()[1].needed_facts.intersects(FactMask::TLS));
+    assert!(snap.rules()[2].needed_facts.intersects(FactMask::DNS));
 
     let mut ds = LiveDataSetStore::new();
     ds.apply_patch(
@@ -108,12 +109,7 @@ fn cel_in_dataset_matches_domains_and_ja4_and_tracks_needed_facts() {
     )
     .expect("bad_ja4");
 
-    let tcp_meta = PacketMeta {
-        ip_version: 4,
-        ip_proto: 6,
-        dst_port: 443,
-        ..PacketMeta::default()
-    };
+    let tcp_meta = PacketMeta::from_ipv4([0; 4].into(), [0; 4].into(), 0, 443, 6, 0);
     let mut v1 = TestView {
         datasets: &ds,
         sni: "a.bad.org",
@@ -121,7 +117,8 @@ fn cel_in_dataset_matches_domains_and_ja4_and_tracks_needed_facts() {
         qname: "",
     };
     assert_eq!(
-        snap.eval_lazy(&tcp_meta, &mut v1, 0, |m, _| m).action,
+        snap.eval_lazy(&tcp_meta, &mut v1, FactMask::EMPTY, |m, _| m)
+            .action,
         RuleAction::Drop
     );
     let mut v2 = TestView {
@@ -131,7 +128,8 @@ fn cel_in_dataset_matches_domains_and_ja4_and_tracks_needed_facts() {
         qname: "",
     };
     assert_eq!(
-        snap.eval_lazy(&tcp_meta, &mut v2, 0, |m, _| m).action,
+        snap.eval_lazy(&tcp_meta, &mut v2, FactMask::EMPTY, |m, _| m)
+            .action,
         RuleAction::Drop
     );
     let mut v3 = TestView {
@@ -141,16 +139,12 @@ fn cel_in_dataset_matches_domains_and_ja4_and_tracks_needed_facts() {
         qname: "",
     };
     assert_eq!(
-        snap.eval_lazy(&tcp_meta, &mut v3, 0, |m, _| m).action,
+        snap.eval_lazy(&tcp_meta, &mut v3, FactMask::EMPTY, |m, _| m)
+            .action,
         RuleAction::Allow
     );
 
-    let dns_meta = PacketMeta {
-        ip_version: 4,
-        ip_proto: 17,
-        dst_port: 53,
-        ..PacketMeta::default()
-    };
+    let dns_meta = PacketMeta::from_ipv4([0; 4].into(), [0; 4].into(), 0, 53, 17, 0);
     let mut v4 = TestView {
         datasets: &ds,
         sni: "",
@@ -158,7 +152,8 @@ fn cel_in_dataset_matches_domains_and_ja4_and_tracks_needed_facts() {
         qname: "c2.BAD.ORG.",
     };
     assert_eq!(
-        snap.eval_lazy(&dns_meta, &mut v4, 0, |m, _| m).action,
+        snap.eval_lazy(&dns_meta, &mut v4, FactMask::EMPTY, |m, _| m)
+            .action,
         RuleAction::Drop
     );
 }

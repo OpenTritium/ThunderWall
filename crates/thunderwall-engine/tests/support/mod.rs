@@ -1,6 +1,14 @@
 //! Shared wire fixtures for the integration tests. Keep the checksum calculation
 //! independent of the production parser so mistakes cannot cancel each other out.
 
+use std::net::Ipv4Addr;
+use thunderwall_common::{IpProto, TcpFlags};
+
+pub mod quic;
+
+pub const CLIENT: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 10);
+pub const SERVER: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
+
 pub fn internet_checksum(bytes: &[u8]) -> u16 {
     let mut sum = 0u32;
     let mut i = 0;
@@ -17,7 +25,7 @@ pub fn internet_checksum(bytes: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn ipv4(src: [u8; 4], dst: [u8; 4], proto: u8, payload_len: usize) -> Vec<u8> {
+fn ipv4(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, payload_len: usize) -> Vec<u8> {
     let ip_len = 20 + payload_len;
     let mut f = Vec::with_capacity(14 + ip_len);
     f.extend_from_slice(&[0xaa; 6]);
@@ -28,8 +36,8 @@ fn ipv4(src: [u8; 4], dst: [u8; 4], proto: u8, payload_len: usize) -> Vec<u8> {
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = proto;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let ip_csum = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
     f.extend_from_slice(&ip);
@@ -39,30 +47,30 @@ fn ipv4(src: [u8; 4], dst: [u8; 4], proto: u8, payload_len: usize) -> Vec<u8> {
 
 #[expect(clippy::too_many_arguments)]
 pub fn tcp_frame(
-    src: [u8; 4],
-    dst: [u8; 4],
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
     sp: u16,
     dp: u16,
     seq: u32,
     ack: u32,
-    flags: u8,
+    flags: TcpFlags,
     payload: &[u8],
 ) -> Vec<u8> {
     let tcp_len = 20 + payload.len();
-    let mut f = ipv4(src, dst, 6, tcp_len);
+    let mut f = ipv4(src, dst, IpProto::TCP.raw(), tcp_len);
     let mut tcp = vec![0u8; tcp_len];
     tcp[0..2].copy_from_slice(&sp.to_be_bytes());
     tcp[2..4].copy_from_slice(&dp.to_be_bytes());
     tcp[4..8].copy_from_slice(&seq.to_be_bytes());
     tcp[8..12].copy_from_slice(&ack.to_be_bytes());
     tcp[12] = 0x50;
-    tcp[13] = flags;
+    tcp[13] = flags.bits();
     tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
     tcp[20..].copy_from_slice(payload);
 
     let mut pseudo = Vec::with_capacity(12 + tcp_len);
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
     pseudo.push(0);
     pseudo.push(6);
     pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
@@ -73,14 +81,29 @@ pub fn tcp_frame(
     f
 }
 
-pub fn build_eth_ipv4_tcp(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
-    tcp_frame(src, dst, sp, dp, 1, 0, 0x18, payload)
+pub fn build_eth_ipv4_tcp(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    sp: u16,
+    dp: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    tcp_frame(
+        src,
+        dst,
+        sp,
+        dp,
+        1,
+        0,
+        TcpFlags::PSH.with(TcpFlags::ACK),
+        payload,
+    )
 }
 
 /// IPv4 allows a zero UDP checksum. Tests of checksum validation build their own.
-pub fn udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+pub fn udp_frame(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
     let udp_len = 8 + payload.len();
-    let mut f = ipv4(src, dst, 17, udp_len);
+    let mut f = ipv4(src, dst, IpProto::UDP.raw(), udp_len);
     let mut udp = vec![0u8; udp_len];
     udp[0..2].copy_from_slice(&sp.to_be_bytes());
     udp[2..4].copy_from_slice(&dp.to_be_bytes());

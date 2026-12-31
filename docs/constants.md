@@ -1,0 +1,48 @@
+# 常量归属与 Rust API 迁移
+
+每个协议值、位分配和默认值都有一个维护位置。调用方优先使用能表达含义的类型，在读写报文、系统调用、BPF map 和 RPC 消息时才按边界要求转换。修改默认值时，先确认它属于哪一层。
+
+地址与流键的迁移见 [IP 地址与流键](ip-addresses.md)，包含 BPF map、RPC、DNS 缓存与插件接口的约定。
+
+## 从哪里改
+
+| 要改的契约 | 定义位置 | 一致性检查 |
+| --- | --- | --- |
+| 以太网、VLAN、IP 协议和 TCP 标志 | [common/types.rs](../crates/thunderwall-common/src/types.rs) 中的 `EtherType`、`VlanId`、`IpProto`、`TcpFlags`、`NormFlags` | 开启 Linux I/O 后，测试将协议编号与 `libc` 逐项对照 |
+| 报头长度、分片偏移和解析上限 | [common/wire.rs](../crates/thunderwall-common/src/wire.rs) | XDP 和用户态共用上限。用户态的普通解析与分片重组共用 [IPv6 扩展头遍历](../crates/thunderwall-io/src/parse/ip.rs) |
+| 事实请求、遥测信号、配置和覆盖表 | [common/masks.rs](../crates/thunderwall-common/src/masks.rs) | `FactMask`、`EvasionSignals`、`ConfigFlags`、`OverrideMask` 是独立类型。位位置由测试固定 |
+| BPF map 名称、固定路径与热重启 | [common/maps.rs](../crates/thunderwall-common/src/maps.rs) 的 `PinnedMap` 和 [eBPF 声明](../crates/thunderwall-ebpf/src/main.rs) | `check-all.sh` 用 `aya-obj` 读取编译后的 ELF，对比全部持久化 map 名称 |
+| Linux 接口与可移植编解码 | [AF_XDP](../crates/thunderwall-io/src/afxdp_abi.rs)、[NFQUEUE](../crates/thunderwall-io/src/nfqueue_abi.rs)、[BPF 系统调用](../crates/thunderwall-loader/src/syscall_evict.rs) | Linux 实现直接用 `libc` 和 `aya_obj::generated`。离线编解码保留定宽字段，在启用 Linux 后端时做编译期校验 |
+| 检查预算、规则容量和持久化 | [RuleSpec](../crates/thunderwall-policy/src/compiler.rs)、[CandidateMask2048](../crates/thunderwall-policy/src/lib.rs)、[LKG](../crates/thunderwall-policy/src/lkg.rs) | CLI 和热重载使用同一默认预算。快照的编码、读取、校验使用同一格式描述，测试独立固定 v1 文件头 |
+| 流表与 LRU 的槽位和索引 | [DPI 槽位类型](../crates/thunderwall-dpi/src/types.rs) | `slot_count` 保留空槽标记。`probe_table_len` 统一线性探测表的装载率和溢出检查。二级槽池可为空，带索引的表至少需要一个槽位 |
+| 重组容量和字节位图 | [TCP](../crates/thunderwall-dpi/src/reasm.rs)、[IP 分片](../crates/thunderwall-dpi/src/frag.rs)、[QUIC](../crates/thunderwall-dpi/src/parsers/quic/crypto_reasm.rs) | 各自决定容量和超时，共用 [位图计算](../crates/thunderwall-dpi/src/presence.rs)。分片桥按重组器的字节上限分配输出缓冲区 |
+| Wasm 字段容量、燃料和内存 | [AppPluginFacts](../crates/thunderwall-dpi/src/plugin.rs)、[Wasm 参数](../crates/thunderwall-wasm/src/filter.rs)、[Wasm ABI](../crates/thunderwall-wasm/src/abi.rs) | loader 与打包工具共用参数解析。输出字段偏移和总长度有编译期断言 |
+| 控制面超时和重试 | [OverrideTtl](../crates/thunderwall-api/src/control.rs)、[连接策略](../crates/thunderwall-rpc/src/connection.rs)、[RPC 监听](../crates/thunderwall-rpc/src/transport.rs) | L2 和反向隧道共用退避策略，TLS 与 UDS 共用并发限制。HTTP 指标与 webhook 保留各自的连接预算 |
+
+`thunderwall-common` 保持 `no_std` 和零外部依赖。涉及不同业务含义的相同数字可以独立调整，例如 TCP 重组窗口与 HTTP 头上限。测试中独立写出的协议字节、边界期望和旧版文件头用于检测兼容性回归。
+
+## 迁移已有调用方
+
+本次调整移除了旧的 Rust 别名。已部署 map 的字段宽度、信号位、Wasm ABI v1 与快照 v1 的编码保持不变。
+
+| 原调用 | 新调用 |
+| --- | --- |
+| `common::proto` 或 `io::parse` 的 `ETH_TYPE_*`、`IP_PROTO_*`、`TCP_*`、`NORM_*` | 从 `thunderwall_common` 导入对应类型。IPv6 封装用 `IpProto::IP6IP`，TCP 指纹入口 `parse_ja4t` 直接接收 `TcpFlags` |
+| `PINNED_MAP_NAMES`、手写 map 名称 | 遍历 `PinnedMap::ALL`，查找用 `PinnedMap::GLOBAL_CFG` 等。访问 ELF 或文件路径时调用 `name()` |
+| `GlobalCfg.l2_flags`、`CFG_FLAG_*`、`L2_FLAG_*` | `GlobalCfg.flags` 与 `ConfigFlags`。覆盖表用 `OverrideTarget::map()` 和 `OverrideMap::mask()` |
+| `FLOW_STATE_*`、手写封禁来源 | `AllowFlowState`、`BlockReason`。未命中规则仍用 `NO_MATCHED_RULE`，规则编号零是有效值 |
+| `FACT_*`、`EVASION_SIGNAL_*` | 用 `FactMask::TLS \| FactMask::DNS` 组合事实请求，遥测使用 `EvasionSignals`。原 `FACT_IP_FRAG` 位保留。RPC 信号通过 `bits()` 和 `from_bits()` 转换，保留未知位 |
+| `POLLIN_BIT`、`POLLOUT_BIT` 和 `PollAction::Sleep.events` | `AdaptivePoller::on_iteration(work)` 决定休眠。`AfXdpSocket::poll_pair` 按端口分别选择可写事件 |
+| 纳秒整数和手写换算 | `clock_monotonic_ns()` 返回 `MonotonicNs`，使用 `as_sec()`、`as_ms()`。分片桥的处理与回收接收同一种时间类型 |
+| `DEFAULT_MAX_FLOW_BYTES`、`MAX_PAGES_PER_FLOW`、`DEFAULT_MAX_DATAGRAMS`、`DEFAULT_MAX_DATAGRAM_BYTES`、`DEFAULT_FRAG_TIMEOUT_MS` | `ReasmStream::MAX_BYTES`、`ReasmStream::MAX_PAGES`。`IpFragReasm::default()` 提供默认配置，可从实例读取实际限制 |
+| `QUIC_VERSION_1`、`QUIC_VERSION_2` 和裸 CID 长度 | `QuicVersion::V1`、`QuicVersion::V2`、`QuicCid::MAX_LEN`、`TrackedQuicCid::MIN_LEN`。新缓存条目用 `QuicCidEntry::new(version)` |
+| `FetResult.is_fully_encrypted` 和裸豁免掩码 | 调用 `is_fully_encrypted()` 或 `exempted_by(FetExemption::KnownProtocol)` |
+| `MAX_OVERRIDE_TTL_SEC` 和 `INTERIM_*` | `OverrideTtl::MAX_SEC` 与 `StatsDeltaTracker` 的关联默认值。零秒撤销由 `OverrideOp::from_parts` 处理 |
+| `MAX_PLUGIN_PROTO_LEN`、`MAX_PLUGIN_DETAIL_LEN` 及 Wasm 同义名称 | `AppPluginFacts::MAX_PROTO_NAME_LEN`、`AppPluginFacts::MAX_DETAIL_LEN`，插件数量用 `PluginRegistry::MAX_PLUGINS` |
+| 直接导入 FNV 初值、乘数或重复导出的哈希函数 | 从 `thunderwall_common::hash` 导入函数，增量计算用 `Fnv1a64` |
+
+## 验证修改
+
+在仓库根目录运行 `bash scripts/check-all.sh --offline`。完整检查需安装 nightly、`rust-src` 和 `bpf-linker`，并已缓存依赖。设置 `SKIP_BPF_BUILD=1` 会同时跳过真实 ELF 构建和 map 清单比对。
+
+需要独立检查两条 Linux I/O 路径时，运行 `cargo test -p thunderwall-io --all-features`。修改发布或热重启行为后，按[部署手册](deployment-runbook.md)在快照虚拟机内复核。

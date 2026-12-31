@@ -135,22 +135,22 @@ fn split_sni_symbolic_dns_lkg_and_eviction_hash_parity() {
         PolicyCompiler::compile(&decoded.rules, decoded.default_action).expect("compile");
 
     let split_evil = build_eth_ipv4_tcp(
-        [10, 0, 0, 1],
-        [93, 184, 216, 34],
+        [10, 0, 0, 1].into(),
+        [93, 184, 216, 34].into(),
         51001,
         443,
         &build_split_sni_client_hello("Sub.Evil.com"),
     );
     let split_safe = build_eth_ipv4_tcp(
-        [10, 0, 0, 1],
-        [93, 184, 216, 34],
+        [10, 0, 0, 1].into(),
+        [93, 184, 216, 34].into(),
         51002,
         443,
         &build_split_sni_client_hello("www.allowed.example"),
     );
     let dns_exfil = build_eth_ipv4_udp(
-        [10, 0, 0, 2],
-        [8, 8, 8, 8],
+        [10, 0, 0, 2].into(),
+        [8, 8, 8, 8].into(),
         51003,
         53,
         &build_dns_txt_query(0x9999, &"a".repeat(52), "tunnel.example"),
@@ -172,7 +172,7 @@ fn split_sni_symbolic_dns_lkg_and_eviction_hash_parity() {
         report
             .decisions()
             .iter()
-            .find(|d| d.flow_key.ep0_port == port || d.flow_key.ep1_port == port)
+            .find(|d| d.flow_key.ports().contains(&port))
             .expect("decision present")
     };
 
@@ -191,26 +191,15 @@ fn split_sni_symbolic_dns_lkg_and_eviction_hash_parity() {
     // Cross-crate hash parity: feed hashes computed by `thunderwall-dpi` into
     // `thunderwall-policy::should_evict_established` under an updated rule snapshot.
     let updated = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("recompile");
-    let mut src_ip = [0u8; 16];
-    src_ip[..4].copy_from_slice(&[10, 0, 0, 1]);
-    let mut dst_ip = [0u8; 16];
-    dst_ip[..4].copy_from_slice(&[93, 184, 216, 34]);
-
     let fp_evil = EstablishedFingerprint {
-        src_ip,
-        dst_ip,
-        ip_version: 4,
-        ip_proto: 6,
-        src_port: 51001,
-        dst_port: 443,
-        vlan_id: 0,
+        meta: d_evil.packet_meta(),
         sni_hash: DomainHash::new(d_evil.sni_hash),
         etld1_hash: Etld1Hash::new(d_evil.etld1_hash),
         ja4_hash: Ja4Hash::new(d_evil.ja4_hash),
         app_proto_id: AppProtoId::Unknown,
     };
     let fp_safe = EstablishedFingerprint {
-        src_port: 51002,
+        meta: d_safe.packet_meta(),
         sni_hash: DomainHash::new(d_safe.sni_hash),
         etld1_hash: Etld1Hash::new(d_safe.etld1_hash),
         ja4_hash: Ja4Hash::new(d_safe.ja4_hash),

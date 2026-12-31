@@ -2,6 +2,7 @@
 
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
+use thunderwall_common::EvasionSignals;
 
 use lru::LruCache;
 use thunderwall_api::Action as ApiAction;
@@ -9,7 +10,8 @@ use thunderwall_rpc::FlowEvent;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 
 use crate::allowlist::IpAllowlist;
-use crate::window::{DualBucket, parse_ip_bytes, proto_action_to_api};
+use crate::window::{DualBucket, proto_action_to_api};
+use thunderwall_common::PacketMeta;
 
 /// Policy knobs controlling how [`AutoEscalator`] scores and escalates repeated offenders.
 #[derive(Clone, Debug)]
@@ -62,7 +64,7 @@ pub struct VerdictSignal {
     pub src_ip: IpAddr,
     pub dst_port: Option<u16>,
     pub action: ApiAction,
-    pub evasion_signals: u32,
+    pub evasion_signals: EvasionSignals,
 }
 
 /// Escalation instruction emitted when a source IP crosses [`EscalatorConfig::threshold`].
@@ -75,23 +77,17 @@ pub struct EscalationAction {
     pub reason: String,
 }
 
-/// Extracts a directional [`VerdictSignal`] from a `FlowEvent` if it carries a valid `src_ip`.
+/// Extracts a directional [`VerdictSignal`] from a `FlowEvent` if it carries a valid flow key.
 pub fn extract_verdict_signal(event: &FlowEvent) -> Option<VerdictSignal> {
     let Some(EventPayload::Verdict(verdict)) = event.payload.as_ref() else {
         return None;
     };
-    let key = verdict.key.as_option()?;
-    let src_ip = parse_ip_bytes(&key.src_ip)?;
-    let dst_port = if key.dst_port == 0 {
-        None
-    } else {
-        u16::try_from(key.dst_port).ok()
-    };
+    let packet = PacketMeta::try_from(verdict.key.as_option()?).ok()?;
     Some(VerdictSignal {
-        src_ip,
-        dst_port,
+        src_ip: packet.ips.src(),
+        dst_port: (packet.dst_port != 0).then_some(packet.dst_port),
         action: proto_action_to_api(verdict.action),
-        evasion_signals: verdict.evasion_signals,
+        evasion_signals: EvasionSignals::from_bits(verdict.evasion_signals),
     })
 }
 
@@ -100,7 +96,7 @@ struct EscalatorBucket {
     score: u32,
     ports: [u64; 4],
     port_bonus_applied: bool,
-    last_evasion_mask: u32,
+    last_evasion_mask: EvasionSignals,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -185,7 +181,8 @@ impl AutoEscalator {
         let delta = self.signal_score(&signal);
         let tracks_ports = self.config.port_scan_threshold > 0
             && (is_drop
-                || (signal.evasion_signals != 0 && (!is_shadow || self.config.shadow_weight > 0)));
+                || (!signal.evasion_signals.is_empty()
+                    && (!is_shadow || self.config.shadow_weight > 0)));
         if delta == 0 && !(tracks_ports && signal.dst_port.is_some()) {
             return None;
         }
@@ -229,10 +226,10 @@ impl AutoEscalator {
         }
 
         let mut reasons = Vec::new();
-        if entry.window.cur.last_evasion_mask != 0 {
+        if !entry.window.cur.last_evasion_mask.is_empty() {
             reasons.push(format!(
                 "evasion=0x{:x}",
-                entry.window.cur.last_evasion_mask
+                entry.window.cur.last_evasion_mask.bits()
             ));
         }
         if entry.window.cur.port_bonus_applied {
@@ -269,7 +266,7 @@ impl AutoEscalator {
             score = score.saturating_add(self.config.shadow_weight);
         }
         if is_drop || !is_shadow || self.config.shadow_weight > 0 {
-            let bits = signal.evasion_signals.count_ones();
+            let bits = signal.evasion_signals.bits().count_ones();
             score = score.saturating_add(bits.saturating_mul(self.config.evasion_bit_weight));
         }
         score

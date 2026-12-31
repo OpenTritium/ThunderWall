@@ -7,16 +7,15 @@ license.workspace = true
 
 [features]
 default = ["server"]
+http1 = ["dep:hyper", "dep:hyper-util"]
 server = [
     "dep:bytes",
     "dep:http",
     "dep:http-body-util",
-    "dep:hyper",
-    "dep:hyper-util",
+    "http1",
     "dep:rustls",
     "dep:rustls-pki-types",
     "dep:thunderwall-api",
-    "dep:thunderwall-common",
     "dep:thunderwall-policy",
     "dep:tokio",
     "dep:tokio-rustls",
@@ -37,7 +36,7 @@ rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 serde.workspace = true
 thunderwall-api = { workspace = true, optional = true }
-thunderwall-common = { workspace = true, optional = true }
+thunderwall-common.workspace = true
 thunderwall-policy = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
 tokio-rustls = { workspace = true, optional = true }

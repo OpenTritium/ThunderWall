@@ -176,6 +176,12 @@ impl MonotonicNs {
     pub const fn as_ms(self) -> u64 {
         self.0 / 1_000_000
     }
+
+    /// Whole milliseconds since the earlier reading, clamped to zero on clock reversal.
+    #[inline]
+    pub const fn elapsed_ms_since(self, earlier: Self) -> u64 {
+        Self(self.0.saturating_sub(earlier.0)).as_ms()
+    }
 }
 
 const _: () = assert!(size_of::<DomainHash>() == 8 && align_of::<DomainHash>() == 8);
@@ -279,6 +285,12 @@ impl VlanId {
         }
     }
 
+    /// Extracts the VLAN identifier from a tag control field, discarding PCP and DEI.
+    #[inline]
+    pub const fn from_tci(tci: u16) -> Self {
+        Self(tci & Self::MAX)
+    }
+
     /// Returns the underlying 12-bit identifier.
     #[inline]
     pub const fn raw(self) -> u16 {
@@ -347,6 +359,50 @@ impl fmt::Display for L3Mtu {
     }
 }
 
+/// Ethernet type or IEEE 802.3 length field in host byte order. Unknown values round-trip.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EtherType(u16);
+
+impl EtherType {
+    pub const IPV4: Self = Self(0x0800);
+    pub const ARP: Self = Self(0x0806);
+    /// Transparent Ethernet Bridging (GRETAP).
+    pub const TEB: Self = Self(0x6558);
+    /// IEEE 802.1Q customer tag.
+    pub const VLAN: Self = Self(0x8100);
+    pub const IPV6: Self = Self(0x86DD);
+    /// IEEE 802.1ad service tag.
+    pub const QINQ: Self = Self(0x88A8);
+    pub const LLDP: Self = Self(0x88CC);
+
+    #[inline]
+    pub const fn from_be_bytes(bytes: [u8; 2]) -> Self {
+        Self(u16::from_be_bytes(bytes))
+    }
+
+    #[inline]
+    pub const fn to_be_bytes(self) -> [u8; 2] {
+        self.0.to_be_bytes()
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_vlan(self) -> bool {
+        matches!(self, Self::VLAN | Self::QINQ)
+    }
+
+    /// IEEE 802.3 uses values through 1500 for payload lengths.
+    #[inline]
+    pub const fn is_802_3_length(self) -> bool {
+        self.0 <= 1500
+    }
+}
+
 /// Strong newtype for an `IP` protocol / `IPv6` Next Header number (`0..=255`).
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -380,6 +436,17 @@ impl IpProto {
     /// `IPv6` Destination Options extension header (`60`).
     pub const DSTOPT: Self = Self(60);
 
+    /// Classifies the extension headers understood by the bounded IPv6 walkers.
+    #[inline]
+    pub const fn ipv6_extension(self) -> Option<Ipv6Extension> {
+        match self {
+            Self::HOPOPT | Self::ROUTING | Self::DSTOPT => Some(Ipv6Extension::OptionsOrRouting),
+            Self::AH => Some(Ipv6Extension::Authentication),
+            Self::FRAGMENT => Some(Ipv6Extension::Fragment),
+            _ => None,
+        }
+    }
+
     /// Wraps a raw 8-bit protocol number.
     #[inline]
     pub const fn new(raw: u8) -> Self {
@@ -390,6 +457,27 @@ impl IpProto {
     #[inline]
     pub const fn raw(self) -> u8 {
         self.0
+    }
+}
+
+/// Supported IPv6 extension header formats, grouped by length encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ipv6Extension {
+    OptionsOrRouting,
+    Authentication,
+    Fragment,
+}
+
+impl Ipv6Extension {
+    /// Header size in bytes given its second octet (reserved for Fragment headers).
+    #[inline]
+    pub const fn byte_len(self, length: u8) -> usize {
+        match self {
+            Self::OptionsOrRouting => (length as usize + 1) * 8,
+            // RFC 4302 counts 32-bit words minus two.
+            Self::Authentication => (length as usize + 2) * 4,
+            Self::Fragment => crate::wire::IPV6_FRAG_HDR_LEN,
+        }
     }
 }
 
@@ -421,7 +509,8 @@ pub struct TcpFlags(u8);
 
 impl TcpFlags {
     /// Mask covering the six core control flags (`FIN|SYN|RST|PSH|ACK|URG`), ignoring `ECE`/`CWR`.
-    const CORE_MASK: u8 = 0x3F;
+    const CORE_MASK: u8 =
+        Self::FIN.0 | Self::SYN.0 | Self::RST.0 | Self::PSH.0 | Self::ACK.0 | Self::URG.0;
 
     /// Empty flag set (`0x00`).
     pub const EMPTY: Self = Self(0);
@@ -625,6 +714,9 @@ mod tests {
         let ns = MonotonicNs::new(12_345_678_900);
         assert_eq!(ns.raw(), 12_345_678_900);
         assert_eq!(ns.as_ms(), 12_345);
+        let start = MonotonicNs::new(12_343_900_000);
+        assert_eq!(ns.elapsed_ms_since(start), 1);
+        assert_eq!(start.elapsed_ms_since(ns), 0);
         assert_eq!(ns.as_sec(), MonotonicSec::new(12));
         assert_eq!(MonotonicSec::from_ns(5_999_999_999), MonotonicSec::new(5));
 

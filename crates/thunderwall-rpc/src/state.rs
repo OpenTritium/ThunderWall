@@ -11,7 +11,7 @@ use tokio::sync::broadcast;
 
 use crate::dataset::ControlWriter;
 use crate::service::{convert_rules, parse_override_request};
-use crate::types::{ControlPlaneHook, DEFAULT_ENGINE_VERSION, DEFAULT_EVENT_CHANNEL_CAPACITY};
+use crate::types::ControlPlaneHook;
 use crate::{
     ApplyReceipt, DataSetDelta, DataSetKind, DataSetPatch, EngineStatus, FlowEventBatch,
     FlowOverrideRequest, FlowStatsStatus, OverrideReceipt, PatchReceipt, RuleSetSnapshot,
@@ -76,7 +76,7 @@ pub struct EngineState {
 
 impl Default for EngineState {
     fn default() -> Self {
-        Self::new(DEFAULT_ENGINE_VERSION, DEFAULT_EVENT_CHANNEL_CAPACITY)
+        Self::new(env!("CARGO_PKG_VERSION"), 256)
     }
 }
 

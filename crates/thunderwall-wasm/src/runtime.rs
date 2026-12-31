@@ -19,9 +19,6 @@ use crate::filter::{PluginFilter, WasmFuel, WasmMemoryLimit};
 /// Default guard region size (64 KiB) to keep virtual address footprint small on edge boxes.
 const DEFAULT_MEMORY_GUARD_BYTES: u64 = 64 * 1024;
 
-/// Maximum plugins registered inside a single L1 worker [`PluginRegistry`].
-pub const MAX_PLUGINS: usize = 16;
-
 /// Errors returned while configuring, loading, instantiating, or invoking a Wasm plugin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PluginError {
@@ -409,7 +406,7 @@ impl PluginInstance {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlowPluginState {
     pub finished_mask: u16,
-    pub call_counts: [u8; MAX_PLUGINS],
+    pub call_counts: [u8; PluginRegistry::MAX_PLUGINS],
 }
 
 /// Positive match emitted by [`PluginRegistry::inspect_flow`].
@@ -420,7 +417,7 @@ pub struct PluginMatch {
     pub facts: PluginFacts,
 }
 
-/// Per-worker collection of up to [`MAX_PLUGINS`] sandboxed Tier B plugin instances.
+/// Per-worker collection of up to [`PluginRegistry::MAX_PLUGINS`] sandboxed Tier B plugin instances.
 #[derive(Debug, Default)]
 pub struct PluginRegistry {
     instances: Vec<PluginInstance>,
@@ -428,6 +425,9 @@ pub struct PluginRegistry {
 }
 
 impl PluginRegistry {
+    /// Per-worker instance limit, also the width of each flow's call counters.
+    pub const MAX_PLUGINS: usize = 16;
+
     /// Creates an empty plugin registry.
     pub const fn new() -> Self {
         Self {
@@ -454,11 +454,12 @@ impl PluginRegistry {
     /// Registers a plugin instance, returning its slot index.
     ///
     /// # Errors
-    /// Returns [`PluginError::Config`] if the registry already holds [`MAX_PLUGINS`] instances.
+    /// Returns [`PluginError::Config`] if the registry already holds [`PluginRegistry::MAX_PLUGINS`] instances.
     pub fn register(&mut self, instance: PluginInstance) -> Result<usize, PluginError> {
-        if self.instances.len() >= MAX_PLUGINS {
+        if self.instances.len() >= Self::MAX_PLUGINS {
             return Err(PluginError::Config(format!(
-                "plugin registry capacity {MAX_PLUGINS} exceeded"
+                "plugin registry capacity {} exceeded",
+                Self::MAX_PLUGINS
             )));
         }
         let idx = self.instances.len();
@@ -714,7 +715,6 @@ mod validation_tests {
     use std::num::NonZeroU64;
 
     use super::*;
-    use crate::filter::{DEFAULT_FUEL_PER_CALL, DEFAULT_MAX_MEMORY_BYTES, MIN_MEMORY_BYTES};
 
     #[test]
     fn wasm_fuel_enforces_non_zero_and_traits() {
@@ -723,37 +723,31 @@ mod validation_tests {
         assert_eq!(one.get(), 1);
         assert_eq!(one.as_non_zero(), NonZeroU64::new(1).expect("non-zero"));
         assert_eq!(WasmFuel::default(), WasmFuel::DEFAULT);
-        assert_eq!(WasmFuel::DEFAULT.get(), DEFAULT_FUEL_PER_CALL);
-        assert_eq!(
-            WasmFuel::DEFAULT.to_string(),
-            DEFAULT_FUEL_PER_CALL.to_string()
-        );
+        assert_eq!(WasmFuel::DEFAULT.get(), 50_000);
+        assert_eq!(WasmFuel::DEFAULT.to_string(), "50000");
         assert!(one < WasmFuel::DEFAULT);
 
         let mut set = HashSet::new();
         assert!(set.insert(WasmFuel::DEFAULT));
-        assert!(!set.insert(WasmFuel::new(DEFAULT_FUEL_PER_CALL).expect("default fuel")));
+        assert!(!set.insert(WasmFuel::new(50_000).expect("default fuel")));
     }
 
     #[test]
     fn wasm_memory_limit_enforces_minimum_and_traits() {
         assert_eq!(WasmMemoryLimit::new(0), None);
-        assert_eq!(WasmMemoryLimit::new(MIN_MEMORY_BYTES - 1), None);
-        let min = WasmMemoryLimit::new(MIN_MEMORY_BYTES).expect("min memory limit");
+        assert_eq!(WasmMemoryLimit::new(64 * 1024 - 1), None);
+        let min = WasmMemoryLimit::new(64 * 1024).expect("min memory limit");
         assert_eq!(min, WasmMemoryLimit::MIN);
-        assert_eq!(min.get(), MIN_MEMORY_BYTES);
-        assert_eq!(min.as_u64(), MIN_MEMORY_BYTES as u64);
+        assert_eq!(min.get(), 64 * 1024);
+        assert_eq!(min.as_u64(), 64 * 1024);
         assert_eq!(WasmMemoryLimit::default(), WasmMemoryLimit::DEFAULT);
-        assert_eq!(WasmMemoryLimit::DEFAULT.get(), DEFAULT_MAX_MEMORY_BYTES);
-        assert_eq!(
-            WasmMemoryLimit::DEFAULT.to_string(),
-            DEFAULT_MAX_MEMORY_BYTES.to_string()
-        );
+        assert_eq!(WasmMemoryLimit::DEFAULT.get(), 256 * 1024);
+        assert_eq!(WasmMemoryLimit::DEFAULT.to_string(), "262144");
         assert!(WasmMemoryLimit::MIN < WasmMemoryLimit::DEFAULT);
 
         let mut set = HashSet::new();
         assert!(set.insert(WasmMemoryLimit::MIN));
-        assert!(!set.insert(WasmMemoryLimit::new(MIN_MEMORY_BYTES).expect("min memory")));
+        assert!(!set.insert(WasmMemoryLimit::new(64 * 1024).expect("min memory")));
     }
 
     #[test]
@@ -868,7 +862,7 @@ mod tests {
         reg.register(instantiate("match_done", MATCH_DONE_WAT, 10_000, 1))
             .expect("register match_done");
 
-        let meta = PluginInputMeta::default();
+        let meta = PluginInputMeta::new(thunderwall_common::IpVersion::V4);
 
         // inspect_flow: miss (no error), spin (fuel -> +1), trap (trap -> +1),
         // need_more (no error), match_done (matches cleanly despite prior errors).

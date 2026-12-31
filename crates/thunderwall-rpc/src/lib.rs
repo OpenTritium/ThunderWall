@@ -3,6 +3,9 @@
 //! Service stubs and wire types are generated directly from
 //! `proto/thunderwall/v1/engine.proto` at build time via `connectrpc-build`.
 
+pub mod connection;
+mod flow;
+
 #[cfg(feature = "server")]
 pub mod metrics;
 #[cfg(feature = "server")]
@@ -53,7 +56,6 @@ pub use state::{EngineState, RuntimeStatus};
 pub use transport::{build_router, build_router_for_service, serve_uds};
 #[cfg(feature = "server")]
 pub use types::{
-    ApplyHookResult, BindMode, BindValidationError, ControlPlaneHook, DEFAULT_ENGINE_VERSION,
-    DEFAULT_EVENT_CHANNEL_CAPACITY, HookError, HookErrorCode, MAX_OVERRIDE_TTL_SEC,
+    ApplyHookResult, BindMode, BindValidationError, ControlPlaneHook, HookError, HookErrorCode,
     PatchHookResult,
 };

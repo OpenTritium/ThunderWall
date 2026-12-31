@@ -1,13 +1,10 @@
-use thunderwall_common::{
-    AppProtoId, DomainHash, Etld1Hash, FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH,
-    FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP, FACT_JA4T, FACT_L3_L4, FACT_NDP, FACT_OPENVPN,
-    FACT_PLUGIN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL, FACT_WIREGUARD,
-    Ja4Hash,
-};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use thunderwall_common::PacketMeta;
+use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, FactMask, Ja4Hash};
 use thunderwall_policy::{
     CandidateMask2048, CompileErrorCode, EstablishedFingerprint, ExprArena, FactView, FieldId,
-    FieldType, IpCidr, MAX_EXPR_DEPTH, PacketMeta, ParseErrorKind, PolicyCompiler, PortRange,
-    RuleAction, RuleMode, RuleSpec, parse_expr, parser::parse_into_arena,
+    FieldType, IpCidr, MAX_EXPR_DEPTH, ParseErrorKind, PolicyCompiler, PortRange, RuleAction,
+    RuleMode, RuleSpec, parse_expr, parser::parse_into_arena,
 };
 
 #[allow(clippy::struct_excessive_bools)]
@@ -59,14 +56,14 @@ struct MockFacts {
     ndp_has_rdnss: bool,
     ndp_mac_mismatch: bool,
     ndp_link_mac: &'static str,
-    ndp_target_ip: ([u8; 16], u8),
+    ndp_target_ip: Option<IpAddr>,
     tunnel_present: bool,
     tunnel_depth: u64,
     tunnel_proto: u64,
     tunnel_gre_key: u64,
     tunnel_has_gre_key: bool,
-    tunnel_outer_src_ip: ([u8; 16], u8),
-    tunnel_outer_dst_ip: ([u8; 16], u8),
+    tunnel_outer_src_ip: Option<IpAddr>,
+    tunnel_outer_dst_ip: Option<IpAddr>,
 }
 
 impl FactView for MockFacts {
@@ -139,12 +136,12 @@ impl FactView for MockFacts {
         }
     }
 
-    fn get_ip(&self, field: FieldId) -> ([u8; 16], u8) {
+    fn get_ip(&self, field: FieldId) -> Option<IpAddr> {
         match field {
             FieldId::NdpTargetIp => self.ndp_target_ip,
             FieldId::TunnelOuterSrcIp => self.tunnel_outer_src_ip,
             FieldId::TunnelOuterDstIp => self.tunnel_outer_dst_ip,
-            _ => ([0u8; 16], 0),
+            _ => None,
         }
     }
 }
@@ -204,310 +201,385 @@ fn intersection_preserves_first_match_order() {
 #[expect(clippy::too_many_lines)]
 fn field_ids_map_cleanly_to_types_and_fact_bits() {
     let cases = [
-        ("src.ip", FieldId::SrcIp, FieldType::Ip, FACT_L3_L4),
-        ("dst.ip", FieldId::DstIp, FieldType::Ip, FACT_L3_L4),
-        ("ip.proto", FieldId::IpProto, FieldType::U64, FACT_L3_L4),
-        ("dst.port", FieldId::DstPort, FieldType::U64, FACT_L3_L4),
-        ("src.port", FieldId::SrcPort, FieldType::U64, FACT_L3_L4),
-        ("vlan.id", FieldId::VlanId, FieldType::U64, FACT_L3_L4),
+        ("src.ip", FieldId::SrcIp, FieldType::Ip, FactMask::L3_L4),
+        ("dst.ip", FieldId::DstIp, FieldType::Ip, FactMask::L3_L4),
+        (
+            "ip.proto",
+            FieldId::IpProto,
+            FieldType::U64,
+            FactMask::L3_L4,
+        ),
+        (
+            "dst.port",
+            FieldId::DstPort,
+            FieldType::U64,
+            FactMask::L3_L4,
+        ),
+        (
+            "src.port",
+            FieldId::SrcPort,
+            FieldType::U64,
+            FactMask::L3_L4,
+        ),
+        ("vlan.id", FieldId::VlanId, FieldType::U64, FactMask::L3_L4),
         (
             "dns.valid_proto",
             FieldId::DnsValidProto,
             FieldType::Bool,
-            FACT_DNS,
+            FactMask::DNS,
         ),
-        ("dns.ad", FieldId::DnsAd, FieldType::Bool, FACT_DNS),
-        ("dns.cd", FieldId::DnsCd, FieldType::Bool, FACT_DNS),
-        ("dns.do", FieldId::DnsDo, FieldType::Bool, FACT_DNS),
+        ("dns.ad", FieldId::DnsAd, FieldType::Bool, FactMask::DNS),
+        ("dns.cd", FieldId::DnsCd, FieldType::Bool, FactMask::DNS),
+        ("dns.do", FieldId::DnsDo, FieldType::Bool, FactMask::DNS),
         (
             "dns.has_rrsig",
             FieldId::DnsHasRrsig,
             FieldType::Bool,
-            FACT_DNS,
+            FactMask::DNS,
         ),
-        ("dns.qname", FieldId::DnsQname, FieldType::Str, FACT_DNS),
-        ("dns.etld1", FieldId::DnsEtld1, FieldType::Str, FACT_DNS),
-        ("dns.qtype", FieldId::DnsQtype, FieldType::U64, FACT_DNS),
-        ("dns.rcode", FieldId::DnsRcode, FieldType::U64, FACT_DNS),
+        (
+            "dns.qname",
+            FieldId::DnsQname,
+            FieldType::Str,
+            FactMask::DNS,
+        ),
+        (
+            "dns.etld1",
+            FieldId::DnsEtld1,
+            FieldType::Str,
+            FactMask::DNS,
+        ),
+        (
+            "dns.qtype",
+            FieldId::DnsQtype,
+            FieldType::U64,
+            FactMask::DNS,
+        ),
+        (
+            "dns.rcode",
+            FieldId::DnsRcode,
+            FieldType::U64,
+            FactMask::DNS,
+        ),
         (
             "dns.label_max_len",
             FieldId::DnsLabelMaxLen,
             FieldType::U64,
-            FACT_DNS,
+            FactMask::DNS,
         ),
         (
             "dns.qname_len",
             FieldId::DnsQnameLen,
             FieldType::U64,
-            FACT_DNS,
+            FactMask::DNS,
         ),
         (
             "http.method",
             FieldId::HttpMethod,
             FieldType::Str,
-            FACT_HTTP,
+            FactMask::HTTP,
         ),
-        ("http.host", FieldId::HttpHost, FieldType::Str, FACT_HTTP),
-        ("http.uri", FieldId::HttpUri, FieldType::Str, FACT_HTTP),
+        (
+            "http.host",
+            FieldId::HttpHost,
+            FieldType::Str,
+            FactMask::HTTP,
+        ),
+        ("http.uri", FieldId::HttpUri, FieldType::Str, FactMask::HTTP),
         (
             "http.host_conflict",
             FieldId::HttpHostConflict,
             FieldType::Bool,
-            FACT_HTTP,
+            FactMask::HTTP,
         ),
         (
             "http.cl_te_conflict",
             FieldId::HttpClTeConflict,
             FieldType::Bool,
-            FACT_HTTP,
+            FactMask::HTTP,
         ),
         (
             "http.invalid_ctl",
             FieldId::HttpInvalidCtl,
             FieldType::Bool,
-            FACT_HTTP,
+            FactMask::HTTP,
         ),
         (
             "http.path_traversal",
             FieldId::HttpPathTraversal,
             FieldType::Bool,
-            FACT_HTTP,
+            FactMask::HTTP,
         ),
-        ("tls.sni", FieldId::TlsSni, FieldType::Str, FACT_TLS),
-        ("tls.etld1", FieldId::TlsEtld1, FieldType::Str, FACT_TLS),
-        ("tls.alpn", FieldId::TlsAlpn, FieldType::Str, FACT_TLS),
-        ("tls.ja4", FieldId::TlsJa4, FieldType::Str, FACT_TLS),
-        ("tls.has_sni", FieldId::TlsHasSni, FieldType::Bool, FACT_TLS),
-        ("tls.has_ech", FieldId::TlsHasEch, FieldType::Bool, FACT_TLS),
-        ("fet.yes", FieldId::FetYes, FieldType::Bool, FACT_FET),
+        ("tls.sni", FieldId::TlsSni, FieldType::Str, FactMask::TLS),
+        (
+            "tls.etld1",
+            FieldId::TlsEtld1,
+            FieldType::Str,
+            FactMask::TLS,
+        ),
+        ("tls.alpn", FieldId::TlsAlpn, FieldType::Str, FactMask::TLS),
+        ("tls.ja4", FieldId::TlsJa4, FieldType::Str, FactMask::TLS),
+        (
+            "tls.has_sni",
+            FieldId::TlsHasSni,
+            FieldType::Bool,
+            FactMask::TLS,
+        ),
+        (
+            "tls.has_ech",
+            FieldId::TlsHasEch,
+            FieldType::Bool,
+            FactMask::TLS,
+        ),
+        ("fet.yes", FieldId::FetYes, FieldType::Bool, FactMask::FET),
         (
             "evasion.tcp_overlap",
             FieldId::TcpOverlap,
             FieldType::Bool,
-            FACT_TCP_OVERLAP,
+            FactMask::TCP_OVERLAP,
         ),
         (
             "dpi.truncated",
             FieldId::DpiTruncated,
             FieldType::Bool,
-            FACT_DPI_TRUNCATED,
+            FactMask::DPI_TRUNCATED,
         ),
         (
             "dns.cache_hit",
             FieldId::DnsCacheHit,
             FieldType::Bool,
-            FACT_DNS_CACHE_HIT,
+            FactMask::DNS_CACHE_HIT,
         ),
         (
             "dns.mismatch",
             FieldId::DnsMismatch,
             FieldType::Bool,
-            FACT_DNS_MISMATCH,
+            FactMask::DNS_MISMATCH,
         ),
         (
             "quic.is_quic",
             FieldId::QuicIsQuic,
             FieldType::Bool,
-            FACT_QUIC,
+            FactMask::QUIC,
         ),
         (
             "quic.version",
             FieldId::QuicVersion,
             FieldType::U64,
-            FACT_QUIC,
+            FactMask::QUIC,
         ),
         (
             "quic.is_0rtt",
             FieldId::QuicIs0Rtt,
             FieldType::Bool,
-            FACT_QUIC,
+            FactMask::QUIC,
         ),
         (
             "ssh.present",
             FieldId::SshPresent,
             FieldType::Bool,
-            FACT_SSH,
+            FactMask::SSH,
         ),
-        ("ssh.version", FieldId::SshVersion, FieldType::Str, FACT_SSH),
+        (
+            "ssh.version",
+            FieldId::SshVersion,
+            FieldType::Str,
+            FactMask::SSH,
+        ),
         (
             "ssh.software",
             FieldId::SshSoftware,
             FieldType::Str,
-            FACT_SSH,
+            FactMask::SSH,
         ),
         (
             "wg.present",
             FieldId::WgPresent,
             FieldType::Bool,
-            FACT_WIREGUARD,
+            FactMask::WIREGUARD,
         ),
-        ("wg.kind", FieldId::WgKind, FieldType::U64, FACT_WIREGUARD),
+        (
+            "wg.kind",
+            FieldId::WgKind,
+            FieldType::U64,
+            FactMask::WIREGUARD,
+        ),
         (
             "ovpn.present",
             FieldId::OvpnPresent,
             FieldType::Bool,
-            FACT_OPENVPN,
+            FactMask::OPENVPN,
         ),
         (
             "ovpn.opcode",
             FieldId::OvpnOpcode,
             FieldType::U64,
-            FACT_OPENVPN,
+            FactMask::OPENVPN,
         ),
         (
             "ovpn.is_control_reset",
             FieldId::OvpnIsControlReset,
             FieldType::Bool,
-            FACT_OPENVPN,
+            FactMask::OPENVPN,
         ),
         (
             "plugin.matched",
             FieldId::PluginMatched,
             FieldType::Bool,
-            FACT_PLUGIN,
+            FactMask::PLUGIN,
         ),
         (
             "plugin.proto",
             FieldId::PluginProto,
             FieldType::Str,
-            FACT_PLUGIN,
+            FactMask::PLUGIN,
         ),
         (
             "plugin.detail",
             FieldId::PluginDetail,
             FieldType::Str,
-            FACT_PLUGIN,
+            FactMask::PLUGIN,
         ),
         (
             "plugin.tag",
             FieldId::PluginTag,
             FieldType::U64,
-            FACT_PLUGIN,
+            FactMask::PLUGIN,
         ),
         (
             "plugin.aux",
             FieldId::PluginAux,
             FieldType::U64,
-            FACT_PLUGIN,
+            FactMask::PLUGIN,
         ),
-        ("tcp.ja4t", FieldId::TcpJa4t, FieldType::Str, FACT_JA4T),
-        ("tcp.window", FieldId::TcpWindow, FieldType::U64, FACT_JA4T),
-        ("tcp.mss", FieldId::TcpMss, FieldType::U64, FACT_JA4T),
-        ("tcp.wscale", FieldId::TcpWscale, FieldType::U64, FACT_JA4T),
+        ("tcp.ja4t", FieldId::TcpJa4t, FieldType::Str, FactMask::JA4T),
+        (
+            "tcp.window",
+            FieldId::TcpWindow,
+            FieldType::U64,
+            FactMask::JA4T,
+        ),
+        ("tcp.mss", FieldId::TcpMss, FieldType::U64, FactMask::JA4T),
+        (
+            "tcp.wscale",
+            FieldId::TcpWscale,
+            FieldType::U64,
+            FactMask::JA4T,
+        ),
         (
             "ndp.present",
             FieldId::NdpPresent,
             FieldType::Bool,
-            FACT_NDP,
+            FactMask::NDP,
         ),
         (
             "ndp.valid_proto",
             FieldId::NdpValidProto,
             FieldType::Bool,
-            FACT_NDP,
+            FactMask::NDP,
         ),
-        ("ndp.type", FieldId::NdpType, FieldType::U64, FACT_NDP),
+        ("ndp.type", FieldId::NdpType, FieldType::U64, FactMask::NDP),
         (
             "ndp.router_lifetime",
             FieldId::NdpRouterLifetime,
             FieldType::U64,
-            FACT_NDP,
+            FactMask::NDP,
         ),
         (
             "ndp.ra_managed",
             FieldId::NdpRaManaged,
             FieldType::Bool,
-            FACT_NDP,
+            FactMask::NDP,
         ),
         (
             "ndp.ra_other",
             FieldId::NdpRaOther,
             FieldType::Bool,
-            FACT_NDP,
+            FactMask::NDP,
         ),
         (
             "ndp.na_router",
             FieldId::NdpNaRouter,
             FieldType::Bool,
-            FACT_NDP,
+            FactMask::NDP,
         ),
         (
             "ndp.na_override",
             FieldId::NdpNaOverride,
             FieldType::Bool,
-            FACT_NDP,
+            FactMask::NDP,
         ),
         (
             "ndp.has_slaac",
             FieldId::NdpHasSlaac,
             FieldType::Bool,
-            FACT_NDP,
+            FactMask::NDP,
         ),
         (
             "ndp.has_rdnss",
             FieldId::NdpHasRdnss,
             FieldType::Bool,
-            FACT_NDP,
+            FactMask::NDP,
         ),
         (
             "ndp.mac_mismatch",
             FieldId::NdpMacMismatch,
             FieldType::Bool,
-            FACT_NDP,
+            FactMask::NDP,
         ),
         (
             "ndp.link_mac",
             FieldId::NdpLinkMac,
             FieldType::Str,
-            FACT_NDP,
+            FactMask::NDP,
         ),
         (
             "ndp.target_ip",
             FieldId::NdpTargetIp,
             FieldType::Ip,
-            FACT_NDP,
+            FactMask::NDP,
         ),
         (
             "tunnel.present",
             FieldId::TunnelPresent,
             FieldType::Bool,
-            FACT_TUNNEL,
+            FactMask::TUNNEL,
         ),
         (
             "tunnel.depth",
             FieldId::TunnelDepth,
             FieldType::U64,
-            FACT_TUNNEL,
+            FactMask::TUNNEL,
         ),
         (
             "tunnel.proto",
             FieldId::TunnelProto,
             FieldType::U64,
-            FACT_TUNNEL,
+            FactMask::TUNNEL,
         ),
         (
             "tunnel.gre_key",
             FieldId::TunnelGreKey,
             FieldType::U64,
-            FACT_TUNNEL,
+            FactMask::TUNNEL,
         ),
         (
             "tunnel.has_gre_key",
             FieldId::TunnelHasGreKey,
             FieldType::Bool,
-            FACT_TUNNEL,
+            FactMask::TUNNEL,
         ),
         (
             "tunnel.outer_src_ip",
             FieldId::TunnelOuterSrcIp,
             FieldType::Ip,
-            FACT_TUNNEL,
+            FactMask::TUNNEL,
         ),
         (
             "tunnel.outer_dst_ip",
             FieldId::TunnelOuterDstIp,
             FieldType::Ip,
-            FACT_TUNNEL,
+            FactMask::TUNNEL,
         ),
     ];
 
@@ -521,37 +593,68 @@ fn field_ids_map_cleanly_to_types_and_fact_bits() {
 }
 
 #[test]
+fn optional_ip_facts_preserve_missing_values_and_address_families() {
+    let values = [
+        "0.0.0.0",
+        "::",
+        "192.0.2.1",
+        "c000:201::",
+        "::ffff:192.0.2.1",
+    ];
+    let rules: Vec<_> = values
+        .iter()
+        .enumerate()
+        .map(|(i, addr)| {
+            rule(
+                &format!("ip-{i}"),
+                (i + 1) as u32,
+                &format!("tunnel.outer_src_ip == '{addr}'"),
+                RuleAction::Drop,
+            )
+        })
+        .collect();
+    let policy = PolicyCompiler::compile(&rules, RuleAction::Allow).unwrap();
+    let packet = PacketMeta::from_ipv4(Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST, 53, 1234, 17, 0);
+    let mut facts = MockFacts::default();
+    for expected in core::iter::once(None).chain((0..values.len()).map(Some)) {
+        facts.tunnel_outer_src_ip = expected.map(|i| values[i].parse().unwrap());
+        facts.tunnel_present = expected.is_some();
+        let hit = policy.eval_lazy(
+            &packet,
+            &mut facts,
+            FactMask::L3_L4 | FactMask::TUNNEL,
+            |_, _| FactMask::EMPTY,
+        );
+        assert_eq!(hit.matched_rule_index, expected);
+        assert_eq!(policy.eval_linear_reference(&packet, &facts), expected);
+    }
+}
+
+#[test]
 fn cidr_parsing_and_matching_ipv4_and_ipv6() {
     let v4 = IpCidr::parse("10.20.30.99/24").expect("valid v4 cidr");
-    assert_eq!(v4.network_bytes_16()[..4], [10, 20, 30, 0]);
-    assert!(v4.matches_bytes(&[10, 20, 30, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
-    assert!(!v4.matches_bytes(&[10, 20, 31, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
-    // Version mismatch must never match even for /0.
-    let v4_any = IpCidr::parse("0.0.0.0/0").expect("valid v4 /0");
-    assert!(!v4_any.matches_bytes(&[0; 16], 6));
-    assert!(v4_any.matches_bytes(&[1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+    assert_eq!(v4.ip(), IpAddr::from([10, 20, 30, 0]));
+    assert!(v4.contains([10, 20, 30, 1].into()));
+    assert!(!v4.contains([10, 20, 31, 1].into()));
+    let v4_any = IpCidr::parse("0.0.0.0/0").unwrap();
+    assert!(!v4_any.contains(Ipv6Addr::UNSPECIFIED.into()));
+    assert!(v4_any.contains([1, 2, 3, 4].into()));
+    assert!(!v4.contains(Ipv4Addr::new(10, 20, 30, 4).to_ipv6_mapped().into()));
 
-    let v4_dirty_tail = [10, 20, 30, 4, 0xff, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    assert!(v4.matches_bytes(&v4_dirty_tail, 4));
-
-    let v4_host = IpCidr::parse("192.0.2.5/32").expect("valid v4 /32");
-    assert!(v4_host.matches_bytes(&[192, 0, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
-    assert!(!v4_host.matches_bytes(&[192, 0, 2, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+    let host = IpCidr::parse("192.0.2.5/32").unwrap();
+    assert!(host.contains([192, 0, 2, 5].into()));
+    assert!(!host.contains([192, 0, 2, 6].into()));
 
     let v6 = IpCidr::parse("2001:db8:abcd::1234/48").expect("valid v6 /48");
-    let v6_hit = [
-        0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9,
-    ];
-    let v6_miss = [
-        0x20, 0x01, 0x0d, 0xb8, 0xab, 0xce, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9,
-    ];
-    assert!(v6.matches_bytes(&v6_hit, 6));
-    assert!(!v6.matches_bytes(&v6_miss, 6));
-    assert!(!v6.matches_bytes(&v6_hit, 4));
+    let v6_hit = "2001:db8:abcd:1::9".parse().unwrap();
+    let v6_miss = "2001:db8:abce:1::9".parse().unwrap();
+    assert!(v6.contains(v6_hit));
+    assert!(!v6.contains(v6_miss));
+    assert!(!v6.contains([32, 1, 13, 184].into()));
 
-    let v6_any = IpCidr::parse("::/0").expect("valid v6 /0");
-    assert!(v6_any.matches_bytes(&v6_miss, 6));
-    assert!(!v6_any.matches_bytes(&[10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+    let v6_any = IpCidr::parse("::/0").unwrap();
+    assert!(v6_any.contains(v6_miss));
+    assert!(!v6_any.contains([10, 0, 0, 1].into()));
 
     // Reject malformed prefixes and IPs.
     for bad in [
@@ -584,7 +687,7 @@ fn parser_precedence_methods_escapes_and_in_lists() {
     let parsed = parse_expr(expr).expect("valid expression");
     assert_eq!(
         parsed.needed_facts,
-        FACT_L3_L4 | FACT_TLS | FACT_HTTP | FACT_DNS
+        FactMask::L3_L4 | FactMask::TLS | FactMask::HTTP | FactMask::DNS
     );
 
     // Operator precedence: `&&` binds tighter than `||`.
@@ -598,7 +701,7 @@ fn parser_precedence_methods_escapes_and_in_lists() {
         RuleAction::Allow,
     )
     .expect("compile");
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 6, 12345, 443, 0);
+    let meta = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 12345, 443, 6, 0);
     let mut facts = MockFacts {
         fet_yes: true,
         tls_has_sni: false,
@@ -608,8 +711,8 @@ fn parser_precedence_methods_escapes_and_in_lists() {
     let out = snap.eval_lazy(
         &meta,
         &mut facts,
-        FACT_L3_L4 | FACT_FET | FACT_TLS,
-        |_, _| 0,
+        FactMask::L3_L4 | FactMask::FET | FactMask::TLS,
+        |_, _| FactMask::EMPTY,
     );
     assert_eq!(out.matched_rule_index, Some(0));
 
@@ -627,8 +730,8 @@ fn parser_precedence_methods_escapes_and_in_lists() {
     let out_paren = snap_paren.eval_lazy(
         &meta,
         &mut facts,
-        FACT_L3_L4 | FACT_FET | FACT_TLS,
-        |_, _| 0,
+        FactMask::L3_L4 | FactMask::FET | FactMask::TLS,
+        |_, _| FactMask::EMPTY,
     );
     assert_eq!(out_paren.matched_rule_index, None);
     assert_eq!(out_paren.action, RuleAction::Allow);
@@ -720,8 +823,12 @@ fn parser_and_compiler_reject_invalid_inputs_deterministically() {
         RuleAction::Drop,
     )
     .expect("compile");
-    assert_eq!(snap.all_needed_facts(), FACT_TLS);
-    assert_eq!(snap.all_needed_facts() & (FACT_DNS | FACT_HTTP), 0);
+    assert_eq!(snap.all_needed_facts(), FactMask::TLS);
+    assert!(
+        !snap
+            .all_needed_facts()
+            .intersects(FactMask::DNS | FactMask::HTTP)
+    );
 }
 
 #[test]
@@ -753,15 +860,22 @@ fn string_matching_handles_case_sensitivity_and_escapes() {
         ),
     ];
     let snap = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 2], [93, 184, 216, 34], 6, 40000, 443, 0);
+    let client = Ipv4Addr::new(10, 0, 0, 2);
+    let server = Ipv4Addr::new(93, 184, 216, 34);
+    let meta = PacketMeta::from_ipv4(client, server, 40000, 443, 6, 0);
 
     let mut f1 = MockFacts {
         tls_sni: "api.example.com",
         ..MockFacts::default()
     };
     assert_eq!(
-        snap.eval_lazy(&meta, &mut f1, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
-            .matched_rule_index,
+        snap.eval_lazy(
+            &meta,
+            &mut f1,
+            FactMask::L3_L4 | FactMask::TLS | FactMask::HTTP,
+            |_, _| FactMask::EMPTY
+        )
+        .matched_rule_index,
         Some(0)
     );
 
@@ -774,16 +888,26 @@ fn string_matching_handles_case_sensitivity_and_escapes() {
         ..MockFacts::default()
     };
     assert_eq!(
-        snap.eval_lazy(&meta, &mut f2, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
-            .matched_rule_index,
+        snap.eval_lazy(
+            &meta,
+            &mut f2,
+            FactMask::L3_L4 | FactMask::TLS | FactMask::HTTP,
+            |_, _| FactMask::EMPTY
+        )
+        .matched_rule_index,
         None
     );
 
     // Proper case "POST" with mixed-case host matches rule 1.
     f2.http_method = "POST";
     assert_eq!(
-        snap.eval_lazy(&meta, &mut f2, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
-            .matched_rule_index,
+        snap.eval_lazy(
+            &meta,
+            &mut f2,
+            FactMask::L3_L4 | FactMask::TLS | FactMask::HTTP,
+            |_, _| FactMask::EMPTY
+        )
+        .matched_rule_index,
         Some(1)
     );
 
@@ -791,8 +915,13 @@ fn string_matching_handles_case_sensitivity_and_escapes() {
     f2.http_method = "GET";
     f2.tls_alpn = "h2";
     assert_eq!(
-        snap.eval_lazy(&meta, &mut f2, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
-            .matched_rule_index,
+        snap.eval_lazy(
+            &meta,
+            &mut f2,
+            FactMask::L3_L4 | FactMask::TLS | FactMask::HTTP,
+            |_, _| FactMask::EMPTY
+        )
+        .matched_rule_index,
         Some(2)
     );
 
@@ -802,8 +931,13 @@ fn string_matching_handles_case_sensitivity_and_escapes() {
         ..MockFacts::default()
     };
     assert_eq!(
-        snap.eval_lazy(&meta, &mut f3, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
-            .matched_rule_index,
+        snap.eval_lazy(
+            &meta,
+            &mut f3,
+            FactMask::L3_L4 | FactMask::TLS | FactMask::HTTP,
+            |_, _| FactMask::EMPTY
+        )
+        .matched_rule_index,
         Some(3)
     );
 }
@@ -845,45 +979,56 @@ fn lazy_dpi_skips_callback_on_l3_l4_hit_and_requests_exact_missing_bits() {
     .expect("compile");
 
     // 1. High-priority L3/L4 rule matches -> ensure_facts called 0 times (even with current_facts=0).
-    let blocked_meta = PacketMeta::from_ipv4([198, 51, 100, 9], [1, 1, 1, 1], 6, 51000, 443, 0);
+    let blocked_meta = PacketMeta::from_ipv4(
+        [198, 51, 100, 9].into(),
+        [1, 1, 1, 1].into(),
+        51000,
+        443,
+        6,
+        0,
+    );
     let mut view = MockFacts::default();
     let mut calls = 0usize;
-    let out = snap.eval_lazy(&blocked_meta, &mut view, 0, |_missing, _| {
+    let out = snap.eval_lazy(&blocked_meta, &mut view, FactMask::EMPTY, |_missing, _| {
         calls += 1;
-        0
+        FactMask::EMPTY
     });
     assert_eq!(out.matched_rule_index, Some(0));
     assert_eq!(snap.rules()[out.matched_rule_index.unwrap()].priority, 10);
     assert_eq!(out.action, RuleAction::Drop);
     assert_eq!(calls, 0);
-    assert_eq!(out.facts_requested, 0);
+    assert_eq!(out.facts_requested, FactMask::EMPTY);
 
-    // 2. Non-matching src IP falls through to tls_rule -> requests EXACTLY FACT_TLS, not DNS/HTTP.
-    let other_meta = PacketMeta::from_ipv4([10, 0, 0, 5], [1, 1, 1, 1], 6, 51000, 443, 0);
+    // 2. Non-matching src IP falls through to tls_rule -> requests EXACTLY FactMask::TLS, not DNS/HTTP.
+    let other_meta =
+        PacketMeta::from_ipv4([10, 0, 0, 5].into(), [1, 1, 1, 1].into(), 51000, 443, 6, 0);
     let mut requested_history = Vec::new();
-    let out2 = snap.eval_lazy(&other_meta, &mut view, FACT_L3_L4, |missing, v| {
+    let out2 = snap.eval_lazy(&other_meta, &mut view, FactMask::L3_L4, |missing, v| {
         requested_history.push(missing);
-        if missing & FACT_TLS != 0 {
+        if missing.intersects(FactMask::TLS) {
             v.tls_sni = "evil.blocked.example";
-            return FACT_TLS;
+            return FactMask::TLS;
         }
-        0
+        FactMask::EMPTY
     });
-    assert_eq!(requested_history, vec![FACT_TLS]);
+    assert_eq!(requested_history, vec![FactMask::TLS]);
     assert_eq!(out2.matched_rule_index, Some(1));
     assert_eq!(out2.mode, RuleMode::Shadow);
     assert_eq!(out2.action, RuleAction::Drop);
-    assert_eq!(out2.facts_requested, FACT_TLS);
+    assert_eq!(out2.facts_requested, FactMask::TLS);
 
-    // 3. When TLS doesn't match and DNS returns 0 (absent), FACT_TLS is NOT requested twice.
+    // 3. When TLS doesn't match and DNS returns 0 (absent), FactMask::TLS is NOT requested twice.
     let mut view3 = MockFacts::default();
     let mut hist3 = Vec::new();
-    let out3 = snap.eval_lazy(&other_meta, &mut view3, FACT_L3_L4, |missing, _| {
+    let out3 = snap.eval_lazy(&other_meta, &mut view3, FactMask::L3_L4, |missing, _| {
         hist3.push(missing);
-        0
+        FactMask::EMPTY
     });
     assert_eq!(out3.matched_rule_index, None);
-    assert_eq!(hist3, vec![FACT_TLS, FACT_DNS | FACT_FET, FACT_HTTP]);
+    assert_eq!(
+        hist3,
+        vec![FactMask::TLS, FactMask::DNS | FactMask::FET, FactMask::HTTP]
+    );
 
     // 4. Priority tie-breaking preserves original input order.
     let ties = [
@@ -891,7 +1036,9 @@ fn lazy_dpi_skips_callback_on_l3_l4_hit_and_requests_exact_missing_bits() {
         rule("second_input", 50, "", RuleAction::Drop),
     ];
     let tie_snap = PolicyCompiler::compile(&ties, RuleAction::ShadowLog).expect("compile");
-    let tie_out = tie_snap.eval_lazy(&other_meta, &mut view3, FACT_L3_L4, |_, _| 0);
+    let tie_out = tie_snap.eval_lazy(&other_meta, &mut view3, FactMask::L3_L4, |_, _| {
+        FactMask::EMPTY
+    });
     assert_eq!(tie_out.matched_rule_index, Some(0));
     assert_eq!(tie_out.action, RuleAction::Allow);
     assert_eq!(tie_snap.rules()[0].id, "first_input");
@@ -1008,21 +1155,19 @@ fn differential_500_overlapping_rules_2000_random_packets_matches_linear_100_per
         "",
     ];
 
-    let v4_samples: [[u8; 4]; 6] = [
-        [10, 1, 2, 3],
-        [10, 1, 2, 99],
-        [10, 9, 0, 1],
-        [192, 168, 1, 42],
-        [172, 20, 5, 6],
-        [8, 8, 8, 8],
+    let v4_samples: [Ipv4Addr; 6] = [
+        Ipv4Addr::new(10, 1, 2, 3),
+        Ipv4Addr::new(10, 1, 2, 99),
+        Ipv4Addr::new(10, 9, 0, 1),
+        Ipv4Addr::new(192, 168, 1, 42),
+        Ipv4Addr::new(172, 20, 5, 6),
+        Ipv4Addr::new(8, 8, 8, 8),
     ];
-    let v6_samples: [[u8; 16]; 4] = [
-        [0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3],
-        [0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1],
-        [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-        [
-            0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
-        ],
+    let v6_samples: [Ipv6Addr; 4] = [
+        Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, 3),
+        Ipv6Addr::new(0x2001, 0xdb8, 1, 9, 0, 0, 0, 1),
+        Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
     ];
     let port_samples: [u16; 8] = [53, 80, 443, 1023, 1024, 8025, 8099, 50000];
     let qtypes: [u64; 4] = [1, 16, 28, 10];
@@ -1034,18 +1179,18 @@ fn differential_500_overlapping_rules_2000_random_packets_matches_linear_100_per
             PacketMeta::from_ipv6(
                 v6_samples[rng.range(v6_samples.len())],
                 v6_samples[rng.range(v6_samples.len())],
-                protos[rng.range(protos.len())],
                 rng.next_u64() as u16,
                 port_samples[rng.range(port_samples.len())],
+                protos[rng.range(protos.len())],
                 rng.next_u64() as u16,
             )
         } else {
             PacketMeta::from_ipv4(
                 v4_samples[rng.range(v4_samples.len())],
                 v4_samples[rng.range(v4_samples.len())],
-                protos[rng.range(protos.len())],
                 rng.next_u64() as u16,
                 port_samples[rng.range(port_samples.len())],
+                protos[rng.range(protos.len())],
                 rng.next_u64() as u16,
             )
         };
@@ -1064,7 +1209,7 @@ fn differential_500_overlapping_rules_2000_random_packets_matches_linear_100_per
         };
 
         let expected = snap.eval_linear_reference(&meta, &view);
-        let actual = snap.eval_lazy(&meta, &mut view, FACT_L3_L4, |missing, _| missing);
+        let actual = snap.eval_lazy(&meta, &mut view, FactMask::L3_L4, |missing, _| missing);
         assert_eq!(
             actual.matched_rule_index, expected,
             "mismatch on pkt {pkt_idx}: meta={meta:?}, view={view:?}"
@@ -1120,19 +1265,24 @@ fn scale_sanity_50_vs_2000_rules_keeps_candidates_checked_single_digit() {
         let dst_port = 1000 + (idx % 4000) as u16;
         let proto = if idx % 2 == 0 { 6 } else { 17 };
         let meta = PacketMeta::from_ipv4(
-            [10, octet2, octet3, 7],
-            [172, 16, octet3, 9],
-            proto,
+            [10, octet2, octet3, 7].into(),
+            [172, 16, octet3, 9].into(),
             40_000,
             dst_port,
+            proto,
             0,
         );
         let mut view = MockFacts {
             tls_sni: "svc.example.com",
             ..MockFacts::default()
         };
-        let o50 = snap_50.eval_lazy(&meta, &mut view, FACT_L3_L4 | FACT_TLS, |_, _| 0);
-        let o2000 = snap_2000.eval_lazy(&meta, &mut view, FACT_L3_L4 | FACT_TLS, |_, _| 0);
+        let o50 = snap_50.eval_lazy(&meta, &mut view, FactMask::L3_L4 | FactMask::TLS, |_, _| {
+            FactMask::EMPTY
+        });
+        let o2000 =
+            snap_2000.eval_lazy(&meta, &mut view, FactMask::L3_L4 | FactMask::TLS, |_, _| {
+                FactMask::EMPTY
+            });
         assert_eq!(
             o50.matched_rule_index,
             snap_50.eval_linear_reference(&meta, &view)
@@ -1196,31 +1346,33 @@ fn edge_cases_flipped_literals_ip_equality_empty_in_rollback_and_long_chains() {
     let snap = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
 
     let mut view = MockFacts::default();
-    let hit_ip = PacketMeta::from_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 6, 8000, 443, 0);
-    let o_ip = snap.eval_lazy(&hit_ip, &mut view, FACT_L3_L4, |_, _| 0);
+    let hit_ip = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 8000, 443, 6, 0);
+    let o_ip = snap.eval_lazy(&hit_ip, &mut view, FactMask::L3_L4, |_, _| FactMask::EMPTY);
     assert_eq!(o_ip.matched_rule_index, Some(1));
     assert_eq!(snap.eval_linear_reference(&hit_ip, &view), Some(1));
 
-    let hit_long_or = PacketMeta::from_ipv4([10, 0, 0, 9], [1, 1, 1, 1], 6, 8000, 1049, 0);
-    let o_or = snap.eval_lazy(&hit_long_or, &mut view, FACT_L3_L4, |_, _| 0);
+    let hit_long_or =
+        PacketMeta::from_ipv4([10, 0, 0, 9].into(), [1, 1, 1, 1].into(), 8000, 1049, 6, 0);
+    let o_or = snap.eval_lazy(&hit_long_or, &mut view, FactMask::L3_L4, |_, _| {
+        FactMask::EMPTY
+    });
     assert_eq!(o_or.matched_rule_index, Some(2));
     assert_eq!(snap.eval_linear_reference(&hit_long_or, &view), Some(2));
 
     // Overlapping port ranges: port 250 misses (100, 200) but still matches (10, 50000).
-    let hit_overlap = PacketMeta::from_ipv4([10, 0, 0, 9], [1, 1, 1, 1], 6, 8000, 250, 0);
-    let o_overlap = snap.eval_lazy(&hit_overlap, &mut view, FACT_L3_L4, |_, _| 0);
+    let hit_overlap =
+        PacketMeta::from_ipv4([10, 0, 0, 9].into(), [1, 1, 1, 1].into(), 8000, 250, 6, 0);
+    let o_overlap = snap.eval_lazy(&hit_overlap, &mut view, FactMask::L3_L4, |_, _| {
+        FactMask::EMPTY
+    });
     assert_eq!(o_overlap.matched_rule_index, Some(3));
     assert_eq!(snap.eval_linear_reference(&hit_overlap, &view), Some(3));
 
-    // Invalid ip_version (0) must skip 0.0.0.0/0 and hit wildcard rule 4.
-    let bad_ver = PacketMeta {
-        ip_version: 0,
-        dst_port: 250,
-        ..PacketMeta::default()
-    };
-    let o_bad = snap.eval_lazy(&bad_ver, &mut view, FACT_L3_L4, |_, _| 0);
-    assert_eq!(o_bad.matched_rule_index, Some(4));
-    assert_eq!(snap.eval_linear_reference(&bad_ver, &view), Some(4));
+    // IPv6 must skip the IPv4 /0 even with all-zero octets.
+    let v6 = PacketMeta::from_ipv6(Ipv6Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED, 0, 250, 0, 0);
+    let missed = snap.eval_lazy(&v6, &mut view, FactMask::L3_L4, |_, _| FactMask::EMPTY);
+    assert_eq!(missed.matched_rule_index, Some(4));
+    assert_eq!(snap.eval_linear_reference(&v6, &view), Some(4));
 
     // Exact MAX_RULES (2,048) compiles cleanly and matches bit 2047.
     let max_rules: Vec<RuleSpec> = (0..CandidateMask2048::MAX_RULES)
@@ -1231,8 +1383,11 @@ fn edge_cases_flipped_literals_ip_equality_empty_in_rollback_and_long_chains() {
         })
         .collect();
     let max_snap = PolicyCompiler::compile(&max_rules, RuleAction::Drop).expect("2048 rules");
-    let last_meta = PacketMeta::from_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 6, 1, 12_047, 0);
-    let o_last = max_snap.eval_lazy(&last_meta, &mut view, FACT_L3_L4, |_, _| 0);
+    let last_meta =
+        PacketMeta::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 1, 12_047, 6, 0);
+    let o_last = max_snap.eval_lazy(&last_meta, &mut view, FactMask::L3_L4, |_, _| {
+        FactMask::EMPTY
+    });
     assert_eq!(o_last.matched_rule_index, Some(2047));
     assert_eq!(o_last.candidates_checked, 1);
 }
@@ -1254,7 +1409,7 @@ fn dnssec_bool_fields_parse_typecheck_and_eval() {
     )
     .expect("dnssec bool policy compiles");
 
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 1], [8, 8, 8, 8], 17, 50_000, 53, 0);
+    let meta = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [8, 8, 8, 8].into(), 50_000, 53, 17, 0);
 
     let mut cd_view = MockFacts {
         dns_cd: true,
@@ -1263,10 +1418,10 @@ fn dnssec_bool_fields_parse_typecheck_and_eval() {
         dns_has_rrsig: true,
         ..MockFacts::default()
     };
-    let o_cd = policy.eval_lazy(&meta, &mut cd_view, FACT_L3_L4, |m, _| m);
+    let o_cd = policy.eval_lazy(&meta, &mut cd_view, FactMask::L3_L4, |m, _| m);
     assert_eq!(o_cd.matched_rule_index, Some(0));
     assert_eq!(o_cd.action, RuleAction::Drop);
-    assert_eq!(o_cd.facts_requested, FACT_DNS);
+    assert_eq!(o_cd.facts_requested, FactMask::DNS);
 
     let mut val_view = MockFacts {
         dns_ad: true,
@@ -1274,7 +1429,7 @@ fn dnssec_bool_fields_parse_typecheck_and_eval() {
         dns_has_rrsig: true,
         ..MockFacts::default()
     };
-    let o_val = policy.eval_lazy(&meta, &mut val_view, FACT_L3_L4, |m, _| m);
+    let o_val = policy.eval_lazy(&meta, &mut val_view, FactMask::L3_L4, |m, _| m);
     assert_eq!(o_val.matched_rule_index, Some(1));
     assert_eq!(o_val.action, RuleAction::Allow);
 
@@ -1282,7 +1437,7 @@ fn dnssec_bool_fields_parse_typecheck_and_eval() {
         dns_do: true,
         ..MockFacts::default()
     };
-    let o_unval = policy.eval_lazy(&meta, &mut unval_view, FACT_L3_L4, |m, _| m);
+    let o_unval = policy.eval_lazy(&meta, &mut unval_view, FactMask::L3_L4, |m, _| m);
     assert_eq!(o_unval.matched_rule_index, Some(2));
     assert_eq!(o_unval.action, RuleAction::Drop);
 
@@ -1318,7 +1473,14 @@ fn plugin_fields_parse_typecheck_and_eval_case_insensitively() {
     )
     .expect("plugin policy compiles");
 
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 17, 50_000, 41_234, 0);
+    let meta = PacketMeta::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [10, 0, 0, 2].into(),
+        50_000,
+        41_234,
+        17,
+        0,
+    );
     let mut zt = MockFacts {
         plugin_matched: true,
         plugin_proto: "zerotier",
@@ -1327,17 +1489,17 @@ fn plugin_fields_parse_typecheck_and_eval_case_insensitively() {
         plugin_aux: 0x0001_0e02,
         ..MockFacts::default()
     };
-    let out_zt = policy.eval_lazy(&meta, &mut zt, FACT_L3_L4, |m, _| m);
+    let out_zt = policy.eval_lazy(&meta, &mut zt, FactMask::L3_L4, |m, _| m);
     assert_eq!(out_zt.matched_rule_index, Some(0));
     assert_eq!(out_zt.action, RuleAction::Drop);
-    assert_eq!(out_zt.facts_requested, FACT_PLUGIN);
+    assert_eq!(out_zt.facts_requested, FactMask::PLUGIN);
 
     let mut socks = MockFacts {
         plugin_matched: true,
         plugin_proto: "socks5",
         ..MockFacts::default()
     };
-    let out_socks = policy.eval_lazy(&meta, &mut socks, FACT_L3_L4, |m, _| m);
+    let out_socks = policy.eval_lazy(&meta, &mut socks, FactMask::L3_L4, |m, _| m);
     assert_eq!(out_socks.matched_rule_index, Some(1));
     assert_eq!(out_socks.action, RuleAction::Drop);
 
@@ -1392,7 +1554,14 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
     )
     .expect("wave14 policy compiles");
 
-    let meta = PacketMeta::from_ipv4([192, 168, 1, 1], [10, 0, 0, 1], 6, 50_000, 443, 0);
+    let meta = PacketMeta::from_ipv4(
+        [192, 168, 1, 1].into(),
+        [10, 0, 0, 1].into(),
+        50_000,
+        443,
+        6,
+        0,
+    );
 
     // NDP symbolic + case-insensitive MAC
     let mut rogue_ra = MockFacts {
@@ -1400,16 +1569,16 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
         ndp_link_mac: "AA:BB:CC:DD:EE:FF",
         ..MockFacts::default()
     };
-    let o_ra = policy.eval_lazy(&meta, &mut rogue_ra, FACT_L3_L4, |m, _| m);
+    let o_ra = policy.eval_lazy(&meta, &mut rogue_ra, FactMask::L3_L4, |m, _| m);
     assert_eq!(o_ra.matched_rule_index, Some(0));
 
     let mut auth_ra = MockFacts {
         ndp_type: 134,
         ndp_link_mac: "52:54:00:00:00:01",
-        ndp_target_ip: ([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 6),
+        ndp_target_ip: Some("fe80::1".parse().unwrap()),
         ..MockFacts::default()
     };
-    let o_ra_list = policy.eval_lazy(&meta, &mut auth_ra, FACT_L3_L4, |m, _| m);
+    let o_ra_list = policy.eval_lazy(&meta, &mut auth_ra, FactMask::L3_L4, |m, _| m);
     assert_eq!(o_ra_list.matched_rule_index, Some(1));
 
     // Absent IP (ip_version == 0) must never match == or in [...]
@@ -1419,22 +1588,20 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
     };
     assert_eq!(
         policy
-            .eval_lazy(&meta, &mut absent_ip, FACT_L3_L4, |m, _| m)
+            .eval_lazy(&meta, &mut absent_ip, FactMask::L3_L4, |m, _| m)
             .matched_rule_index,
         None
     );
 
     // Tunnel symbolic + outer_src_ip match
-    let mut outer_ip = [0u8; 16];
-    outer_ip[..4].copy_from_slice(&[10, 0, 0, 1]);
     let mut gre = MockFacts {
         tunnel_proto: 47,
-        tunnel_outer_src_ip: (outer_ip, 4),
+        tunnel_outer_src_ip: Some([10, 0, 0, 1].into()),
         ..MockFacts::default()
     };
     assert_eq!(
         policy
-            .eval_lazy(&meta, &mut gre, FACT_L3_L4, |m, _| m)
+            .eval_lazy(&meta, &mut gre, FactMask::L3_L4, |m, _| m)
             .matched_rule_index,
         Some(2)
     );
@@ -1445,7 +1612,7 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
     };
     assert_eq!(
         policy
-            .eval_lazy(&meta, &mut ip6ip, FACT_L3_L4, |m, _| m)
+            .eval_lazy(&meta, &mut ip6ip, FactMask::L3_L4, |m, _| m)
             .matched_rule_index,
         Some(3)
     );
@@ -1460,7 +1627,7 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
     };
     assert_eq!(
         policy
-            .eval_lazy(&meta, &mut syn, FACT_L3_L4, |m, _| m)
+            .eval_lazy(&meta, &mut syn, FactMask::L3_L4, |m, _| m)
             .matched_rule_index,
         Some(4)
     );
@@ -1486,18 +1653,15 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
         RuleAction::Allow,
     )
     .expect("evict policy compiles");
-    let mut src_ip = [0u8; 16];
-    src_ip[..4].copy_from_slice(&[192, 168, 1, 1]);
-    let mut dst_ip = [0u8; 16];
-    dst_ip[..4].copy_from_slice(&[10, 0, 0, 1]);
     let fp = EstablishedFingerprint {
-        src_ip,
-        dst_ip,
-        ip_version: 4,
-        ip_proto: 6,
-        src_port: 50_000,
-        dst_port: 443,
-        vlan_id: 0,
+        meta: PacketMeta::from_ipv4(
+            [192, 168, 1, 1].into(),
+            [10, 0, 0, 1].into(),
+            50_000,
+            443,
+            6,
+            0,
+        ),
         sni_hash: DomainHash::ZERO,
         etld1_hash: Etld1Hash::ZERO,
         ja4_hash: Ja4Hash::ZERO,
@@ -1532,22 +1696,21 @@ fn http_smuggling_fields_compile_evaluate_and_never_evict_established_flows() {
         RuleAction::Allow,
     )
     .expect("http smuggling policy compiles");
-    assert_eq!(policy.all_needed_facts() & FACT_HTTP, FACT_HTTP);
+    assert!(policy.all_needed_facts().intersects(FactMask::HTTP));
 
-    let meta = PacketMeta {
-        src_ip: [0u8; 16],
-        dst_ip: [0u8; 16],
-        ip_version: 4,
-        ip_proto: 6,
-        src_port: 50_000,
-        dst_port: 80,
-        vlan_id: 0,
-    };
+    let meta = PacketMeta::from_ipv4(
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::UNSPECIFIED,
+        50_000,
+        80,
+        6,
+        0,
+    );
 
     let mut clean = HttpBoolFacts::default();
     assert_eq!(
         policy
-            .eval_lazy(&meta, &mut clean, FACT_L3_L4, |m, _| m)
+            .eval_lazy(&meta, &mut clean, FactMask::L3_L4, |m, _| m)
             .matched_rule_index,
         None
     );
@@ -1561,18 +1724,18 @@ fn http_smuggling_fields_compile_evaluate_and_never_evict_established_flows() {
         let mut f = HttpBoolFacts(Some(field));
         assert_eq!(
             policy
-                .eval_lazy(&meta, &mut f, FACT_L3_L4, |m, _| m)
+                .eval_lazy(&meta, &mut f, FactMask::L3_L4, |m, _| m)
                 .matched_rule_index,
             Some(0)
         );
     }
 
     let fp = EstablishedFingerprint {
-        ip_version: 4,
-        ip_proto: 6,
-        src_port: 50_000,
-        dst_port: 80,
-        ..EstablishedFingerprint::default()
+        meta,
+        sni_hash: DomainHash::ZERO,
+        etld1_hash: Etld1Hash::ZERO,
+        ja4_hash: Ja4Hash::ZERO,
+        app_proto_id: AppProtoId::Unknown,
     };
     assert_eq!(policy.should_evict_established(&fp), None);
 }
@@ -1612,8 +1775,11 @@ fn quic_short_header_and_migrated_fields_compile_eval_and_never_evict() {
     assert_eq!(FieldId::QuicMigrated.name(), "quic.migrated");
     assert_eq!(FieldId::QuicIsShortHeader.field_type(), FieldType::Bool);
     assert_eq!(FieldId::QuicMigrated.field_type(), FieldType::Bool);
-    assert_eq!(FieldId::QuicIsShortHeader.required_fact_bit(), FACT_QUIC);
-    assert_eq!(FieldId::QuicMigrated.required_fact_bit(), FACT_QUIC);
+    assert_eq!(
+        FieldId::QuicIsShortHeader.required_fact_bit(),
+        FactMask::QUIC
+    );
+    assert_eq!(FieldId::QuicMigrated.required_fact_bit(), FactMask::QUIC);
 
     let policy = PolicyCompiler::compile(
         &[rule(
@@ -1625,9 +1791,16 @@ fn quic_short_header_and_migrated_fields_compile_eval_and_never_evict() {
         RuleAction::Allow,
     )
     .expect("quic short-header policy compiles");
-    assert_eq!(policy.all_needed_facts(), FACT_QUIC);
+    assert_eq!(policy.all_needed_facts(), FactMask::QUIC);
 
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 17, 50_000, 443, 0);
+    let meta = PacketMeta::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [10, 0, 0, 2].into(),
+        50_000,
+        443,
+        17,
+        0,
+    );
 
     let mut orphan = QuicBoolFacts {
         is_short_header: true,
@@ -1635,7 +1808,7 @@ fn quic_short_header_and_migrated_fields_compile_eval_and_never_evict() {
     };
     assert_eq!(
         policy
-            .eval_lazy(&meta, &mut orphan, FACT_L3_L4, |m, _| m)
+            .eval_lazy(&meta, &mut orphan, FactMask::L3_L4, |m, _| m)
             .matched_rule_index,
         Some(0)
     );
@@ -1646,7 +1819,7 @@ fn quic_short_header_and_migrated_fields_compile_eval_and_never_evict() {
     };
     assert_eq!(
         policy
-            .eval_lazy(&meta, &mut migrated, FACT_L3_L4, |m, _| m)
+            .eval_lazy(&meta, &mut migrated, FactMask::L3_L4, |m, _| m)
             .matched_rule_index,
         None
     );
@@ -1654,7 +1827,7 @@ fn quic_short_header_and_migrated_fields_compile_eval_and_never_evict() {
     let mut non_short = QuicBoolFacts::default();
     assert_eq!(
         policy
-            .eval_lazy(&meta, &mut non_short, FACT_L3_L4, |m, _| m)
+            .eval_lazy(&meta, &mut non_short, FactMask::L3_L4, |m, _| m)
             .matched_rule_index,
         None
     );
@@ -1665,22 +1838,30 @@ fn quic_short_header_and_migrated_fields_compile_eval_and_never_evict() {
     }
 
     let fp = EstablishedFingerprint {
-        ip_version: 4,
-        ip_proto: 17,
-        src_port: 50_000,
-        dst_port: 443,
-        ..EstablishedFingerprint::default()
+        meta,
+        sni_hash: DomainHash::ZERO,
+        etld1_hash: Etld1Hash::ZERO,
+        ja4_hash: Ja4Hash::ZERO,
+        app_proto_id: AppProtoId::Unknown,
     };
     assert_eq!(policy.should_evict_established(&fp), None);
 }
 
 #[test]
 fn eval_lazy_default_action_shadow_log_uses_shadow_mode() {
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 6, 50_000, 1234, 0);
+    let meta = PacketMeta::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [10, 0, 0, 2].into(),
+        50_000,
+        1234,
+        6,
+        0,
+    );
     let mut view = MockFacts::default();
 
     let shadow_policy = PolicyCompiler::compile(&[], RuleAction::ShadowLog).expect("compile");
-    let shadow_out = shadow_policy.eval_lazy(&meta, &mut view, FACT_L3_L4, |_, _| 0);
+    let shadow_out =
+        shadow_policy.eval_lazy(&meta, &mut view, FactMask::L3_L4, |_, _| FactMask::EMPTY);
     assert_eq!(shadow_out.action, RuleAction::ShadowLog);
     assert_eq!(shadow_out.mode, RuleMode::Shadow);
     assert_eq!(shadow_out.matched_rule_index, None);
@@ -1690,7 +1871,7 @@ fn eval_lazy_default_action_shadow_log_uses_shadow_mode() {
         (RuleAction::Drop, RuleMode::Enforce),
     ] {
         let pol = PolicyCompiler::compile(&[], default_action).expect("compile");
-        let out = pol.eval_lazy(&meta, &mut view, FACT_L3_L4, |_, _| 0);
+        let out = pol.eval_lazy(&meta, &mut view, FactMask::L3_L4, |_, _| FactMask::EMPTY);
         assert_eq!(out.action, default_action);
         assert_eq!(out.mode, expected_mode);
         assert_eq!(out.matched_rule_index, None);

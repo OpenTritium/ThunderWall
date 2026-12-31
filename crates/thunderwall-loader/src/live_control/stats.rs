@@ -12,7 +12,7 @@ use thunderwall_api::{DualTelemetryRing, StatsDeltaTracker, TelemetryHub};
 use thunderwall_common::FlowStats;
 use thunderwall_io::afxdp_linux::clock_monotonic_ns;
 
-use super::{LiveControlMaps, flow_key_to_id, now_unix_ms};
+use super::{LiveControlMaps, now_unix_ms};
 use crate::control_bridge::{PodFlowStats, PodKey, record_stats_sample, sum_per_cpu_stats};
 
 const READ_CHUNK: usize = 1024;
@@ -58,9 +58,7 @@ impl StatsSampler {
                     let samples = map.keys().map(|key| {
                         let key = key.map_err(|err| err.to_string())?;
                         match map.get(&key, 0) {
-                            Ok(values) => {
-                                Ok(Some((flow_key_to_id(&key.0), sum_per_cpu_stats(&values))))
-                            }
+                            Ok(values) => Ok(Some((key.flow_id(), sum_per_cpu_stats(&values)))),
                             Err(MapError::KeyNotFound) => Ok(None),
                             Err(err) => Err(err.to_string()),
                         }
@@ -132,7 +130,8 @@ fn scan_samples(
             if index > 0 {
                 thread::yield_now();
             }
-            now_sec = clock_monotonic_ns().map_err(|err| err.to_string())? / 1_000_000_000;
+            let now = clock_monotonic_ns().map_err(|err| err.to_string())?;
+            now_sec = Duration::from_nanos(now.raw()).as_secs();
             unix_ms = now_unix_ms();
         }
         if let Some((id, stats)) = sample? {

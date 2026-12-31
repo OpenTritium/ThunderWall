@@ -2,10 +2,9 @@
 //! the reader before an atomic save can replace a previous snapshot.
 
 use super::{
-    CHECKSUM_LEN, DEFAULT_MAX_DATASET_ENTRIES, HEADER_LEN, LKG_DATASET_FORMAT_VERSION,
-    LKG_DATASET_MAGIC, LKG_FORMAT_VERSION, LKG_MAGIC, LiveDataSetKind, LiveDataSetStore, LkgError,
-    MAX_LKG_DATASET_BYTES, MAX_LKG_FILE_BYTES, MAX_LKG_LIST_ITEMS, MAX_LKG_RULES,
-    MAX_LKG_STRING_BYTES, RuleAction, RuleSpec, checked_len, encode_action, encode_mode, fnv1a_64,
+    BODY_LEN_OFFSET, CHECKSUM_LEN, CandidateMask2048, Format, HEADER_LEN, HeaderTail,
+    LiveDataSetKind, LiveDataSetStore, LkgError, MAX_LKG_LIST_ITEMS, MAX_LKG_STRING_BYTES,
+    RuleAction, RuleSpec, checked_len, encode_action, encode_mode, fnv1a_64,
 };
 
 /// Encodes deterministic policy bytes suitable for [`super::decode_lkg`].
@@ -17,11 +16,11 @@ pub fn encode_lkg(
     default_action: RuleAction,
     rules: &[RuleSpec],
 ) -> Result<Vec<u8>, LkgError> {
-    let count = checked_len("rule count", rules.len(), MAX_LKG_RULES)?;
+    let count = checked_len("rule count", rules.len(), CandidateMask2048::MAX_RULES)?;
     let mut tail = [0u8; 8];
     tail[0] = encode_action(default_action);
     tail[4..].copy_from_slice(&count.to_le_bytes());
-    let mut out = Encoder::new(*LKG_MAGIC, LKG_FORMAT_VERSION, tail, MAX_LKG_FILE_BYTES);
+    let mut out = Encoder::new(Format::RULES, tail);
     out.string(version)?;
     for rule in rules {
         out.rule(rule)?;
@@ -37,18 +36,17 @@ pub fn encode_datasets_lkg(datasets: &LiveDataSetStore) -> Result<Vec<u8>, LkgEr
     checked_len(
         "dataset total entries",
         datasets.total_entries(),
-        DEFAULT_MAX_DATASET_ENTRIES,
+        LiveDataSetStore::DEFAULT_MAX_ENTRIES,
     )?;
     let mut sets: Vec<_> = datasets.sets().collect();
-    let count = checked_len("dataset count", sets.len(), DEFAULT_MAX_DATASET_ENTRIES)?;
+    let count = checked_len(
+        "dataset count",
+        sets.len(),
+        LiveDataSetStore::DEFAULT_MAX_ENTRIES,
+    )?;
     let mut tail = [0u8; 8];
     tail[..4].copy_from_slice(&count.to_le_bytes());
-    let mut out = Encoder::new(
-        *LKG_DATASET_MAGIC,
-        LKG_DATASET_FORMAT_VERSION,
-        tail,
-        MAX_LKG_DATASET_BYTES,
-    );
+    let mut out = Encoder::new(Format::DATASETS, tail);
     // Preserve the v1 wire order: domains before JA4, then set ID and key.
     sets.sort_unstable_by_key(|(id, kind)| (*kind == LiveDataSetKind::Ja4, *id));
     let mut entries = Vec::new();
@@ -61,7 +59,7 @@ pub fn encode_datasets_lkg(datasets: &LiveDataSetStore) -> Result<Vec<u8>, LkgEr
         let len = checked_len(
             "dataset entries",
             entries.len(),
-            DEFAULT_MAX_DATASET_ENTRIES,
+            LiveDataSetStore::DEFAULT_MAX_ENTRIES,
         )?;
         out.u32(len)?;
         for name in &entries {
@@ -77,11 +75,17 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn new(magic: [u8; 8], version: u32, tail: [u8; 8], max_bytes: usize) -> Self {
+    fn new(format: Format, tail: HeaderTail) -> Self {
+        let Format {
+            magic,
+            version,
+            max_bytes,
+            ..
+        } = format;
         let mut buf = Vec::with_capacity(HEADER_LEN + CHECKSUM_LEN);
         buf.extend_from_slice(&magic);
         buf.extend_from_slice(&version.to_le_bytes());
-        buf.extend_from_slice(&[0; 4]); // body length, filled in at finish
+        buf.extend_from_slice(&0u32.to_le_bytes()); // body length, filled in at finish
         buf.extend_from_slice(&tail);
         Self { buf, max_bytes }
     }
@@ -139,7 +143,8 @@ impl Encoder {
             self.buf.len() - HEADER_LEN,
             self.max_bytes - HEADER_LEN - CHECKSUM_LEN,
         )?;
-        self.buf[12..16].copy_from_slice(&body_len.to_le_bytes());
+        self.buf[BODY_LEN_OFFSET..BODY_LEN_OFFSET + size_of::<u32>()]
+            .copy_from_slice(&body_len.to_le_bytes());
         let checksum = fnv1a_64(&self.buf);
         self.buf.extend_from_slice(&checksum.to_le_bytes());
         Ok(self.buf)
@@ -153,7 +158,13 @@ mod tests {
     #[test]
     fn byte_limit_includes_the_header_and_checksum() {
         let limit = HEADER_LEN + CHECKSUM_LEN + 5;
-        let mut out = Encoder::new(*LKG_MAGIC, LKG_FORMAT_VERSION, [0; 8], limit);
+        let mut out = Encoder::new(
+            Format {
+                max_bytes: limit,
+                ..Format::RULES
+            },
+            [0; 8],
+        );
         out.string("v").unwrap();
         assert!(matches!(out.bytes(&[0]), Err(LkgError::LimitExceeded(_))));
         let bytes = out.finish().unwrap();

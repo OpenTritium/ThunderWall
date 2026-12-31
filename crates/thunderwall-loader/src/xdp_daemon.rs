@@ -15,16 +15,16 @@ use aya::programs::{Xdp, XdpMode};
 #[cfg(feature = "rpc")]
 use thunderwall_api::TelemetryHub;
 use thunderwall_common::{
-    FRAG_SLOT_INGRESS, GlobalCfg, IpCidr, L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B,
-    L2_FLAG_ALLOW_STP_A, L2_FLAG_ALLOW_STP_B, L3Mtu, WorkerState, XdpDeployMode,
+    ConfigFlags, GlobalCfg, IpCidr, L3Mtu, MAX_QUEUES_PER_PORT, OverrideMask, PinnedMap,
+    WorkerState, XdpDeployMode,
 };
 use thunderwall_engine::InspectionSnapshot;
-use thunderwall_io::afxdp_abi::{AfXdpConfig, MAX_MTU, ValidatedAfXdpConfig, XdpBindMode};
+use thunderwall_io::afxdp_abi::{AfXdpConfig, ValidatedAfXdpConfig};
 use thunderwall_io::afxdp_linux::{
     AfXdpSocket, PromiscGuard, UmemRegion, clock_monotonic_ns, if_nametoindex, iface_mtu,
 };
 use thunderwall_io::umem::FramePool;
-use thunderwall_loader::cli::{Config, MAX_QUEUES_PER_PORT, XdpConfig};
+use thunderwall_loader::cli::{Config, XdpConfig};
 use thunderwall_loader::control_bridge::{
     OverrideTracker, PodAllow, PodBlock, PodGlobalCfg, PodKey,
 };
@@ -41,9 +41,8 @@ use thunderwall_loader::worker::{
 #[cfg(feature = "wasm-aot")]
 use crate::daemon_common::load_wasm_bundle;
 use crate::daemon_common::{
-    BpfUnpinGuard, CONTROL_TICK_INTERVAL, COORDINATOR_SLEEP, FLOW_IDLE_TIMEOUT_SEC, RING_DEPTH,
-    UMEM_FRAMES, WatchLoop, WorkerShutdownGuard, drive_control, init_dir_reloader,
-    load_cold_start_lkg,
+    BpfUnpinGuard, CONTROL_TICK_INTERVAL, COORDINATOR_SLEEP, WatchLoop, WorkerShutdownGuard,
+    drive_control, init_dir_reloader, load_cold_start_lkg,
 };
 #[cfg(feature = "rpc")]
 use crate::daemon_common::{RpcSession, maybe_start_rpc_session};
@@ -124,11 +123,12 @@ fn prepopulate_stage0_maps(
     ifindex_a: u32,
     ifindex_b: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut devmap: DevMap<_> = DevMap::try_from(required_map_mut(bpf, "DEVMAP")?)?;
+    let mut devmap: DevMap<_> = DevMap::try_from(required_map_mut(bpf, PinnedMap::DEVMAP)?)?;
     devmap.set(0, ifindex_a, None, 0)?;
     devmap.set(1, ifindex_b, None, 0)?;
 
-    let mut q2w: Array<_, u32> = Array::try_from(required_map_mut(bpf, "QUEUE_TO_WORKER_MAP")?)?;
+    let mut q2w: Array<_, u32> =
+        Array::try_from(required_map_mut(bpf, PinnedMap::QUEUE_TO_WORKER_MAP)?)?;
     for q in 0..cfg.queues.get() {
         q2w.set(q, &q, 0)?;
         q2w.set(MAX_QUEUES_PER_PORT + q, &q, 0)?;
@@ -139,20 +139,20 @@ fn prepopulate_stage0_maps(
         let mut deny_v6 = Vec::new();
         for &cidr in &cfg.deny_cidrs {
             match cidr {
-                IpCidr::V4(c) => deny_v4.push((u32::from(c.prefix_len()), c.octets())),
-                IpCidr::V6(c) => deny_v6.push((u32::from(c.prefix_len()), c.octets())),
+                IpCidr::V4(c) => deny_v4.push((u32::from(c.prefix_len()), c.network().octets())),
+                IpCidr::V6(c) => deny_v6.push((u32::from(c.prefix_len()), c.network().octets())),
             }
         }
         if !deny_v4.is_empty() {
             let mut lpm4: LpmTrie<_, [u8; 4], u32> =
-                LpmTrie::try_from(required_map_mut(bpf, "STAGE0_DENY_V4")?)?;
+                LpmTrie::try_from(required_map_mut(bpf, PinnedMap::STAGE0_DENY_V4)?)?;
             for (plen, octets) in deny_v4 {
                 lpm4.insert(&LpmKey::new(plen, octets), &1, 0)?;
             }
         }
         if !deny_v6.is_empty() {
             let mut lpm6: LpmTrie<_, [u8; 16], u32> =
-                LpmTrie::try_from(required_map_mut(bpf, "STAGE0_DENY_V6")?)?;
+                LpmTrie::try_from(required_map_mut(bpf, PinnedMap::STAGE0_DENY_V6)?)?;
             for (plen, octets) in deny_v6 {
                 lpm6.insert(&LpmKey::new(plen, octets), &1, 0)?;
             }
@@ -161,7 +161,7 @@ fn prepopulate_stage0_maps(
 
     if !cfg.deny_tag_ips.is_empty() {
         let mut tag_map: HashMap<_, [u8; 4], u32> =
-            HashMap::try_from(required_map_mut(bpf, "IP_TAG_V4_MAP")?)?;
+            HashMap::try_from(required_map_mut(bpf, PinnedMap::IP_TAG_V4_MAP)?)?;
         for ip in &cfg.deny_tag_ips {
             tag_map.insert(&ip.octets(), &1, 0)?;
         }
@@ -177,21 +177,14 @@ fn bind_queue_pairs(
     xdp: &XdpConfig,
     mtu: L3Mtu,
 ) -> Result<Vec<QueuePair>, Box<dyn std::error::Error>> {
-    let xdp_cfg = ValidatedAfXdpConfig::new(AfXdpConfig {
-        mtu_a: mtu.get(),
-        mtu_b: mtu.get(),
-        chunk_size: 4096,
-        ring_depth: RING_DEPTH,
-        total_rx_rings: 2,
-        umem_frames: UMEM_FRAMES,
-        bind_mode: XdpBindMode::Copy,
-    })?;
+    const RING_DEPTH: u32 = 256;
+    let xdp_cfg = ValidatedAfXdpConfig::new(AfXdpConfig::for_queue_pair(mtu, RING_DEPTH))?;
     let queues = cfg.queues.get();
     let mut queue_pairs = Vec::with_capacity(queues as usize);
-    let mut xskmap: XskMap<_> = XskMap::try_from(required_map_mut(bpf, "XSKMAP")?)?;
+    let mut xskmap: XskMap<_> = XskMap::try_from(required_map_mut(bpf, PinnedMap::XSKMAP)?)?;
     for q in 0..queues {
         let umem = UmemRegion::allocate(&xdp_cfg)?;
-        let pool = FramePool::new(UMEM_FRAMES as usize, xdp_cfg.chunk_size())?;
+        let pool = FramePool::new(xdp_cfg.umem_frames().get() as usize, xdp_cfg.chunk_size())?;
         let sock_a = AfXdpSocket::bind(xdp.iface_a.as_str(), q, &xdp_cfg, Arc::clone(&umem), None)?;
         let sock_b = AfXdpSocket::bind(
             xdp.iface_b.as_str(),
@@ -213,21 +206,21 @@ fn build_cli_global_cfg(
     ifindex_a: u32,
     ifindex_b: u32,
 ) -> PodGlobalCfg {
-    let mut l2_flags = 0u32;
+    let mut flags = ConfigFlags::EMPTY;
     if xdp.allow_stp {
-        l2_flags |= L2_FLAG_ALLOW_STP_A | L2_FLAG_ALLOW_STP_B;
+        flags |= ConfigFlags::ALLOW_STP_A | ConfigFlags::ALLOW_STP_B;
     }
     if xdp.allow_lldp {
-        l2_flags |= L2_FLAG_ALLOW_LLDP_A | L2_FLAG_ALLOW_LLDP_B;
+        flags |= ConfigFlags::ALLOW_LLDP_A | ConfigFlags::ALLOW_LLDP_B;
     }
     PodGlobalCfg(GlobalCfg {
-        override_active_mask: 0,
+        override_active_mask: OverrideMask::EMPTY,
         default_fail_mode: cfg.fail_mode as u32,
         ifindex_a,
         ifindex_b,
         deploy_mode: xdp.deploy_mode as u32,
-        l2_flags,
-        frag_xsk_slot: FRAG_SLOT_INGRESS,
+        flags,
+        frag_xsk_slot: GlobalCfg::FRAG_SLOT_INGRESS,
         reserved: 0,
     })
 }
@@ -322,19 +315,22 @@ fn prepare_live_maps(
     ifindex_a: u32,
     ifindex_b: u32,
 ) -> Result<(LiveMaps, OverrideTracker), Box<dyn std::error::Error>> {
-    let allow_map = HashMap::try_from(take_required_map(bpf, "ALLOW_FLOW_MAP")?)?;
-    let block_map = HashMap::try_from(take_required_map(bpf, "BLOCK_FLOW_MAP")?)?;
-    let arp_rb = RingBuf::try_from(take_required_map(bpf, "ARP_RINGBUF")?)?;
+    let allow_map = HashMap::try_from(take_required_map(bpf, PinnedMap::ALLOW_FLOW_MAP)?)?;
+    let block_map = HashMap::try_from(take_required_map(bpf, PinnedMap::BLOCK_FLOW_MAP)?)?;
+    let arp_rb = RingBuf::try_from(take_required_map(bpf, PinnedMap::ARP_RINGBUF)?)?;
     let mut control_maps = LiveControlMaps::take_from(bpf)?;
 
     let mut override_tracker = OverrideTracker::new();
     let _rehydrated = control_maps.rehydrate_overrides(&mut override_tracker)?;
     let init_ns = clock_monotonic_ns()?;
-    let init_sec = (init_ns / 1_000_000_000) as u32;
+    let init_sec = init_ns.as_sec().raw();
     let (init_reaped, init_override_mask) =
         override_tracker.reap_expired(&mut control_maps, init_sec)?;
     if init_reaped > 0 {
-        println!("RPC_OVERRIDE_REAP count={init_reaped} mask=0x{init_override_mask:x}");
+        println!(
+            "RPC_OVERRIDE_REAP count={init_reaped} mask=0x{:x}",
+            init_override_mask.bits()
+        );
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }
     let merged_cfg = map_pin::merge_global_cfg(
@@ -348,7 +344,7 @@ fn prepare_live_maps(
     control_maps.write_merged_global_cfg(&merged_cfg)?;
 
     let mut ws_map: Array<_, PodWorkerState> =
-        Array::try_from(required_map_mut(bpf, "WORKER_STATE_MAP")?)?;
+        Array::try_from(required_map_mut(bpf, PinnedMap::WORKER_STATE_MAP)?)?;
     for w in 0..cfg.queues.get() {
         ws_map.set(
             w,
@@ -452,7 +448,7 @@ fn run_coordinator_loop(
         }
 
         let tick_ns = clock_monotonic_ns()?;
-        let now_sec = (tick_ns / 1_000_000_000) as u32;
+        let now_sec = tick_ns.as_sec().raw();
 
         drive_control(
             &mut ctx.control,
@@ -469,7 +465,7 @@ fn run_coordinator_loop(
                 .reap_expired(&mut backend.maps, now_sec)
             {
                 Ok((reaped, mask)) if reaped > 0 => {
-                    println!("RPC_OVERRIDE_REAP count={reaped} mask=0x{mask:x}");
+                    println!("RPC_OVERRIDE_REAP count={reaped} mask=0x{:x}", mask.bits());
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
                 Ok(_) => {}
@@ -540,14 +536,15 @@ fn load_pinned_bpf(
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
     let existing_global_cfg = if pin_stats.reused > 0 {
-        let gcfg: Array<_, PodGlobalCfg> = Array::try_from(required_map(&bpf, "GLOBAL_CFG")?)?;
+        let gcfg: Array<_, PodGlobalCfg> =
+            Array::try_from(required_map(&bpf, PinnedMap::GLOBAL_CFG)?)?;
         Some(gcfg.get(&0, 0)?)
     } else {
         None
     };
     let has_bypass_flow = {
         let bypass_flow: HashMap<_, PodKey, u32> =
-            HashMap::try_from(required_map(&bpf, "STAGE0_BYPASS_FLOW")?)?;
+            HashMap::try_from(required_map(&bpf, PinnedMap::STAGE0_BYPASS_FLOW)?)?;
         bypass_flow.keys().next().transpose()?.is_some()
     };
     Ok(LoadedBpf {
@@ -602,10 +599,11 @@ fn check_iface_mtu_parity(iface_a: &str, iface_b: &str) -> Result<L3Mtu, String>
             "interface MTU mismatch: '{iface_a}'={mtu_a} != '{iface_b}'={mtu_b}"
         ));
     }
-    if !(u32::from(L3Mtu::MIN)..=u32::from(MAX_MTU)).contains(&mtu_a) {
+    if !(u32::from(L3Mtu::MIN)..=u32::from(AfXdpConfig::MAX_MTU)).contains(&mtu_a) {
         return Err(format!(
-            "interface MTU {mtu_a} on '{iface_a}'/'{iface_b}' is outside supported range {}..={MAX_MTU}",
-            L3Mtu::MIN
+            "interface MTU {mtu_a} on '{iface_a}'/'{iface_b}' is outside supported range {}..={}",
+            L3Mtu::MIN,
+            AfXdpConfig::MAX_MTU
         ));
     }
     L3Mtu::new(mtu_a as u16).ok_or_else(|| {
@@ -686,7 +684,6 @@ pub fn run_xdp_daemon(
         syscall_prog: syscall_evict,
         allow_map: live.allow_map,
         block_map: live.block_map,
-        block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
     };
     let mut control = Coordinator::new(
         backend,

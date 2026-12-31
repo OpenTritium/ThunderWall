@@ -11,8 +11,6 @@ use thunderwall_common::{FailMode, IpCidr, XdpDeployMode};
 use thunderwall_io::afxdp_linux::parse_cpu_list;
 use thunderwall_policy::RuleAction;
 
-pub use thunderwall_common::MAX_QUEUES_PER_PORT;
-
 use crate::nft::{IfaceName, NfqueueRange, NftTableName, NonLoopbackIface, QueueCount};
 #[cfg(feature = "rpc")]
 use crate::rpc_runtime::RpcRuntimeConfig;
@@ -30,7 +28,7 @@ mod tests;
 use rpc_args::RawRpcArgs;
 
 /// Default `nftables` table name used in single-interface `NFQUEUE` modes.
-pub const DEFAULT_NFT_TABLE: &str = "thunderwall";
+const DEFAULT_NFT_TABLE: &str = "thunderwall";
 
 const DEFAULT_PIN_DIR: &str = "/sys/fs/bpf/thunderwall";
 
@@ -230,7 +228,7 @@ impl RawCli {
             .plugin_raws
             .iter()
             .map(|raw| {
-                wasm_bridge::parse_wasm_plugin_arg(raw, self.wasm.fuel, self.wasm.max_mem_bytes)
+                wasm_bridge::parse_wasm_plugin_arg(raw, self.wasm.fuel, self.wasm.max_memory)
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -259,7 +257,7 @@ impl RawCli {
             #[cfg(feature = "wasm-aot")]
             wasm_fuel: self.wasm.fuel,
             #[cfg(feature = "wasm-aot")]
-            wasm_max_mem_bytes: self.wasm.max_mem_bytes,
+            wasm_max_mem_bytes: self.wasm.max_memory,
         })
     }
 }
@@ -344,33 +342,15 @@ struct RawCoreArgs {
 struct RawWasmArgs {
     #[arg(long = "wasm-plugin")]
     plugin_raws: Vec<String>,
-    #[arg(long = "wasm-fuel", default_value = "50000", value_parser = parse_wasm_fuel)]
+    #[arg(long = "wasm-fuel", default_value_t)]
     fuel: WasmFuel,
+    /// Linear memory limit in KiB.
     #[arg(
         long = "wasm-max-mem-kib",
-        default_value = "256",
-        value_parser = parse_wasm_max_mem_kib
+        default_value = WasmMemoryLimit::DEFAULT.as_kib().to_string(),
+        value_parser = WasmMemoryLimit::parse_kib
     )]
-    max_mem_bytes: WasmMemoryLimit,
-}
-
-#[cfg(feature = "wasm-aot")]
-fn parse_wasm_fuel(raw: &str) -> Result<WasmFuel, String> {
-    let fuel = raw
-        .parse::<u64>()
-        .map_err(|e| format!("bad --wasm-fuel: {e}"))?;
-    WasmFuel::new(fuel).ok_or_else(|| "--wasm-fuel must be > 0".to_owned())
-}
-
-#[cfg(feature = "wasm-aot")]
-fn parse_wasm_max_mem_kib(raw: &str) -> Result<WasmMemoryLimit, String> {
-    let kib = raw
-        .parse::<usize>()
-        .map_err(|e| format!("bad --wasm-max-mem-kib: {e}"))?;
-    let bytes = kib
-        .checked_mul(1024)
-        .ok_or_else(|| "--wasm-max-mem-kib overflow".to_owned())?;
-    WasmMemoryLimit::new(bytes).ok_or_else(|| "--wasm-max-mem-kib must be >= 64".to_owned())
+    max_memory: WasmMemoryLimit,
 }
 
 fn parse_nonzero_port(raw: &str) -> Result<NonZeroU16, String> {

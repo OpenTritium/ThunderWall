@@ -8,7 +8,6 @@ use super::{EXT_ALPN, EXT_SERVER_NAME, Ja4Transport, is_grease};
 const MAX_CIPHERS: usize = 128;
 const MAX_EXTS: usize = 128;
 const MAX_SIGALGS: usize = 64;
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 /// Validated 36-byte graphic-ASCII `JA4` fingerprint (`a_b_c`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -211,9 +210,9 @@ fn alpn_char(byte: u8, high_nibble: bool) -> u8 {
     if byte.is_ascii_alphanumeric() {
         byte
     } else if high_nibble {
-        HEX_LOWER[usize::from(byte >> 4)]
+        crate::hex::byte(byte)[0]
     } else {
-        HEX_LOWER[usize::from(byte & 0x0f)]
+        crate::hex::byte(byte)[1]
     }
 }
 
@@ -224,10 +223,9 @@ fn format_hex_csv(values: &[u16], out: &mut [u8]) -> usize {
             out[pos] = b',';
             pos += 1;
         }
-        out[pos] = HEX_LOWER[usize::from((val >> 12) & 0x0f)];
-        out[pos + 1] = HEX_LOWER[usize::from((val >> 8) & 0x0f)];
-        out[pos + 2] = HEX_LOWER[usize::from((val >> 4) & 0x0f)];
-        out[pos + 3] = HEX_LOWER[usize::from(val & 0x0f)];
+        let [hi, lo] = val.to_be_bytes();
+        out[pos..pos + 2].copy_from_slice(&crate::hex::byte(hi));
+        out[pos + 2..pos + 4].copy_from_slice(&crate::hex::byte(lo));
         pos += 4;
     }
     pos

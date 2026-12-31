@@ -9,10 +9,11 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use crate::nfqueue_abi::{
-    NETLINK_NETFILTER, NETLINK_NO_ENOBUFS, NetlinkEvent, NfqueueConfig, SOL_NETLINK,
+    CMD_MSG_LEN, CONFIG_MSG_LEN, MARKED_VERDICT_MSG_LEN, NetlinkEvent, NfqueueConfig,
     encode_bind_msg, encode_config_msg, encode_unbind_msg, encode_verdict_msg,
     parse_netlink_messages,
 };
+use libc::{NETLINK_NETFILTER, NETLINK_NO_ENOBUFS, SOL_NETLINK};
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -116,7 +117,7 @@ impl NfqueueSocket {
             next_seq: 1,
         };
 
-        let mut msg = [0u8; 64];
+        let mut msg = [0u8; CONFIG_MSG_LEN];
         let bind_seq = sock.alloc_seq();
         let bind_len = encode_bind_msg(&mut msg, cfg.queue_num, bind_seq)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -205,7 +206,7 @@ impl NfqueueSocket {
         accept: bool,
         mark: Option<u32>,
     ) -> io::Result<()> {
-        let mut msg = [0u8; 64];
+        let mut msg = [0u8; MARKED_VERDICT_MSG_LEN];
         let seq = self.alloc_seq();
         let len = encode_verdict_msg(&mut msg, self.queue_num, packet_id, accept, mark, seq)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -278,7 +279,7 @@ impl NfqueueSocket {
 
 impl Drop for NfqueueSocket {
     fn drop(&mut self) {
-        let mut msg = [0u8; 32];
+        let mut msg = [0u8; CMD_MSG_LEN];
         let seq = self.alloc_seq();
         if let Ok(len) = encode_unbind_msg(&mut msg, self.queue_num, seq) {
             let _ = self.send_kernel(&msg[..len]);
@@ -289,15 +290,13 @@ impl Drop for NfqueueSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nfqueue_abi::{
-        NFGENMSG_LEN, NFNL_SUBSYS_QUEUE, NFQA_PACKET_HDR, NFQA_PAYLOAD, NFQNL_MSG_PACKET,
-        NLA_HDRLEN, NLMSG_ERROR, NLMSG_HDRLEN,
-    };
+    use crate::nfqueue_abi::fixtures::build_packet_msg;
+    use thunderwall_common::EtherType;
 
     fn append_error_msg(out: &mut Vec<u8>, seq: u32, errno: i32) {
-        let len = (NLMSG_HDRLEN + 4) as u32;
+        let len = (size_of::<libc::nlmsghdr>() + size_of::<i32>()) as u32;
         out.extend_from_slice(&len.to_ne_bytes());
-        out.extend_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        out.extend_from_slice(&(libc::NLMSG_ERROR.cast_unsigned() as u16).to_ne_bytes());
         out.extend_from_slice(&0u16.to_ne_bytes());
         out.extend_from_slice(&seq.to_ne_bytes());
         out.extend_from_slice(&0u32.to_ne_bytes());
@@ -305,35 +304,15 @@ mod tests {
     }
 
     fn append_packet_msg(out: &mut Vec<u8>, queue: u16, packet_id: u32, payload: &[u8]) {
-        let mut body = Vec::new();
-        body.extend_from_slice(&[0, 0]);
-        body.extend_from_slice(&queue.to_be_bytes());
-        // NFQA_PACKET_HDR (7 bytes, padded to 8)
-        let hdr_nla_len = (NLA_HDRLEN + 7) as u16;
-        body.extend_from_slice(&hdr_nla_len.to_ne_bytes());
-        body.extend_from_slice(&NFQA_PACKET_HDR.to_ne_bytes());
-        body.extend_from_slice(&packet_id.to_be_bytes());
-        body.extend_from_slice(&0x0800u16.to_be_bytes());
-        body.push(0);
-        body.push(0); // pad to 4 bytes
-        // NFQA_PAYLOAD
-        let pay_nla_len = (NLA_HDRLEN + payload.len()) as u16;
-        body.extend_from_slice(&pay_nla_len.to_ne_bytes());
-        body.extend_from_slice(&NFQA_PAYLOAD.to_ne_bytes());
-        body.extend_from_slice(payload);
-        while !body.len().is_multiple_of(4) {
-            body.push(0);
-        }
-        assert!(body.len() >= NFGENMSG_LEN);
-
-        let nlmsg_len = (NLMSG_HDRLEN + body.len()) as u32;
-        out.extend_from_slice(&nlmsg_len.to_ne_bytes());
-        let msg_type = (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET;
-        out.extend_from_slice(&msg_type.to_ne_bytes());
-        out.extend_from_slice(&0u16.to_ne_bytes());
-        out.extend_from_slice(&0u32.to_ne_bytes());
-        out.extend_from_slice(&0u32.to_ne_bytes());
-        out.extend_from_slice(&body);
+        out.extend_from_slice(&build_packet_msg(
+            queue,
+            packet_id,
+            EtherType::IPV4.raw(),
+            0,
+            0,
+            0,
+            payload,
+        ));
     }
 
     #[test]

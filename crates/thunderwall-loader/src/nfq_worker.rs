@@ -9,12 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use thunderwall_common::FailMode;
+use thunderwall_common::{FailMode, IpProto};
 use thunderwall_engine::{InspectionPipeline, PacketOutcome, PacketVerdict, PipelineReport};
 use thunderwall_io::afxdp_linux::clock_monotonic_ns;
 use thunderwall_io::nfqueue_abi::{NetlinkEvent, NfqueueConfig, parse_netlink_messages};
 use thunderwall_io::nfqueue_linux::NfqueueSocket;
-use thunderwall_io::parse::IP_PROTO_TCP;
 
 use crate::nft::{AllowGen, AtomicAllowGen, NFQ_MARK_BLOCK, NFQ_MARK_BLOCK_RST};
 use crate::worker::{CommonWorkerConfig, ReadySignal, StartingWorker, WorkerCounters, WorkerInbox};
@@ -78,7 +77,7 @@ fn resolve_nfq_verdict(
 ) -> (bool, Option<u32>) {
     match (outcome.verdict(), outcome.offload()) {
         (PacketVerdict::Drop, Some(off)) => {
-            let mark = if send_rst && off.decision().flow_key.ip_proto == IP_PROTO_TCP {
+            let mark = if send_rst && off.decision().flow_key.ip_proto() == IpProto::TCP.raw() {
                 NFQ_MARK_BLOCK_RST
             } else {
                 NFQ_MARK_BLOCK
@@ -153,14 +152,16 @@ fn run_nfq_worker(
     let started_ns = clock_monotonic_ns().map_err(|e| format!("clock_monotonic_ns: {e}"))?;
     counters
         .last_heartbeat_ns
-        .store(started_ns, Ordering::Relaxed);
+        .store(started_ns.raw(), Ordering::Relaxed);
     ready.send()?;
 
     while !params.common.shutdown.load(Ordering::Relaxed) {
         inbox.drain(&mut pipeline, counters, |_| {});
         let tick_ns = clock_monotonic_ns().map_err(|e| format!("clock_monotonic_ns: {e}"))?;
-        let now_sec = (tick_ns / 1_000_000_000) as u32;
-        counters.last_heartbeat_ns.store(tick_ns, Ordering::Relaxed);
+        let now_sec = tick_ns.as_sec().raw();
+        counters
+            .last_heartbeat_ns
+            .store(tick_ns.raw(), Ordering::Relaxed);
 
         reap_worker_pipeline(&mut pipeline, &mut last_reap, now_sec);
         counters.record_pipeline(&pipeline);
@@ -215,16 +216,20 @@ mod tests {
     use thunderwall_policy::{RuleAction, RuleMode};
 
     fn dummy_offload(action: RuleAction, ip_proto: u8) -> FlowOffload {
-        let flow_key = thunderwall_common::CanonicalFlowKey {
+        let (flow_key, _) = thunderwall_common::CanonicalFlowKey::from_ipv4(
+            [192, 0, 2, 1].into(),
+            [198, 51, 100, 2].into(),
+            1234,
+            443,
             ip_proto,
-            ..thunderwall_common::CanonicalFlowKey::default()
-        };
+            0,
+        );
         FlowOffload::new(FlowDecision {
             flow_key,
             action,
             mode: RuleMode::Enforce,
             matched_rule_index: Some(1),
-            facts_requested: 0,
+            facts_requested: thunderwall_common::FactMask::EMPTY,
             flags: thunderwall_engine::DecisionFlags::EMPTY,
             sni_hash: 0,
             etld1_hash: 0,
@@ -237,7 +242,7 @@ mod tests {
             dns_label_max_len: 0,
             dns_rcode: 0,
             src_is_ep0: true,
-            evasion_signals: 0,
+            evasion_signals: thunderwall_common::EvasionSignals::EMPTY,
         })
         .unwrap()
     }
@@ -257,12 +262,13 @@ mod tests {
             resolve_nfq_verdict(&PacketOutcome::Hold, true, gen5),
             (false, None)
         );
-        let allow_out = PacketOutcome::Offload(dummy_offload(RuleAction::Allow, IP_PROTO_TCP));
+        let allow_out =
+            PacketOutcome::Offload(dummy_offload(RuleAction::Allow, IpProto::TCP.raw()));
         assert_eq!(
             resolve_nfq_verdict(&allow_out, true, gen5),
             (true, Some(0xA000_0005))
         );
-        let block_out = PacketOutcome::Offload(dummy_offload(RuleAction::Drop, IP_PROTO_TCP));
+        let block_out = PacketOutcome::Offload(dummy_offload(RuleAction::Drop, IpProto::TCP.raw()));
         assert_eq!(
             resolve_nfq_verdict(&block_out, false, gen5),
             (true, Some(NFQ_MARK_BLOCK))
@@ -283,7 +289,7 @@ mod tests {
     #[test]
     fn resolve_nfq_verdict_trusts_offload_flow_key_without_parsing_payload() {
         let gen5 = AllowGen::new(5).unwrap();
-        let tcp_block = PacketOutcome::Offload(dummy_offload(RuleAction::Drop, IP_PROTO_TCP));
+        let tcp_block = PacketOutcome::Offload(dummy_offload(RuleAction::Drop, IpProto::TCP.raw()));
         assert_eq!(
             resolve_nfq_verdict(&tcp_block, true, gen5),
             (true, Some(NFQ_MARK_BLOCK_RST))
@@ -318,8 +324,8 @@ mod tests {
         let policy = thunderwall_policy::PolicyCompiler::compile(&[], RuleAction::Allow).unwrap();
         let mut pipeline =
             InspectionPipeline::new(policy, &thunderwall_engine::PipelineConfig::default());
-        let drop = PacketOutcome::Offload(dummy_offload(RuleAction::Drop, IP_PROTO_TCP));
-        let allow = PacketOutcome::Offload(dummy_offload(RuleAction::Allow, IP_PROTO_TCP));
+        let drop = PacketOutcome::Offload(dummy_offload(RuleAction::Drop, IpProto::TCP.raw()));
+        let allow = PacketOutcome::Offload(dummy_offload(RuleAction::Allow, IpProto::TCP.raw()));
         let hold = PacketOutcome::Hold;
         for outcome in [&drop, &allow, &hold] {
             submit_nfq_verdict(&mut pipeline, outcome, &params, &counters, |_, _| {

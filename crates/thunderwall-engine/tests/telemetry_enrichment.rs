@@ -3,19 +3,21 @@
 
 pub mod support;
 
+use std::net::Ipv4Addr;
 use support::internet_checksum;
 use thunderwall_common::PortRange;
-use thunderwall_dpi::hash::fnv1a_64_ascii_lower;
+use thunderwall_common::hash::fnv1a_64_ascii_lower;
 use thunderwall_engine::{InspectionPipeline, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
-fn l4_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) -> u16 {
+fn l4_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4: &[u8]) -> u16 {
     let mut sum = 0u32;
     for &[hi, lo] in src
+        .octets()
         .as_chunks::<2>()
         .0
         .iter()
-        .chain(dst.as_chunks::<2>().0.iter())
+        .chain(dst.octets().as_chunks::<2>().0.iter())
     {
         sum += u32::from(u16::from_be_bytes([hi, lo]));
     }
@@ -33,7 +35,7 @@ fn l4_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) -> u16 {
     if out == 0 && proto == 17 { 0xffff } else { out }
 }
 
-fn build_eth_ipv4(src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) -> Vec<u8> {
+fn build_eth_ipv4(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(14 + 20 + l4.len());
     frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 2, 0x02, 0, 0, 0, 0, 1, 0x08, 0x00]);
     let total_len = (20 + l4.len()) as u16;
@@ -42,8 +44,8 @@ fn build_eth_ipv4(src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) -> Vec<u8> {
     ip[2..4].copy_from_slice(&total_len.to_be_bytes());
     ip[8] = 64;
     ip[9] = proto;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let csum = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&csum.to_be_bytes());
     frame.extend_from_slice(&ip);
@@ -52,8 +54,8 @@ fn build_eth_ipv4(src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) -> Vec<u8> {
 }
 
 fn build_udp_frame(
-    src: [u8; 4],
-    dst: [u8; 4],
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
     src_port: u16,
     dst_port: u16,
     payload: &[u8],
@@ -71,8 +73,8 @@ fn build_udp_frame(
 
 #[expect(clippy::too_many_arguments)]
 fn build_tcp_frame(
-    src: [u8; 4],
-    dst: [u8; 4],
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
     src_port: u16,
     dst_port: u16,
     seq: u32,
@@ -144,8 +146,8 @@ fn dns_query_and_nxdomain_response_enrich_decision_telemetry() {
     let sub = "0123456789abcdef0123456789abcdef";
     let fqdn = format!("{sub}.tun.evil.test");
     let q_pkt = build_udp_frame(
-        [10, 1, 0, 20],
-        [10, 1, 0, 2],
+        [10, 1, 0, 20].into(),
+        [10, 1, 0, 2].into(),
         51_000,
         53,
         &build_dns_msg(0x1234, false, 0, &fqdn, 16),
@@ -164,8 +166,8 @@ fn dns_query_and_nxdomain_response_enrich_decision_telemetry() {
 
     report.clear_decisions();
     let r_pkt = build_udp_frame(
-        [10, 1, 0, 2],
-        [10, 1, 0, 20],
+        [10, 1, 0, 2].into(),
+        [10, 1, 0, 20].into(),
         53,
         51_000,
         &build_dns_msg(0x1234, true, 3, &fqdn, 16),
@@ -194,7 +196,13 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
     let mut report = PipelineReport::recording();
 
     let rand_payload = pseudo_random(180);
-    let udp_pkt = build_udp_frame([10, 1, 0, 21], [10, 1, 0, 2], 42_000, 20_001, &rand_payload);
+    let udp_pkt = build_udp_frame(
+        [10, 1, 0, 21].into(),
+        [10, 1, 0, 2].into(),
+        42_000,
+        20_001,
+        &rand_payload,
+    );
     let _ = eager_pipe.inspect_frame(&udp_pkt, 20, &mut report);
     let udp_dec = report.decisions().last().expect("UDP decision");
     assert!(udp_dec.flags.fet_yes());
@@ -208,8 +216,8 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
     // Random encrypted TCP flow sets fet_yes=true and enters PendingAllow until peer ACK.
     report.clear_decisions();
     let tcp_enc = build_tcp_frame(
-        [10, 1, 0, 22],
-        [10, 1, 0, 2],
+        [10, 1, 0, 22].into(),
+        [10, 1, 0, 2].into(),
         50_001,
         443,
         100,
@@ -226,8 +234,8 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
     // Plain HTTP request on Stratum port 3333 tags app_proto_id=3 and fet_yes=false.
     report.clear_decisions();
     let http_pkt = build_tcp_frame(
-        [10, 1, 0, 34],
-        [10, 1, 0, 2],
+        [10, 1, 0, 34].into(),
+        [10, 1, 0, 2].into(),
         50_002,
         3333,
         100,
@@ -266,7 +274,13 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
         },
     );
     report.clear_decisions();
-    let udp2 = build_udp_frame([10, 1, 0, 21], [10, 1, 0, 2], 42_001, 20_002, &rand_payload);
+    let udp2 = build_udp_frame(
+        [10, 1, 0, 21].into(),
+        [10, 1, 0, 2].into(),
+        42_001,
+        20_002,
+        &rand_payload,
+    );
     let _ = shadow_pipe.inspect_frame(&udp2, 23, &mut report);
     assert!(report.decisions().last().unwrap().flags.fet_yes());
 }

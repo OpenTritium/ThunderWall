@@ -112,7 +112,7 @@ impl EvictMapOps for EbpfEvictOps<'_> {
             match self.allow_map.get(&key, 0) {
                 Ok(val) => {
                     out[written] = AllowEntry {
-                        key: key.0,
+                        key: key.decode()?,
                         val: val.0,
                     };
                     written += 1;
@@ -133,7 +133,7 @@ impl EvictMapOps for EbpfEvictOps<'_> {
         expected_flow_gen: u32,
         block: &BlockFlowVal,
     ) -> Result<bool, String> {
-        let pod_key = PodKey(*key);
+        let pod_key = PodKey::from(*key);
         let unchanged = || match self.allow_map.get(&pod_key, 0) {
             Ok(current) => Ok(current.0.flow_gen == expected_flow_gen),
             Err(MapError::KeyNotFound) => Ok(false),

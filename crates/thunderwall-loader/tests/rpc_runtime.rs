@@ -9,10 +9,9 @@ use std::time::{Duration, Instant};
 use buffa::EnumValue;
 use thunderwall_api::{
     Action as ApiAction, CloseReason, FlowEventBatch as ApiFlowEventBatch, FlowEventKind,
-    FlowEventRecord, OverrideOp, OverrideTarget, OverrideTtl, TelemetryFlowKey, TelemetryHub,
-    ValidatedOverride,
+    FlowEventRecord, OverrideOp, OverrideTarget, OverrideTtl, TelemetryHub, ValidatedOverride,
 };
-use thunderwall_common::{CanonicalFlowKey, IpCidr};
+use thunderwall_common::{CanonicalFlowKey, IpCidr, PacketMeta};
 use thunderwall_policy::{LiveDataSetKind, PolicyCompiler, RuleAction};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::reverse::{ControllerEndpoint, ReverseAgentId};
@@ -23,14 +22,8 @@ use thunderwall_rpc::{
 
 use thunderwall_api::{PatchMode, Stage0Patch};
 use thunderwall_loader::rpc_runtime::{
-    ChannelControlHook, ControlCmd, DEFAULT_CMD_QUEUE_CAPACITY, RpcRuntimeConfig,
-    convert_event_batch, spawn_rpc_runtime,
+    ChannelControlHook, ControlCmd, RpcRuntimeConfig, convert_event_batch, spawn_rpc_runtime,
 };
-
-fn make_hook(timeout: Duration) -> (ChannelControlHook, mpsc::Receiver<ControlCmd>) {
-    let (tx, rx) = mpsc::sync_channel(DEFAULT_CMD_QUEUE_CAPACITY);
-    (ChannelControlHook::new(tx, timeout), rx)
-}
 
 fn ttl(sec: u32) -> OverrideTtl {
     OverrideTtl::new(sec).expect("non-zero ttl")
@@ -102,14 +95,21 @@ fn spawn_dataset_consumer(
 
 #[test]
 fn override_forwarding_preserves_all_targets_ops_and_clamps_rule_id() {
-    let (hook, rx) = make_hook(Duration::from_millis(200));
+    let (hook, rx) = ChannelControlHook::channel_with_timeout(Duration::from_millis(200));
     let worker = spawn_override_consumer(rx);
     let v6_hi: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
     let v6_lo: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
     let big_id = u64::from(u32::MAX) + 50;
-    let exp_v4 = CanonicalFlowKey::from_ipv4([10, 0, 0, 1], [198, 51, 100, 20], 54321, 443, 6, 7).0;
-    let exp_v6 =
-        CanonicalFlowKey::from_endpoints(v6_lo.octets(), v6_hi.octets(), 50000, 8443, 17, 6, 9).0;
+    let exp_v4 = CanonicalFlowKey::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [198, 51, 100, 20].into(),
+        54321,
+        443,
+        6,
+        7,
+    )
+    .0;
+    let exp_v6 = CanonicalFlowKey::from_ipv6(v6_lo, v6_hi, 50000, 8443, 17, 9).0;
 
     let cases = [
         (
@@ -182,7 +182,7 @@ fn override_forwarding_preserves_all_targets_ops_and_clamps_rule_id() {
 
 #[test]
 fn on_upsert_override_returns_unavailable_when_channel_closed() {
-    let (hook, rx) = make_hook(Duration::from_millis(50));
+    let (hook, rx) = ChannelControlHook::channel_with_timeout(Duration::from_millis(50));
     drop(rx);
     let err = hook
         .on_upsert_override(
@@ -209,7 +209,7 @@ fn on_upsert_override_returns_unavailable_when_channel_closed() {
 #[test]
 #[expect(clippy::too_many_lines)]
 fn dataset_patch_conversions_accept_supported_targets() {
-    let (hook, rx) = make_hook(Duration::from_millis(200));
+    let (hook, rx) = ChannelControlHook::channel_with_timeout(Duration::from_millis(200));
     let worker = spawn_dataset_consumer(rx);
 
     let entry = |key: &str, tag_bits: u64| DataSetEntry {
@@ -282,8 +282,8 @@ fn dataset_patch_conversions_accept_supported_targets() {
         vec![
             (
                 DataSetPatchPayload::Stage0(Stage0Patch::IpTagV4 {
-                    upserts: vec![([198, 51, 100, 1], NonZeroU32::new(0x05).unwrap())],
-                    deletes: vec![[198, 51, 100, 2]],
+                    upserts: vec![([198, 51, 100, 1].into(), NonZeroU32::new(0x05).unwrap())],
+                    deletes: vec![[198, 51, 100, 2].into()],
                 }),
                 false,
             ),
@@ -306,7 +306,7 @@ fn dataset_patch_conversions_accept_supported_targets() {
             ),
             (
                 DataSetPatchPayload::Stage0(Stage0Patch::IpTagV4 {
-                    upserts: vec![([198, 51, 100, 9], NonZeroU32::new(0x09).unwrap())],
+                    upserts: vec![([198, 51, 100, 9].into(), NonZeroU32::new(0x09).unwrap())],
                     deletes: Vec::new(),
                 }),
                 true,
@@ -342,7 +342,7 @@ fn dataset_patch_conversions_accept_supported_targets() {
 #[test]
 fn apply_policy_forwards_snapshot_and_handles_closed_and_timeout_channels() {
     let snapshot = PolicyCompiler::compile(&[], RuleAction::Allow).expect("compile empty");
-    let (hook, rx) = make_hook(Duration::from_millis(50));
+    let (hook, rx) = ChannelControlHook::channel_with_timeout(Duration::from_millis(50));
 
     let expected_snapshot = snapshot.clone();
     let consumer = std::thread::spawn(move || {
@@ -422,15 +422,14 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
                 timestamp_unix_ms: 1_700_000_000_100,
                 kind: FlowEventKind::Verdict {
                     policy_version: None,
-                    key: Some(TelemetryFlowKey {
-                        src_ip: [198, 51, 100, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                        dst_ip: [10, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                        src_port: 51_234,
-                        dst_port: 80,
-                        vlan_id: 7,
-                        ip_proto: 6,
-                        ip_version: 4,
-                    }),
+                    key: Some(PacketMeta::from_ipv4(
+                        [198, 51, 100, 10].into(),
+                        [10, 0, 0, 2].into(),
+                        51_234,
+                        80,
+                        6,
+                        7,
+                    )),
                     action: ApiAction::Drop,
                     rule_index: Some(12),
                     app_proto_id: 443,
@@ -445,7 +444,7 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
                     dns_rcode: 3,
                     fet_yes: true,
                     evasion_confidence: 0.75,
-                    evasion_signals: 0b1011,
+                    evasion_signals: thunderwall_common::EvasionSignals::from_bits(0b1011),
                 },
             },
             FlowEventRecord {
@@ -453,19 +452,14 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
                 timestamp_unix_ms: 1_700_000_000_150,
                 kind: FlowEventKind::Verdict {
                     policy_version: None,
-                    key: Some(TelemetryFlowKey {
-                        src_ip: [
-                            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20,
-                        ],
-                        dst_ip: [
-                            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
-                        ],
-                        src_port: 40_000,
-                        dst_port: 443,
-                        vlan_id: 0,
-                        ip_proto: 6,
-                        ip_version: 6,
-                    }),
+                    key: Some(PacketMeta::from_ipv6(
+                        "2001:db8::20".parse().unwrap(),
+                        "2001:db8::1".parse().unwrap(),
+                        40_000,
+                        443,
+                        6,
+                        0,
+                    )),
                     action: ApiAction::ShadowLog,
                     rule_index: Some(9),
                     app_proto_id: 0,
@@ -480,7 +474,7 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
                     dns_rcode: 0,
                     fet_yes: false,
                     evasion_confidence: 0.0,
-                    evasion_signals: 0x20,
+                    evasion_signals: thunderwall_common::EvasionSignals::HTTP_CL_TE_CONFLICT,
                 },
             },
             FlowEventRecord {
@@ -710,7 +704,7 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
             dns_rcode: 0,
             fet_yes: false,
             evasion_confidence: 0.0,
-            evasion_signals: 0,
+            evasion_signals: thunderwall_common::EvasionSignals::EMPTY,
         },
     }));
 
@@ -785,15 +779,14 @@ fn queued_policy_version_and_rule_zero_survive_wire_roundtrip() {
             timestamp_unix_ms: 1000,
             kind: FlowEventKind::Verdict {
                 policy_version: Some(Arc::from("v2026-12-31")),
-                key: Some(TelemetryFlowKey {
-                    src_ip: [10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                    dst_ip: [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                    src_port: 12345,
-                    dst_port: 443,
-                    vlan_id: 0,
-                    ip_proto: 6,
-                    ip_version: 4,
-                }),
+                key: Some(PacketMeta::from_ipv4(
+                    [10, 0, 0, 1].into(),
+                    [1, 1, 1, 1].into(),
+                    12345,
+                    443,
+                    6,
+                    0,
+                )),
                 action: ApiAction::Drop,
                 rule_index: Some(0),
                 app_proto_id: 1,
@@ -808,7 +801,7 @@ fn queued_policy_version_and_rule_zero_survive_wire_roundtrip() {
                 dns_rcode: 0,
                 fet_yes: false,
                 evasion_confidence: 0.0,
-                evasion_signals: 0,
+                evasion_signals: thunderwall_common::EvasionSignals::EMPTY,
             },
         }],
         dropped_low_prio_since_last: 0,
@@ -842,7 +835,7 @@ fn queued_policy_version_and_rule_zero_survive_wire_roundtrip() {
 
 #[test]
 fn hook_forwards_revoke_priority_and_dataset_evict() {
-    let (hook, rx) = make_hook(Duration::from_millis(200));
+    let (hook, rx) = ChannelControlHook::channel_with_timeout(Duration::from_millis(200));
     let worker = std::thread::spawn(move || {
         let mut saw_revoke = false;
         let mut saw_evict = false;
@@ -925,7 +918,7 @@ fn full_control_queue_returns_unavailable_and_expired_command_is_not_reusable() 
 
 #[test]
 fn a_commit_before_the_deadline_cannot_turn_into_a_false_rejection() {
-    let (hook, rx) = make_hook(Duration::from_millis(100));
+    let (hook, rx) = ChannelControlHook::channel_with_timeout(Duration::from_millis(100));
     let policy = PolicyCompiler::compile(&[], RuleAction::Drop).unwrap();
     let consumer = std::thread::spawn(move || {
         let ControlCmd::ApplyPolicy { reply, .. } = rx.recv().unwrap() else {

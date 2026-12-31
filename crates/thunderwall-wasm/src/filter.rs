@@ -5,28 +5,13 @@ use std::num::NonZeroU64;
 
 use crate::abi::PluginInputMeta;
 
-/// Default maximum invocations per plugin on any single flow.
-pub const DEFAULT_MAX_CALLS_PER_FLOW: u32 = 2;
-
-/// Default per-call Wasmtime fuel quota.
-pub const DEFAULT_FUEL_PER_CALL: u64 = 50_000;
-
-/// Minimum linear memory reservation accepted by [`WasmMemoryLimit`] (64 KiB).
-pub const MIN_MEMORY_BYTES: usize = 64 * 1024;
-
-/// Default per-instance linear memory cap (256 KiB).
-pub const DEFAULT_MAX_MEMORY_BYTES: usize = 256 * 1024;
-
 /// Non-zero per-call Wasmtime fuel quota.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WasmFuel(NonZeroU64);
 
 impl WasmFuel {
-    /// Default per-call Wasmtime fuel quota (`DEFAULT_FUEL_PER_CALL`).
-    pub const DEFAULT: Self = match NonZeroU64::new(DEFAULT_FUEL_PER_CALL) {
-        Some(nz) => Self(nz),
-        None => panic!("DEFAULT_FUEL_PER_CALL must be > 0"),
-    };
+    /// Default fuel quota for one plugin invocation.
+    pub const DEFAULT: Self = Self::new(50_000).unwrap();
 
     /// Validates and wraps a non-zero fuel quota, returning `None` for `0`.
     pub const fn new(value: u64) -> Option<Self> {
@@ -47,6 +32,15 @@ impl WasmFuel {
     }
 }
 
+impl std::str::FromStr for WasmFuel {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let fuel = raw.parse::<u64>().map_err(|err| err.to_string())?;
+        Self::new(fuel).ok_or_else(|| "fuel must be positive".to_owned())
+    }
+}
+
 impl Default for WasmFuel {
     fn default() -> Self {
         Self::DEFAULT
@@ -59,24 +53,36 @@ impl fmt::Display for WasmFuel {
     }
 }
 
-/// Validated linear memory limit guaranteed to be at least `MIN_MEMORY_BYTES` (64 KiB).
+/// Validated linear memory limit in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WasmMemoryLimit(usize);
 
 impl WasmMemoryLimit {
-    /// Minimum valid linear memory limit (`MIN_MEMORY_BYTES`, 64 KiB).
-    pub const MIN: Self = Self(MIN_MEMORY_BYTES);
+    /// A single WebAssembly page.
+    pub const MIN: Self = Self(64 * 1024);
+    pub const DEFAULT: Self = Self::new(256 * 1024).unwrap();
 
-    /// Default linear memory limit (`DEFAULT_MAX_MEMORY_BYTES`, 256 KiB).
-    pub const DEFAULT: Self = if DEFAULT_MAX_MEMORY_BYTES >= MIN_MEMORY_BYTES {
-        Self(DEFAULT_MAX_MEMORY_BYTES)
-    } else {
-        panic!("DEFAULT_MAX_MEMORY_BYTES must be >= MIN_MEMORY_BYTES")
-    };
+    /// Returns the number of complete KiB in this memory limit.
+    pub const fn as_kib(self) -> usize {
+        self.0 / 1024
+    }
 
-    /// Validates a linear memory cap in bytes, returning `None` if below `MIN_MEMORY_BYTES`.
+    /// Parses a command-line limit in KiB for both the loader and packager.
+    ///
+    /// # Errors
+    /// Rejects non-integers, byte counts that overflow `usize`, and limits below [`Self::MIN`].
+    pub fn parse_kib(raw: &str) -> Result<Self, String> {
+        let kib = raw.parse::<usize>().map_err(|err| err.to_string())?;
+        let bytes = kib
+            .checked_mul(1024)
+            .ok_or_else(|| "memory limit overflow".to_owned())?;
+        Self::new(bytes)
+            .ok_or_else(|| format!("memory limit must be at least {} KiB", Self::MIN.as_kib()))
+    }
+
+    /// Validates a linear memory cap in bytes.
     pub const fn new(bytes: usize) -> Option<Self> {
-        if bytes >= MIN_MEMORY_BYTES {
+        if bytes >= Self::MIN.get() {
             Some(Self(bytes))
         } else {
             None
@@ -129,7 +135,7 @@ impl Default for PluginFilter {
             ip_proto: None,
             ports: Vec::new(),
             prefix: Vec::new(),
-            max_calls_per_flow: DEFAULT_MAX_CALLS_PER_FLOW,
+            max_calls_per_flow: 2,
             fuel_per_call: WasmFuel::DEFAULT,
             max_memory_bytes: WasmMemoryLimit::DEFAULT,
         }
@@ -155,5 +161,29 @@ impl PluginFilter {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_line_limits_match_typed_defaults_and_reject_invalid_units() {
+        let default = WasmMemoryLimit::DEFAULT;
+        assert_eq!(
+            WasmMemoryLimit::parse_kib(&default.as_kib().to_string()),
+            Ok(default)
+        );
+        assert_eq!(WasmMemoryLimit::parse_kib("64"), Ok(WasmMemoryLimit::MIN));
+        for input in ["", "0", "-1", "63", "64KiB", "1.5"] {
+            assert!(WasmMemoryLimit::parse_kib(input).is_err());
+        }
+        let overflowing_kib = usize::MAX / 1024 + 1;
+        assert!(WasmMemoryLimit::parse_kib(&overflowing_kib.to_string()).is_err());
+        let fuel = WasmFuel::DEFAULT;
+        assert_eq!(fuel.to_string().parse::<WasmFuel>(), Ok(fuel));
+        assert!("0".parse::<WasmFuel>().is_err());
+        assert!("-1".parse::<WasmFuel>().is_err());
     }
 }

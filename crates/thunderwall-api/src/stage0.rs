@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU32;
-use thunderwall_common::{CFG_FLAG_IP_TAG_ACTIVE, CFG_FLAG_STAGE0_BYPASS_ACTIVE, IpCidr, Ipv4Cidr};
+use thunderwall_common::{ConfigFlags, IpCidr, Ipv4Cidr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeltaSummary {
@@ -40,12 +40,12 @@ impl<K: Copy + Eq + Hash, S: std::hash::BuildHasher> Stage0Map<K> for HashMap<K,
 
 /// The IPv4/IPv6 table split is private to the kernel adapter.
 pub trait Stage0Maps {
-    fn ip_tags(&mut self) -> &mut impl Stage0Map<[u8; 4]>;
+    fn ip_tags(&mut self) -> &mut impl Stage0Map<Ipv4Addr>;
     fn deny(&mut self) -> &mut impl Stage0Map<IpCidr>;
     fn bypass(&mut self) -> &mut impl Stage0Map<IpCidr>;
     /// # Errors
     /// Returns a backend configuration error. Preserve all unrelated bits.
-    fn set_active(&mut self, flag: u32, active: bool) -> Result<(), String>;
+    fn set_active(&mut self, flag: ConfigFlags, active: bool) -> Result<(), String>;
 }
 
 /// A validated command shared by watch files and RPC. CIDRs have already
@@ -53,8 +53,8 @@ pub trait Stage0Maps {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stage0Patch {
     IpTagV4 {
-        upserts: Vec<([u8; 4], NonZeroU32)>,
-        deletes: Vec<[u8; 4]>,
+        upserts: Vec<(Ipv4Addr, NonZeroU32)>,
+        deletes: Vec<Ipv4Addr>,
     },
     Deny {
         upserts: Vec<IpCidr>,
@@ -95,9 +95,8 @@ impl Stage0Patch {
         upserts: impl IntoIterator<Item = (&'a str, u64)>,
         deletes: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, String> {
-        fn parse(raw: &str) -> Result<[u8; 4], String> {
+        fn parse(raw: &str) -> Result<Ipv4Addr, String> {
             raw.parse::<Ipv4Addr>()
-                .map(|ip| ip.octets())
                 .map_err(|err| format!("invalid IPv4 address {raw:?}: {err}"))
         }
         Ok(Self::IpTagV4 {
@@ -148,7 +147,7 @@ impl Stage0Patch {
         match self {
             Self::IpTagV4 { upserts, deletes } => {
                 let summary = execute(maps.ip_tags(), mode, upserts.iter().copied(), deletes)?;
-                maps.set_active(CFG_FLAG_IP_TAG_ACTIVE, summary.set_len != 0)?;
+                maps.set_active(ConfigFlags::IP_TAG_ACTIVE, summary.set_len != 0)?;
                 Ok(summary)
             }
             Self::Deny { upserts, deletes } => execute(
@@ -159,7 +158,7 @@ impl Stage0Patch {
             ),
             Self::Bypass { upserts, deletes } => {
                 let summary = execute(maps.bypass(), mode, upserts.iter().copied(), deletes)?;
-                maps.set_active(CFG_FLAG_STAGE0_BYPASS_ACTIVE, summary.set_len != 0)?;
+                maps.set_active(ConfigFlags::STAGE0_BYPASS_ACTIVE, summary.set_len != 0)?;
                 Ok(summary)
             }
         }
@@ -173,7 +172,7 @@ impl Stage0Patch {
                 upserts
                     .iter()
                     .filter(|(ip, _)| !removed.contains(ip))
-                    .map(|&(ip, _)| IpCidr::V4(Ipv4Cidr::from_addr(ip.into())))
+                    .map(|&(ip, _)| IpCidr::V4(Ipv4Cidr::from_addr(ip)))
                     .collect()
             }
             Self::Deny { upserts, deletes } => {

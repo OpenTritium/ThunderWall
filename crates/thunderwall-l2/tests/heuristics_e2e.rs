@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use buffa::EnumValue;
 use thunderwall_api::{OverrideTarget, Scope, TokenAuthorizer, TokenEntry, ValidatedOverride};
+use thunderwall_common::PacketMeta;
 use thunderwall_l2::heuristics::{
     ExactSetThreshold, HeuristicConfig, HeuristicEngine, HeuristicKind, HeuristicMode, Hll64,
 };
@@ -62,9 +63,13 @@ impl ControlPlaneHook for RecordingHook {
     }
 }
 
+fn host(last: u8) -> Ipv4Addr {
+    Ipv4Addr::new(10, 1, 0, last)
+}
+
 fn make_verdict_event(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
     src_port: u16,
     dst_port: u16,
     ip_proto: u8,
@@ -74,19 +79,34 @@ fn make_verdict_event(
         action: EnumValue::Known(Action::ACTION_ALLOW),
         ..FlowVerdict::default()
     };
-    *v.key.get_or_insert_default() = FlowKey {
-        src_ip: src_ip.to_vec(),
-        dst_ip: dst_ip.to_vec(),
-        src_port: u32::from(src_port),
-        dst_port: u32::from(dst_port),
-        ip_proto: u32::from(ip_proto),
-        ..FlowKey::default()
-    };
+    *v.key.get_or_insert_default() = FlowKey::from(PacketMeta::from_ipv4(
+        src_ip, dst_ip, src_port, dst_port, ip_proto, 0,
+    ));
     customize(&mut v);
     FlowEvent {
         flow_id: 1,
         payload: Some(EventPayload::Verdict(Box::new(v))),
         ..FlowEvent::default()
+    }
+}
+
+#[test]
+fn sidecar_consumers_agree_on_invalid_flow_keys() {
+    use thunderwall_l2::{extract_heuristic_signal, extract_verdict_signal};
+
+    let valid = make_verdict_event(host(1), host(2), 1234, 443, 6, |_| {});
+    assert!(extract_verdict_signal(&valid).is_some());
+    assert!(extract_heuristic_signal(&valid).is_some());
+    for event in [
+        make_verdict_event(host(1), host(2), 1234, 443, 6, |v| {
+            v.key.get_or_insert_default().dst_ip = std::net::Ipv6Addr::LOCALHOST.octets().to_vec();
+        }),
+        make_verdict_event(host(1), host(2), 1234, 443, 6, |v| {
+            v.key.get_or_insert_default().vlan_id = 4096;
+        }),
+    ] {
+        assert!(extract_verdict_signal(&event).is_none());
+        assert!(extract_heuristic_signal(&event).is_none());
     }
 }
 
@@ -136,7 +156,7 @@ fn dns_tunnel_detects_slow_queries_and_nxdomain_without_banning_resolver_or_cdn(
 
     // Benign repeated DNS queries (50x www.example.com) must never trigger.
     for i in 0..50u16 {
-        let ev = make_verdict_event([10, 1, 0, 30], [10, 1, 0, 2], 40_000 + i, 53, 17, |v| {
+        let ev = make_verdict_event(host(30), host(2), 40_000 + i, 53, 17, |v| {
             v.app_proto = "4".to_owned();
             v.dns_valid_proto = true;
             v.dns_qname = "hash:0000000000000001".to_owned();
@@ -149,7 +169,7 @@ fn dns_tunnel_detects_slow_queries_and_nxdomain_without_banning_resolver_or_cdn(
 
     // Benign CDN unique short-label A queries must never trigger.
     for i in 0..25u16 {
-        let ev = make_verdict_event([10, 1, 0, 31], [10, 1, 0, 2], 41_000 + i, 53, 17, |v| {
+        let ev = make_verdict_event(host(31), host(2), 41_000 + i, 53, 17, |v| {
             v.app_proto = "4".to_owned();
             v.dns_valid_proto = true;
             v.dns_qname = format!("hash:{i:016x}");
@@ -163,7 +183,7 @@ fn dns_tunnel_detects_slow_queries_and_nxdomain_without_banning_resolver_or_cdn(
     // Slow DNS tunnel: 24 unique 32-char subdomain queries to same etld1 -> triggers.
     let mut triggered = None;
     for i in 1..=24u16 {
-        let ev = make_verdict_event([10, 1, 0, 20], [10, 1, 0, 2], 42_000 + i, 53, 17, |v| {
+        let ev = make_verdict_event(host(20), host(2), 42_000 + i, 53, 17, |v| {
             v.app_proto = "4".to_owned();
             v.dns_valid_proto = true;
             v.dns_qname = format!("hash:aabbccdd{i:08x}");
@@ -182,11 +202,11 @@ fn dns_tunnel_detects_slow_queries_and_nxdomain_without_banning_resolver_or_cdn(
     }
     let act = triggered.expect("slow DNS tunnel should trigger");
     assert_eq!(act.kind, HeuristicKind::DnsTunnel);
-    assert_eq!(act.ip, IpAddr::V4(Ipv4Addr::new(10, 1, 0, 20)));
+    assert_eq!(act.ip, IpAddr::V4(host(20)));
     assert!(!act.shadow_only);
 
     // Cooldown suppresses immediate re-trigger on same (ip, kind).
-    let ev_cd = make_verdict_event([10, 1, 0, 20], [10, 1, 0, 2], 43_000, 53, 17, |v| {
+    let ev_cd = make_verdict_event(host(20), host(2), 43_000, 53, 17, |v| {
         v.app_proto = "4".to_owned();
         v.dns_valid_proto = true;
         v.dns_qname = "hash:ffffffffffffffff".to_owned();
@@ -199,7 +219,7 @@ fn dns_tunnel_detects_slow_queries_and_nxdomain_without_banning_resolver_or_cdn(
     // NXDOMAIN responses must attribute to client `dst_ip` (10.1.0.25), NEVER resolver `src_ip` (10.1.0.2)!
     let mut nx_triggered = None;
     for i in 1..=26u16 {
-        let q = make_verdict_event([10, 1, 0, 25], [10, 1, 0, 2], 44_000 + i, 53, 17, |v| {
+        let q = make_verdict_event(host(25), host(2), 44_000 + i, 53, 17, |v| {
             v.app_proto = "4".to_owned();
             v.dns_valid_proto = true;
             v.dns_qname = format!("hash:deadbeef{i:08x}");
@@ -207,7 +227,7 @@ fn dns_tunnel_detects_slow_queries_and_nxdomain_without_banning_resolver_or_cdn(
             v.dns_qtype = 1;
             v.dns_label_max_len = 10;
         });
-        let r = make_verdict_event([10, 1, 0, 2], [10, 1, 0, 25], 53, 44_000 + i, 17, |v| {
+        let r = make_verdict_event(host(2), host(25), 53, 44_000 + i, 17, |v| {
             v.app_proto = "5".to_owned();
             v.dns_valid_proto = true;
             v.dns_qname = format!("hash:deadbeef{i:08x}");
@@ -227,11 +247,11 @@ fn dns_tunnel_detects_slow_queries_and_nxdomain_without_banning_resolver_or_cdn(
     }
     let nx_act = nx_triggered.expect("NXDOMAIN DNS tunnel should trigger");
     assert_eq!(nx_act.kind, HeuristicKind::DnsTunnel);
-    assert_eq!(nx_act.ip, IpAddr::V4(Ipv4Addr::new(10, 1, 0, 25)));
+    assert_eq!(nx_act.ip, IpAddr::V4(host(25)));
 
     // Allowlisted source never triggers.
     for i in 1..=30u16 {
-        let ev = make_verdict_event([10, 1, 0, 99], [10, 1, 0, 2], 45_000 + i, 53, 17, |v| {
+        let ev = make_verdict_event(host(99), host(2), 45_000 + i, 53, 17, |v| {
             v.app_proto = "4".to_owned();
             v.dns_valid_proto = true;
             v.dns_qname = format!("hash:beefcafe{i:08x}");
@@ -249,7 +269,7 @@ fn hysteria2_pt_vless_mtproto_and_stratum_detectors_separate_attack_from_benign(
 
     // Benign QUIC with SNI across 20 UDP ports must NOT trigger Hysteria2.
     for p in 20_000..20_020u16 {
-        let ev = make_verdict_event([10, 1, 0, 40], [10, 1, 0, 2], 50_000, p, 17, |v| {
+        let ev = make_verdict_event(host(40), host(2), 50_000, p, 17, |v| {
             v.fet_yes = true;
             v.tls_sni = "hash:1234".to_owned();
         });
@@ -257,7 +277,7 @@ fn hysteria2_pt_vless_mtproto_and_stratum_detectors_separate_attack_from_benign(
     }
     // Benign WebRTC on 2 UDP ports must NOT trigger Hysteria2.
     for p in [3478u16, 19_302] {
-        let ev = make_verdict_event([10, 1, 0, 41], [10, 1, 0, 2], 50_001, p, 17, |v| {
+        let ev = make_verdict_event(host(41), host(2), 50_001, p, 17, |v| {
             v.fet_yes = true;
         });
         assert_eq!(eng.observe_event(&ev, 100), []);
@@ -266,7 +286,7 @@ fn hysteria2_pt_vless_mtproto_and_stratum_detectors_separate_attack_from_benign(
     // Hysteria2: 8 distinct high UDP fet_yes ports to same dst_ip -> triggers.
     let mut hy2 = None;
     for p in 20_001..=20_008u16 {
-        let ev = make_verdict_event([10, 1, 0, 21], [10, 1, 0, 2], 40_000, p, 17, |v| {
+        let ev = make_verdict_event(host(21), host(2), 40_000, p, 17, |v| {
             v.fet_yes = true;
         });
         if let Some(a) = eng.observe_event(&ev, 100).into_iter().next() {
@@ -280,8 +300,8 @@ fn hysteria2_pt_vless_mtproto_and_stratum_detectors_separate_attack_from_benign(
     let mut pt = None;
     for i in 1..=12u8 {
         let ev = make_verdict_event(
-            [10, 1, 0, 23],
-            [10, 2, 0, i],
+            host(23),
+            [10, 2, 0, i].into(),
             45_000,
             30_000 + u16::from(i),
             17,
@@ -298,11 +318,11 @@ fn hysteria2_pt_vless_mtproto_and_stratum_detectors_separate_attack_from_benign(
             break;
         }
     }
-    assert_eq!(pt.expect("pt").ip, IpAddr::V4(Ipv4Addr::new(10, 1, 0, 23)));
+    assert_eq!(pt.expect("pt").ip, IpAddr::V4(host(23)));
 
     // Genuine TLS on 443 across 20 flows must NOT trigger VLESS/MTProto.
     for sp in 50_000..50_020u16 {
-        let ev = make_verdict_event([10, 1, 0, 42], [10, 1, 0, 2], sp, 443, 6, |v| {
+        let ev = make_verdict_event(host(42), host(2), sp, 443, 6, |v| {
             v.fet_yes = true;
             v.app_proto = "1".to_owned();
             v.tls_ja4 = "hash:5678".to_owned();
@@ -312,7 +332,7 @@ fn hysteria2_pt_vless_mtproto_and_stratum_detectors_separate_attack_from_benign(
     // VLESS/MTProto: 10 distinct src_ports opaque TCP fet_yes to same dst_ip:443 -> triggers.
     let mut vless = None;
     for sp in 51_000..51_010u16 {
-        let ev = make_verdict_event([10, 1, 0, 22], [10, 1, 0, 2], sp, 443, 6, |v| {
+        let ev = make_verdict_event(host(22), host(2), sp, 443, 6, |v| {
             v.fet_yes = true;
         });
         if let Some(a) = eng.observe_event(&ev, 100).into_iter().next() {
@@ -324,7 +344,7 @@ fn hysteria2_pt_vless_mtproto_and_stratum_detectors_separate_attack_from_benign(
 
     // Plain HTTP on Stratum port 3333 must NOT trigger Stratum.
     for sp in 52_000..52_010u16 {
-        let ev = make_verdict_event([10, 1, 0, 34], [10, 1, 0, 2], sp, 3333, 6, |v| {
+        let ev = make_verdict_event(host(34), host(2), sp, 3333, 6, |v| {
             v.app_proto = "3".to_owned();
         });
         assert_eq!(eng.observe_event(&ev, 100), []);
@@ -332,7 +352,7 @@ fn hysteria2_pt_vless_mtproto_and_stratum_detectors_separate_attack_from_benign(
     // Stratum: 5 distinct non-HTTP/non-TLS TCP flows to dst_ip:3333 -> triggers.
     let mut stratum = None;
     for sp in 53_000..53_005u16 {
-        let ev = make_verdict_event([10, 1, 0, 24], [10, 1, 0, 2], sp, 3333, 6, |_v| {});
+        let ev = make_verdict_event(host(24), host(2), sp, 3333, 6, |_v| {});
         if let Some(a) = eng.observe_event(&ev, 100).into_iter().next() {
             stratum = Some(a);
             break;
@@ -350,13 +370,13 @@ fn heuristic_engine_enforces_capacity_and_shadow_flag() {
         ..HeuristicConfig::default()
     };
     let mut eng = HeuristicEngine::new(cfg, IpAllowlist::default());
-    for host in [1u8, 2, 3] {
-        let ev = make_verdict_event([10, 1, 0, host], [10, 1, 0, 2], 40_000, 3333, 6, |_| {});
-        let _ = eng.observe_event(&ev, 100 + u64::from(host));
+    for last in [1u8, 2, 3] {
+        let ev = make_verdict_event(host(last), host(2), 40_000, 3333, 6, |_| {});
+        let _ = eng.observe_event(&ev, 100 + u64::from(last));
     }
     assert_eq!(eng.tracked_stratum(), 2);
 
-    let ev2 = make_verdict_event([10, 1, 0, 3], [10, 1, 0, 2], 40_001, 3333, 6, |_| {});
+    let ev2 = make_verdict_event(host(3), host(2), 40_001, 3333, 6, |_| {});
     let actions = eng.observe_event(&ev2, 104);
     assert_eq!(actions.len(), 1);
     assert!(actions[0].shadow_only);
@@ -435,7 +455,7 @@ async fn end_to_end_heuristics_subscribe_allow_verdicts_and_respect_shadow_mode(
     .expect("shadow subscriber ready");
 
     let batch: Vec<FlowEvent> = (0..3u16)
-        .map(|i| make_verdict_event([10, 1, 0, 50], [10, 1, 0, 2], 50_000 + i, 3333, 6, |_| {}))
+        .map(|i| make_verdict_event(host(50), host(2), 50_000 + i, 3333, 6, |_| {}))
         .collect();
     state.publish_event_batch(FlowEventBatch {
         sequence: 1,

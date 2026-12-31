@@ -6,6 +6,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use thunderwall_common::MonotonicNs;
 use thunderwall_io::afxdp_linux::{clock_monotonic_ns, pin_current_thread};
 
 use super::WorkerCounters;
@@ -55,7 +56,7 @@ impl FragmentPort {
         &mut self,
         frame: &[u8],
         ingress_is_a: bool,
-        tick_ns: u64,
+        tick_ns: MonotonicNs,
         counters: &WorkerCounters,
     ) -> Ingress<'_> {
         match &mut self.0 {
@@ -78,7 +79,7 @@ impl FragmentPort {
         }
     }
 
-    pub(super) fn reap(&mut self, tick_ns: u64, counters: &WorkerCounters) {
+    pub(super) fn reap(&mut self, tick_ns: MonotonicNs, counters: &WorkerCounters) {
         if let Route::Local(bridge) = &mut self.0 {
             reap(bridge, tick_ns, counters);
         }
@@ -95,8 +96,8 @@ impl FragmentPort {
     }
 }
 
-fn reap(bridge: &mut FragBridge, tick_ns: u64, counters: &WorkerCounters) {
-    let reaped = bridge.reap_expired(tick_ns / 1_000_000);
+fn reap(bridge: &mut FragBridge, tick_ns: MonotonicNs, counters: &WorkerCounters) {
+    let reaped = bridge.reap_expired(tick_ns);
     if reaped > 0 {
         counters
             .fragment_drops
@@ -108,7 +109,7 @@ fn reassemble<'a>(
     bridge: &'a mut FragBridge,
     frame: &[u8],
     ingress_is_a: bool,
-    tick_ns: u64,
+    tick_ns: MonotonicNs,
     counters: &WorkerCounters,
 ) -> Ingress<'a> {
     match bridge.process_frame(frame, tick_ns) {
@@ -202,7 +203,7 @@ impl FragmentRouter {
 fn handle_job(
     mut job: Fragment,
     bridge: &mut FragBridge,
-    tick: u64,
+    tick: MonotonicNs,
     completed: &mpsc::SyncSender<Datagram<Vec<u8>>>,
     counters: &WorkerCounters,
 ) {

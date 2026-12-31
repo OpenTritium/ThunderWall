@@ -1,13 +1,14 @@
 //! QUIC bidirectional confirmation, CID migration table, and `0-RTT` handling.
 
+use thunderwall_common::PacketMeta;
 use thunderwall_common::{CanonicalFlowKey, DomainHash, Etld1Hash, Ja4Hash, MonotonicSec};
 use thunderwall_dpi::parsers::quic::{
-    QuicCid, QuicLongHeader, QuicLongKind, QuicVersion, parse_quic_long_header,
+    QuicCid, QuicLongHeader, QuicLongKind, parse_quic_long_header,
 };
 use thunderwall_dpi::quic_cid::{QuicCidEntry, QuicCidKey};
 use thunderwall_dpi::{FlowIdx, Stage2Idx};
 use thunderwall_io::parse::ParsedIp;
-use thunderwall_policy::{PacketMeta, RuleAction, RuleMode};
+use thunderwall_policy::{RuleAction, RuleMode};
 
 use super::eval::record_flow_decision;
 use super::fact_view::LiveFactView;
@@ -79,7 +80,6 @@ impl UdpQuicCtx<'_> {
         quic_meta: Option<&QuicEvalMeta>,
     ) {
         let Some(QuicEvalMeta::ClientInitial {
-            version,
             odcid,
             client_scid,
             saved,
@@ -97,9 +97,7 @@ impl UdpQuicCtx<'_> {
             && decision.action == RuleAction::Allow
             && self.tunnel_depth == 0
         {
-            let Some(server) = server_endpoint_from_meta(&self.meta) else {
-                return;
-            };
+            let server = server_endpoint_from_meta(&self.meta);
             saved.blocked = false;
             let entry = self
                 .store
@@ -114,7 +112,6 @@ impl UdpQuicCtx<'_> {
                 &PendingAllow::Quic(PendingQuicAllow {
                     decision: *decision,
                     initiator_is_forward: self.initiator_is_forward,
-                    version: *version,
                     server,
                     client_scid: *client_scid,
                     saved,
@@ -126,9 +123,8 @@ impl UdpQuicCtx<'_> {
         {
             self.store.pending_allows.clear(flow_idx);
             saved.blocked = true;
-            if let Some(server) = server_endpoint_from_meta(&self.meta)
-                && let Some(cid) = odcid.try_into_tracked()
-            {
+            if let Some(cid) = odcid.try_into_tracked() {
+                let server = server_endpoint_from_meta(&self.meta);
                 let key = QuicCidKey::new(server, cid);
                 let _ = self.store.quic_cids.insert(key, saved);
             }
@@ -175,7 +171,7 @@ impl UdpQuicCtx<'_> {
                     || is_enforced_initial
                     || (decision.mode == RuleMode::Enforce
                         && decision.action == RuleAction::Drop
-                        && decision.facts_requested != 0)
+                        && !decision.facts_requested.is_empty())
                 {
                     self.track(flow_key, now_sec, report).idx
                 } else {
@@ -219,7 +215,6 @@ impl UdpQuicCtx<'_> {
 )]
 pub enum QuicEvalMeta {
     ClientInitial {
-        version: QuicVersion,
         odcid: QuicCid,
         client_scid: QuicCid,
         saved: QuicCidEntry,
@@ -232,15 +227,13 @@ pub fn capture_client_initial_meta(
     view: &LiveFactView<'_, '_>,
 ) -> QuicEvalMeta {
     let saved = QuicCidEntry {
-        version: hdr.version.as_u32(),
         sni: view.tls_sni,
         has_ech: view.flags.tls_has_ech(),
         alpn: view.tls_alpn,
         ja4: view.tls_ja4,
-        ..QuicCidEntry::default()
+        ..QuicCidEntry::new(hdr.version)
     };
     QuicEvalMeta::ClientInitial {
-        version: hdr.version,
         odcid: hdr.dcid,
         client_scid: hdr.scid,
         saved,
@@ -258,7 +251,7 @@ pub fn peer_confirms_quic_allow(pkt: &ParsedIp<'_>, pending: &PendingQuicAllow) 
     if !matches!(hdr.kind, QuicLongKind::Initial | QuicLongKind::Handshake) {
         return false;
     }
-    if hdr.version != pending.version {
+    if hdr.version != pending.saved.version {
         return false;
     }
     pending.client_scid.is_empty() || hdr.dcid == pending.client_scid

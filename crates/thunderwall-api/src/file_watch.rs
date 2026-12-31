@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use thunderwall_common::hash::{FNV1A_64_OFFSET, fnv1a_64_update};
+use thunderwall_common::hash::Fnv1a64;
 
 const READ_BUF_LEN: usize = 8192;
 
@@ -186,16 +186,16 @@ fn capture_file_stamp(path: &Path) -> io::Result<Option<FileStamp>> {
 }
 
 fn hash_reader_fnv1a64(reader: &mut impl Read) -> io::Result<u64> {
-    let mut hash = FNV1A_64_OFFSET;
+    let mut hash = Fnv1a64::new();
     let mut buf = [0u8; READ_BUF_LEN];
     loop {
         let read = reader.read(&mut buf)?;
         if read == 0 {
             break;
         }
-        hash = fnv1a_64_update(hash, &buf[..read]);
+        hash.update(&buf[..read]);
     }
-    Ok(hash)
+    Ok(hash.finish())
 }
 
 #[cfg(test)]
@@ -231,16 +231,15 @@ mod tests {
     }
 
     #[test]
-    fn fnv1a64_matches_standard_test_vectors() {
-        assert_eq!(fnv1a_64_update(FNV1A_64_OFFSET, b""), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(
-            fnv1a_64_update(FNV1A_64_OFFSET, b"a"),
-            0xaf63_dc4c_8601_ec8c
-        );
-        assert_eq!(
-            fnv1a_64_update(FNV1A_64_OFFSET, b"foobar"),
-            0x8594_4171_f739_67e8
-        );
+    fn reader_hash_matches_single_pass_across_buffer_boundaries() {
+        let bytes = vec![0xAB; READ_BUF_LEN * 2 + 3];
+        for len in [0, 1, READ_BUF_LEN, READ_BUF_LEN + 1, bytes.len()] {
+            let input = &bytes[..len];
+            assert_eq!(
+                hash_reader_fnv1a64(&mut &input[..]).unwrap(),
+                thunderwall_common::hash::fnv1a_64(input)
+            );
+        }
     }
 
     #[test]

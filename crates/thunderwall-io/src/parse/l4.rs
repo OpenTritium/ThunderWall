@@ -1,10 +1,11 @@
 //! L4 (`TCP`/`UDP`) parsing and Internet checksum validation.
 
 use thunderwall_common::checksum::ones_complement_valid;
+use thunderwall_common::wire::{TCP_MAX_HDR_LEN, TCP_MIN_HDR_LEN, UDP_HDR_LEN};
 use thunderwall_common::{IpProto, NormFlags, TcpFlags};
 
-use super::ip::IpAddrPair;
 use super::{L4Header, ParseError};
+use thunderwall_common::IpAddrPair;
 
 pub struct L4Info<'a> {
     pub header: L4Header<'a>,
@@ -37,12 +38,12 @@ fn parse_tcp<'a>(
     addrs: &IpAddrPair,
     verify_l4_csum: bool,
 ) -> Result<L4Info<'a>, ParseError> {
-    if payload.len() < 20 {
+    if payload.len() < TCP_MIN_HDR_LEN {
         return Err(ParseError::TruncatedTcp);
     }
     let data_offset_words = payload[12] >> 4;
     let data_offset = usize::from(data_offset_words) * 4;
-    if !(20..=60).contains(&data_offset) {
+    if !(TCP_MIN_HDR_LEN..=TCP_MAX_HDR_LEN).contains(&data_offset) {
         return Err(ParseError::InvalidTcpDataOffset(data_offset_words));
     }
     if payload.len() < data_offset {
@@ -55,7 +56,7 @@ fn parse_tcp<'a>(
     let ack = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]);
     let flags = TcpFlags::from_bits(payload[13]);
     let window = u16::from_be_bytes([payload[14], payload[15]]);
-    let options = &payload[20..data_offset];
+    let options = &payload[TCP_MIN_HDR_LEN..data_offset];
     let l4_payload = &payload[data_offset..];
     let syn_with_payload = flags.is_syn() && !l4_payload.is_empty();
     let norm_flags = validate_tcp_norm(payload[12], flags, options);
@@ -135,14 +136,14 @@ fn parse_udp<'a>(
     is_fragment: bool,
     verify_l4_csum: bool,
 ) -> Result<L4Info<'a>, ParseError> {
-    if payload.len() < 8 {
+    if payload.len() < UDP_HDR_LEN {
         return Err(ParseError::TruncatedUdp);
     }
     let src_port = u16::from_be_bytes([payload[0], payload[1]]);
     let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
     let udp_len = u16::from_be_bytes([payload[4], payload[5]]);
     let udp_len_usize = usize::from(udp_len);
-    if udp_len < 8 || (!is_fragment && udp_len_usize > payload.len()) {
+    if udp_len_usize < UDP_HDR_LEN || (!is_fragment && udp_len_usize > payload.len()) {
         return Err(ParseError::InvalidUdpLen {
             udp_len,
             available: payload.len(),
@@ -154,7 +155,7 @@ fn parse_udp<'a>(
     let csum_valid = if !verify_l4_csum {
         true
     } else if udp_csum == 0 {
-        addrs.is_ipv4()
+        matches!(addrs, IpAddrPair::V4(..))
     } else {
         let pseudo = addrs.pseudo_sum(IpProto::UDP, u32::from(udp_len));
         ones_complement_valid(pseudo, udp_pkt)
@@ -164,6 +165,6 @@ fn parse_udp<'a>(
         header: L4Header::Udp { src_port, dst_port },
         csum_valid,
         norm_flags: NormFlags::EMPTY,
-        l4_payload: &udp_pkt[8..],
+        l4_payload: &udp_pkt[UDP_HDR_LEN..],
     })
 }

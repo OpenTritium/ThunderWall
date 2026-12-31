@@ -1,10 +1,32 @@
+use std::net::Ipv4Addr;
 use std::time::Instant;
 
+use thunderwall_common::IpVersion;
 use thunderwall_wasm::{
-    ABI_VERSION, FlowPluginState, INPUT_HEADER_LEN, MAX_DETAIL_LEN, MAX_PROTO_NAME_LEN,
-    OUTPUT_FACTS_LEN, PluginError, PluginFilter, PluginInputMeta, PluginName, PluginRegistry,
-    PluginStatus, SandboxConfig, WasmFuel, WasmPluginRuntime, decode_output_facts,
+    ABI_VERSION, FlowPluginState, INPUT_HEADER_LEN, OUTPUT_FACTS_LEN, PluginError, PluginFacts,
+    PluginFilter, PluginInputMeta, PluginName, PluginRegistry, PluginStatus, SandboxConfig,
+    WasmFuel, WasmPluginRuntime, decode_output_facts, encode_input_header,
 };
+
+#[test]
+fn plugin_header_keeps_both_ip_versions_at_the_v1_offset() {
+    for (version, byte) in [(IpVersion::V4, 4), (IpVersion::V6, 6)] {
+        let input = PluginInputMeta {
+            src_port: 0x1234,
+            dst_port: 443,
+            ip_proto: 6,
+            ip_version: version,
+            is_reverse: true,
+            call_index: 2,
+        };
+        assert_eq!(
+            encode_input_header(&input, 257),
+            [
+                0x34, 0x12, 0xbb, 1, 6, byte, 1, 0, 1, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ]
+        );
+    }
+}
 
 fn plugin_name(name: &str) -> PluginName {
     PluginName::new(name).expect("valid plugin name")
@@ -240,8 +262,8 @@ fn real_wat_plugins_detect_zerotier_socks5_and_h2c() {
             src_port: 50001,
             dst_port,
             ip_proto: 17,
-            ip_version: 4,
-            ..PluginInputMeta::default()
+
+            ..PluginInputMeta::new(IpVersion::V4)
         };
         let (st, facts) = zt.inspect(&meta, &zt_hello).expect("zt inspect");
         assert_eq!(st, PluginStatus::Matched);
@@ -257,8 +279,8 @@ fn real_wat_plugins_detect_zerotier_socks5_and_h2c() {
         src_port: 50001,
         dst_port: 9993,
         ip_proto: 17,
-        ip_version: 4,
-        ..PluginInputMeta::default()
+
+        ..PluginInputMeta::new(IpVersion::V4)
     };
     assert_eq!(
         zt.inspect(&udp_meta, &zt_enc).unwrap().0,
@@ -289,8 +311,8 @@ fn real_wat_plugins_detect_zerotier_socks5_and_h2c() {
         src_port: 51000,
         dst_port: 1080,
         ip_proto: 6,
-        ip_version: 4,
-        ..PluginInputMeta::default()
+
+        ..PluginInputMeta::new(IpVersion::V4)
     };
     let (st, sf) = socks
         .inspect(&tcp_meta, &[0x05, 0x02, 0x00, 0x02])
@@ -361,7 +383,7 @@ fn aot_cwasm_precompile_and_load_roundtrip_works() {
     let meta = PluginInputMeta {
         ip_proto: 17,
         dst_port: 41000,
-        ..PluginInputMeta::default()
+        ..PluginInputMeta::new(IpVersion::V4)
     };
     let (st, facts) = inst
         .inspect(&meta, &build_zerotier_hello(0, 0, 12, [1, 14, 0]))
@@ -390,7 +412,7 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
         )
         .expect("instantiate spin");
     assert_eq!(
-        spin.inspect(&PluginInputMeta::default(), b"abc"),
+        spin.inspect(&PluginInputMeta::new(IpVersion::V4), b"abc"),
         Err(PluginError::FuelExhausted)
     );
 
@@ -402,7 +424,7 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
         .instantiate(&rt, PluginFilter::default())
         .expect("instantiate bomb");
     let (st, bf) = bomb
-        .inspect(&PluginInputMeta::default(), b"")
+        .inspect(&PluginInputMeta::new(IpVersion::V4), b"")
         .expect("bomb returns -1 cleanly");
     assert_eq!(st, PluginStatus::Matched);
     assert_eq!(bf.aux_u32, u32::MAX); // i32 -1 from failed memory.grow
@@ -497,24 +519,24 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
         .instantiate(&rt, PluginFilter::default())
         .unwrap();
     assert_eq!(
-        bad_st.inspect(&PluginInputMeta::default(), b""),
+        bad_st.inspect(&PluginInputMeta::new(IpVersion::V4), b""),
         Err(PluginError::InvalidStatus(99))
     );
 
     // 5. Output decoding sanitizes non-printable ASCII and oversized lengths.
     let mut raw = [0u8; OUTPUT_FACTS_LEN];
     raw[0] = 1;
-    raw[8] = 200; // exceeds MAX_PROTO_NAME_LEN
-    raw[9..9 + MAX_PROTO_NAME_LEN].fill(b'a');
+    raw[8] = 200; // exceeds PluginFacts::MAX_PROTO_NAME_LEN
+    raw[9..9 + PluginFacts::MAX_PROTO_NAME_LEN].fill(b'a');
     raw[32] = 2;
     raw[33] = 0x00; // non-printable
     raw[34] = b'x';
     let decoded = decode_output_facts(&raw);
-    assert_eq!(decoded.proto_name().len(), MAX_PROTO_NAME_LEN);
+    assert_eq!(decoded.proto_name().len(), PluginFacts::MAX_PROTO_NAME_LEN);
     assert_eq!(decoded.detail(), "");
     assert_eq!(ABI_VERSION, 1);
     assert_eq!(INPUT_HEADER_LEN, 24);
-    assert_eq!(MAX_DETAIL_LEN, 31);
+    assert_eq!(PluginFacts::MAX_DETAIL_LEN, 31);
 }
 
 #[test]
@@ -592,7 +614,7 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
     let udp_meta = PluginInputMeta {
         ip_proto: 17,
         dst_port: 9993,
-        ..PluginInputMeta::default()
+        ..PluginInputMeta::new(IpVersion::V4)
     };
     let zt_pkt = build_zerotier_hello(0, 0, 12, [1, 14, 2]);
     let m1 = reg.inspect_flow(&mut udp_state, &udp_meta, &zt_pkt);
@@ -614,7 +636,7 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
     let tcp_meta = PluginInputMeta {
         ip_proto: 6,
         dst_port: 7777,
-        ..PluginInputMeta::default()
+        ..PluginInputMeta::new(IpVersion::V4)
     };
     assert_eq!(
         reg.inspect_flow(&mut tcp_state, &tcp_meta, b"abcd"),
@@ -653,7 +675,7 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
     let tcp_bench_meta = PluginInputMeta {
         ip_proto: 6,
         dst_port: 8080,
-        ..PluginInputMeta::default()
+        ..PluginInputMeta::new(IpVersion::V4)
     };
 
     // Warmup
@@ -705,7 +727,7 @@ fn internet_checksum(bytes: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn eth_ipv4_udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+fn eth_ipv4_udp_frame(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
     let udp_len = 8 + payload.len();
     let ip_len = 20 + udp_len;
     let mut f = Vec::new();
@@ -717,8 +739,8 @@ fn eth_ipv4_udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 17;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let c = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&c.to_be_bytes());
     f.extend_from_slice(&ip);
@@ -728,8 +750,8 @@ fn eth_ipv4_udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u
     udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
     udp[8..].copy_from_slice(payload);
     let mut pseudo = Vec::new();
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
     pseudo.push(0);
     pseudo.push(17);
     pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
@@ -744,8 +766,8 @@ fn eth_ipv4_udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u
 }
 
 fn eth_ipv4_tcp_frame(
-    src: [u8; 4],
-    dst: [u8; 4],
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
     sp: u16,
     dp: u16,
     seq: u32,
@@ -762,8 +784,8 @@ fn eth_ipv4_tcp_frame(
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 6;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let c = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&c.to_be_bytes());
     f.extend_from_slice(&ip);
@@ -776,8 +798,8 @@ fn eth_ipv4_tcp_frame(
     tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
     tcp[20..].copy_from_slice(payload);
     let mut pseudo = Vec::new();
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
     pseudo.push(0);
     pseudo.push(6);
     pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
@@ -887,8 +909,8 @@ fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
     ))));
     let mut rep = PipelineReport::default();
 
-    let c = [10, 200, 0, 10];
-    let s = [10, 200, 0, 20];
+    let c = Ipv4Addr::new(10, 200, 0, 10);
+    let s = Ipv4Addr::new(10, 200, 0, 20);
 
     // ZeroTier HELLO on non-standard port 41234 drops + offloads; encrypted data forwards.
     let zt_out = pipeline.inspect_frame(

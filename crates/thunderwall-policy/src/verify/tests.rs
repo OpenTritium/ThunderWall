@@ -419,7 +419,7 @@ fn invariant_must_drop_proves_and_catches_ipv6_hole() {
     .expect("compile");
     match v4_only.verify_invariant(&inv) {
         InvariantResult::Violated(ce) => {
-            assert_eq!(ce.ip_version, 6);
+            assert_eq!(ce.ips.version().as_u8(), 6);
             assert_eq!(ce.dst_port, 5432);
             assert_eq!(ce.matched_rule_id, None);
             assert!(!ce.conditional);
@@ -569,7 +569,7 @@ fn invariant_must_allow_protects_admin_ssh_and_catches_accidental_drop() {
     .expect("compile");
     match broken.verify_invariant(&admin_ssh) {
         InvariantResult::Violated(ce) => {
-            assert_eq!(ce.ip_version, 4);
+            assert_eq!(ce.ips.version().as_u8(), 4);
             assert_eq!(ce.matched_rule_id.as_deref(), Some("oops-drop"));
             assert!(!ce.conditional);
             assert!(ce.to_string().contains("v4 "));

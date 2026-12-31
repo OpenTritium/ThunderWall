@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 
 use thunderwall_common::checksum::{ipv4_pseudo_sum, ones_complement_checksum};
-use thunderwall_io::parse::IP_PROTO_TCP;
+use thunderwall_common::{IpProto, MonotonicNs};
 
 use crate::rst_inject::RstMetaCache;
 
@@ -32,7 +32,12 @@ fn tcp_frame(reverse: bool, payload: &[u8]) -> Vec<u8> {
     tcp[8..12].copy_from_slice(&2u32.to_be_bytes());
     tcp[12] = 0x50;
     tcp[13] = 0x10;
-    let pseudo = ipv4_pseudo_sum(src_ip, dst_ip, IP_PROTO_TCP, tcp.len() as u32);
+    let pseudo = ipv4_pseudo_sum(
+        src_ip.into(),
+        dst_ip.into(),
+        IpProto::TCP.raw(),
+        tcp.len() as u32,
+    );
     let tcp_csum = ones_complement_checksum(pseudo, &tcp);
     tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
@@ -41,7 +46,7 @@ fn tcp_frame(reverse: bool, payload: &[u8]) -> Vec<u8> {
     ip[2..4].copy_from_slice(&((20 + tcp.len()) as u16).to_be_bytes());
     ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
     ip[8] = 64;
-    ip[9] = IP_PROTO_TCP;
+    ip[9] = IpProto::TCP.raw();
     ip[12..16].copy_from_slice(&src_ip);
     ip[16..20].copy_from_slice(&dst_ip);
     let ip_csum = ones_complement_checksum(0, &ip);
@@ -134,10 +139,12 @@ fn local_and_cross_queue_reassembly_have_the_same_single_consumer_boundary() {
     let mut local = FragmentPort::local();
     let local_counts = WorkerCounters::default();
     assert!(matches!(
-        local.ingest(&last, false, 100, &local_counts),
+        local.ingest(&last, false, MonotonicNs::new(100), &local_counts),
         Ingress::Consumed
     ));
-    let Ingress::Complete(expected) = local.ingest(&first, false, 101, &local_counts) else {
+    let Ingress::Complete(expected) =
+        local.ingest(&first, false, MonotonicNs::new(101), &local_counts)
+    else {
         panic!("missing reassembled datagram")
     };
     assert_eq!(local_counts.fragments_buffered.load(Ordering::Relaxed), 1);
@@ -147,11 +154,11 @@ fn local_and_cross_queue_reassembly_have_the_same_single_consumer_boundary() {
     let mut owner = router.port();
     let mut peer = router.port();
     assert!(matches!(
-        peer.ingest(&last, false, 100, &counters),
+        peer.ingest(&last, false, MonotonicNs::new(100), &counters),
         Ingress::Consumed
     ));
     assert!(matches!(
-        owner.ingest(&first, false, 101, &counters),
+        owner.ingest(&first, false, MonotonicNs::new(101), &counters),
         Ingress::Consumed
     ));
     let service = router.spawn(2, None, Arc::clone(&counters)).unwrap();
@@ -174,13 +181,13 @@ fn local_and_cross_queue_reassembly_have_the_same_single_consumer_boundary() {
     assert_eq!(counters.tx_packets.load(Ordering::Relaxed), 0);
     drop(service);
     assert!(matches!(
-        owner.ingest(&first, false, 102, &counters),
+        owner.ingest(&first, false, MonotonicNs::new(102), &counters),
         Ingress::Consumed
     ));
     assert_eq!(counters.fragment_drops.load(Ordering::Relaxed), 1);
     let frame = build_valid_tcp_v4_frame();
     assert!(matches!(
-        owner.ingest(&frame, false, 103, &counters),
+        owner.ingest(&frame, false, MonotonicNs::new(103), &counters),
         Ingress::Original
     ));
 }
@@ -193,11 +200,11 @@ fn incomplete_datagram_is_buffered_until_expiry_then_counted_once() {
     let [first, _] = fragments();
     let mut port = FragmentPort::local();
     let counters = WorkerCounters::default();
-    port.ingest(&first, true, 1_000_000, &counters);
+    port.ingest(&first, true, MonotonicNs::new(1_000_000), &counters);
     assert_eq!(counters.fragments_buffered.load(Ordering::Relaxed), 1);
     assert_eq!(counters.fragment_drops.load(Ordering::Relaxed), 0);
-    port.reap(1_000_000_000, &counters);
-    port.reap(2_000_000_000, &counters);
+    port.reap(MonotonicNs::new(1_000_000_000), &counters);
+    port.reap(MonotonicNs::new(2_000_000_000), &counters);
     assert_eq!(counters.fragment_drops.load(Ordering::Relaxed), 1);
     assert_eq!(counters.drop_packets.load(Ordering::Relaxed), 0);
 }

@@ -1,5 +1,6 @@
 //! Differential check against the public mutable index before finalization.
-use thunderwall_policy::{BitVectorIndex, PacketMeta, PortRange};
+use thunderwall_common::PacketMeta;
+use thunderwall_policy::{BitVectorIndex, PortRange};
 
 #[test]
 fn all_ports_match_including_overlaps_and_inserts_after_finalize() {
@@ -32,7 +33,7 @@ fn all_ports_match_including_overlaps_and_inserts_after_finalize() {
     idx.insert(2000, &[], &[], &[], &[PortRange::new(0, 5).unwrap()]);
     let mut raw = idx.clone();
     idx.finalize();
-    let mut m = PacketMeta::from_ipv4([192, 0, 2, 1], [192, 0, 2, 2], 6, 55000, 0, 0);
+    let mut m = PacketMeta::from_ipv4([192, 0, 2, 1].into(), [192, 0, 2, 2].into(), 55000, 0, 6, 0);
     for port in u16::MIN..=u16::MAX {
         m.dst_port = port;
         assert_eq!(idx.candidates(&m), raw.candidates(&m), "at port {port}");

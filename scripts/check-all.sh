@@ -73,8 +73,11 @@ if [[ "${SKIP_BPF_BUILD:-0}" != "1" ]]; then
     --target bpfel-unknown-none \
     -Z build-std=core \
     --release
+  ebpf_elf=crates/thunderwall-ebpf/target/bpfel-unknown-none/release/thunderwall-ebpf
+  TW_EBPF_ELF="$PWD/$ebpf_elf" cargo test "${OFFLINE_ARG[@]}" -p thunderwall-loader --lib \
+    map_pin::tests::pinned_maps_match_compiled_xdp_object -- --exact --ignored
   if command -v llvm-objdump >/dev/null 2>&1; then
-    ebpf_secs="$(llvm-objdump -h crates/thunderwall-ebpf/target/bpfel-unknown-none/release/thunderwall-ebpf)"
+    ebpf_secs="$(llvm-objdump -h "$ebpf_elf")"
     grep -qE '[[:space:]]xdp[[:space:]]' <<<"${ebpf_secs}" || { echo "FAIL: thunderwall-ebpf ELF missing xdp section" >&2; exit 1; }
     grep -qE '[[:space:]]maps[[:space:]]' <<<"${ebpf_secs}" || { echo "FAIL: thunderwall-ebpf ELF missing maps section" >&2; exit 1; }
   fi

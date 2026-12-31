@@ -1,6 +1,7 @@
 //! Per-protocol packet tracking, reassembly, DNS caching, and allow-confirmation lifecycle.
 
-use thunderwall_common::{DomainHash, Etld1Hash, FACT_DNS, FACT_HTTP, FACT_JA4T, MonotonicSec};
+use thunderwall_common::PacketMeta;
+use thunderwall_common::{DomainHash, Etld1Hash, FactMask, MonotonicSec};
 use thunderwall_dpi::parsers::dns::{DnsFacts, parse_dns};
 use thunderwall_dpi::parsers::ja4t::parse_ja4t;
 use thunderwall_dpi::parsers::quic::{is_quic_short_header, parse_quic_long_header};
@@ -8,7 +9,7 @@ use thunderwall_dpi::quic_cid::QuicCidKey;
 use thunderwall_dpi::reasm::ReasmError;
 use thunderwall_dpi::{DnsEntry, FlowIdx, Stage2Idx};
 use thunderwall_io::parse::{L4Header, ParsedIp};
-use thunderwall_policy::{PacketMeta, RuleAction, RuleMode};
+use thunderwall_policy::{RuleAction, RuleMode};
 
 use super::InspectionPipeline;
 use super::eval::{
@@ -20,7 +21,7 @@ use super::pending_dns::PendingDnsKey;
 use super::quic::{UdpQuicCtx, peer_confirms_quic_allow};
 use super::types::{
     DecisionFlags, EvalResult, FlowDecision, FlowFlags, FlowOffload, PacketOutcome, PendingAllow,
-    PendingTcpAllow, PipelineReport, ip_addr_from_wire, ip_addr_to_wire, server_endpoint_from_meta,
+    PendingTcpAllow, PipelineReport, server_endpoint_from_meta,
 };
 
 enum Stage2Acquire {
@@ -66,12 +67,11 @@ pub fn track_udp(
 
     let short_hdr = is_quic_short_header(pkt.l4_payload);
     let migrated_entry = if short_hdr && pkt.tunnel.is_none() {
-        server_endpoint_from_meta(meta).and_then(|server| {
-            pipeline
-                .store
-                .quic_cids
-                .lookup_short_header(server, pkt.l4_payload, now_sec)
-        })
+        pipeline.store.quic_cids.lookup_short_header(
+            server_endpoint_from_meta(meta),
+            pkt.l4_payload,
+            now_sec,
+        )
     } else {
         None
     };
@@ -124,7 +124,11 @@ pub fn track_tcp(
         return PacketOutcome::Forward;
     };
     let is_pure_syn = tcp_flags.is_syn() && !tcp_flags.is_ack() && !tcp_flags.is_rst();
-    let wants_ja4t = (pipeline.snapshot.policy.all_needed_facts() & FACT_JA4T) != 0;
+    let wants_ja4t = pipeline
+        .snapshot
+        .policy
+        .all_needed_facts()
+        .intersects(FactMask::JA4T);
 
     // Existing decisions (including peer confirmations) were handled by
     // reuse_decision. Never allocate for an empty segment unless JA4T needs a SYN.
@@ -149,7 +153,7 @@ pub fn track_tcp(
         return PacketOutcome::Forward;
     }
     if is_pure_syn && wants_ja4t && pipeline.store.flow_ja4t[flow_idx.as_usize()].is_none() {
-        let ja4t = parse_ja4t(tcp_flags.bits(), tcp_window, tcp_options);
+        let ja4t = parse_ja4t(tcp_flags, tcp_window, tcp_options);
         pipeline.store.flow_ja4t[flow_idx.as_usize()] = ja4t;
         if let Some(entry) = pipeline.store.flows.get_by_idx_mut(flow_idx) {
             entry.meta.ja4t_hash = ja4t.map_or(0, |j| j.hash);
@@ -252,9 +256,12 @@ impl InspectionPipeline {
         if let Some(dns) = dns_view.as_valid() {
             if dns.is_response() {
                 self.record_dns_response(meta, dns, now_sec, report);
-            } else if let Some(key) =
-                PendingDnsKey::from_flow(meta.src_ip, meta.ip_version, pkt.src_port(), dns.txid)
-            {
+            } else {
+                let key = PendingDnsKey {
+                    client_ip: meta.ips.src(),
+                    src_port: meta.src_port,
+                    txid: dns.txid,
+                };
                 let qname_hash = DomainHash::from_domain(dns.qname());
                 if self
                     .pending_dns
@@ -287,14 +294,15 @@ impl InspectionPipeline {
         now_sec: MonotonicSec,
         report: &mut PipelineReport,
     ) {
-        if !self.trusted_dns_servers.is_empty() && !self.trusted_dns_servers.contains(&meta.src_ip)
+        if !self.trusted_dns_servers.is_empty()
+            && !self.trusted_dns_servers.contains(&meta.ips.src())
         {
             return;
         }
-        let Some(key) =
-            PendingDnsKey::from_flow(meta.dst_ip, meta.ip_version, meta.dst_port, dns.txid)
-        else {
-            return;
+        let key = PendingDnsKey {
+            client_ip: meta.ips.dst(),
+            src_port: meta.dst_port,
+            txid: dns.txid,
         };
         let Some(pending) = self.pending_dns.remove(&key) else {
             return;
@@ -310,8 +318,8 @@ impl InspectionPipeline {
         for ans in dns.answers.as_slice() {
             let ttl = ans.ttl.max(1);
             let entry = DnsEntry {
-                client_ip: meta.dst_ip,
-                resolved_ip: ip_addr_to_wire(ans.ip),
+                client_ip: meta.ips.dst(),
+                resolved_ip: ans.ip,
                 domain_hash: qname_hash,
                 etld1_hash,
                 expire_sec: now_sec.saturating_add(ttl),
@@ -336,9 +344,13 @@ impl InspectionPipeline {
             .get_by_idx_mut(flow_idx)
             .expect("flow slot must remain live");
         let allow = decision.mode == RuleMode::Enforce && decision.action == RuleAction::Allow;
-        let keepalive_http = decision.facts_requested & FACT_HTTP != 0;
+        let keepalive_http = decision.facts_requested.intersects(FactMask::HTTP);
         let keepalive_dns = (pkt.dst_port() == 53 || pkt.src_port() == 53)
-            && self.snapshot.policy.all_needed_facts() & FACT_DNS != 0;
+            && self
+                .snapshot
+                .policy
+                .all_needed_facts()
+                .intersects(FactMask::DNS);
         if allow && (keepalive_http || keepalive_dns) {
             // Inspect subsequent requests in L1. HTTP/1.x inspects only the
             // initiator, TCP DNS also needs responses. Pipelined HTTP requests
@@ -435,8 +447,7 @@ impl InspectionPipeline {
         if let Some(s2_idx) = existing_stage2_idx {
             return Stage2Acquire::Ready(s2_idx);
         }
-        let source = ip_addr_from_wire(meta.src_ip, meta.ip_version)
-            .expect("parsed IP version is IPv4 or IPv6");
+        let source = meta.ips.src();
         let Some(new_idx) = self.store.alloc_tcp(flow_idx, now_sec, source) else {
             // Stage2Slab exhausted: fail-closed immediately without buffering.
             report.reasm_pool_exhausted += 1;
@@ -484,7 +495,7 @@ impl InspectionPipeline {
                 action: RuleAction::Drop,
                 mode: RuleMode::Enforce,
                 matched_rule_index: None,
-                facts_requested: 0,
+                facts_requested: thunderwall_common::FactMask::EMPTY,
                 flags: DecisionFlags::EMPTY,
                 sni_hash: 0,
                 etld1_hash: 0,
@@ -497,7 +508,7 @@ impl InspectionPipeline {
                 dns_label_max_len: 0,
                 dns_rcode: 0,
                 src_is_ep0: pkt.is_forward,
-                evasion_signals: 0,
+                evasion_signals: thunderwall_common::EvasionSignals::EMPTY,
             };
             return PacketOutcome::Decided(decision);
         }

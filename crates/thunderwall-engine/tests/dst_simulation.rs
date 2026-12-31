@@ -6,6 +6,7 @@
 
 pub mod support;
 
+use std::net::Ipv4Addr;
 use support::internet_checksum;
 use thunderwall_common::PortRange;
 use thunderwall_engine::{
@@ -60,8 +61,8 @@ impl SplitMix64 {
 }
 
 fn build_tcp_frame(
-    src: [u8; 4],
-    dst: [u8; 4],
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
     ports: (u16, u16),
     seq: u32,
     ack: u32,
@@ -79,8 +80,8 @@ fn build_tcp_frame(
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 6;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let ip_csum = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
     f.extend_from_slice(&ip);
@@ -95,8 +96,8 @@ fn build_tcp_frame(
     tcp[14..16].copy_from_slice(&64240u16.to_be_bytes());
     tcp[20..].copy_from_slice(payload);
     let mut pseudo = Vec::with_capacity(12 + tcp.len());
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
     pseudo.extend_from_slice(&[0, 6]);
     pseudo.extend_from_slice(&(tcp.len() as u16).to_be_bytes());
     pseudo.extend_from_slice(&tcp);
@@ -106,7 +107,7 @@ fn build_tcp_frame(
     f
 }
 
-fn build_udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+fn build_udp_frame(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
     let udp_len = 8 + payload.len();
     let ip_len = 20 + udp_len;
     let mut f = Vec::with_capacity(14 + ip_len);
@@ -118,8 +119,8 @@ fn build_udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8])
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 17;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let ip_csum = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
     f.extend_from_slice(&ip);
@@ -130,8 +131,8 @@ fn build_udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8])
     udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
     udp[8..].copy_from_slice(payload);
     let mut pseudo = Vec::with_capacity(12 + udp.len());
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
     pseudo.extend_from_slice(&[0, 17]);
     pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
     pseudo.extend_from_slice(&udp);
@@ -203,7 +204,7 @@ fn dns_query_bytes(txid: u16, qname: &str) -> Vec<u8> {
     b
 }
 
-fn dns_response_bytes(txid: u16, qname: &str, ip: [u8; 4]) -> Vec<u8> {
+fn dns_response_bytes(txid: u16, qname: &str, ip: Ipv4Addr) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(&txid.to_be_bytes());
     b.extend_from_slice(&0x8180u16.to_be_bytes());
@@ -218,7 +219,7 @@ fn dns_response_bytes(txid: u16, qname: &str, ip: [u8; 4]) -> Vec<u8> {
     b.extend_from_slice(&1u16.to_be_bytes());
     b.extend_from_slice(&60u32.to_be_bytes());
     b.extend_from_slice(&4u16.to_be_bytes());
-    b.extend_from_slice(&ip);
+    b.extend_from_slice(&ip.octets());
     b
 }
 
@@ -383,8 +384,8 @@ fn assert_slab_invariants(p: &InspectionPipeline, cfg: &PipelineConfig, seed: u6
 fn inject_tls_chaos(
     rng: &mut SplitMix64,
     p: &mut InspectionPipeline,
-    client: [u8; 4],
-    server: [u8; 4],
+    client: Ipv4Addr,
+    server: Ipv4Addr,
     sport: u16,
     now_sec: u32,
     report: &mut PipelineReport,
@@ -440,8 +441,8 @@ fn inject_tls_chaos(
 fn inject_normalization_decoy(
     rng: &mut SplitMix64,
     p: &mut InspectionPipeline,
-    client: [u8; 4],
-    server: [u8; 4],
+    client: Ipv4Addr,
+    server: Ipv4Addr,
     sport: u16,
     now_sec: u32,
     report: &mut PipelineReport,
@@ -478,8 +479,8 @@ fn inject_chaos_event(
     now_sec: &mut u32,
     report: &mut PipelineReport,
 ) {
-    let client = [10, 0, 0, 1 + (rng.range(6) as u8)];
-    let server = [93, 184, 216, 1 + (rng.range(4) as u8)];
+    let client = Ipv4Addr::new(10, 0, 0, 1 + (rng.range(6) as u8));
+    let server = Ipv4Addr::new(93, 184, 216, 1 + (rng.range(4) as u8));
     let sport = 40_000 + (rng.range(24) as u16);
 
     match rng.range(11) {
@@ -525,7 +526,7 @@ fn inject_chaos_event(
                 client,
                 53,
                 sport,
-                &dns_response_bytes(txid, name, [198, 51, 100, 9]),
+                &dns_response_bytes(txid, name, [198, 51, 100, 9].into()),
             );
             let _ = p.inspect_frame(&r, *now_sec, report);
         }
@@ -677,8 +678,8 @@ fn check_differential_case(
     iter: usize,
     scenario: &(u16, Vec<u8>, bool, bool),
 ) {
-    let client = [10, 0, 0, 10];
-    let server = [93, 184, 216, 34];
+    let client = Ipv4Addr::new(10, 0, 0, 10);
+    let server = Ipv4Addr::new(93, 184, 216, 34);
     let (dport, payload, expect_drop, expect_allow_offload) = scenario;
     let sport = 50_000 + (iter as u16);
 
@@ -821,8 +822,8 @@ fn split_ssh_banner_one_byte_prefix_is_dropped() {
         stage2_reasm_timeout_sec: 10,
         ..PipelineConfig::default()
     };
-    let client = [10, 0, 0, 10];
-    let server = [93, 184, 216, 34];
+    let client = Ipv4Addr::new(10, 0, 0, 10);
+    let server = Ipv4Addr::new(93, 184, 216, 34);
     let banner = b"SSH-2.0-OpenSSH_9.9\r\n";
 
     for (idx, cut) in [1usize, 8usize].into_iter().enumerate() {

@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 
 use buffa::EnumValue;
 use thunderwall_api::{
-    FlowEventKind, OverrideOp, OverrideTarget, TelemetryFlowKey, TelemetryHub, TokenAuthorizer,
-    ValidatedOverride,
+    FlowEventKind, OverrideOp, OverrideTarget, TelemetryHub, TokenAuthorizer, ValidatedOverride,
 };
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::metrics::{MetricsConfig, serve_metrics_listener};
@@ -29,17 +28,11 @@ use thunderwall_rpc::{
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
 
-/// Default bounded capacity of the control-plane-to-L1 command queue.
-pub const DEFAULT_CMD_QUEUE_CAPACITY: usize = 64;
-
-/// Default deadline for waiting on an L1 reply to a control-plane command.
-pub const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Polling interval for draining [`TelemetryHub`] into [`EngineState`].
-pub const TELEMETRY_PUMP_INTERVAL: Duration = Duration::from_millis(25);
+const TELEMETRY_PUMP_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Maximum number of telemetry events drained per pump tick.
-pub const TELEMETRY_MAX_BATCH: usize = 64;
+const TELEMETRY_MAX_BATCH: usize = 64;
 
 /// A command and its reply share the same admission deadline. Once claimed,
 /// a mutation is irrevocable and the caller must observe the committed result.
@@ -113,6 +106,21 @@ pub struct ChannelControlHook {
 }
 
 impl ChannelControlHook {
+    /// A coordination tick can drain at most one full command queue.
+    pub(crate) const QUEUE_CAPACITY: usize = 64;
+    const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Creates the bounded command path and its coordinator receiver.
+    pub fn channel() -> (Self, mpsc::Receiver<ControlCmd>) {
+        Self::channel_with_timeout(Self::DEFAULT_TIMEOUT)
+    }
+
+    /// Uses the normal queue budget with an explicit reply deadline.
+    pub fn channel_with_timeout(timeout: Duration) -> (Self, mpsc::Receiver<ControlCmd>) {
+        let (tx, rx) = mpsc::sync_channel(Self::QUEUE_CAPACITY);
+        (Self::new(tx, timeout), rx)
+    }
+
     /// The timeout covers queueing and preparation. Once the coordinator
     /// commits, reporting a timeout as a rejection would reuse a live revision.
     pub fn new(tx: mpsc::SyncSender<ControlCmd>, timeout: Duration) -> Self {
@@ -220,24 +228,6 @@ fn format_hash_label(hash: u64) -> String {
     }
 }
 
-fn convert_telemetry_key(key: Option<TelemetryFlowKey>) -> Option<FlowKey> {
-    let key = key?;
-    let (src_ip, dst_ip) = match key.ip_version {
-        4 => (key.src_ip[..4].to_vec(), key.dst_ip[..4].to_vec()),
-        6 => (key.src_ip.to_vec(), key.dst_ip.to_vec()),
-        _ => return None,
-    };
-    Some(FlowKey {
-        src_ip,
-        dst_ip,
-        src_port: u32::from(key.src_port),
-        dst_port: u32::from(key.dst_port),
-        ip_proto: u32::from(key.ip_proto),
-        vlan_id: u32::from(key.vlan_id),
-        ..FlowKey::default()
-    })
-}
-
 /// Converts a compact [`thunderwall_api::FlowEventBatch`] drained from [`TelemetryHub`]
 /// into the `ConnectRPC` wire [`thunderwall_rpc::FlowEventBatch`].
 ///
@@ -288,12 +278,12 @@ pub fn convert_event_batch(batch: thunderwall_api::FlowEventBatch) -> RpcFlowEve
                         dns_rcode: u32::from(dns_rcode),
                         fet_yes,
                         evasion_confidence,
-                        evasion_signals,
+                        evasion_signals: evasion_signals.bits(),
                         policy_version: policy_version.as_deref().unwrap_or_default().to_owned(),
                         ..FlowVerdict::default()
                     };
-                    if let Some(fk) = convert_telemetry_key(key) {
-                        *verdict.key.get_or_insert_default() = fk;
+                    if let Some(packet) = key {
+                        *verdict.key.get_or_insert_default() = FlowKey::from(packet);
                     }
                     verdict
                 })),

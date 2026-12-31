@@ -1,6 +1,11 @@
 use core::fmt;
 
-use crate::parsers::tls::{Ja4Transport, TlsParseStatus, TlsScratch, parse_client_hello_body};
+use crate::presence;
+
+use crate::parsers::tls::{
+    Ja4Transport, TLS_HANDSHAKE_HEADER_LEN, TlsErrorStatus, TlsParseStatus, TlsScratch,
+    client_hello_len, parse_client_hello_body,
+};
 
 use super::frames::{
     parse_crypto_frame_bounds, skip_ack_frame, skip_connection_close_frame, validate_initial_frames,
@@ -9,10 +14,11 @@ use super::header::{
     classify_quic_packet, decode_varint, decrypt_initial_packet, parse_initial_header,
 };
 use super::{
-    BITMAP_WORDS, MAX_INITIAL_PACKET_BYTES, MAX_QUIC_CRYPTO_BYTES, MAX_QUIC_INITIAL_PACKETS,
-    QuicCid, QuicError, QuicFacts, QuicInitialKeys, QuicInitialOutcome, QuicLongKind,
-    QuicPacketClass, QuicVersion, TLS_HANDSHAKE_CLIENT_HELLO,
+    MAX_INITIAL_PACKET_BYTES, QuicCid, QuicError, QuicFacts, QuicInitialKeys, QuicInitialOutcome,
+    QuicLongKind, QuicPacketClass, QuicVersion,
 };
+
+const BITMAP_WORDS: usize = presence::words_for(QuicCryptoReasm::MAX_BYTES);
 
 /// Fixed-capacity inline `CRYPTO` stream reassembler for QUIC Initial `ClientHello`s.
 ///
@@ -20,7 +26,7 @@ use super::{
 /// (fail-closed) while accepting identical retransmissions idempotently.
 #[derive(Clone)]
 pub struct QuicCryptoReasm {
-    buf: [u8; MAX_QUIC_CRYPTO_BYTES],
+    buf: [u8; QuicCryptoReasm::MAX_BYTES],
     bitmap: [u64; BITMAP_WORDS],
     contiguous_len: usize,
     highest_end: usize,
@@ -52,10 +58,15 @@ impl fmt::Debug for QuicCryptoReasm {
 }
 
 impl QuicCryptoReasm {
+    /// Fixed byte capacity for the per-flow `CRYPTO` stream.
+    pub const MAX_BYTES: usize = 8 * 1024;
+    /// Number of Initial packets accepted per flow.
+    pub const MAX_PACKETS: u8 = 4;
+
     /// Creates an empty inline `CRYPTO` reassembler (zero heap allocation).
     pub const fn new() -> Self {
         Self {
-            buf: [0; MAX_QUIC_CRYPTO_BYTES],
+            buf: [0; Self::MAX_BYTES],
             bitmap: [0; BITMAP_WORDS],
             contiguous_len: 0,
             highest_end: 0,
@@ -116,7 +127,7 @@ impl QuicCryptoReasm {
     /// # Errors
     ///
     /// Returns [`QuicError::OverlapDetected`] if any already-present byte offset differs, or
-    /// [`QuicError::Truncated`] if `offset + data.len()` exceeds [`MAX_QUIC_CRYPTO_BYTES`].
+    /// [`QuicError::Truncated`] if `offset + data.len()` exceeds [`Self::MAX_BYTES`].
     pub fn push_crypto(&mut self, offset: usize, data: &[u8]) -> Result<usize, QuicError> {
         if self.overlap_detected {
             return Err(QuicError::OverlapDetected);
@@ -124,13 +135,26 @@ impl QuicCryptoReasm {
         if data.is_empty() {
             return Ok(self.contiguous_len);
         }
+        // The common in-order path cannot overlap earlier bytes. A gap or a
+        // retransmission still needs the full conflict check below.
+        if offset == self.contiguous_len
+            && offset == self.highest_end
+            && data.len() <= Self::MAX_BYTES - offset
+        {
+            let end = offset + data.len();
+            self.buf[offset..end].copy_from_slice(data);
+            presence::mark_appended(&mut self.bitmap, offset, end);
+            self.highest_end = end;
+            self.contiguous_len = end;
+            return Ok(end);
+        }
+
         // First pass checks conflicts on the in-bounds prefix before rejecting oversized writes,
-        // so padding past MAX_QUIC_CRYPTO_BYTES cannot hide an overlap attack.
-        let check_len = data.len().min(MAX_QUIC_CRYPTO_BYTES.saturating_sub(offset));
+        // so padding past Self::MAX_BYTES cannot hide an overlap attack.
+        let check_len = data.len().min(Self::MAX_BYTES.saturating_sub(offset));
         for (idx, &byte) in data[..check_len].iter().enumerate() {
             let pos = offset + idx;
-            let word = pos / 64;
-            let bit = 1u64 << (pos % 64);
+            let (word, bit) = presence::location(pos);
             if (self.bitmap[word] & bit) != 0 && self.buf[pos] != byte {
                 self.overlap_detected = true;
                 return Err(QuicError::OverlapDetected);
@@ -141,15 +165,14 @@ impl QuicCryptoReasm {
             self.truncated = true;
             return Err(QuicError::Truncated);
         };
-        if end > MAX_QUIC_CRYPTO_BYTES {
+        if end > Self::MAX_BYTES {
             self.truncated = true;
             return Err(QuicError::Truncated);
         }
 
         for (idx, &byte) in data.iter().enumerate() {
             let pos = offset + idx;
-            let word = pos / 64;
-            let bit = 1u64 << (pos % 64);
+            let (word, bit) = presence::location(pos);
             if (self.bitmap[word] & bit) == 0 {
                 self.buf[pos] = byte;
                 self.bitmap[word] |= bit;
@@ -159,23 +182,9 @@ impl QuicCryptoReasm {
         if end > self.highest_end {
             self.highest_end = end;
         }
-        self.advance_contiguous();
+        self.contiguous_len =
+            presence::first_gap(&self.bitmap, self.contiguous_len, self.highest_end);
         Ok(self.contiguous_len)
-    }
-
-    fn advance_contiguous(&mut self) {
-        while self.contiguous_len < MAX_QUIC_CRYPTO_BYTES {
-            let word = self.contiguous_len / 64;
-            let bit_idx = self.contiguous_len % 64;
-            let shifted = self.bitmap[word] >> bit_idx;
-            let avail_in_word = (!shifted).trailing_zeros() as usize;
-            let max_in_word = 64 - bit_idx;
-            let step = avail_in_word.min(max_in_word);
-            self.contiguous_len += step;
-            if step < max_in_word {
-                break;
-            }
-        }
     }
 
     /// Processes a UDP datagram that may hold one or more coalesced QUIC Initial packets.
@@ -237,7 +246,7 @@ impl QuicCryptoReasm {
         &mut self,
         packet: &[u8],
     ) -> Result<usize, QuicInitialOutcome<'a>> {
-        if self.packet_count >= MAX_QUIC_INITIAL_PACKETS {
+        if self.packet_count >= Self::MAX_PACKETS {
             self.truncated = true;
             return Err(QuicInitialOutcome::Truncated);
         }
@@ -320,23 +329,18 @@ impl QuicCryptoReasm {
         &mut self,
         scratch: &'s mut TlsScratch,
     ) -> QuicInitialOutcome<'s> {
-        if self.contiguous_len < 4 {
+        if self.contiguous_len < TLS_HANDSHAKE_HEADER_LEN {
             return QuicInitialOutcome::NeedMore;
         }
-        if self.buf[0] != TLS_HANDSHAKE_CLIENT_HELLO {
-            return QuicInitialOutcome::NotQuic;
-        }
-        let body_len = (usize::from(self.buf[1]) << 16)
-            | (usize::from(self.buf[2]) << 8)
-            | usize::from(self.buf[3]);
-        let Some(total_hs_len) = body_len.checked_add(4) else {
-            self.truncated = true;
-            return QuicInitialOutcome::Truncated;
+        let total_hs_len = match client_hello_len(&self.buf[..self.contiguous_len]) {
+            Ok(len) if len <= Self::MAX_BYTES => len,
+            Err(TlsErrorStatus::NeedMore) => return QuicInitialOutcome::NeedMore,
+            Err(TlsErrorStatus::NotTls) => return QuicInitialOutcome::NotQuic,
+            Ok(_) | Err(TlsErrorStatus::Truncated) => {
+                self.truncated = true;
+                return QuicInitialOutcome::Truncated;
+            }
         };
-        if total_hs_len > MAX_QUIC_CRYPTO_BYTES {
-            self.truncated = true;
-            return QuicInitialOutcome::Truncated;
-        }
         if self.contiguous_len < total_hs_len {
             return QuicInitialOutcome::NeedMore;
         }

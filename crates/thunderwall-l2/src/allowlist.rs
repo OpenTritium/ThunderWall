@@ -1,15 +1,16 @@
 //! CIDR allowlist guarding against accidental self-bans or gateway/management lockouts.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use thunderwall_common::{IpCidr, Ipv4Cidr, Ipv6Cidr};
 
-const IPV4_MULTICAST: Ipv4Cidr = match Ipv4Cidr::new([224, 0, 0, 0], 4) {
+const IPV4_MULTICAST: Ipv4Cidr = match Ipv4Cidr::new(Ipv4Addr::new(224, 0, 0, 0), 4) {
     Ok(cidr) => cidr,
     Err(_) => panic!("valid IPv4 multicast CIDR"),
 };
 
-const IPV6_MULTICAST: Ipv6Cidr = match Ipv6Cidr::new((0xff00_u128 << 112).to_be_bytes(), 8) {
+const IPV6_MULTICAST: Ipv6Cidr = match Ipv6Cidr::new(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8)
+{
     Ok(cidr) => cidr,
     Err(_) => panic!("valid IPv6 multicast CIDR"),
 };

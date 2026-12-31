@@ -16,7 +16,7 @@ const PENDING_CTRL_TTL_SEC: u32 = 10;
 pub enum LifecycleAction {
     /// Wait for the opposite peer to confirm.
     None,
-    /// Both peers confirmed close (`FIN`/`RST`); shrink L0 entry to `FLOW_STATE_CLOSING` + `ttl_sec`.
+    /// Both peers confirmed close (`FIN`/`RST`); shrink L0 entry to `AllowFlowState::CLOSING` + `ttl_sec`.
     MarkClosing {
         flow_key: CanonicalFlowKey,
         ttl_sec: u32,
@@ -145,7 +145,15 @@ mod tests {
     use super::*;
 
     fn key(port: u16) -> CanonicalFlowKey {
-        CanonicalFlowKey::from_ipv4([10, 0, 0, 1], [93, 184, 216, 34], port, 443, 6, 0).0
+        CanonicalFlowKey::from_ipv4(
+            [10, 0, 0, 1].into(),
+            [93, 184, 216, 34].into(),
+            port,
+            443,
+            6,
+            0,
+        )
+        .0
     }
 
     #[test]

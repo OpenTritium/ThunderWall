@@ -381,7 +381,7 @@ impl<B: ControlBackend> Coordinator<B> {
     pub fn drain_control_cmds(&mut self, rx: &std::sync::mpsc::Receiver<ControlCmd>, now_sec: u32) {
         for cmd in rx
             .try_iter()
-            .take(crate::rpc_runtime::DEFAULT_CMD_QUEUE_CAPACITY)
+            .take(crate::rpc_runtime::ChannelControlHook::QUEUE_CAPACITY)
         {
             match cmd {
                 ControlCmd::ApplyPolicy {

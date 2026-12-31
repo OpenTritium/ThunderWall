@@ -2,6 +2,7 @@
 //! AOT `.cwasm` roundtrips, `tw-wasm-pack` manifest verification, and fault isolation.
 
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "pack")]
 use std::process::Command;
@@ -49,8 +50,8 @@ fn tcp_meta(src_port: u16, dst_port: u16) -> PluginInputMeta {
         src_port,
         dst_port,
         ip_proto: 6,
-        ip_version: 4,
-        ..PluginInputMeta::default()
+
+        ..PluginInputMeta::new(thunderwall_common::IpVersion::V4)
     }
 }
 
@@ -59,8 +60,8 @@ fn udp_meta(src_port: u16, dst_port: u16) -> PluginInputMeta {
         src_port,
         dst_port,
         ip_proto: 17,
-        ip_version: 4,
-        ..PluginInputMeta::default()
+
+        ..PluginInputMeta::new(thunderwall_common::IpVersion::V4)
     }
 }
 
@@ -565,7 +566,7 @@ fn ipv4_csum(header: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn tcp_frame(src_ip: [u8; 4], dst_ip: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+fn tcp_frame(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
     let ip_len = (20 + 20 + payload.len()) as u16;
     let mut frame = vec![0u8; 14 + usize::from(ip_len)];
     frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
@@ -573,8 +574,8 @@ fn tcp_frame(src_ip: [u8; 4], dst_ip: [u8; 4], sp: u16, dp: u16, payload: &[u8])
     frame[16..18].copy_from_slice(&ip_len.to_be_bytes());
     frame[22] = 64;
     frame[23] = 6;
-    frame[26..30].copy_from_slice(&src_ip);
-    frame[30..34].copy_from_slice(&dst_ip);
+    frame[26..30].copy_from_slice(&src_ip.octets());
+    frame[30..34].copy_from_slice(&dst_ip.octets());
     let ip_c = ipv4_csum(&frame[14..34]);
     frame[24..26].copy_from_slice(&ip_c.to_be_bytes());
     frame[34..36].copy_from_slice(&sp.to_be_bytes());
@@ -587,8 +588,8 @@ fn tcp_frame(src_ip: [u8; 4], dst_ip: [u8; 4], sp: u16, dp: u16, payload: &[u8])
     // Compute TCP checksum.
     let tcp_len = 20 + payload.len();
     let mut pseudo = Vec::with_capacity(12 + tcp_len);
-    pseudo.extend_from_slice(&src_ip);
-    pseudo.extend_from_slice(&dst_ip);
+    pseudo.extend_from_slice(&src_ip.octets());
+    pseudo.extend_from_slice(&dst_ip.octets());
     pseudo.extend_from_slice(&[0, 6]);
     pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
     pseudo.extend_from_slice(&frame[34..]);
@@ -679,8 +680,8 @@ fn hostile_fuel_and_trap_plugins_never_crash_or_block_sibling_official_plugins()
 
     // Malicious SOCKS5 after spin + trap still drops cleanly.
     let s5_pkt = tcp_frame(
-        [10, 0, 0, 10],
-        [10, 0, 0, 2],
+        [10, 0, 0, 10].into(),
+        [10, 0, 0, 2].into(),
         51001,
         1080,
         &[0x05, 0x02, 0x00, 0x02],
@@ -691,8 +692,8 @@ fn hostile_fuel_and_trap_plugins_never_crash_or_block_sibling_official_plugins()
 
     // Subsequent benign HTTP continues forwarding cleanly.
     let http_pkt = tcp_frame(
-        [10, 0, 0, 10],
-        [10, 0, 0, 2],
+        [10, 0, 0, 10].into(),
+        [10, 0, 0, 2].into(),
         51002,
         80,
         b"GET /ok HTTP/1.1\r\nHost: ex\r\n\r\n",

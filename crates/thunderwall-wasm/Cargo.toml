@@ -32,6 +32,7 @@ wasmtime.workspace = true
 wat = { workspace = true, optional = true }
 
 [dev-dependencies]
+thunderwall-common.workspace = true
 thunderwall-engine.workspace = true
 thunderwall-policy.workspace = true
 wat.workspace = true

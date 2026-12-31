@@ -3,35 +3,23 @@
 //! Used both for immediate inline/SPAN policy disruption (`--send-rst`) and for control-plane
 //! emergency `UpsertFlowOverride(send_rst = true)` tear-downs.
 
-use std::net::IpAddr;
-
 use thunderwall_api::OverrideTarget;
-use thunderwall_common::checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_checksum};
-use thunderwall_common::{CanonicalFlowKey, IpProto, TcpFlags, VlanId};
-use thunderwall_dpi::FixedLruMap;
-use thunderwall_io::parse::{
-    ETH_TYPE_IPV4, ETH_TYPE_IPV6, ETH_TYPE_VLAN, IpVersion, L4Header, ParsedIp,
+use thunderwall_common::checksum::ones_complement_checksum;
+use thunderwall_common::wire::{IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, TCP_MIN_HDR_LEN, VLAN_HDR_LEN};
+use thunderwall_common::{
+    CanonicalFlowKey, EtherType, IpAddrPair, IpProto, PacketMeta, TcpFlags, VlanId,
 };
+use thunderwall_dpi::FixedLruMap;
+use thunderwall_io::parse::{L4Header, ParsedIp};
 #[cfg(test)]
 use thunderwall_io::parse::{ParsedFrame, parse_frame};
 
-const ETH_HDR_LEN: usize = 14;
-const VLAN_HDR_LEN: usize = 4;
-const IPV4_HDR_LEN: usize = 20;
-const IPV6_HDR_LEN: usize = 40;
-const TCP_HDR_LEN: usize = 20;
-
 /// Cached L2/L3/L4 TCP metadata normalized so `ep_a` sits on the `iface_a` side and `ep_b` sits
 /// on the `iface_b` side.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RstFlowMeta {
-    pub eth_a_to_b: [u8; ETH_HDR_LEN],
-    pub vlan_id: VlanId,
-    pub ip_version: u8,
-    pub ep_a_ip: [u8; 16],
-    pub ep_b_ip: [u8; 16],
-    pub ep_a_port: u16,
-    pub ep_b_port: u16,
+    pub eth_a_to_b: [u8; 12],
+    pub a_to_b: PacketMeta,
     pub a_next_seq: u32,
     pub b_next_seq: u32,
 }
@@ -90,21 +78,6 @@ impl RstMetaCache {
             return None;
         };
 
-        let (src_ip, dst_ip, src_port, dst_port) = if pkt.is_forward {
-            (
-                pkt.flow_key.ep0_ip,
-                pkt.flow_key.ep1_ip,
-                pkt.flow_key.ep0_port,
-                pkt.flow_key.ep1_port,
-            )
-        } else {
-            (
-                pkt.flow_key.ep1_ip,
-                pkt.flow_key.ep0_ip,
-                pkt.flow_key.ep1_port,
-                pkt.flow_key.ep0_port,
-            )
-        };
         let next_seq = seq
             .wrapping_add(pkt.l4_payload.len() as u32)
             .wrapping_add(u32::from(tcp_flags.is_syn() || tcp_flags.is_fin()));
@@ -126,46 +99,21 @@ impl RstMetaCache {
             return Some(key);
         }
 
-        let inner_ethertype = match pkt.ip_version {
-            IpVersion::V6 => ETH_TYPE_IPV6,
-            IpVersion::V4 => ETH_TYPE_IPV4,
-        };
-        let mut eth_a_to_b = [0u8; ETH_HDR_LEN];
-        if ingress_is_a {
-            eth_a_to_b[0..6].copy_from_slice(&eth_addrs[0..6]);
-            eth_a_to_b[6..12].copy_from_slice(&eth_addrs[6..12]);
-        } else {
-            eth_a_to_b[0..6].copy_from_slice(&eth_addrs[6..12]);
-            eth_a_to_b[6..12].copy_from_slice(&eth_addrs[0..6]);
+        let mut eth_a_to_b = *eth_addrs;
+        if !ingress_is_a {
+            eth_a_to_b.rotate_left(6);
         }
-        eth_a_to_b[12..14].copy_from_slice(&inner_ethertype.to_be_bytes());
-
-        let meta = if ingress_is_a {
-            RstFlowMeta {
-                eth_a_to_b,
-                vlan_id: pkt.vlan_id,
-                ip_version: pkt.ip_version.as_u8(),
-                ep_a_ip: src_ip,
-                ep_b_ip: dst_ip,
-                ep_a_port: src_port,
-                ep_b_port: dst_port,
-                a_next_seq: next_seq,
-                b_next_seq: peer_ack.unwrap_or(0),
-            }
+        let (a_next_seq, b_next_seq) = if ingress_is_a {
+            (next_seq, peer_ack.unwrap_or(0))
         } else {
-            RstFlowMeta {
-                eth_a_to_b,
-                vlan_id: pkt.vlan_id,
-                ip_version: pkt.ip_version.as_u8(),
-                ep_a_ip: dst_ip,
-                ep_b_ip: src_ip,
-                ep_a_port: dst_port,
-                ep_b_port: src_port,
-                a_next_seq: peer_ack.unwrap_or(0),
-                b_next_seq: next_seq,
-            }
+            (peer_ack.unwrap_or(0), next_seq)
         };
-
+        let meta = RstFlowMeta {
+            eth_a_to_b,
+            a_to_b: PacketMeta::from_flow(&key, pkt.is_forward == ingress_is_a),
+            a_next_seq,
+            b_next_seq,
+        };
         let _ = map.insert(key, meta);
         Some(key)
     }
@@ -188,7 +136,7 @@ impl RstMetaCache {
             if out.len() >= max_matches {
                 break;
             }
-            if matches_target(key, meta, target) {
+            if matches_target(key, target) {
                 out.push(*meta);
             }
         }
@@ -201,33 +149,19 @@ impl RstMetaCache {
     }
 }
 
-fn matches_target(key: &CanonicalFlowKey, meta: &RstFlowMeta, target: &OverrideTarget) -> bool {
+fn matches_target(key: &CanonicalFlowKey, target: &OverrideTarget) -> bool {
+    let ips = key.ips();
     match *target {
         OverrideTarget::Flow(ref tkey) => key == tkey,
-        OverrideTarget::Ip(IpAddr::V4(ip)) => {
-            let octets = ip.octets();
-            meta.ip_version == 4 && (meta.ep_a_ip[..4] == octets || meta.ep_b_ip[..4] == octets)
-        }
-        OverrideTarget::Ip(IpAddr::V6(ip)) => {
-            let octets = ip.octets();
-            meta.ip_version == 6 && (meta.ep_a_ip == octets || meta.ep_b_ip == octets)
-        }
-        OverrideTarget::Cidr(cidr) => {
-            cidr.matches_bytes(&meta.ep_a_ip, meta.ip_version)
-                || cidr.matches_bytes(&meta.ep_b_ip, meta.ip_version)
-        }
+        OverrideTarget::Ip(ip) => ips.src() == ip || ips.dst() == ip,
+        OverrideTarget::Cidr(cidr) => cidr.contains(ips.src()) || cidr.contains(ips.dst()),
     }
 }
 
 struct RstFrameSpec<'a> {
     dst_mac: &'a [u8],
     src_mac: &'a [u8],
-    vlan_id: VlanId,
-    ip_version: u8,
-    src_ip: &'a [u8; 16],
-    dst_ip: &'a [u8; 16],
-    src_port: u16,
-    dst_port: u16,
+    packet: PacketMeta,
     seq: u32,
     ack: u32,
 }
@@ -243,12 +177,7 @@ pub fn build_tcp_rst_pair(meta: &RstFlowMeta) -> ([u8; 80], usize, [u8; 80], usi
         &RstFrameSpec {
             dst_mac: &meta.eth_a_to_b[0..6],
             src_mac: &meta.eth_a_to_b[6..12],
-            vlan_id: meta.vlan_id,
-            ip_version: meta.ip_version,
-            src_ip: &meta.ep_a_ip,
-            dst_ip: &meta.ep_b_ip,
-            src_port: meta.ep_a_port,
-            dst_port: meta.ep_b_port,
+            packet: meta.a_to_b,
             seq: meta.a_next_seq,
             ack: meta.b_next_seq,
         },
@@ -260,12 +189,7 @@ pub fn build_tcp_rst_pair(meta: &RstFlowMeta) -> ([u8; 80], usize, [u8; 80], usi
         &RstFrameSpec {
             dst_mac: &meta.eth_a_to_b[6..12],
             src_mac: &meta.eth_a_to_b[0..6],
-            vlan_id: meta.vlan_id,
-            ip_version: meta.ip_version,
-            src_ip: &meta.ep_b_ip,
-            dst_ip: &meta.ep_a_ip,
-            src_port: meta.ep_b_port,
-            dst_port: meta.ep_a_port,
+            packet: meta.a_to_b.reversed(),
             seq: meta.b_next_seq,
             ack: meta.a_next_seq,
         },
@@ -274,91 +198,82 @@ pub fn build_tcp_rst_pair(meta: &RstFlowMeta) -> ([u8; 80], usize, [u8; 80], usi
 }
 
 fn write_rst_frame(buf: &mut [u8; 80], spec: &RstFrameSpec<'_>) -> usize {
-    let ethertype = if spec.ip_version == 6 {
-        ETH_TYPE_IPV6
-    } else {
-        ETH_TYPE_IPV4
+    let (ethertype, header_len) = match spec.packet.ips {
+        IpAddrPair::V4(..) => (EtherType::IPV4, IPV4_MIN_HDR_LEN),
+        IpAddrPair::V6(..) => (EtherType::IPV6, IPV6_HDR_LEN),
     };
     buf[0..6].copy_from_slice(spec.dst_mac);
     buf[6..12].copy_from_slice(spec.src_mac);
     let mut off = 12usize;
-    if !spec.vlan_id.is_untagged() {
-        buf[off..off + 2].copy_from_slice(&ETH_TYPE_VLAN.to_be_bytes());
-        buf[off + 2..off + 4].copy_from_slice(&spec.vlan_id.raw().to_be_bytes());
+    if spec.packet.vlan_id != VlanId::UNTAGGED.raw() {
+        buf[off..off + 2].copy_from_slice(&EtherType::VLAN.to_be_bytes());
+        buf[off + 2..off + 4].copy_from_slice(&spec.packet.vlan_id.to_be_bytes());
         off += VLAN_HDR_LEN;
     }
     buf[off..off + 2].copy_from_slice(&ethertype.to_be_bytes());
     off += 2;
 
     let l3_off = off;
-    let l4_off = if spec.ip_version == 6 {
-        off + IPV6_HDR_LEN
-    } else {
-        off + IPV4_HDR_LEN
-    };
+    let l4_off = off + header_len;
 
     // Build 20-byte TCP RST|ACK header.
-    let mut tcp = [0u8; TCP_HDR_LEN];
-    tcp[0..2].copy_from_slice(&spec.src_port.to_be_bytes());
-    tcp[2..4].copy_from_slice(&spec.dst_port.to_be_bytes());
+    let mut tcp = [0u8; TCP_MIN_HDR_LEN];
+    tcp[0..2].copy_from_slice(&spec.packet.src_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&spec.packet.dst_port.to_be_bytes());
     tcp[4..8].copy_from_slice(&spec.seq.to_be_bytes());
     tcp[8..12].copy_from_slice(&spec.ack.to_be_bytes());
     tcp[12] = 0x50;
     tcp[13] = TcpFlags::RST.with(TcpFlags::ACK).bits();
-    let pseudo_sum = if spec.ip_version == 6 {
-        ipv6_pseudo_sum(
-            *spec.src_ip,
-            *spec.dst_ip,
-            IpProto::TCP.raw(),
-            TCP_HDR_LEN as u32,
-        )
-    } else {
-        ipv4_pseudo_sum(
-            spec.src_ip[..4].try_into().expect("ipv4 src len"),
-            spec.dst_ip[..4].try_into().expect("ipv4 dst len"),
-            IpProto::TCP.raw(),
-            TCP_HDR_LEN as u32,
-        )
-    };
+    let pseudo_sum = spec
+        .packet
+        .ips
+        .pseudo_sum(IpProto::TCP, TCP_MIN_HDR_LEN as u32);
     let tcp_csum = ones_complement_checksum(pseudo_sum, &tcp);
     tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
-    if spec.ip_version == 6 {
-        let mut ip = [0u8; IPV6_HDR_LEN];
-        ip[0] = 0x60;
-        ip[4..6].copy_from_slice(&(TCP_HDR_LEN as u16).to_be_bytes());
-        ip[6] = IpProto::TCP.raw();
-        ip[7] = 64;
-        ip[8..24].copy_from_slice(spec.src_ip);
-        ip[24..40].copy_from_slice(spec.dst_ip);
-        buf[l3_off..l4_off].copy_from_slice(&ip);
-    } else {
-        let mut ip = [0u8; IPV4_HDR_LEN];
-        ip[0] = 0x45;
-        ip[2..4].copy_from_slice(&((IPV4_HDR_LEN + TCP_HDR_LEN) as u16).to_be_bytes());
-        ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
-        ip[8] = 64;
-        ip[9] = IpProto::TCP.raw();
-        ip[12..16].copy_from_slice(&spec.src_ip[..4]);
-        ip[16..20].copy_from_slice(&spec.dst_ip[..4]);
-        let ip_csum = ones_complement_checksum(0, &ip);
-        ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-        buf[l3_off..l4_off].copy_from_slice(&ip);
+    match spec.packet.ips {
+        IpAddrPair::V6(src, dst) => {
+            let mut ip = [0u8; IPV6_HDR_LEN];
+            ip[0] = 0x60;
+            ip[4..6].copy_from_slice(&(TCP_MIN_HDR_LEN as u16).to_be_bytes());
+            ip[6] = IpProto::TCP.raw();
+            ip[7] = 64;
+            ip[8..24].copy_from_slice(&src.octets());
+            ip[24..40].copy_from_slice(&dst.octets());
+            buf[l3_off..l4_off].copy_from_slice(&ip);
+        }
+        IpAddrPair::V4(src, dst) => {
+            let mut ip = [0u8; IPV4_MIN_HDR_LEN];
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16).to_be_bytes());
+            ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
+            ip[8] = 64;
+            ip[9] = IpProto::TCP.raw();
+            ip[12..16].copy_from_slice(&src.octets());
+            ip[16..20].copy_from_slice(&dst.octets());
+            let ip_csum = ones_complement_checksum(0, &ip);
+            ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+            buf[l3_off..l4_off].copy_from_slice(&ip);
+        }
     }
 
-    buf[l4_off..l4_off + TCP_HDR_LEN].copy_from_slice(&tcp);
-    l4_off + TCP_HDR_LEN
+    buf[l4_off..l4_off + TCP_MIN_HDR_LEN].copy_from_slice(&tcp);
+    l4_off + TCP_MIN_HDR_LEN
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use thunderwall_common::IpVersion;
+    use thunderwall_common::checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum};
 
     #[expect(clippy::too_many_arguments)]
     fn build_tcp_sample_v4(
         vlan_id: Option<u16>,
-        src_ip: [u8; 4],
-        dst_ip: [u8; 4],
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
         src_port: u16,
         dst_port: u16,
         seq: u32,
@@ -369,19 +284,19 @@ mod tests {
         frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x01, 0x02]);
         frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x01, 0x01]);
         if let Some(vid) = vlan_id {
-            frame.extend_from_slice(&ETH_TYPE_VLAN.to_be_bytes());
+            frame.extend_from_slice(&EtherType::VLAN.to_be_bytes());
             frame.extend_from_slice(&vid.to_be_bytes());
         }
-        frame.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+        frame.extend_from_slice(&EtherType::IPV4.to_be_bytes());
 
-        let mut tcp = vec![0u8; TCP_HDR_LEN + payload.len()];
+        let mut tcp = vec![0u8; TCP_MIN_HDR_LEN + payload.len()];
         tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
         tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
         tcp[4..8].copy_from_slice(&seq.to_be_bytes());
         tcp[8..12].copy_from_slice(&ack.to_be_bytes());
         tcp[12] = 0x50;
         tcp[13] = 0x18; // PSH+ACK
-        tcp[TCP_HDR_LEN..].copy_from_slice(payload);
+        tcp[TCP_MIN_HDR_LEN..].copy_from_slice(payload);
         let pseudo = ipv4_pseudo_sum(
             src_ip,
             dst_ip,
@@ -391,18 +306,18 @@ mod tests {
         let tcp_csum = ones_complement_checksum(pseudo, &tcp);
         tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
-        let mut ip = [0u8; IPV4_HDR_LEN];
+        let mut ip = [0u8; IPV4_MIN_HDR_LEN];
         ip[0] = 0x45;
         ip[2..4].copy_from_slice(
-            &u16::try_from(IPV4_HDR_LEN + tcp.len())
+            &u16::try_from(IPV4_MIN_HDR_LEN + tcp.len())
                 .unwrap()
                 .to_be_bytes(),
         );
         ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
         ip[8] = 64;
         ip[9] = IpProto::TCP.raw();
-        ip[12..16].copy_from_slice(&src_ip);
-        ip[16..20].copy_from_slice(&dst_ip);
+        ip[12..16].copy_from_slice(&src_ip.octets());
+        ip[16..20].copy_from_slice(&dst_ip.octets());
         let ip_csum = ones_complement_checksum(0, &ip);
         ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
 
@@ -411,21 +326,21 @@ mod tests {
         frame
     }
 
-    fn build_tcp_sample_v6(src_ip: [u8; 16], dst_ip: [u8; 16], sp: u16, dp: u16) -> Vec<u8> {
+    fn build_tcp_sample_v6(src_ip: Ipv6Addr, dst_ip: Ipv6Addr, sp: u16, dp: u16) -> Vec<u8> {
         let mut frame = Vec::new();
         frame.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02]);
         frame.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
-        frame.extend_from_slice(&ETH_TYPE_IPV6.to_be_bytes());
+        frame.extend_from_slice(&EtherType::IPV6.to_be_bytes());
 
         let payload = b"v6-rst";
-        let mut tcp = vec![0u8; TCP_HDR_LEN + payload.len()];
+        let mut tcp = vec![0u8; TCP_MIN_HDR_LEN + payload.len()];
         tcp[0..2].copy_from_slice(&sp.to_be_bytes());
         tcp[2..4].copy_from_slice(&dp.to_be_bytes());
         tcp[4..8].copy_from_slice(&100u32.to_be_bytes());
         tcp[8..12].copy_from_slice(&200u32.to_be_bytes());
         tcp[12] = 0x50;
         tcp[13] = 0x18;
-        tcp[TCP_HDR_LEN..].copy_from_slice(payload);
+        tcp[TCP_MIN_HDR_LEN..].copy_from_slice(payload);
         let pseudo = ipv6_pseudo_sum(
             src_ip,
             dst_ip,
@@ -440,8 +355,8 @@ mod tests {
         ip[4..6].copy_from_slice(&u16::try_from(tcp.len()).unwrap().to_be_bytes());
         ip[6] = IpProto::TCP.raw();
         ip[7] = 64;
-        ip[8..24].copy_from_slice(&src_ip);
-        ip[24..40].copy_from_slice(&dst_ip);
+        ip[8..24].copy_from_slice(&src_ip.octets());
+        ip[24..40].copy_from_slice(&dst_ip.octets());
         frame.extend_from_slice(&ip);
         frame.extend_from_slice(&tcp);
         frame
@@ -453,8 +368,8 @@ mod tests {
             let mut cache = RstMetaCache::new(8);
             let sample = build_tcp_sample_v4(
                 vlan,
-                [10, 0, 0, 10],
-                [93, 184, 216, 34],
+                [10, 0, 0, 10].into(),
+                [93, 184, 216, 34].into(),
                 50000,
                 443,
                 1000,
@@ -502,14 +417,8 @@ mod tests {
         }
 
         let mut cache6 = RstMetaCache::new(8);
-        let src6: [u8; 16] = "2001:db8::1"
-            .parse::<std::net::Ipv6Addr>()
-            .unwrap()
-            .octets();
-        let dst6: [u8; 16] = "2001:db8::2"
-            .parse::<std::net::Ipv6Addr>()
-            .unwrap()
-            .octets();
+        let src6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let dst6: Ipv6Addr = "2001:db8::2".parse().unwrap();
         let s6 = build_tcp_sample_v6(src6, dst6, 51000, 443);
         let key6 = cache6.observe_frame(&s6, false).expect("observe v6 from B");
         let meta6 = cache6.get(&key6).expect("meta6");
@@ -521,7 +430,7 @@ mod tests {
             panic!("expected ip");
         };
         assert!(pb.csum_valid && pa.csum_valid);
-        assert_eq!(pb.ip_version, IpVersion::V6);
+        assert_eq!(pb.ip_version(), IpVersion::V6);
         let L4Header::Tcp {
             seq: fwd_seq,
             ack: fwd_ack,
@@ -549,8 +458,8 @@ mod tests {
         let mut cache = RstMetaCache::new(2);
         let f1 = build_tcp_sample_v4(
             None,
-            [10, 1, 0, 1],
-            [198, 51, 100, 1],
+            [10, 1, 0, 1].into(),
+            [198, 51, 100, 1].into(),
             1001,
             443,
             1,
@@ -559,8 +468,8 @@ mod tests {
         );
         let f2 = build_tcp_sample_v4(
             None,
-            [10, 2, 0, 2],
-            [198, 51, 100, 2],
+            [10, 2, 0, 2].into(),
+            [198, 51, 100, 2].into(),
             1002,
             443,
             1,
@@ -569,8 +478,8 @@ mod tests {
         );
         let f3 = build_tcp_sample_v4(
             None,
-            [10, 3, 0, 3],
-            [198, 51, 100, 3],
+            [10, 3, 0, 3].into(),
+            [198, 51, 100, 3].into(),
             1003,
             443,
             1,

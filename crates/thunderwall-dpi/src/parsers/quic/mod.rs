@@ -10,7 +10,6 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 
 use crate::parsers::tls::Ja4Fingerprint;
-use crate::quic_cid::{QUIC_MAX_CID_LEN, QUIC_MIN_TRACKED_CID_LEN};
 
 mod crypto_reasm;
 mod frames;
@@ -25,37 +24,30 @@ pub use header::{
 };
 
 /// QUIC version 1 wire identifier (RFC 9000 §15).
-pub const QUIC_VERSION_1: u32 = 0x0000_0001;
+const QUIC_VERSION_1: u32 = 0x0000_0001;
 /// QUIC version 2 wire identifier (RFC 9369 §3.1).
-pub const QUIC_VERSION_2: u32 = 0x6b33_43cf;
+const QUIC_VERSION_2: u32 = 0x6b33_43cf;
 
 /// Official QUIC v1 Initial salt (RFC 9001 §5.2).
-pub const QUIC_V1_INITIAL_SALT: [u8; 20] = [
+const QUIC_V1_INITIAL_SALT: [u8; 20] = [
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
     0xcc, 0xbb, 0x7f, 0x0a,
 ];
 
 /// Official QUIC v2 Initial salt (RFC 9369 §3.3.1).
-pub const QUIC_V2_INITIAL_SALT: [u8; 20] = [
+const QUIC_V2_INITIAL_SALT: [u8; 20] = [
     0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb,
     0xf9, 0xbd, 0x2e, 0xd9,
 ];
-
-/// Maximum inline `CRYPTO` stream capacity per flow (8 KiB).
-pub const MAX_QUIC_CRYPTO_BYTES: usize = 8_192;
-/// Maximum number of decrypted Initial packets accepted per flow.
-pub const MAX_QUIC_INITIAL_PACKETS: u8 = 4;
 
 const MAX_INITIAL_PACKET_BYTES: usize = 4_096;
 const AEAD_TAG_LEN: usize = 16;
 const HP_SAMPLE_LEN: usize = 16;
 const HP_SAMPLE_OFFSET: usize = 4;
-const BITMAP_WORDS: usize = MAX_QUIC_CRYPTO_BYTES / 64;
-const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 
 /// Minimum length of a QUIC 1-RTT short-header packet carrying a full header-protection sample
 /// (`1` header byte + `0`-byte DCID + `4`-byte offset + `16`-byte sample).
-pub const MIN_QUIC_SHORT_HEADER_BYTES: usize = 21;
+const MIN_QUIC_SHORT_HEADER_BYTES: usize = 1 + HP_SAMPLE_OFFSET + HP_SAMPLE_LEN;
 
 /// Supported QUIC wire version (RFC 9000 §15, RFC 9369 §3.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -96,26 +88,29 @@ impl QuicVersion {
 
 /// Validated QUIC Connection ID (`0..=20` bytes per RFC 9000 §17.2).
 ///
-/// Invariant: `usize::from(len) <= QUIC_MAX_CID_LEN` and trailing bytes `[len..]` are zeroed.
+/// Invariant: `usize::from(len) <= QuicCid::MAX_LEN` and trailing bytes `[len..]` are zeroed.
 #[derive(Clone, Copy, Default)]
 pub struct QuicCid {
-    bytes: [u8; QUIC_MAX_CID_LEN],
+    bytes: [u8; QuicCid::MAX_LEN],
     len: u8,
 }
 
 impl QuicCid {
+    /// Maximum connection ID length on the wire (RFC 9000 §17.2).
+    pub const MAX_LEN: usize = 20;
+
     /// Zero-length Connection ID.
     pub const EMPTY: Self = Self {
-        bytes: [0; QUIC_MAX_CID_LEN],
+        bytes: [0; QuicCid::MAX_LEN],
         len: 0,
     };
 
     /// Parses a raw byte slice as a Connection ID, returning `None` if `raw.len() > 20`.
     pub fn parse(raw: &[u8]) -> Option<Self> {
-        if raw.len() > QUIC_MAX_CID_LEN {
+        if raw.len() > QuicCid::MAX_LEN {
             return None;
         }
-        let mut bytes = [0u8; QUIC_MAX_CID_LEN];
+        let mut bytes = [0u8; QuicCid::MAX_LEN];
         bytes[..raw.len()].copy_from_slice(raw);
         Some(Self {
             bytes,
@@ -127,7 +122,7 @@ impl QuicCid {
     pub fn parse_prefixed(input: &[u8]) -> Option<(Self, &[u8])> {
         let (&len_u8, rest) = input.split_first()?;
         let len = usize::from(len_u8);
-        if len > QUIC_MAX_CID_LEN {
+        if len > QuicCid::MAX_LEN {
             return None;
         }
         let (raw, tail) = rest.split_at_checked(len)?;
@@ -155,7 +150,7 @@ impl QuicCid {
     /// Promotes this Connection ID into a [`TrackedQuicCid`] when its length is within `4..=20`.
     #[inline]
     pub const fn try_into_tracked(self) -> Option<TrackedQuicCid> {
-        if (self.len as usize) < QUIC_MIN_TRACKED_CID_LEN {
+        if (self.len as usize) < TrackedQuicCid::MIN_LEN {
             None
         } else {
             Some(TrackedQuicCid(self))
@@ -201,8 +196,11 @@ impl fmt::Debug for QuicCid {
 pub struct TrackedQuicCid(QuicCid);
 
 impl TrackedQuicCid {
+    /// Minimum length retained for passive migration tracking.
+    pub const MIN_LEN: usize = 4;
+
     /// Number of valid tracked CID length buckets (`4..=20`, inclusive).
-    pub const NUM_LEN_BUCKETS: usize = QUIC_MAX_CID_LEN - QUIC_MIN_TRACKED_CID_LEN + 1;
+    pub const NUM_LEN_BUCKETS: usize = QuicCid::MAX_LEN - Self::MIN_LEN + 1;
 
     /// Parses a raw byte slice as a tracked Connection ID (`4..=20` bytes).
     #[inline]
@@ -225,7 +223,7 @@ impl TrackedQuicCid {
     /// Returns the zero-based length bucket index in `0..Self::NUM_LEN_BUCKETS`.
     #[inline]
     pub const fn len_bucket(&self) -> usize {
-        self.len() - QUIC_MIN_TRACKED_CID_LEN
+        self.len() - TrackedQuicCid::MIN_LEN
     }
 
     /// Returns the Connection ID bytes.
@@ -240,6 +238,8 @@ impl TrackedQuicCid {
         self.0
     }
 }
+
+const _: () = assert!(QuicCid::MAX_LEN < u32::BITS as usize);
 
 /// Long-header packet type for supported QUIC v1/v2 versions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -1,7 +1,7 @@
+use std::net::Ipv4Addr;
 use thunderwall_common::{
-    CanonicalFlowKey, DomainHash, Etld1Hash, FACT_TLS, Ja4Hash, MonotonicSec, PortRange,
+    CanonicalFlowKey, DomainHash, Etld1Hash, FactMask, Ja4Hash, MonotonicSec, PortRange, TcpFlags,
 };
-use thunderwall_io::parse::{TCP_ACK, TCP_SYN};
 use thunderwall_policy::{PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec};
 
 use super::super::PacketVerdict;
@@ -11,24 +11,18 @@ use super::{FlowDecision, FlowFlags, record_flow_decision};
 
 #[test]
 fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
-    let key = CanonicalFlowKey::from_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 50000, 443, 6, 0).0;
-    let policy = PolicyCompiler::compile(
-        &[RuleSpec {
-            priority: 10,
-            id: "drop-sni".to_string(),
-            src_cidrs: Vec::new(),
-            dst_cidrs: Vec::new(),
-            ip_protos: vec![6],
-            dst_ports: vec![PortRange::single(443)],
-            cel_expr: "tls.sni == 'blocked.example'".to_string(),
-            action: RuleAction::Drop,
-            mode: RuleMode::Enforce,
-            max_packets: 16,
-            max_bytes: 16_384,
-        }],
-        RuleAction::Allow,
-    )
-    .expect("policy compiles");
+    let key =
+        CanonicalFlowKey::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 50000, 443, 6, 0).0;
+    let mut rule = RuleSpec::new(
+        10,
+        "drop-sni".into(),
+        "tls.sni == 'blocked.example'".into(),
+        RuleAction::Drop,
+        RuleMode::Enforce,
+    );
+    rule.ip_protos = vec![6];
+    rule.dst_ports = vec![PortRange::single(443)];
+    let policy = PolicyCompiler::compile(&[rule], RuleAction::Allow).expect("policy compiles");
     let mut pipeline = InspectionPipeline::new(policy, &PipelineConfig::default());
     let (idx, _) = pipeline
         .store
@@ -44,7 +38,7 @@ fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
         action: RuleAction::Drop,
         mode: RuleMode::Enforce,
         matched_rule_index: Some(0),
-        facts_requested: FACT_TLS,
+        facts_requested: FactMask::TLS,
         flags: DecisionFlags::EMPTY,
         sni_hash: 0x11,
         etld1_hash: 0x22,
@@ -57,7 +51,7 @@ fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
         dns_label_max_len: 0,
         dns_rcode: 0,
         src_is_ep0: true,
-        evasion_signals: 0,
+        evasion_signals: thunderwall_common::EvasionSignals::EMPTY,
     };
     pipeline.store.release_stage2_slot(s2);
     assert!(
@@ -141,10 +135,12 @@ fn build_ipv4_tcp_frame(
     flags: u8,
     payload: &[u8],
 ) -> Vec<u8> {
+    let client = Ipv4Addr::new(10, 0, 0, 1);
+    let server = Ipv4Addr::new(1, 1, 1, 1);
     let (src, dst) = if reverse {
-        ([1, 1, 1, 1], [10, 0, 0, 1])
+        (server, client)
     } else {
-        ([10, 0, 0, 1], [1, 1, 1, 1])
+        (client, server)
     };
     let ip_len = 20 + 20 + payload.len();
     let mut f = Vec::with_capacity(14 + ip_len);
@@ -156,8 +152,8 @@ fn build_ipv4_tcp_frame(
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 6;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let ip_csum = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
     f.extend_from_slice(&ip);
@@ -174,8 +170,8 @@ fn build_ipv4_tcp_frame(
     tcp[20..].copy_from_slice(payload);
 
     let mut pseudo = Vec::with_capacity(12 + tcp_len);
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
     pseudo.push(0);
     pseudo.push(6);
     pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
@@ -186,7 +182,7 @@ fn build_ipv4_tcp_frame(
     f
 }
 
-fn build_ipv4_udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+fn build_ipv4_udp_frame(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
     let udp_len = 8 + payload.len();
     let ip_len = 20 + udp_len;
     let mut f = Vec::with_capacity(14 + ip_len);
@@ -198,8 +194,8 @@ fn build_ipv4_udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 17;
-    ip[12..16].copy_from_slice(&src);
-    ip[16..20].copy_from_slice(&dst);
+    ip[12..16].copy_from_slice(&src.octets());
+    ip[16..20].copy_from_slice(&dst.octets());
     let ip_csum = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
     f.extend_from_slice(&ip);
@@ -210,8 +206,8 @@ fn build_ipv4_udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &
     udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
     udp[8..].copy_from_slice(payload);
     let mut pseudo = Vec::with_capacity(12 + udp_len);
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
     pseudo.push(0);
     pseudo.push(17);
     pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
@@ -277,11 +273,19 @@ fn build_tls_client_hello_record(sni: &str) -> Vec<u8> {
 
 fn sentinel_decision(action: RuleAction) -> FlowDecision {
     FlowDecision {
-        flow_key: CanonicalFlowKey::from_ipv4([192, 0, 2, 1], [192, 0, 2, 2], 1, 2, 6, 0).0,
+        flow_key: CanonicalFlowKey::from_ipv4(
+            [192, 0, 2, 1].into(),
+            [192, 0, 2, 2].into(),
+            1,
+            2,
+            6,
+            0,
+        )
+        .0,
         action,
         mode: RuleMode::Enforce,
         matched_rule_index: Some(999),
-        facts_requested: 0,
+        facts_requested: thunderwall_common::FactMask::EMPTY,
         flags: DecisionFlags::EMPTY,
         sni_hash: 0,
         etld1_hash: 0,
@@ -294,7 +298,7 @@ fn sentinel_decision(action: RuleAction) -> FlowDecision {
         dns_label_max_len: 0,
         dns_rcode: 0,
         src_is_ep0: true,
-        evasion_signals: 0,
+        evasion_signals: thunderwall_common::EvasionSignals::EMPTY,
     }
 }
 
@@ -371,8 +375,8 @@ fn outcome_decision_matches_emitted_tcp_and_dns_decisions() {
         RuleAction::Allow,
     )));
     let dns_bad = build_ipv4_udp_frame(
-        [10, 0, 0, 1],
-        [8, 8, 8, 8],
+        [10, 0, 0, 1].into(),
+        [8, 8, 8, 8].into(),
         53000,
         53,
         &build_dns_query(0x1234, "bad.example"),
@@ -409,14 +413,14 @@ fn default_deny_syn_and_stage2_exhaustion_return_committed_decisions_only() {
     let mut deny_rep = PipelineReport::recording();
 
     // Speculative SYN that can pass must NOT push to report.decisions().
-    let syn_443 = build_ipv4_tcp_frame(false, 52000, 443, 1, 0, TCP_SYN, b"");
+    let syn_443 = build_ipv4_tcp_frame(false, 52000, 443, 1, 0, TcpFlags::SYN.bits(), b"");
     let syn_pass_out = deny_pipe.inspect_frame(&syn_443, 1, &mut deny_rep);
     assert_eq!(syn_pass_out.verdict(), PacketVerdict::Forward);
     assert_eq!(syn_pass_out.decision(), None);
     assert_eq!(deny_rep.decisions(), []);
 
     // SYN matching no passing rule emits Drop in both outcome and report.
-    let syn_80 = build_ipv4_tcp_frame(false, 52001, 80, 1, 0, TCP_SYN, b"");
+    let syn_80 = build_ipv4_tcp_frame(false, 52001, 80, 1, 0, TcpFlags::SYN.bits(), b"");
     let syn_drop_out = deny_pipe.inspect_frame(&syn_80, 2, &mut deny_rep);
     assert_eq!(syn_drop_out.verdict(), PacketVerdict::Drop);
     assert_eq!(syn_drop_out.offload(), None);
@@ -481,13 +485,13 @@ fn inspect_parsed_matches_inspect_frame_parity() {
         ),
         (
             12,
-            build_ipv4_tcp_frame(true, 443, 53002, 100, ack_ok, TCP_ACK, b""),
+            build_ipv4_tcp_frame(true, 443, 53002, 100, ack_ok, TcpFlags::ACK.bits(), b""),
         ),
         (
             13,
             build_ipv4_udp_frame(
-                [10, 0, 0, 1],
-                [8, 8, 8, 8],
+                [10, 0, 0, 1].into(),
+                [8, 8, 8, 8].into(),
                 53003,
                 53,
                 &build_dns_query(0xabcd, "bad.example"),

@@ -1,76 +1,13 @@
 //! Zero-allocation L3/L4 Bit-Vector pre-index over up to 2,048 rules.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use foldhash::fast::RandomState;
 
-use thunderwall_common::{IpCidr, Ipv4Cidr, Ipv6Cidr, PortRange};
+use thunderwall_common::{IpCidr, Ipv4Cidr, Ipv6Cidr, PacketMeta, PortRange};
 
 use crate::CandidateMask2048;
-
-/// Compact L3/L4 packet metadata passed to the bit-vector index and evaluator.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PacketMeta {
-    pub src_ip: [u8; 16],
-    pub dst_ip: [u8; 16],
-    pub ip_version: u8,
-    pub ip_proto: u8,
-    pub src_port: u16,
-    pub dst_port: u16,
-    pub vlan_id: u16,
-}
-
-impl PacketMeta {
-    /// Constructs metadata for an IPv4 packet.
-    pub const fn from_ipv4(
-        src_ip: [u8; 4],
-        dst_ip: [u8; 4],
-        ip_proto: u8,
-        src_port: u16,
-        dst_port: u16,
-        vlan_id: u16,
-    ) -> Self {
-        let mut s = [0u8; 16];
-        let mut d = [0u8; 16];
-        s[0] = src_ip[0];
-        s[1] = src_ip[1];
-        s[2] = src_ip[2];
-        s[3] = src_ip[3];
-        d[0] = dst_ip[0];
-        d[1] = dst_ip[1];
-        d[2] = dst_ip[2];
-        d[3] = dst_ip[3];
-        Self {
-            src_ip: s,
-            dst_ip: d,
-            ip_version: 4,
-            ip_proto,
-            src_port,
-            dst_port,
-            vlan_id,
-        }
-    }
-
-    /// Constructs metadata for an IPv6 packet.
-    pub const fn from_ipv6(
-        src_ip: [u8; 16],
-        dst_ip: [u8; 16],
-        ip_proto: u8,
-        src_port: u16,
-        dst_port: u16,
-        vlan_id: u16,
-    ) -> Self {
-        Self {
-            src_ip,
-            dst_ip,
-            ip_version: 6,
-            ip_proto,
-            src_port,
-            dst_port,
-            vlan_id,
-        }
-    }
-}
 
 type CidrBucketMap<K> = HashMap<K, CandidateMask2048, RandomState>;
 
@@ -79,8 +16,8 @@ struct CidrIndex {
     any: CandidateMask2048,
     v4_any: CandidateMask2048,
     v6_any: CandidateMask2048,
-    v4_groups: Vec<(u8, CidrBucketMap<[u8; 4]>)>,
-    v6_groups: Vec<(u8, CidrBucketMap<[u8; 16]>)>,
+    v4_groups: Vec<(u8, CidrBucketMap<Ipv4Addr>)>,
+    v6_groups: Vec<(u8, CidrBucketMap<Ipv6Addr>)>,
 }
 
 impl CidrIndex {
@@ -95,7 +32,7 @@ impl CidrIndex {
                 IpCidr::V6(v6) if v6.prefix_len() == 0 => self.v6_any.set(rule_idx),
                 IpCidr::V4(v4) => {
                     let prefix_len = v4.prefix_len();
-                    let key = v4.octets();
+                    let key = v4.network();
                     let map = if let Some((_, map)) = self
                         .v4_groups
                         .iter_mut()
@@ -111,7 +48,7 @@ impl CidrIndex {
                 }
                 IpCidr::V6(v6) => {
                     let prefix_len = v6.prefix_len();
-                    let key = v6.octets();
+                    let key = v6.network();
                     let map = if let Some((_, map)) = self
                         .v6_groups
                         .iter_mut()
@@ -135,31 +72,29 @@ impl CidrIndex {
     }
 
     #[inline]
-    fn matching(&self, ip: &[u8; 16], ip_version: u8) -> CandidateMask2048 {
+    fn matching(&self, ip: IpAddr) -> CandidateMask2048 {
         let mut mask = self.any;
-        match ip_version {
-            4 => {
+        match ip {
+            IpAddr::V4(ip) => {
                 mask.or_with(&self.v4_any);
-                let ip4 = [ip[0], ip[1], ip[2], ip[3]];
                 for (prefix_len, map) in &self.v4_groups {
-                    if let Ok(key) = Ipv4Cidr::new(ip4, *prefix_len)
-                        && let Some(bucket) = map.get(&key.octets())
+                    if let Ok(key) = Ipv4Cidr::new(ip, *prefix_len)
+                        && let Some(bucket) = map.get(&key.network())
                     {
                         mask.or_with(bucket);
                     }
                 }
             }
-            6 => {
+            IpAddr::V6(ip) => {
                 mask.or_with(&self.v6_any);
                 for (prefix_len, map) in &self.v6_groups {
-                    if let Ok(key) = Ipv6Cidr::new(*ip, *prefix_len)
-                        && let Some(bucket) = map.get(&key.octets())
+                    if let Ok(key) = Ipv6Cidr::new(ip, *prefix_len)
+                        && let Some(bucket) = map.get(&key.network())
                     {
                         mask.or_with(bucket);
                     }
                 }
             }
-            _ => {}
         }
         mask
     }
@@ -320,13 +255,13 @@ impl BitVectorIndex {
             return mask;
         }
 
-        let src_mask = self.src_cidrs.matching(&meta.src_ip, meta.ip_version);
+        let src_mask = self.src_cidrs.matching(meta.ips.src());
         mask.and_with(&src_mask);
         if mask.is_empty() {
             return mask;
         }
 
-        let dst_mask = self.dst_cidrs.matching(&meta.dst_ip, meta.ip_version);
+        let dst_mask = self.dst_cidrs.matching(meta.ips.dst());
         mask.and_with(&dst_mask);
         mask
     }

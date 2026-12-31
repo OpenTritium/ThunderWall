@@ -10,19 +10,15 @@ use std::num::{NonZeroU32, NonZeroUsize};
 
 use lru::LruCache;
 use thunderwall_api::Action as ApiAction;
-use thunderwall_common::AppProtoId;
+use thunderwall_common::{AppProtoId, IpProto};
 use thunderwall_rpc::FlowEvent;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 
 use crate::allowlist::IpAllowlist;
-use crate::window::{DualBucket, parse_ip_pair, proto_action_to_api};
+use crate::window::{DualBucket, proto_action_to_api};
+use thunderwall_common::{IpAddrPair, PacketMeta};
 
-const HLL_REGISTERS: usize = 64;
-const HLL_ALPHA_64: f64 = 0.709;
 const STRATUM_PORTS: [u16; 8] = [3333, 4444, 5555, 7777, 14_433, 14_444, 45_560, 45_700];
-
-/// Capacity of fixed exact-set correlation buckets (`Set32`).
-pub const EXACT_SET_CAP: usize = 32;
 
 /// Operating mode for [`HeuristicEngine`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -48,14 +44,14 @@ impl HeuristicMode {
     }
 }
 
-/// Validated non-zero exact-set detector threshold in `1..=32` ([`EXACT_SET_CAP`]).
+/// Validated non-zero exact-set detector threshold up to [`Self::MAX`].
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExactSetThreshold(NonZeroU32);
 
 impl ExactSetThreshold {
-    /// Maximum permitted threshold value matching [`EXACT_SET_CAP`].
-    pub const MAX: u32 = EXACT_SET_CAP as u32;
+    /// Maximum threshold and number of values held by each exact set.
+    pub const MAX: u32 = 32;
 
     /// Validates that `value` lies in `1..=Self::MAX`.
     ///
@@ -200,11 +196,10 @@ pub enum DnsMessageKind {
 /// Extracted directional verdict metadata consumed by [`HeuristicEngine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeuristicSignal<'a> {
-    pub src_ip: IpAddr,
-    pub dst_ip: IpAddr,
+    pub ips: IpAddrPair,
     pub src_port: u16,
     pub dst_port: u16,
-    pub ip_proto: u8,
+    pub ip_proto: IpProto,
     pub action: ApiAction,
     pub app_proto: AppProtoId,
     pub has_tls_sni: bool,
@@ -232,7 +227,7 @@ pub struct HeuristicAction {
 /// Compact 64-register `HyperLogLog` sketch (`p = 6`, 64 bytes total).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hll64 {
-    registers: [u8; HLL_REGISTERS],
+    registers: [u8; Self::REGISTERS],
 }
 
 impl Default for Hll64 {
@@ -242,10 +237,15 @@ impl Default for Hll64 {
 }
 
 impl Hll64 {
+    const PRECISION: u32 = 6;
+    const REGISTERS: usize = 1 << Self::PRECISION;
+    // Correction coefficient for a 64-register sketch.
+    const ALPHA: f64 = 0.709;
+
     /// Creates an empty 64-register `HyperLogLog` sketch.
     pub const fn new() -> Self {
         Self {
-            registers: [0u8; HLL_REGISTERS],
+            registers: [0u8; Self::REGISTERS],
         }
     }
 
@@ -259,13 +259,11 @@ impl Hll64 {
     /// Inserts a pre-hashed 64-bit value after `SplitMix64` avalanche mixing.
     pub fn add_hash(&mut self, hash: u64) {
         let mixed = splitmix64(hash);
-        let idx = (mixed & ((HLL_REGISTERS as u64) - 1)) as usize;
-        let rem = mixed >> 6;
-        let rank = if rem == 0 {
-            59
-        } else {
-            (rem.leading_zeros() as u8).saturating_sub(5).min(59)
-        };
+        let idx = (mixed & ((Self::REGISTERS as u64) - 1)) as usize;
+        // The shift contributes PRECISION leading zeros. Counting starts at one,
+        // so an all-zero remainder naturally gets the maximum rank.
+        let rem = mixed >> Self::PRECISION;
+        let rank = (rem.leading_zeros() + 1 - Self::PRECISION) as u8;
         if rank > self.registers[idx] {
             self.registers[idx] = rank;
         }
@@ -274,8 +272,8 @@ impl Hll64 {
     /// Returns the register-wise union of `self` and `other`.
     #[must_use]
     pub fn merge(&self, other: &Self) -> Self {
-        let mut out = [0u8; HLL_REGISTERS];
-        for i in 0..HLL_REGISTERS {
+        let mut out = [0u8; Self::REGISTERS];
+        for i in 0..Self::REGISTERS {
             out[i] = self.registers[i].max(other.registers[i]);
         }
         Self { registers: out }
@@ -290,10 +288,10 @@ impl Hll64 {
                 zeros += 1;
             }
         }
-        if zeros == HLL_REGISTERS {
+        if zeros == Self::REGISTERS {
             return 0;
         }
-        let m = HLL_REGISTERS as f64;
+        let m = Self::REGISTERS as f64;
         let raw = if zeros > 0 {
             m * (m / (zeros as f64)).ln()
         } else {
@@ -302,7 +300,7 @@ impl Hll64 {
                 .iter()
                 .map(|&r| 2.0_f64.powi(-i32::from(r)))
                 .sum();
-            HLL_ALPHA_64 * m * m / sum
+            Self::ALPHA * m * m / sum
         };
         raw.round().clamp(0.0, f64::from(u32::MAX)) as u32
     }
@@ -338,11 +336,8 @@ pub fn extract_heuristic_signal(event: &FlowEvent) -> Option<HeuristicSignal<'_>
     let Some(EventPayload::Verdict(verdict)) = event.payload.as_ref() else {
         return None;
     };
-    let key = verdict.key.as_option()?;
-    let (src_ip, dst_ip) = parse_ip_pair(&key.src_ip, &key.dst_ip)?;
-    let src_port = u16::try_from(key.src_port).ok()?;
-    let dst_port = u16::try_from(key.dst_port).ok()?;
-    let ip_proto = u8::try_from(key.ip_proto).ok()?;
+    let packet = PacketMeta::try_from(verdict.key.as_option()?).ok()?;
+    let src_port = packet.src_port;
     let dns_qtype = u16::try_from(verdict.dns_qtype).unwrap_or(0);
     let dns_label_max_len = u8::try_from(verdict.dns_label_max_len).unwrap_or(u8::MAX);
     let dns_rcode = u8::try_from(verdict.dns_rcode).unwrap_or(0);
@@ -359,11 +354,10 @@ pub fn extract_heuristic_signal(event: &FlowEvent) -> Option<HeuristicSignal<'_>
         },
     );
     Some(HeuristicSignal {
-        src_ip,
-        dst_ip,
+        ips: packet.ips,
         src_port,
-        dst_port,
-        ip_proto,
+        dst_port: packet.dst_port,
+        ip_proto: IpProto::new(packet.ip_proto),
         action: proto_action_to_api(verdict.action),
         app_proto,
         has_tls_sni: !verdict.tls_sni.is_empty(),
@@ -380,14 +374,14 @@ pub fn extract_heuristic_signal(event: &FlowEvent) -> Option<HeuristicSignal<'_>
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Set32 {
-    items: [u64; EXACT_SET_CAP],
+    items: [u64; ExactSetThreshold::MAX as usize],
     len: u8,
 }
 
 impl Set32 {
     fn insert(&mut self, val: u64) {
         let len = usize::from(self.len);
-        if self.items[..len].contains(&val) || len >= EXACT_SET_CAP {
+        if self.items[..len].contains(&val) || len >= self.items.len() {
             return;
         }
         self.items[len] = val;
@@ -450,10 +444,10 @@ pub struct HeuristicEngine {
     config: HeuristicConfig,
     allowlist: IpAllowlist,
     dns_entries: LruCache<(IpAddr, u64), DualBucket<DnsBucket>>,
-    hysteria2_entries: LruCache<(IpAddr, IpAddr), DualBucket<Set32>>,
+    hysteria2_entries: LruCache<IpAddrPair, DualBucket<Set32>>,
     pt_entries: LruCache<IpAddr, DualBucket<PtBucket>>,
-    opaque_tcp_entries: LruCache<(IpAddr, IpAddr, u16), DualBucket<Set32>>,
-    stratum_entries: LruCache<(IpAddr, IpAddr, u16), DualBucket<Set32>>,
+    opaque_tcp_entries: LruCache<(IpAddrPair, u16), DualBucket<Set32>>,
+    stratum_entries: LruCache<(IpAddrPair, u16), DualBucket<Set32>>,
     cooldowns: LruCache<(IpAddr, HeuristicKind), u64>,
 }
 
@@ -571,7 +565,11 @@ impl HeuristicEngine {
         }
         let is_response = dns_kind == DnsMessageKind::Response;
         // Attribute DNS responses (e.g., NXDOMAIN) to the client `dst_ip`, never the resolver.
-        let client_ip = if is_response { sig.dst_ip } else { sig.src_ip };
+        let client_ip = if is_response {
+            sig.ips.dst()
+        } else {
+            sig.ips.src()
+        };
         if self.allowlist.is_protected_ip(client_ip)
             || self.is_cooling_down(client_ip, HeuristicKind::DnsTunnel, now_sec)
         {
@@ -651,7 +649,7 @@ impl HeuristicEngine {
         sig: &HeuristicSignal<'_>,
         now_sec: u64,
     ) -> Option<HeuristicAction> {
-        if sig.ip_proto != 17
+        if sig.ip_proto != IpProto::UDP
             || !sig.fet_yes
             || sig.has_tls_sni
             || sig.has_tls_ja4
@@ -661,25 +659,25 @@ impl HeuristicEngine {
         {
             return None;
         }
-        if self.allowlist.is_protected_ip(sig.src_ip)
-            || self.is_cooling_down(sig.src_ip, HeuristicKind::Hysteria2, now_sec)
+        if self.allowlist.is_protected_ip(sig.ips.src())
+            || self.is_cooling_down(sig.ips.src(), HeuristicKind::Hysteria2, now_sec)
         {
             return None;
         }
         let distinct_ports = observe_distinct(
             &mut self.hysteria2_entries,
             self.config.window_sec,
-            (sig.src_ip, sig.dst_ip),
+            sig.ips,
             u64::from(sig.dst_port),
             self.config.hysteria2_min_ports.get(),
             now_sec,
         )?;
-        let reason = format!("dst={},ports={distinct_ports}", sig.dst_ip);
-        Some(self.emit_action(HeuristicKind::Hysteria2, sig.src_ip, reason, now_sec))
+        let reason = format!("dst={},ports={distinct_ports}", sig.ips.dst());
+        Some(self.emit_action(HeuristicKind::Hysteria2, sig.ips.src(), reason, now_sec))
     }
 
     fn observe_pt(&mut self, sig: &HeuristicSignal<'_>, now_sec: u64) -> Option<HeuristicAction> {
-        if !matches!(sig.ip_proto, 6 | 17)
+        if !matches!(sig.ip_proto, IpProto::TCP | IpProto::UDP)
             || !sig.fet_yes
             || sig.has_tls_sni
             || sig.has_tls_ja4
@@ -688,19 +686,19 @@ impl HeuristicEngine {
         {
             return None;
         }
-        if self.allowlist.is_protected_ip(sig.src_ip)
-            || self.is_cooling_down(sig.src_ip, HeuristicKind::Pt, now_sec)
+        if self.allowlist.is_protected_ip(sig.ips.src())
+            || self.is_cooling_down(sig.ips.src(), HeuristicKind::Pt, now_sec)
         {
             return None;
         }
         let bucket = now_sec / self.config.window_sec;
         let entry = self
             .pt_entries
-            .get_or_insert_mut(sig.src_ip, || DualBucket::new(bucket, now_sec));
+            .get_or_insert_mut(sig.ips.src(), || DualBucket::new(bucket, now_sec));
         if !entry.advance(bucket, now_sec) {
             return None;
         }
-        entry.cur.peers.insert(hash_ip(sig.dst_ip));
+        entry.cur.peers.insert(hash_ip(sig.ips.dst()));
         entry.cur.ports.insert(u64::from(sig.dst_port));
         let distinct_peers = entry.cur.peers.union_len(&entry.prev.peers);
         let distinct_ports = entry.cur.ports.union_len(&entry.prev.ports);
@@ -711,7 +709,7 @@ impl HeuristicEngine {
         }
         entry.clear();
         let reason = format!("peers={distinct_peers},ports={distinct_ports}");
-        Some(self.emit_action(HeuristicKind::Pt, sig.src_ip, reason, now_sec))
+        Some(self.emit_action(HeuristicKind::Pt, sig.ips.src(), reason, now_sec))
     }
 
     fn observe_opaque_tcp(
@@ -719,7 +717,7 @@ impl HeuristicEngine {
         sig: &HeuristicSignal<'_>,
         now_sec: u64,
     ) -> Option<HeuristicAction> {
-        if sig.ip_proto != 6
+        if sig.ip_proto != IpProto::TCP
             || !sig.fet_yes
             || sig.has_tls_sni
             || sig.has_tls_ja4
@@ -728,21 +726,21 @@ impl HeuristicEngine {
         {
             return None;
         }
-        if self.allowlist.is_protected_ip(sig.src_ip)
-            || self.is_cooling_down(sig.src_ip, HeuristicKind::VlessMtproto, now_sec)
+        if self.allowlist.is_protected_ip(sig.ips.src())
+            || self.is_cooling_down(sig.ips.src(), HeuristicKind::VlessMtproto, now_sec)
         {
             return None;
         }
         let flows = observe_distinct(
             &mut self.opaque_tcp_entries,
             self.config.window_sec,
-            (sig.src_ip, sig.dst_ip, sig.dst_port),
+            (sig.ips, sig.dst_port),
             u64::from(sig.src_port),
             self.config.opaque_tcp_min_flows.get(),
             now_sec,
         )?;
-        let reason = format!("dst={}:{},flows={flows}", sig.dst_ip, sig.dst_port);
-        Some(self.emit_action(HeuristicKind::VlessMtproto, sig.src_ip, reason, now_sec))
+        let reason = format!("dst={}:{},flows={flows}", sig.ips.dst(), sig.dst_port);
+        Some(self.emit_action(HeuristicKind::VlessMtproto, sig.ips.src(), reason, now_sec))
     }
 
     fn observe_stratum(
@@ -750,7 +748,7 @@ impl HeuristicEngine {
         sig: &HeuristicSignal<'_>,
         now_sec: u64,
     ) -> Option<HeuristicAction> {
-        if sig.ip_proto != 6
+        if sig.ip_proto != IpProto::TCP
             || !STRATUM_PORTS.contains(&sig.dst_port)
             || sig.has_tls_sni
             || sig.has_tls_ja4
@@ -759,21 +757,21 @@ impl HeuristicEngine {
         {
             return None;
         }
-        if self.allowlist.is_protected_ip(sig.src_ip)
-            || self.is_cooling_down(sig.src_ip, HeuristicKind::Stratum, now_sec)
+        if self.allowlist.is_protected_ip(sig.ips.src())
+            || self.is_cooling_down(sig.ips.src(), HeuristicKind::Stratum, now_sec)
         {
             return None;
         }
         let flows = observe_distinct(
             &mut self.stratum_entries,
             self.config.window_sec,
-            (sig.src_ip, sig.dst_ip, sig.dst_port),
+            (sig.ips, sig.dst_port),
             u64::from(sig.src_port),
             self.config.stratum_min_flows.get(),
             now_sec,
         )?;
-        let reason = format!("pool={}:{},flows={flows}", sig.dst_ip, sig.dst_port);
-        Some(self.emit_action(HeuristicKind::Stratum, sig.src_ip, reason, now_sec))
+        let reason = format!("pool={}:{},flows={flows}", sig.ips.dst(), sig.dst_port);
+        Some(self.emit_action(HeuristicKind::Stratum, sig.ips.src(), reason, now_sec))
     }
 }
 

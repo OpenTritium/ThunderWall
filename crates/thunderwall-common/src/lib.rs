@@ -1,157 +1,42 @@
 #![no_std]
-//! Shared `#![no_std]` `#[repr(C)]` ABI types between L0 (`thunderwall-ebpf`) and L1 user space.
+//! Shared `no_std` packet types and wire encodings for XDP and user space.
 //!
-//! All layouts are pinned at compile time with `const` size and alignment assertions.
+//! Only the explicit ABI records cross kernel boundaries. Their sizes and alignments
+//! are checked at compile time independently of the Rust domain types.
 
 use core::mem::{align_of, size_of};
 
+mod arp;
 pub mod checksum;
 mod cidr;
+mod flow_key;
 pub mod hash;
 mod inline;
+pub mod ip;
+mod maps;
+mod masks;
 mod types;
 
-/// Shared L2/L3/L4 wire-protocol constants used by L0 eBPF and L1 parsers.
-pub mod proto {
-    /// `EtherType` for `IPv4`.
-    pub const ETH_TYPE_IPV4: u16 = 0x0800;
-    /// `EtherType` for `ARP`.
-    pub const ETH_TYPE_ARP: u16 = 0x0806;
-    /// `EtherType` for IEEE `802.1Q` customer VLAN tag.
-    pub const ETH_TYPE_VLAN: u16 = 0x8100;
-    /// `EtherType` for `IPv6`.
-    pub const ETH_TYPE_IPV6: u16 = 0x86DD;
-    /// `EtherType` for IEEE `802.1ad` `QinQ` service VLAN tag.
-    pub const ETH_TYPE_QINQ: u16 = 0x88A8;
-
-    /// `IPv6` Hop-by-Hop Options extension header.
-    pub const IP_PROTO_HOPOPT: u8 = 0;
-    /// `TCP` protocol number.
-    pub const IP_PROTO_TCP: u8 = 6;
-    /// `UDP` protocol number.
-    pub const IP_PROTO_UDP: u8 = 17;
-    /// `IPv6` Routing extension header.
-    pub const IP_PROTO_ROUTING: u8 = 43;
-    /// `IPv6` Fragment extension header.
-    pub const IP_PROTO_FRAGMENT: u8 = 44;
-    /// Authentication Header (`AH`).
-    pub const IP_PROTO_AH: u8 = 51;
-    /// `IPv6` Destination Options extension header.
-    pub const IP_PROTO_DSTOPT: u8 = 60;
-
-    /// `TCP` FIN flag.
-    pub const TCP_FIN: u8 = 0x01;
-    /// `TCP` SYN flag.
-    pub const TCP_SYN: u8 = 0x02;
-    /// `TCP` RST flag.
-    pub const TCP_RST: u8 = 0x04;
-    /// `TCP` ACK flag.
-    pub const TCP_ACK: u8 = 0x10;
-    /// `TCP` URG flag.
-    pub const TCP_URG: u8 = 0x20;
-}
+pub mod wire;
 
 /// Maximum number of NIC RX queues (and `XSKMAP` slots) per port.
 pub const MAX_QUEUES_PER_PORT: u32 = 32;
 
-/// Exact set of 23 ELF maps emitted by `thunderwall-ebpf` and pinned under `<pin_dir>/maps/`.
-pub const PINNED_MAP_NAMES: [&str; 23] = [
-    "GLOBAL_CFG",
-    "OVERRIDE_FLOW_MAP",
-    "OVERRIDE_IPV4_MAP",
-    "OVERRIDE_IPV6_MAP",
-    "OVERRIDE_CIDR_V4",
-    "OVERRIDE_CIDR_V6",
-    "BLOCK_FLOW_MAP",
-    "ALLOW_FLOW_MAP",
-    "CTRL_NOTIFY_MAP",
-    "FLOW_STATS_MAP",
-    "STAGE0_DENY_V4",
-    "STAGE0_DENY_V6",
-    "IP_TAG_V4_MAP",
-    "STAGE0_BYPASS_FLOW",
-    "STAGE0_BYPASS_V4",
-    "STAGE0_BYPASS_V6",
-    "RATE_CFG_MAP",
-    "STAGE0_RATE_V4",
-    "QUEUE_TO_WORKER_MAP",
-    "WORKER_STATE_MAP",
-    "DEVMAP",
-    "XSKMAP",
-    "ARP_RINGBUF",
-];
-
+pub use arp::{ArpInfo, ArpSummaryEvent};
 pub use cidr::{CidrParseError, IpCidr, Ipv4Cidr, Ipv6Cidr};
-pub use hash::{
-    FNV1A_32_OFFSET, FNV1A_32_PRIME, FNV1A_64_OFFSET, FNV1A_64_PRIME, extract_etld1, fnv1a_32,
-    fnv1a_64, fnv1a_64_ascii_lower, fnv1a_64_update,
-};
+pub use flow_key::{CanonicalFlowKey, PacketMeta, WireFlowKey};
 pub use inline::{InlineStr, InlineVec};
+pub use ip::{IpAddrPair, IpVersion};
+pub use maps::PinnedMap;
+pub use masks::{ConfigFlags, EvasionSignals, FactMask, OverrideMap, OverrideMask};
 pub use types::{
-    DomainHash, Etld1Hash, IpProto, Ja4Hash, L3Mtu, MonotonicNs, MonotonicSec, NormFlags,
-    PortRange, TcpFlags, VlanId,
+    DomainHash, EtherType, Etld1Hash, IpProto, Ipv6Extension, Ja4Hash, L3Mtu, MonotonicNs,
+    MonotonicSec, NormFlags, PortRange, TcpFlags, VlanId,
 };
-
-/// Override map activity bitmask flags stored in L0 global config.
-pub const OVERRIDE_MASK_FLOW: u32 = 1 << 0;
-pub const OVERRIDE_MASK_IPV4: u32 = 1 << 1;
-pub const OVERRIDE_MASK_IPV6: u32 = 1 << 2;
-pub const OVERRIDE_MASK_CIDR: u32 = 1 << 3;
-
-/// `BlockFlowVal::flags` bit turning an override map hit into transparent bypass instead of drop.
-pub const OVERRIDE_FLAG_BYPASS: u16 = 1 << 0;
-
-/// `GlobalCfg::l2_flags` bits for per-port link-local L2 passthrough and optional Stage 0 maps.
-pub const L2_FLAG_ALLOW_STP_A: u32 = 1 << 0;
-pub const L2_FLAG_ALLOW_LLDP_A: u32 = 1 << 1;
-pub const L2_FLAG_ALLOW_STP_B: u32 = 1 << 2;
-pub const L2_FLAG_ALLOW_LLDP_B: u32 = 1 << 3;
-pub const CFG_FLAG_IP_TAG_ACTIVE: u32 = 1 << 4;
-pub const CFG_FLAG_STAGE0_BYPASS_ACTIVE: u32 = 1 << 5;
-pub const CFG_FLAG_RATE_LIMIT_ACTIVE: u32 = 1 << 6;
-
-/// Sentinel value for `GlobalCfg::frag_xsk_slot` routing fragments via the ingress queue slot.
-pub const FRAG_SLOT_INGRESS: u32 = u32::MAX;
 
 /// Rule index for default or implicit decisions in the fixed-size flow ABI.
 /// Rule zero is a real match. Override records have their own ID space.
 pub const NO_MATCHED_RULE: u32 = u32::MAX;
-
-/// `AllowFlowVal::state` values.
-pub const FLOW_STATE_PROBING: u8 = 0;
-pub const FLOW_STATE_ALLOW: u8 = 1;
-pub const FLOW_STATE_CLOSING: u8 = 2;
-
-/// Extracted flow-fact presence bitmask shared by `thunderwall-dpi` and `thunderwall-policy`.
-pub const FACT_L3_L4: u32 = 1 << 0;
-pub const FACT_IP_FRAG: u32 = 1 << 1;
-pub const FACT_DNS: u32 = 1 << 2;
-pub const FACT_HTTP: u32 = 1 << 3;
-pub const FACT_TLS: u32 = 1 << 4;
-pub const FACT_FET: u32 = 1 << 5;
-pub const FACT_TCP_OVERLAP: u32 = 1 << 6;
-pub const FACT_DPI_TRUNCATED: u32 = 1 << 7;
-pub const FACT_DNS_CACHE_HIT: u32 = 1 << 8;
-pub const FACT_DNS_MISMATCH: u32 = 1 << 9;
-pub const FACT_QUIC: u32 = 1 << 10;
-pub const FACT_SSH: u32 = 1 << 11;
-pub const FACT_WIREGUARD: u32 = 1 << 12;
-pub const FACT_OPENVPN: u32 = 1 << 13;
-pub const FACT_PLUGIN: u32 = 1 << 14;
-pub const FACT_JA4T: u32 = 1 << 15;
-pub const FACT_NDP: u32 = 1 << 16;
-pub const FACT_TUNNEL: u32 = 1 << 17;
-
-/// Evasion and protocol-anomaly bitmask carried in telemetry `FlowVerdict.evasion_signals`.
-pub const EVASION_SIGNAL_TCP_OVERLAP: u32 = 1 << 0;
-pub const EVASION_SIGNAL_DPI_TRUNCATED: u32 = 1 << 1;
-pub const EVASION_SIGNAL_DNS_MISMATCH: u32 = 1 << 2;
-pub const EVASION_SIGNAL_NDP_MAC_MISMATCH: u32 = 1 << 3;
-pub const EVASION_SIGNAL_HTTP_HOST_CONFLICT: u32 = 1 << 4;
-pub const EVASION_SIGNAL_HTTP_CL_TE_CONFLICT: u32 = 1 << 5;
-pub const EVASION_SIGNAL_HTTP_INVALID_CTL: u32 = 1 << 6;
-pub const EVASION_SIGNAL_HTTP_PATH_TRAVERSAL: u32 = 1 << 7;
-pub const EVASION_SIGNAL_DNS_INVALID_PROTO: u32 = 1 << 8;
 
 /// XDP deployment mode discriminator stored in [`GlobalCfg::deploy_mode`].
 #[repr(u32)]
@@ -162,12 +47,38 @@ pub enum XdpDeployMode {
     PassiveSpan = 1,
 }
 
-/// Canonical application-protocol identifiers stored in [`AllowFlowVal::app_proto_id`].
-#[repr(u16)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AppProtoId {
-    #[default]
-    Unknown = 0,
+// Emit both directions of the wire mapping from the same protocol table.
+macro_rules! app_protocol_ids {
+    ($($name:ident = $id:literal),+ $(,)?) => {
+        /// Canonical application-protocol identifiers stored in [`AllowFlowVal::app_proto_id`].
+        #[repr(u16)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub enum AppProtoId {
+            #[default]
+            Unknown = 0,
+            $($name = $id),+
+        }
+
+        impl AppProtoId {
+            /// Returns the numeric wire discriminator.
+            #[inline]
+            pub const fn as_u16(self) -> u16 {
+                self as u16
+            }
+
+            /// Preserves the fallback to [`Self::Unknown`] for unrecognized values.
+            #[inline]
+            pub const fn from_u16(value: u16) -> Self {
+                match value {
+                    $($id => Self::$name,)+
+                    _ => Self::Unknown,
+                }
+            }
+        }
+    };
+}
+
+app_protocol_ids! {
     Tls = 1,
     Quic = 2,
     Http = 3,
@@ -178,45 +89,26 @@ pub enum AppProtoId {
     OpenVpn = 8,
 }
 
-impl AppProtoId {
-    /// Returns the numeric wire/ABI discriminator.
-    #[inline]
-    pub const fn as_u16(self) -> u16 {
-        self as u16
-    }
-
-    /// Converts a numeric discriminator into [`AppProtoId`], mapping unrecognized values to [`Self::Unknown`].
-    #[inline]
-    pub const fn from_u16(v: u16) -> Self {
-        match v {
-            1 => Self::Tls,
-            2 => Self::Quic,
-            3 => Self::Http,
-            4 => Self::DnsQuery,
-            5 => Self::DnsResponse,
-            6 => Self::Ssh,
-            7 => Self::WireGuard,
-            8 => Self::OpenVpn,
-            _ => Self::Unknown,
-        }
-    }
-}
-
 /// Global L0 runtime configuration populated by Core 0 at startup (exact 32 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GlobalCfg {
-    pub override_active_mask: u32,
+    pub override_active_mask: OverrideMask,
     pub default_fail_mode: u32,
     pub ifindex_a: u32,
     pub ifindex_b: u32,
     /// `0` = Tier 1B inline (`DEVMAP`), `1` = Tier 1A passive SPAN (`XDP_DROP` on allowed flow).
     pub deploy_mode: u32,
-    /// Bitmask of `L2_FLAG_ALLOW_*` switches for controlled STP/LLDP passthrough.
-    pub l2_flags: u32,
-    /// Dedicated `XSKMAP` slot for IPv4/IPv6 fragments, or `FRAG_SLOT_INGRESS` for ingress queue.
+    /// Link-local forwarding and Stage 0 feature switches.
+    pub flags: ConfigFlags,
+    /// Dedicated `XSKMAP` slot for IPv4/IPv6 fragments, or [`Self::FRAG_SLOT_INGRESS`] for ingress queue.
     pub frag_xsk_slot: u32,
     pub reserved: u32,
+}
+
+impl GlobalCfg {
+    /// Route fragments via the ingress queue slot.
+    pub const FRAG_SLOT_INGRESS: u32 = u32::MAX;
 }
 
 /// Fail-mode policy when a worker heartbeat times out or signals overload.
@@ -227,70 +119,15 @@ pub enum FailMode {
     Closed = 1,
 }
 
-/// Canonical bidirectional flow key (exact 40 bytes).
-///
-/// Direction MUST NEVER be encoded inside this key so both directions map to one entry.
-/// For `ip_version == 4`, IPv4 octets occupy bytes `[0..4]` and `[4..16]` are zeroed.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct CanonicalFlowKey {
-    pub ep0_ip: [u8; 16],
-    pub ep1_ip: [u8; 16],
-    pub ep0_port: u16,
-    pub ep1_port: u16,
-    pub vlan_id: u16,
-    pub ip_proto: u8,
-    pub ip_version: u8,
-}
+/// State stored in a raw map byte. Unknown values remain valid on a pinned-map read.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllowFlowState(u8);
 
-impl CanonicalFlowKey {
-    /// Canonicalizes packet endpoints into `(key, is_forward)`.
-    ///
-    /// `is_forward` is `true` when `(src_ip, src_port) <= (dst_ip, dst_port)`.
-    #[inline]
-    pub fn from_endpoints(
-        src_ip: [u8; 16],
-        dst_ip: [u8; 16],
-        src_port: u16,
-        dst_port: u16,
-        ip_proto: u8,
-        ip_version: u8,
-        vlan_id: u16,
-    ) -> (Self, bool) {
-        let is_forward = (src_ip, src_port) <= (dst_ip, dst_port);
-        let (ep0_ip, ep0_port, ep1_ip, ep1_port) = if is_forward {
-            (src_ip, src_port, dst_ip, dst_port)
-        } else {
-            (dst_ip, dst_port, src_ip, src_port)
-        };
-        let key = Self {
-            ep0_ip,
-            ep1_ip,
-            ep0_port,
-            ep1_port,
-            vlan_id,
-            ip_proto,
-            ip_version,
-        };
-        (key, is_forward)
-    }
-
-    /// Convenience helper for IPv4 flows.
-    #[inline]
-    pub fn from_ipv4(
-        src_ip: [u8; 4],
-        dst_ip: [u8; 4],
-        src_port: u16,
-        dst_port: u16,
-        ip_proto: u8,
-        vlan_id: u16,
-    ) -> (Self, bool) {
-        let mut s = [0u8; 16];
-        let mut d = [0u8; 16];
-        s[..4].copy_from_slice(&src_ip);
-        d[..4].copy_from_slice(&dst_ip);
-        Self::from_endpoints(s, d, src_port, dst_port, ip_proto, 4, vlan_id)
-    }
+impl AllowFlowState {
+    pub const PROBING: Self = Self(0);
+    pub const ALLOW: Self = Self(1);
+    pub const CLOSING: Self = Self(2);
 }
 
 /// L0 `AllowFlowMap` value (exact 64 bytes, cache-line aligned).
@@ -309,9 +146,21 @@ pub struct AllowFlowVal {
     pub last_seen_sec: u32,
     pub timeout_sec: u32,
     pub app_proto_id: u16,
-    pub state: u8,
+    pub state: AllowFlowState,
     pub flags: u8,
     pub reserved: [u8; 16],
+}
+
+/// Origin of a block or bypass record. All u16 bit patterns remain valid for
+/// maps reopened after a restart, including unrecognized future reason codes.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockReason(u16);
+
+impl BlockReason {
+    pub const POLICY: Self = Self(1);
+    pub const EVICTION: Self = Self(2);
+    pub const CONTROL: Self = Self(3);
 }
 
 /// L0 `BlockFlowMap` value (exact 24 bytes).
@@ -325,11 +174,16 @@ pub struct BlockFlowVal {
     pub expire_sec: u32,
     pub rule_id: u32,
     pub flow_gen: u32,
-    pub reason: u16,
+    pub reason: BlockReason,
     pub flags: u16,
 }
 
-/// Per-CPU counters stored in L0 `BPF_MAP_TYPE_PERCPU_HASH` keyed by `CanonicalFlowKey`.
+impl BlockFlowVal {
+    /// Overrides carrying this flag bypass the data plane on a hit.
+    pub const BYPASS: u16 = 1 << 0;
+}
+
+/// Per-CPU counters stored in L0 `BPF_MAP_TYPE_PERCPU_HASH` keyed by [`WireFlowKey`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlowStats {
@@ -348,17 +202,14 @@ pub struct WorkerState {
     pub reserved: u32,
 }
 
-/// Compact ARP metadata emitted from L0 to Core 0 via `BPF_MAP_TYPE_RINGBUF`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ArpSummaryEvent {
-    pub sender_ip: [u8; 4],
-    pub target_ip: [u8; 4],
-    pub sender_mac: [u8; 6],
-    pub vlan_id: u16,
-    pub op: u16,
-    pub reserved: u16,
+impl WorkerState {
+    /// Worker publication cadence and the XDP failover budget share the same monotonic clock.
+    pub const HEARTBEAT_INTERVAL: core::time::Duration = core::time::Duration::from_millis(25);
+    pub const HEARTBEAT_TIMEOUT_NS: u64 = 200_000_000;
 }
+
+const _: () =
+    assert!(WorkerState::HEARTBEAT_INTERVAL.as_nanos() < WorkerState::HEARTBEAT_TIMEOUT_NS as u128);
 
 /// Directional key for L0 `CTRL_NOTIFY_MAP` rate limiting (exact 48 bytes).
 ///
@@ -367,7 +218,7 @@ pub struct ArpSummaryEvent {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CtrlNotifyKey {
-    pub flow_key: CanonicalFlowKey,
+    pub flow_key: WireFlowKey,
     pub is_forward: u8,
     pub reserved: [u8; 7],
 }
@@ -406,8 +257,6 @@ const _: () = assert!(size_of::<FlowStats>() == 16);
 const _: () = assert!(align_of::<FlowStats>() == 8);
 const _: () = assert!(size_of::<WorkerState>() == 16);
 const _: () = assert!(align_of::<WorkerState>() == 8);
-const _: () = assert!(size_of::<ArpSummaryEvent>() == 20);
-const _: () = assert!(align_of::<ArpSummaryEvent>() == 2);
 const _: () = assert!(size_of::<RateLimitCfg>() == 16);
 const _: () = assert!(align_of::<RateLimitCfg>() == 8);
 const _: () = assert!(size_of::<RateBucket>() == 16);
@@ -417,45 +266,56 @@ const _: () = assert!(size_of::<GlobalCfg>() == 32 && align_of::<GlobalCfg>() ==
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
     fn canonical_ipv4_key_is_symmetric() {
-        let (k1, fwd1) =
-            CanonicalFlowKey::from_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 51234, 443, 6, 10);
-        let (k2, fwd2) =
-            CanonicalFlowKey::from_ipv4([1, 1, 1, 1], [10, 0, 0, 1], 443, 51234, 6, 10);
+        let (k1, fwd1) = CanonicalFlowKey::from_ipv4(
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(1, 1, 1, 1),
+            51234,
+            443,
+            6,
+            10,
+        );
+        let (k2, fwd2) = CanonicalFlowKey::from_ipv4(
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(10, 0, 0, 1),
+            443,
+            51234,
+            6,
+            10,
+        );
         assert_eq!(k1, k2);
         assert_ne!(fwd1, fwd2);
         assert!(!fwd1);
         assert!(fwd2);
-        assert_eq!(k1.ep0_port, 443);
-        assert_eq!(k1.ep1_port, 51234);
-        assert_eq!(k1.ip_version, 4);
-        assert_eq!(k1.vlan_id, 10);
+        assert_eq!(k1.ports(), [443, 51234]);
+        assert_eq!(k1.ip_version(), IpVersion::V4);
+        assert_eq!(k1.vlan_id(), 10);
     }
 
     #[test]
     fn canonical_same_ip_orders_by_port() {
-        let ip = [127, 0, 0, 1];
+        let ip = Ipv4Addr::LOCALHOST;
         let (k1, fwd1) = CanonicalFlowKey::from_ipv4(ip, ip, 1000, 2000, 6, 0);
         let (k2, fwd2) = CanonicalFlowKey::from_ipv4(ip, ip, 2000, 1000, 6, 0);
         assert_eq!(k1, k2);
         assert!(fwd1);
         assert!(!fwd2);
-        assert_eq!(k1.ep0_port, 1000);
-        assert_eq!(k1.ep1_port, 2000);
+        assert_eq!(k1.ports(), [1000, 2000]);
     }
 
     #[test]
     fn canonical_ipv6_key_is_symmetric() {
-        let a = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let b = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
-        let (k1, fwd1) = CanonicalFlowKey::from_endpoints(a, b, 55555, 443, 17, 6, 0);
-        let (k2, fwd2) = CanonicalFlowKey::from_endpoints(b, a, 443, 55555, 17, 6, 0);
+        let a = Ipv6Addr::from([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let b = Ipv6Addr::from([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let (k1, fwd1) = CanonicalFlowKey::from_ipv6(a, b, 55555, 443, 17, 0);
+        let (k2, fwd2) = CanonicalFlowKey::from_ipv6(b, a, 443, 55555, 17, 0);
         assert_eq!(k1, k2);
         assert!(fwd1);
         assert!(!fwd2);
-        assert_eq!(k1.ip_version, 6);
+        assert_eq!(k1.ip_version(), IpVersion::V6);
     }
 
     #[test]
@@ -482,23 +342,19 @@ mod tests {
     }
 
     #[test]
-    fn global_cfg_deploy_mode_and_pinned_map_names() {
+    fn global_cfg_deploy_mode_and_block_reasons() {
         assert_eq!(XdpDeployMode::default(), XdpDeployMode::Inline);
         assert_eq!(XdpDeployMode::Inline as u32, 0);
         assert_eq!(XdpDeployMode::PassiveSpan as u32, 1);
 
         let cfg = GlobalCfg::default();
         assert_eq!(cfg.deploy_mode, XdpDeployMode::Inline as u32);
-        assert_eq!(cfg.override_active_mask, 0);
+        assert!(cfg.override_active_mask.is_empty());
         assert_eq!(cfg.reserved, 0);
 
         assert_eq!(MAX_QUEUES_PER_PORT, 32);
-        assert_eq!(PINNED_MAP_NAMES.len(), 23);
-        assert_eq!(PINNED_MAP_NAMES[0], "GLOBAL_CFG");
-        assert_eq!(PINNED_MAP_NAMES[22], "ARP_RINGBUF");
-        for (i, &name) in PINNED_MAP_NAMES.iter().enumerate() {
-            assert_ne!(name, "");
-            assert!(!PINNED_MAP_NAMES[..i].contains(&name));
-        }
+        assert_eq!(BlockReason::POLICY.0, 1);
+        assert_eq!(BlockReason::EVICTION.0, 2);
+        assert_eq!(BlockReason::CONTROL.0, 3);
     }
 }

@@ -1,16 +1,10 @@
 //! Shared control-plane action, override TTL cap, target, and operation validation primitives.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 
-use thunderwall_common::{
-    CanonicalFlowKey, IpCidr, OVERRIDE_MASK_CIDR, OVERRIDE_MASK_FLOW, OVERRIDE_MASK_IPV4,
-    OVERRIDE_MASK_IPV6, VlanId,
-};
-
-/// Maximum permitted TTL for an emergency flow override (24 hours).
-pub const MAX_OVERRIDE_TTL_SEC: u32 = 86_400;
+use thunderwall_common::{CanonicalFlowKey, IpCidr, OverrideMap};
 
 /// Verdict / enforcement action matching `thunderwall.engine.v1.Action`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -50,31 +44,30 @@ impl fmt::Display for ControlError {
 
 impl std::error::Error for ControlError {}
 
-/// Validated non-zero emergency override TTL in `1..=MAX_OVERRIDE_TTL_SEC`.
+/// Validated non-zero emergency override TTL in `1..=OverrideTtl::MAX_SEC`.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OverrideTtl(NonZeroU32);
 
 impl OverrideTtl {
-    /// Validates that `ttl_sec` lies in `1..=MAX_OVERRIDE_TTL_SEC`.
+    /// Maximum duration of an emergency override in seconds (24 hours).
+    pub const MAX_SEC: u32 = 24 * 60 * 60;
+
+    /// Validates that `ttl_sec` lies in `1..=OverrideTtl::MAX_SEC`.
     ///
     /// # Errors
     /// Returns [`ControlError::InvalidRequest`] with field `"ttl_sec"` when `ttl_sec` is `0` or
-    /// exceeds [`MAX_OVERRIDE_TTL_SEC`].
+    /// exceeds [`OverrideTtl::MAX_SEC`].
     pub fn new(ttl_sec: u32) -> Result<Self, ControlError> {
-        let Some(nz) = NonZeroU32::new(ttl_sec) else {
-            return Err(ControlError::invalid(
-                "ttl_sec",
-                format!("ttl_sec must be in 1..={MAX_OVERRIDE_TTL_SEC}, got 0"),
-            ));
-        };
-        if ttl_sec > MAX_OVERRIDE_TTL_SEC {
-            return Err(ControlError::invalid(
-                "ttl_sec",
-                format!("ttl_sec must be in 1..={MAX_OVERRIDE_TTL_SEC}, got {ttl_sec}"),
-            ));
-        }
-        Ok(Self(nz))
+        NonZeroU32::new(ttl_sec)
+            .filter(|ttl| ttl.get() <= Self::MAX_SEC)
+            .map(Self)
+            .ok_or_else(|| {
+                ControlError::invalid(
+                    "ttl_sec",
+                    format!("ttl_sec must be in 1..={}, got {ttl_sec}", Self::MAX_SEC),
+                )
+            })
     }
 
     /// Returns the validated TTL in seconds.
@@ -108,78 +101,6 @@ pub enum OverrideTarget {
 }
 
 impl OverrideTarget {
-    /// Validates raw wire flow fields and returns a canonical [`Self::Flow`] target.
-    ///
-    /// Rejects mismatched IPv4/IPv6 endpoint pairs, out-of-range ports/protocol numbers, and
-    /// VLAN IDs exceeding `4095`.
-    ///
-    /// # Errors
-    /// Returns [`ControlError::InvalidRequest`] on any invalid flow field.
-    pub fn from_flow_bytes(
-        src_ip: &[u8],
-        dst_ip: &[u8],
-        src_port: u32,
-        dst_port: u32,
-        ip_proto: u32,
-        vlan_id: u32,
-    ) -> Result<Self, ControlError> {
-        let src_port = u16::try_from(src_port).map_err(|_| {
-            ControlError::invalid(
-                "target.flow.src_port",
-                format!("flow ports must be in 0..={}, got {src_port}", u16::MAX),
-            )
-        })?;
-        let dst_port = u16::try_from(dst_port).map_err(|_| {
-            ControlError::invalid(
-                "target.flow.dst_port",
-                format!("flow ports must be in 0..={}, got {dst_port}", u16::MAX),
-            )
-        })?;
-        let ip_proto = u8::try_from(ip_proto).map_err(|_| {
-            ControlError::invalid(
-                "target.flow.ip_proto",
-                format!("flow.ip_proto must be in 0..=255, got {ip_proto}"),
-            )
-        })?;
-        let vlan_raw = u16::try_from(vlan_id).map_err(|_| {
-            ControlError::invalid(
-                "target.flow.vlan_id",
-                format!("flow.vlan_id must be in 0..={}, got {vlan_id}", VlanId::MAX),
-            )
-        })?;
-        let vlan = VlanId::new(vlan_raw).ok_or_else(|| {
-            ControlError::invalid(
-                "target.flow.vlan_id",
-                format!("flow.vlan_id must be in 0..={}, got {vlan_id}", VlanId::MAX),
-            )
-        })?;
-
-        let key = match (src_ip.len(), dst_ip.len()) {
-            (4, 4) => {
-                let s = [src_ip[0], src_ip[1], src_ip[2], src_ip[3]];
-                let d = [dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3]];
-                CanonicalFlowKey::from_ipv4(s, d, src_port, dst_port, ip_proto, vlan.raw()).0
-            }
-            (16, 16) => {
-                let mut s = [0u8; 16];
-                let mut d = [0u8; 16];
-                s.copy_from_slice(src_ip);
-                d.copy_from_slice(dst_ip);
-                CanonicalFlowKey::from_endpoints(s, d, src_port, dst_port, ip_proto, 6, vlan.raw())
-                    .0
-            }
-            (s_len, d_len) => {
-                return Err(ControlError::invalid(
-                    "target.flow",
-                    format!(
-                        "flow.src_ip ({s_len}B) and flow.dst_ip ({d_len}B) must both be 4 bytes (IPv4) or both be 16 bytes (IPv6)"
-                    ),
-                ));
-            }
-        };
-        Ok(Self::Flow(key))
-    }
-
     /// Parses a host IPv4 or IPv6 string into [`Self::Ip`].
     ///
     /// # Errors
@@ -200,25 +121,14 @@ impl OverrideTarget {
         })
     }
 
-    /// Returns the `GLOBAL_CFG.override_active_mask` bit corresponding to this target map.
+    /// Returns the map family shared by the tracker and the XDP activity mask.
     #[inline]
-    pub const fn mask_bit(self) -> u32 {
+    pub const fn map(self) -> OverrideMap {
         match self {
-            Self::Flow(_) => OVERRIDE_MASK_FLOW,
-            Self::Ip(IpAddr::V4(_)) => OVERRIDE_MASK_IPV4,
-            Self::Ip(IpAddr::V6(_)) => OVERRIDE_MASK_IPV6,
-            Self::Cidr(_) => OVERRIDE_MASK_CIDR,
-        }
-    }
-
-    /// Returns the tracker occupancy slot index in `0..4` (`Flow=0, V4=1, V6=2, Cidr=3`).
-    #[inline]
-    pub const fn category_slot(self) -> usize {
-        match self {
-            Self::Flow(_) => 0,
-            Self::Ip(IpAddr::V4(_)) => 1,
-            Self::Ip(IpAddr::V6(_)) => 2,
-            Self::Cidr(_) => 3,
+            Self::Flow(_) => OverrideMap::Flow,
+            Self::Ip(IpAddr::V4(_)) => OverrideMap::Ipv4,
+            Self::Ip(IpAddr::V6(_)) => OverrideMap::Ipv6,
+            Self::Cidr(_) => OverrideMap::Cidr,
         }
     }
 }
@@ -226,23 +136,11 @@ impl OverrideTarget {
 impl fmt::Display for OverrideTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Flow(k) if k.ip_version == 4 => {
-                let ep0 = Ipv4Addr::new(k.ep0_ip[0], k.ep0_ip[1], k.ep0_ip[2], k.ep0_ip[3]);
-                let ep1 = Ipv4Addr::new(k.ep1_ip[0], k.ep1_ip[1], k.ep1_ip[2], k.ep1_ip[3]);
-                write!(
-                    f,
-                    "flow:{ep0}:{}:{ep1}:{}:{}:{}",
-                    k.ep0_port, k.ep1_port, k.ip_proto, k.vlan_id
-                )
-            }
             Self::Flow(k) => {
-                let ep0 = Ipv6Addr::from(k.ep0_ip);
-                let ep1 = Ipv6Addr::from(k.ep1_ip);
-                write!(
-                    f,
-                    "flow:[{ep0}]:{}:[{ep1}]:{}:{}:{}",
-                    k.ep0_port, k.ep1_port, k.ip_proto, k.vlan_id
-                )
+                let [port0, port1] = k.ports();
+                let ep0 = SocketAddr::new(k.ips().src(), port0);
+                let ep1 = SocketAddr::new(k.ips().dst(), port1);
+                write!(f, "flow:{ep0}:{ep1}:{}:{}", k.ip_proto(), k.vlan_id())
             }
             Self::Ip(ip) => write!(f, "ip:{ip}"),
             Self::Cidr(cidr) => write!(f, "cidr:{cidr}"),
@@ -267,17 +165,11 @@ impl OverrideOp {
     ///
     /// # Errors
     /// Returns [`ControlError::InvalidRequest`] when:
-    /// - `ttl_sec > MAX_OVERRIDE_TTL_SEC`,
+    /// - `ttl_sec > OverrideTtl::MAX_SEC`,
     /// - `ttl_sec == 0 && send_rst`,
     /// - `action == Action::Allow && send_rst`, or
     /// - `ttl_sec > 0` with `Action::Unspecified` or `Action::ShadowLog`.
     pub fn from_parts(action: Action, ttl_sec: u32, send_rst: bool) -> Result<Self, ControlError> {
-        if ttl_sec > MAX_OVERRIDE_TTL_SEC {
-            return Err(ControlError::invalid(
-                "ttl_sec",
-                format!("ttl_sec must be in 0..={MAX_OVERRIDE_TTL_SEC}, got {ttl_sec}"),
-            ));
-        }
         if ttl_sec == 0 {
             if send_rst {
                 return Err(ControlError::invalid(
@@ -356,61 +248,62 @@ mod tests {
     #[test]
     fn override_ttl_enforces_bounds() {
         assert!(OverrideTtl::new(0).is_err());
-        assert!(OverrideTtl::new(MAX_OVERRIDE_TTL_SEC + 1).is_err());
+        assert!(OverrideTtl::new(OverrideTtl::MAX_SEC + 1).is_err());
         assert_eq!(OverrideTtl::new(1).unwrap().get(), 1);
         assert_eq!(
-            OverrideTtl::new(MAX_OVERRIDE_TTL_SEC).unwrap().get(),
-            MAX_OVERRIDE_TTL_SEC
+            OverrideTtl::new(OverrideTtl::MAX_SEC).unwrap().get(),
+            OverrideTtl::MAX_SEC
+        );
+    }
+
+    #[test]
+    fn ipv6_flow_targets_format_canonical_socket_addresses() {
+        let (key, _) = CanonicalFlowKey::from_ipv6(
+            "2001:db8::2".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+            50_000,
+            443,
+            17,
+            42,
+        );
+        assert_eq!(
+            OverrideTarget::Flow(key).to_string(),
+            "flow:[2001:db8::1]:443:[2001:db8::2]:50000:17:42"
         );
     }
 
     #[test]
     fn override_target_validates_flow_ip_and_cidr() {
-        let f1 = OverrideTarget::from_flow_bytes(&[10, 0, 0, 1], &[1, 1, 1, 1], 50000, 443, 6, 42)
-            .unwrap();
-        let f2 = OverrideTarget::from_flow_bytes(&[1, 1, 1, 1], &[10, 0, 0, 1], 443, 50000, 6, 42)
-            .unwrap();
-        assert_eq!(f1, f2);
-        assert_eq!(f1.mask_bit(), OVERRIDE_MASK_FLOW);
-        assert_eq!(f1.category_slot(), 0);
-
-        let v6_a = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let v6_b = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
-        assert!(OverrideTarget::from_flow_bytes(&v6_a, &v6_b, 1234, 443, 17, 4095).is_ok());
-
-        // Mixed IPv4 + IPv6 must fail.
-        assert!(OverrideTarget::from_flow_bytes(&[10, 0, 0, 1], &v6_b, 1000, 443, 6, 0).is_err());
-        assert!(OverrideTarget::from_flow_bytes(&v6_a, &[10, 0, 0, 2], 1000, 443, 6, 0).is_err());
-        // Bad lengths, ports, proto, VLAN ID > 4095 must fail.
-        assert!(OverrideTarget::from_flow_bytes(&[10, 0, 0], &[1, 1, 1, 1], 1, 2, 6, 0).is_err());
-        assert!(
-            OverrideTarget::from_flow_bytes(&[10, 0, 0, 1], &[1, 1, 1, 1], 65_536, 2, 6, 0)
-                .is_err()
+        let packet = thunderwall_common::PacketMeta::from_ipv4(
+            [10, 0, 0, 1].into(),
+            [1, 1, 1, 1].into(),
+            50_000,
+            443,
+            6,
+            42,
         );
-        assert!(
-            OverrideTarget::from_flow_bytes(&[10, 0, 0, 1], &[1, 1, 1, 1], 1, 65_536, 6, 0)
-                .is_err()
+        let flow = OverrideTarget::Flow(CanonicalFlowKey::from_packet(packet).0);
+        assert_eq!(
+            flow,
+            OverrideTarget::Flow(CanonicalFlowKey::from_packet(packet.reversed()).0)
         );
-        assert!(
-            OverrideTarget::from_flow_bytes(&[10, 0, 0, 1], &[1, 1, 1, 1], 1, 2, 256, 0).is_err()
-        );
-        assert!(
-            OverrideTarget::from_flow_bytes(&[10, 0, 0, 1], &[1, 1, 1, 1], 1, 2, 6, 4096).is_err()
-        );
+        assert_eq!(flow.map().mask(), OverrideMap::Flow.mask());
+        assert_eq!(flow.map() as usize, 0);
+        assert_eq!(flow.to_string(), "flow:1.1.1.1:443:10.0.0.1:50000:6:42");
 
         let ip4 = OverrideTarget::parse_ip("192.0.2.1").unwrap();
         let ip6 = OverrideTarget::parse_ip("2001:db8::1").unwrap();
-        assert_eq!(ip4.mask_bit(), OVERRIDE_MASK_IPV4);
-        assert_eq!(ip4.category_slot(), 1);
-        assert_eq!(ip6.mask_bit(), OVERRIDE_MASK_IPV6);
-        assert_eq!(ip6.category_slot(), 2);
+        assert_eq!(ip4.map().mask(), OverrideMap::Ipv4.mask());
+        assert_eq!(ip4.map() as usize, 1);
+        assert_eq!(ip6.map().mask(), OverrideMap::Ipv6.mask());
+        assert_eq!(ip6.map() as usize, 2);
         assert!(OverrideTarget::parse_ip("not-an-ip").is_err());
 
         let c1 = OverrideTarget::parse_cidr("192.0.2.99/24").unwrap();
         let c2 = OverrideTarget::parse_cidr("192.0.2.0/24").unwrap();
         assert_eq!(c1, c2);
-        assert_eq!(c1.mask_bit(), OVERRIDE_MASK_CIDR);
-        assert_eq!(c1.category_slot(), 3);
+        assert_eq!(c1.map().mask(), OverrideMap::Cidr.mask());
+        assert_eq!(c1.map() as usize, 3);
         assert_eq!(c1.to_string(), "cidr:192.0.2.0/24");
 
         for bad_cidr in [
@@ -460,6 +353,6 @@ mod tests {
         assert!(OverrideOp::from_parts(Action::Allow, 60, true).is_err());
         assert!(OverrideOp::from_parts(Action::Unspecified, 60, false).is_err());
         assert!(OverrideOp::from_parts(Action::ShadowLog, 60, false).is_err());
-        assert!(OverrideOp::from_parts(Action::Drop, MAX_OVERRIDE_TTL_SEC + 1, false).is_err());
+        assert!(OverrideOp::from_parts(Action::Drop, OverrideTtl::MAX_SEC + 1, false).is_err());
     }
 }

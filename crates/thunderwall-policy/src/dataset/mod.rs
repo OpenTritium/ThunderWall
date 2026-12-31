@@ -23,9 +23,6 @@ type Directory = HashMap<Arc<str>, Arc<LiveSet>, RandomState>;
 
 const MAX_DOMAIN_LEN: usize = 255;
 
-/// Default maximum total entries permitted across all sets inside [`LiveDataSetStore`].
-pub const DEFAULT_MAX_DATASET_ENTRIES: usize = 250_000;
-
 /// Kind of live Stage 1 dataset stored in [`LiveDataSetStore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiveDataSetKind {
@@ -68,13 +65,16 @@ impl Default for LiveDataSetStore {
         Self {
             sets: Arc::new(Directory::default()),
             total_entries: 0,
-            max_total_entries: DEFAULT_MAX_DATASET_ENTRIES,
+            max_total_entries: Self::DEFAULT_MAX_ENTRIES,
         }
     }
 }
 
 impl LiveDataSetStore {
-    /// Creates an empty dataset store bounded by [`DEFAULT_MAX_DATASET_ENTRIES`].
+    /// Default total entry budget across all sets, also used when restoring snapshots.
+    pub const DEFAULT_MAX_ENTRIES: usize = 250_000;
+
+    /// Creates an empty dataset store bounded by [`Self::DEFAULT_MAX_ENTRIES`].
     pub fn new() -> Self {
         Self::default()
     }

@@ -3,6 +3,8 @@
 //! Sums are accumulated in `u64` so arbitrarily large payloads (far exceeding 131 KiB of
 //! `0xFF` words) cannot overflow before folding.
 
+use core::net::{Ipv4Addr, Ipv6Addr};
+
 /// Accumulates big-endian 16-bit words from `bytes` into a `u64` sum.
 ///
 /// An odd trailing byte is padded with a zero LSB (`u64::from(last) << 8`) per RFC 1071.
@@ -14,7 +16,7 @@ pub fn sum_bytes(bytes: &[u8]) -> u64 {
         sum += u64::from(u16::from_be_bytes(*chunk));
     }
     if let Some(&last) = rem.first() {
-        sum += u64::from(last) << 8;
+        sum += u64::from(last) << u8::BITS;
     }
     sum
 }
@@ -42,15 +44,15 @@ pub fn ones_complement_valid(pseudo_sum: u64, data: &[u8]) -> bool {
 
 /// Computes the partial IPv4 L4 pseudo-header sum for `TCP`/`UDP`.
 #[inline]
-pub fn ipv4_pseudo_sum(src: [u8; 4], dst: [u8; 4], proto: u8, len: u32) -> u64 {
-    sum_bytes(&src) + sum_bytes(&dst) + u64::from(proto) + u64::from(len)
+pub fn ipv4_pseudo_sum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, len: u32) -> u64 {
+    sum_bytes(&src.octets()) + sum_bytes(&dst.octets()) + u64::from(proto) + u64::from(len)
 }
 
 /// Computes the partial IPv6 L4 pseudo-header sum for `TCP`/`UDP`/`ICMPv6`.
 #[inline]
-pub fn ipv6_pseudo_sum(src: [u8; 16], dst: [u8; 16], proto: u8, len: u32) -> u64 {
-    sum_bytes(&src)
-        + sum_bytes(&dst)
+pub fn ipv6_pseudo_sum(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, len: u32) -> u64 {
+    sum_bytes(&src.octets())
+        + sum_bytes(&dst.octets())
         + u64::from(len >> 16)
         + u64::from(len & 0xFFFF)
         + u64::from(proto)
@@ -77,8 +79,8 @@ mod tests {
         assert_eq!(sum_bytes(&[0xAB]), 0xAB00);
         assert_eq!(sum_bytes(&[0x12, 0x34, 0x56]), 0x1234 + 0x5600);
 
-        let src = [10, 0, 0, 1];
-        let dst = [10, 0, 0, 2];
+        let src = Ipv4Addr::from([10, 0, 0, 1]);
+        let dst = Ipv4Addr::from([10, 0, 0, 2]);
         let mut msg = [0x45u8, 0x00, 0x00, 0x00, 0x12, 0x34, 0x7F];
         let pseudo = ipv4_pseudo_sum(src, dst, 17, msg.len() as u32);
         let csum = ones_complement_checksum(pseudo, &msg);
@@ -91,8 +93,8 @@ mod tests {
 
     #[test]
     fn ipv6_pseudo_sum_includes_high_length_word_and_roundtrips() {
-        let src = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let dst = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let src = Ipv6Addr::from([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let dst = Ipv6Addr::from([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
         let base = ipv6_pseudo_sum(src, dst, 6, 0x0000_0010);
         let with_high = ipv6_pseudo_sum(src, dst, 6, 0x0002_0010);
         assert_eq!(with_high - base, 2);

@@ -5,6 +5,27 @@ use core::fmt;
 use core::mem::{align_of, size_of};
 use core::num::NonZeroU32;
 
+/// Empty slot in raw 32-bit index tables. The typed indices below encode it as `None`.
+pub(crate) const NO_SLOT: u32 = u32::MAX;
+
+/// Slab and LRU slot counts must also fit below the reserved index.
+#[track_caller]
+pub(crate) fn slot_count(capacity: usize) -> u32 {
+    let count = u32::try_from(capacity).expect("capacity exceeds u32 index space");
+    assert!(count < NO_SLOT, "capacity reaches the reserved slot index");
+    count
+}
+
+/// A power-of-two table at most half full keeps linear probing bounded.
+#[track_caller]
+pub(crate) fn probe_table_len(capacity: usize) -> usize {
+    assert!(capacity > 0, "indexed capacity must be at least 1");
+    capacity
+        .checked_mul(2)
+        .and_then(usize::checked_next_power_of_two)
+        .expect("index table size overflow")
+}
+
 macro_rules! define_slot_idx {
     ($name:ident, $doc:literal) => {
         #[doc = $doc]
@@ -77,6 +98,33 @@ const _: () = assert!(size_of::<Option<Stage2Idx>>() == 4 && align_of::<Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_counts_and_probe_tables_have_distinct_lower_bounds() {
+        assert_eq!(slot_count(0), 0);
+        assert_eq!(slot_count(u32::MAX as usize - 1), u32::MAX - 1);
+        assert_eq!(probe_table_len(1), 2);
+        assert_eq!(probe_table_len(8), 16);
+        assert_eq!(probe_table_len(9), 32);
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved slot index")]
+    fn slot_count_rejects_the_sentinel() {
+        slot_count(u32::MAX as usize);
+    }
+
+    #[test]
+    #[should_panic(expected = "at least 1")]
+    fn probe_table_rejects_empty_capacity() {
+        probe_table_len(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "index table size overflow")]
+    fn probe_table_rejects_overflow_when_rounding_up() {
+        probe_table_len(usize::MAX / 2);
+    }
 
     #[test]
     fn slot_indices_preserve_raw_values_order_and_niche_representation() {

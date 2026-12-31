@@ -6,16 +6,40 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::sync::Arc;
 
-use super::netdev::if_nametoindex;
+use super::netdev::{if_nametoindex, poll_rings};
 use super::umem::{MmapRing, UmemRegion};
 use super::{getsockopt_mmap_offsets, setsockopt};
-use crate::afxdp_abi::{
-    AF_XDP, SockaddrXdp, ValidatedAfXdpConfig, XDP_PGOFF_RX_RING, XDP_PGOFF_TX_RING, XDP_RX_RING,
-    XDP_SHARED_UMEM, XDP_TX_RING, XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING,
-    XDP_UMEM_PGOFF_COMPLETION_RING, XDP_UMEM_PGOFF_FILL_RING, XDP_UMEM_REG, XDP_USE_NEED_WAKEUP,
-    XdpDesc, XdpUmemReg,
+use crate::afxdp_abi::{ValidatedAfXdpConfig, XdpBindMode, XdpDesc};
+use libc::{
+    AF_XDP, XDP_COPY, XDP_PGOFF_RX_RING, XDP_PGOFF_TX_RING, XDP_RX_RING, XDP_SHARED_UMEM,
+    XDP_TX_RING, XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING, XDP_UMEM_PGOFF_COMPLETION_RING,
+    XDP_UMEM_PGOFF_FILL_RING, XDP_UMEM_REG, XDP_USE_NEED_WAKEUP, XDP_ZEROCOPY,
 };
-use crate::poller::POLLIN_BIT;
+
+fn bind_address(
+    ifindex: u32,
+    queue_id: u32,
+    mode: XdpBindMode,
+    shared_umem_fd: Option<RawFd>,
+) -> libc::sockaddr_xdp {
+    // A peer inherits copy/need-wakeup from the primary. Linux rejects these flags on peers.
+    let (flags, fd) = if let Some(fd) = shared_umem_fd {
+        (XDP_SHARED_UMEM, fd.cast_unsigned())
+    } else {
+        let copy = match mode {
+            XdpBindMode::Copy => XDP_COPY,
+            XdpBindMode::ZeroCopy => XDP_ZEROCOPY,
+        };
+        (copy | XDP_USE_NEED_WAKEUP, 0)
+    };
+    libc::sockaddr_xdp {
+        sxdp_family: AF_XDP.cast_unsigned() as u16,
+        sxdp_flags: flags,
+        sxdp_ifindex: ifindex,
+        sxdp_queue_id: queue_id,
+        sxdp_shared_umem_fd: fd,
+    }
+}
 
 /// Bound Linux `AF_XDP` socket with dedicated Fill/Completion/RX/TX rings.
 #[derive(Debug)]
@@ -64,7 +88,7 @@ impl AfXdpSocket {
             "primary"
         };
         if shared_umem_fd.is_none() {
-            let reg = XdpUmemReg {
+            let reg = libc::xdp_umem_reg {
                 addr: umem.as_u64(),
                 len: umem.len() as u64,
                 chunk_size: umem.chunk_size(),
@@ -100,25 +124,30 @@ impl AfXdpSocket {
             offsets.cr,
         )
         .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap comp: {e}")))?;
-        let rx = MmapRing::mmap_socket_ring(sock_fd, XDP_PGOFF_RX_RING, ring_depth, offsets.rx)
-            .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap rx: {e}")))?;
-        let tx = MmapRing::mmap_socket_ring(sock_fd, XDP_PGOFF_TX_RING, ring_depth, offsets.tx)
-            .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap tx: {e}")))?;
+        let rx = MmapRing::mmap_socket_ring(
+            sock_fd,
+            XDP_PGOFF_RX_RING.cast_unsigned(),
+            ring_depth,
+            offsets.rx,
+        )
+        .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap rx: {e}")))?;
+        let tx = MmapRing::mmap_socket_ring(
+            sock_fd,
+            XDP_PGOFF_TX_RING.cast_unsigned(),
+            ring_depth,
+            offsets.tx,
+        )
+        .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap tx: {e}")))?;
 
-        // On Linux 6.12 `net/xdp/xsk.c`, `XDP_SHARED_UMEM` inherits copy/need-wakeup mode
-        // from the primary socket and rejects `XDP_COPY` or `XDP_USE_NEED_WAKEUP` with EINVAL.
-        let (flags, umem_fd_arg) = if let Some(primary_fd) = shared_umem_fd {
-            (XDP_SHARED_UMEM, primary_fd.cast_unsigned())
-        } else {
-            (cfg.bind_mode().sxdp_flag() | XDP_USE_NEED_WAKEUP, 0)
-        };
-        let addr = SockaddrXdp::new(flags, ifindex, queue_id, umem_fd_arg);
+        let addr = bind_address(ifindex, queue_id, cfg.bind_mode(), shared_umem_fd);
+        let flags = addr.sxdp_flags;
+        let umem_fd_arg = addr.sxdp_shared_umem_fd;
         // SAFETY: `addr` is a properly initialized `struct sockaddr_xdp` matching kernel ABI.
         let rc = unsafe {
             libc::bind(
                 sock_fd,
                 (&raw const addr).cast::<libc::sockaddr>(),
-                libc::socklen_t::try_from(size_of::<SockaddrXdp>())
+                libc::socklen_t::try_from(size_of::<libc::sockaddr_xdp>())
                     .map_err(|_| io::Error::other("sockaddr size overflow"))?,
             )
         };
@@ -197,15 +226,7 @@ impl AfXdpSocket {
     /// Wakes the kernel RX refill path if `XDP_RING_NEED_WAKEUP` is set on the Fill ring.
     pub fn wakeup_rx_if_needed(&self) {
         if self.fill.needs_wakeup() {
-            let mut pfd = libc::pollfd {
-                fd: self.fd.as_raw_fd(),
-                events: POLLIN_BIT,
-                revents: 0,
-            };
-            // SAFETY: Single valid `pollfd` with non-blocking timeout `0`.
-            unsafe {
-                let _ = libc::poll(&raw mut pfd, 1, 0);
-            }
+            let _ = poll_rings([(self.raw_fd(), false)], 0);
         }
     }
 
@@ -266,10 +287,16 @@ impl AfXdpSocket {
         true
     }
 
-    /// Returns `true` when the TX ring cannot currently accept another descriptor.
-    pub fn tx_is_full(&mut self) -> bool {
-        let avail = self.tx.size.wrapping_sub(self.tx.prod_pending());
-        avail == 0
+    /// Waits for activity on either port. Each port only requests `POLLOUT` if its own TX ring is full.
+    ///
+    /// # Errors
+    /// Returns the `poll(2)` error unless interrupted by a signal.
+    pub fn poll_pair(&self, peer: &Self, timeout_ms: i32) -> io::Result<usize> {
+        let interests = [self, peer].map(|socket| {
+            let tx_full = socket.tx.prod_pending() == socket.tx.size;
+            (socket.raw_fd(), tx_full)
+        });
+        poll_rings(interests, timeout_ms)
     }
 
     /// Kicks the kernel TX path when `XDP_RING_NEED_WAKEUP` is set and descriptors are pending.
@@ -286,6 +313,30 @@ impl AfXdpSocket {
                     0,
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_primary_socket_sets_bind_mode_and_wakeup() {
+        for (mode, flag) in [
+            (XdpBindMode::Copy, XDP_COPY),
+            (XdpBindMode::ZeroCopy, XDP_ZEROCOPY),
+        ] {
+            let primary = bind_address(7, 3, mode, None);
+            assert_eq!(i32::from(primary.sxdp_family), AF_XDP);
+            assert_eq!(primary.sxdp_ifindex, 7);
+            assert_eq!(primary.sxdp_queue_id, 3);
+            assert_eq!(primary.sxdp_flags, flag | XDP_USE_NEED_WAKEUP);
+            assert_eq!(primary.sxdp_shared_umem_fd, 0);
+
+            let peer = bind_address(8, 3, mode, Some(19));
+            assert_eq!(peer.sxdp_flags, XDP_SHARED_UMEM);
+            assert_eq!(peer.sxdp_shared_umem_fd, 19);
         }
     }
 }

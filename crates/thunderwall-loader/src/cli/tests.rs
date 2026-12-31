@@ -451,6 +451,9 @@ fn wasm_flags_parse_and_validate_min_memory() {
         "--iface-b",
         "eth2",
     ];
+    let defaults = parse_args_from(base.into_iter().map(str::to_owned)).unwrap();
+    assert_eq!(defaults.wasm_fuel, WasmFuel::DEFAULT);
+    assert_eq!(defaults.wasm_max_mem_bytes, WasmMemoryLimit::DEFAULT);
     let wasm_cfg = parse_args_from(
         base.into_iter()
             .chain([

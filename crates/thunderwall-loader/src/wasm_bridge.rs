@@ -124,7 +124,7 @@ impl WasmPluginBundle {
     ///
     /// # Errors
     /// Returns an error if engine creation fails, any plugin fails validation/compilation, or
-    /// the plugin count exceeds `thunderwall_wasm::MAX_PLUGINS`.
+    /// the plugin count exceeds `thunderwall_wasm::PluginRegistry::MAX_PLUGINS`.
     pub unsafe fn load_bundle(
         specs: &[WasmPluginSpec],
         max_memory_bytes: WasmMemoryLimit,

@@ -1,13 +1,6 @@
-//! Pure-Rust hashing helpers (zero external dependencies, zero heap allocation).
-//!
-//! FNV-1a and `eTLD+1` helpers live in `thunderwall_common::hash` and are re-exported here
-//! for convenience within `thunderwall-dpi`.
-
-pub use thunderwall_common::hash::{extract_etld1, fnv1a_32, fnv1a_64, fnv1a_64_ascii_lower};
+//! Digest helpers for application fingerprints.
 
 use crate::sha256::Sha256;
-
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 /// Computes a pure-Rust FIPS 180-4 SHA-256 digest without allocating.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
@@ -20,10 +13,8 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 pub fn sha256_trunc12_hex(data: &[u8]) -> [u8; 12] {
     let digest = sha256(data);
     let mut out = [0u8; 12];
-    for idx in 0..6 {
-        let byte = digest[idx];
-        out[idx * 2] = HEX_LOWER[usize::from(byte >> 4)];
-        out[idx * 2 + 1] = HEX_LOWER[usize::from(byte & 0x0f)];
+    for (pair, byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(digest) {
+        *pair = crate::hex::byte(byte);
     }
     out
 }
@@ -32,14 +23,7 @@ pub fn sha256_trunc12_hex(data: &[u8]) -> [u8; 12] {
 mod tests {
     use super::*;
 
-    fn hex_encode(bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for &b in bytes {
-            out.push(HEX_LOWER[usize::from(b >> 4)] as char);
-            out.push(HEX_LOWER[usize::from(b & 0x0f)] as char);
-        }
-        out
-    }
+    use crate::hex::encode as hex_encode;
 
     #[test]
     fn sha256_matches_nist_vectors() {

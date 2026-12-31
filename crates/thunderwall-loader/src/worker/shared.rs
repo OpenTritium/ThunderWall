@@ -5,13 +5,13 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::{OnceLock, atomic::AtomicU32};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use aya::maps::{Array, HashMap, MapData};
 #[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
 use thunderwall_common::{
-    AllowFlowVal, BlockFlowVal, FLOW_STATE_ALLOW, FLOW_STATE_CLOSING, IpProto, L3Mtu, WorkerState,
+    AllowFlowState, AllowFlowVal, BlockFlowVal, BlockReason, IpProto, L3Mtu, WorkerState,
     XdpDeployMode,
 };
 use thunderwall_engine::{
@@ -26,8 +26,8 @@ use crate::control_bridge::{PodAllow, PodBlock, PodKey};
 use crate::lifecycle::{LifecycleAction, LifecycleTracker};
 use crate::rst_inject::{RstFlowMeta, RstMetaCache};
 use crate::worker_common::{
-    FLOW_IDLE_TIMEOUT_SEC, emit_allow_verdict_if_enabled, emit_verdict_if_enabled,
-    init_worker_pipeline, reap_worker_pipeline,
+    FLOW_TIMEOUT_SEC, emit_allow_verdict_if_enabled, emit_verdict_if_enabled, init_worker_pipeline,
+    reap_worker_pipeline,
 };
 
 use super::l1::emit_rst_pair_direct;
@@ -36,7 +36,6 @@ use super::{
     open_pinned_hash_map, tx::Completions,
 };
 
-const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(25);
 const LIFECYCLE_CAPACITY: usize = 4_096;
 const RST_CACHE_CAPACITY: usize = 4_096;
 const MAX_OVERRIDE_RST_MATCHES: usize = 64;
@@ -76,14 +75,14 @@ fn apply_offload(
     let rule_id = decision
         .matched_rule_index
         .unwrap_or(thunderwall_common::NO_MATCHED_RULE);
-    let key = PodKey(decision.flow_key);
+    let key = PodKey::from(decision.flow_key);
     if decision.action == RuleAction::Drop {
         let val = BlockFlowVal {
             flow_id: decision.sni_hash,
-            expire_sec: now_sec.saturating_add(FLOW_IDLE_TIMEOUT_SEC),
+            expire_sec: now_sec.saturating_add(FLOW_TIMEOUT_SEC),
             rule_id,
             flow_gen,
-            reason: 1,
+            reason: BlockReason::POLICY,
             flags: 0,
         };
         block_map.insert(&key, &PodBlock(val), 0)
@@ -96,9 +95,9 @@ fn apply_offload(
             rule_id,
             first_seen_sec: now_sec,
             last_seen_sec: now_sec,
-            timeout_sec: FLOW_IDLE_TIMEOUT_SEC,
+            timeout_sec: FLOW_TIMEOUT_SEC,
             app_proto_id: decision.app_proto_id,
-            state: FLOW_STATE_ALLOW,
+            state: AllowFlowState::ALLOW,
             flags: 0,
             reserved: [0; 16],
         };
@@ -125,14 +124,14 @@ fn handle_lifecycle_ctrl(
     if !(flags.is_syn() || flags.is_fin() || flags.is_rst()) {
         return;
     }
-    let key = PodKey(pkt.flow_key);
+    let key = PodKey::from(pkt.flow_key);
     let Ok(mut entry) = allow_map.get(&key, 0) else {
         return;
     };
     match tracker.on_tcp_ctrl(pkt.flow_key, pkt.is_forward, flags, now_sec) {
         LifecycleAction::None => {}
         LifecycleAction::MarkClosing { ttl_sec, .. } => {
-            entry.0.state = FLOW_STATE_CLOSING;
+            entry.0.state = AllowFlowState::CLOSING;
             entry.0.last_seen_sec = now_sec;
             entry.0.timeout_sec = ttl_sec;
             let _ = allow_map.insert(&key, &entry, 0);
@@ -163,14 +162,16 @@ fn update_heartbeat(
         .set(
             worker_id,
             &PodWorkerState(WorkerState {
-                heartbeat_ns: hb,
+                heartbeat_ns: hb.raw(),
                 overloaded: u32::from(overloaded),
                 reserved: 0,
             }),
             0,
         )
         .map_err(|e| format!("update WORKER_STATE_MAP[{worker_id}]: {e}"))?;
-    counters.last_heartbeat_ns.store(hb, Ordering::Relaxed);
+    counters
+        .last_heartbeat_ns
+        .store(hb.raw(), Ordering::Relaxed);
     counters.overloaded.store(overloaded, Ordering::Relaxed);
     Ok(())
 }
@@ -264,7 +265,7 @@ impl WorkerCore {
         force: bool,
         counters: &WorkerCounters,
     ) -> Result<(), String> {
-        if force || self.last_hb.elapsed() >= HEARTBEAT_INTERVAL {
+        if force || self.last_hb.elapsed() >= WorkerState::HEARTBEAT_INTERVAL {
             update_heartbeat(&mut self.ws_map, self.worker_id, overloaded, counters)?;
             self.last_hb = Instant::now();
         }

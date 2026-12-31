@@ -9,20 +9,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use thunderwall_common::{EvasionSignals, PacketMeta};
 
 use crate::control::Action;
-
-/// Numerator of the low-priority telemetry shed watermark (`3/4 = 75%`).
-pub const LOW_PRIO_SHED_NUM: usize = 3;
-
-/// Denominator of the low-priority telemetry shed watermark (`3/4 = 75%`).
-pub const LOW_PRIO_SHED_DEN: usize = 4;
-
-/// Default byte delta threshold for emitting `FlowInterimUpdate` (10 MiB).
-pub const INTERIM_BYTES_THRESHOLD: u64 = 10 * 1024 * 1024;
-
-/// Default elapsed-time threshold for emitting `FlowInterimUpdate` (60 seconds).
-pub const INTERIM_INTERVAL_SEC: u64 = 60;
 
 /// Flow closure reason emitted in `FlowSummary.close_reason`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -52,27 +41,12 @@ impl CloseReason {
     }
 }
 
-/// Directional 5-tuple metadata carried inside [`FlowEventKind::Verdict`].
-///
-/// Unlike `CanonicalFlowKey`, `src_ip`/`src_port` always identify the deciding packet's source.
-/// For `ip_version == 4`, IPv4 octets occupy bytes `[0..4]` and `[4..16]` are zeroed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct TelemetryFlowKey {
-    pub src_ip: [u8; 16],
-    pub dst_ip: [u8; 16],
-    pub src_port: u16,
-    pub dst_port: u16,
-    pub vlan_id: u16,
-    pub ip_proto: u8,
-    pub ip_version: u8,
-}
-
 /// Compact, zero-allocation flow lifecycle payload matching `FlowEvent.payload`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FlowEventKind {
     Verdict {
         policy_version: Option<Arc<str>>,
-        key: Option<TelemetryFlowKey>,
+        key: Option<PacketMeta>,
         action: Action,
         rule_index: Option<u32>,
         app_proto_id: u16,
@@ -87,7 +61,7 @@ pub enum FlowEventKind {
         dns_rcode: u8,
         fet_yes: bool,
         evasion_confidence: f32,
-        evasion_signals: u32,
+        evasion_signals: EvasionSignals,
     },
     InterimUpdate {
         total_packets: u64,
@@ -261,14 +235,10 @@ impl<T> FixedRing<T> {
     }
 }
 
-/// Overflow-free check equivalent to `len * LOW_PRIO_SHED_DEN > capacity * LOW_PRIO_SHED_NUM`.
+/// Shed above 75% occupancy. Subtracting the rounded-up free quarter avoids
+/// overflowing either side of `4 * len > 3 * capacity`.
 const fn exceeds_low_prio_watermark(len: usize, capacity: usize) -> bool {
-    if capacity == 0 {
-        return true;
-    }
-    let threshold = (capacity / LOW_PRIO_SHED_DEN) * LOW_PRIO_SHED_NUM
-        + ((capacity % LOW_PRIO_SHED_DEN) * LOW_PRIO_SHED_NUM) / LOW_PRIO_SHED_DEN;
-    len > threshold
+    capacity == 0 || len > capacity - capacity.div_ceil(4)
 }
 
 /// Dual-priority telemetry queue protecting `DROP`/alert/`Unknown` events from conventional
@@ -437,9 +407,18 @@ pub struct StatsDeltaTracker {
 }
 
 impl StatsDeltaTracker {
+    /// Byte delta that triggers an interim update by default.
+    pub const DEFAULT_BYTES_THRESHOLD: u64 = 10 * 1024 * 1024;
+    /// Seconds between interim updates for a low-volume flow.
+    pub const DEFAULT_INTERVAL_SEC: u64 = 60;
+
     /// Creates a tracker using the architecture defaults (10 MiB byte delta or 60 s elapsed).
     pub fn new(max_flows: usize) -> Self {
-        Self::with_thresholds(max_flows, INTERIM_BYTES_THRESHOLD, INTERIM_INTERVAL_SEC)
+        Self::with_thresholds(
+            max_flows,
+            Self::DEFAULT_BYTES_THRESHOLD,
+            Self::DEFAULT_INTERVAL_SEC,
+        )
     }
 
     /// Creates a tracker with explicit interim-update thresholds.
@@ -600,7 +579,7 @@ mod tests {
                 dns_rcode: 0,
                 fet_yes: false,
                 evasion_confidence: 0.0,
-                evasion_signals: 0,
+                evasion_signals: thunderwall_common::EvasionSignals::EMPTY,
             },
         }
     }
@@ -703,13 +682,23 @@ mod tests {
 
         // Strictly below both thresholds (10 MiB - 1 byte, 59 s).
         assert_eq!(
-            tracker.observe(42, 50, 1_000 + INTERIM_BYTES_THRESHOLD - 1, 159),
+            tracker.observe(
+                42,
+                50,
+                1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD - 1,
+                159
+            ),
             None
         );
 
         // Exact 10 MiB delta triggers InterimUpdate even before 60 s.
         let by_bytes = tracker
-            .observe(42, 55, 1_000 + INTERIM_BYTES_THRESHOLD, 159)
+            .observe(
+                42,
+                55,
+                1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD,
+                159,
+            )
             .expect("emit on exact 10 MiB delta");
         assert_eq!(by_bytes.flow_id, 42);
         assert_eq!(by_bytes.timestamp_unix_ms, 159_000);
@@ -717,26 +706,36 @@ mod tests {
             by_bytes.kind,
             FlowEventKind::InterimUpdate {
                 total_packets: 55,
-                total_bytes: 1_000 + INTERIM_BYTES_THRESHOLD,
+                total_bytes: 1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD,
                 duration_sec: 59,
             }
         );
 
         // After emitting at t=159, t=218 (59 s elapsed) with small byte delta does not emit.
         assert_eq!(
-            tracker.observe(42, 56, 1_000 + INTERIM_BYTES_THRESHOLD + 64, 218),
+            tracker.observe(
+                42,
+                56,
+                1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD + 64,
+                218
+            ),
             None
         );
 
         // Exact 60 s elapsed triggers InterimUpdate even with small byte delta.
         let by_time = tracker
-            .observe(42, 57, 1_000 + INTERIM_BYTES_THRESHOLD + 128, 219)
+            .observe(
+                42,
+                57,
+                1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD + 128,
+                219,
+            )
             .expect("emit on exact 60 s elapsed");
         assert_eq!(
             by_time.kind,
             FlowEventKind::InterimUpdate {
                 total_packets: 57,
-                total_bytes: 1_000 + INTERIM_BYTES_THRESHOLD + 128,
+                total_bytes: 1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD + 128,
                 duration_sec: 119,
             }
         );
@@ -752,7 +751,7 @@ mod tests {
             42,
             Action::Allow,
             80,
-            1_000 + INTERIM_BYTES_THRESHOLD + 512,
+            1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD + 512,
             250,
             CloseReason::Fin,
         );
@@ -763,7 +762,7 @@ mod tests {
             FlowEventKind::Summary {
                 final_action: Action::Allow,
                 total_packets: 80,
-                total_bytes: 1_000 + INTERIM_BYTES_THRESHOLD + 512,
+                total_bytes: 1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD + 512,
                 duration_sec: 150,
                 close_reason: CloseReason::Fin,
             }
@@ -786,19 +785,14 @@ mod tests {
 
     #[test]
     fn telemetry_flow_key_roundtrips_through_dual_ring() {
-        let mut src_ip = [0u8; 16];
-        src_ip[..4].copy_from_slice(&[198, 51, 100, 9]);
-        let mut dst_ip = [0u8; 16];
-        dst_ip[..4].copy_from_slice(&[10, 0, 0, 2]);
-        let key = TelemetryFlowKey {
-            src_ip,
-            dst_ip,
-            src_port: 54_321,
-            dst_port: 80,
-            vlan_id: 10,
-            ip_proto: 6,
-            ip_version: 4,
-        };
+        let key = PacketMeta::from_ipv4(
+            [198, 51, 100, 9].into(),
+            [10, 0, 0, 2].into(),
+            54_321,
+            80,
+            6,
+            10,
+        );
         let ring = DualTelemetryRing::new(4, 4);
         assert!(ring.push_high(FlowEventRecord {
             flow_id: 99,
@@ -820,7 +814,7 @@ mod tests {
                 dns_rcode: 3,
                 fet_yes: false,
                 evasion_confidence: 0.0,
-                evasion_signals: 0x10,
+                evasion_signals: EvasionSignals::HTTP_HOST_CONFLICT,
             },
         }));
         let batch = ring.drain_batch(4);
@@ -840,7 +834,7 @@ mod tests {
                 assert_eq!(dns_qtype, 16);
                 assert_eq!(dns_label_max_len, 32);
                 assert_eq!(dns_rcode, 3);
-                assert_eq!(evasion_signals, 0x10);
+                assert_eq!(evasion_signals, EvasionSignals::HTTP_HOST_CONFLICT);
             }
             ref other => panic!("expected Verdict, got {other:?}"),
         }

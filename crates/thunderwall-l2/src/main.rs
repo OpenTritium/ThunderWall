@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{ArgGroup, Parser};
-use thunderwall_api::MAX_OVERRIDE_TTL_SEC;
+use thunderwall_api::OverrideTtl;
 use thunderwall_l2::{
     AutoEscalator, ConnectRpcClient, ControlClient, EscalatorConfig, ExactSetThreshold,
     HeuristicConfig, HeuristicEngine, HeuristicMode, IpAllowlist, RpcClientConfig, RpcEndpoint,
@@ -227,7 +227,7 @@ async fn run() -> Result<(), String> {
             args.unsafe_allow_webhook_non_loopback,
             args.webhook_token,
             args.webhook_default_ttl_sec,
-            MAX_OVERRIDE_TTL_SEC,
+            OverrideTtl::MAX_SEC,
         )
         .map_err(|err| err.to_string())?;
         Some(cfg)

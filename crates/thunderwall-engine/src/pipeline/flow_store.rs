@@ -7,7 +7,7 @@ use thunderwall_common::{CanonicalFlowKey, MonotonicSec};
 use thunderwall_dpi::flow_slab::{EvictedFlow, FlowSlab, Stage2Slab};
 use thunderwall_dpi::parsers::ja4t::Ja4tFacts;
 use thunderwall_dpi::quic_cid::QuicCidTable;
-use thunderwall_dpi::reasm::{DEFAULT_MAX_FLOW_BYTES, ReasmSlab, ReasmStream};
+use thunderwall_dpi::reasm::{ReasmSlab, ReasmStream};
 use thunderwall_dpi::{FlowIdx, Stage2Idx};
 
 use super::pending_allow::PendingAllows;
@@ -47,7 +47,7 @@ impl FlowStore {
             stage2_slots: vec![Stage2Slot::new(); config.stage2_capacity].into_boxed_slice(),
             reasm: ReasmSlab::with_limits(
                 config.reasm_pages,
-                DEFAULT_MAX_FLOW_BYTES,
+                ReasmStream::MAX_BYTES,
                 config.max_pages_per_source,
             ),
             stage2_reasm_timeout_sec: config.stage2_reasm_timeout_sec,
@@ -223,7 +223,15 @@ mod tests {
             ..PipelineConfig::default()
         });
         let key = |proto| {
-            CanonicalFlowKey::from_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 50000, 443, proto, 0).0
+            CanonicalFlowKey::from_ipv4(
+                [10, 0, 0, 1].into(),
+                [1, 1, 1, 1].into(),
+                50000,
+                443,
+                proto,
+                0,
+            )
+            .0
         };
         let mut report = PipelineReport::default();
         let now = MonotonicSec::new(1);

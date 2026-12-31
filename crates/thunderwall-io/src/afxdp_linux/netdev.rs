@@ -6,6 +6,8 @@ use std::mem::zeroed;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 
+use thunderwall_common::MonotonicNs;
+
 /// Resolves a network interface name to its kernel `ifindex`.
 ///
 /// # Errors
@@ -227,33 +229,21 @@ impl Drop for PromiscGuard {
     }
 }
 
-/// Blocks on `poll(2)` for one or more `AF_XDP` socket file descriptors.
-///
-/// # Errors
-/// Returns [`io::Error`] if `poll(2)` fails with an error other than `EINTR`.
-pub fn poll_fds(fds: &[(RawFd, i16)], timeout_ms: i32) -> io::Result<usize> {
-    const STACK_CAP: usize = 8;
-    let mut stack = [libc::pollfd {
-        fd: -1,
-        events: 0,
+/// Always wait for RX. A writable peer must not wake a worker waiting for space
+/// on a different full TX ring. Build exactly one pollfd per socket, on the stack.
+pub(super) fn poll_rings<const N: usize>(
+    rings: [(RawFd, bool); N],
+    timeout_ms: i32,
+) -> io::Result<usize> {
+    let mut pfds = rings.map(|(fd, tx_full)| libc::pollfd {
+        fd,
+        events: if tx_full {
+            libc::POLLIN | libc::POLLOUT
+        } else {
+            libc::POLLIN
+        },
         revents: 0,
-    }; STACK_CAP];
-    let mut heap = Vec::new();
-    let pfds: &mut [libc::pollfd] = if fds.len() <= STACK_CAP {
-        for (dst, &(fd, events)) in stack.iter_mut().zip(fds) {
-            dst.fd = fd;
-            dst.events = events;
-        }
-        &mut stack[..fds.len()]
-    } else {
-        heap.reserve(fds.len());
-        heap.extend(fds.iter().map(|&(fd, events)| libc::pollfd {
-            fd,
-            events,
-            revents: 0,
-        }));
-        heap.as_mut_slice()
-    };
+    });
     // SAFETY: `pfds` is a valid contiguous buffer of `pollfd` entries matching `pfds.len()`.
     let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
     if rc < 0 {
@@ -270,7 +260,7 @@ pub fn poll_fds(fds: &[(RawFd, i16)], timeout_ms: i32) -> io::Result<usize> {
 ///
 /// # Errors
 /// Returns [`io::Error`] if `clock_gettime(CLOCK_MONOTONIC)` fails.
-pub fn clock_monotonic_ns() -> io::Result<u64> {
+pub fn clock_monotonic_ns() -> io::Result<MonotonicNs> {
     // SAFETY: `timespec` is plain-old-data initialized by `clock_gettime`.
     let mut ts: libc::timespec = unsafe { zeroed() };
     let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
@@ -281,5 +271,7 @@ pub fn clock_monotonic_ns() -> io::Result<u64> {
         .map_err(|_| io::Error::other("negative CLOCK_MONOTONIC seconds"))?;
     let nsec = u64::try_from(ts.tv_nsec)
         .map_err(|_| io::Error::other("negative CLOCK_MONOTONIC nanoseconds"))?;
-    Ok(sec.saturating_mul(1_000_000_000).saturating_add(nsec))
+    Ok(MonotonicNs::new(
+        sec.saturating_mul(1_000_000_000).saturating_add(nsec),
+    ))
 }

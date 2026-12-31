@@ -9,7 +9,7 @@ use thunderwall_api::{
     Action as ApiAction, OverrideOp, OverrideTarget, OverrideTtl, Scope, TokenAuthorizer,
     TokenEntry, ValidatedOverride,
 };
-use thunderwall_common::IpCidr;
+use thunderwall_common::{EvasionSignals, IpCidr, PacketMeta};
 use thunderwall_l2::webhook::serve_webhook_listener;
 use thunderwall_l2::{
     AutoEscalator, ConnectRpcClient, ControlClient, EscalatorConfig, IpAllowlist, RpcClientConfig,
@@ -123,7 +123,7 @@ fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
                     src_ip: attacker,
                     dst_port: Some(port),
                     action: ApiAction::ShadowLog,
-                    evasion_signals: 0x20,
+                    evasion_signals: EvasionSignals::HTTP_CL_TE_CONFLICT,
                 },
                 100
             )
@@ -139,7 +139,8 @@ fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
                     src_ip: safe,
                     dst_port: Some(80),
                     action: ApiAction::Drop,
-                    evasion_signals: 0x30,
+                    evasion_signals: EvasionSignals::HTTP_CL_TE_CONFLICT
+                        | EvasionSignals::HTTP_HOST_CONFLICT,
                 },
                 100
             )
@@ -152,7 +153,7 @@ fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
         src_ip: attacker,
         dst_port: Some(80),
         action: ApiAction::Drop,
-        evasion_signals: 0x20,
+        evasion_signals: EvasionSignals::HTTP_CL_TE_CONFLICT,
     };
     assert!(esc.observe(hit, 100).is_none());
     let act = esc.observe(hit, 101).expect("second hit escalates");
@@ -174,7 +175,7 @@ fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
         src_ip: attacker,
         dst_port: Some(80),
         action: ApiAction::Drop,
-        evasion_signals: 0,
+        evasion_signals: EvasionSignals::EMPTY,
     };
     assert!(esc.observe(plain_drop, 240).is_none());
 
@@ -187,7 +188,7 @@ fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
                 src_ip: scanner,
                 dst_port: Some(port),
                 action: ApiAction::Drop,
-                evasion_signals: 0,
+                evasion_signals: EvasionSignals::EMPTY,
             },
             300,
         );
@@ -203,7 +204,7 @@ fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
             src_ip: third,
             dst_port: Some(443),
             action: ApiAction::Drop,
-            evasion_signals: 0,
+            evasion_signals: EvasionSignals::EMPTY,
         },
         305,
     );
@@ -317,20 +318,20 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
     .await
     .expect("telemetry subscriber registered");
 
-    let mk_verdict = |ip: [u8; 4], sig: u32| {
+    let mk_verdict = |ip: Ipv4Addr, sig: u32| {
         let mut v = FlowVerdict {
             action: EnumValue::Known(Action::ACTION_DROP),
             evasion_signals: sig,
             ..FlowVerdict::default()
         };
-        *v.key.get_or_insert_default() = FlowKey {
-            src_ip: ip.to_vec(),
-            dst_ip: vec![10, 1, 0, 2],
-            src_port: 50_000,
-            dst_port: 80,
-            ip_proto: 6,
-            ..FlowKey::default()
-        };
+        *v.key.get_or_insert_default() = FlowKey::from(PacketMeta::from_ipv4(
+            ip,
+            Ipv4Addr::new(10, 1, 0, 2),
+            50_000,
+            80,
+            6,
+            0,
+        ));
         FlowEvent {
             flow_id: 1,
             payload: Some(EventPayload::Verdict(Box::new(v))),
@@ -341,8 +342,8 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
     state.publish_event_batch(FlowEventBatch {
         sequence: 1,
         events: vec![
-            mk_verdict([10, 1, 0, 99], 0x20),
-            mk_verdict([198, 51, 100, 20], 0x20),
+            mk_verdict([10, 1, 0, 99].into(), 0x20),
+            mk_verdict([198, 51, 100, 20].into(), 0x20),
         ],
         ..FlowEventBatch::default()
     });

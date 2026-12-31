@@ -12,6 +12,7 @@ use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use connectrpc::http::Uri;
 use thunderwall_api::OverrideTtl;
 use thunderwall_common::IpCidr;
+use thunderwall_rpc::connection::ReconnectBackoff;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
     Action, FirewallControlClient, FirewallTelemetryClient, FlowEventBatch, FlowOverrideRequest,
@@ -22,8 +23,6 @@ use tokio::sync::{mpsc, watch};
 use crate::escalator::{AutoEscalator, extract_verdict_signal};
 use crate::heuristics::{HeuristicEngine, HeuristicKind};
 
-const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
-const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const TELEMETRY_BATCH_SIZE: u32 = 64;
 const DISPATCH_QUEUE_CAP: usize = 256;
 const DISPATCH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -468,7 +467,7 @@ pub async fn run_telemetry_loop(
         spawn_override_dispatcher(dispatch_client, DISPATCH_QUEUE_CAP);
 
     let include_allow_verdicts = heuristics.as_ref().is_some_and(HeuristicEngine::is_enabled);
-    let mut backoff = INITIAL_BACKOFF;
+    let mut backoff = ReconnectBackoff::default();
     'outer: loop {
         if *shutdown.borrow() {
             break 'outer;
@@ -490,21 +489,20 @@ pub async fn run_telemetry_loop(
         };
         let mut stream = match stream_res {
             Ok(s) => {
-                backoff = INITIAL_BACKOFF;
+                backoff.reset();
                 s
             }
             Err(err) => {
                 tracing::warn!(
                     target: "thunderwall_l2::client",
                     error = %err,
-                    retry_ms = backoff.as_millis(),
+                    retry_ms = backoff.delay().as_millis(),
                     "L2_TELEMETRY subscribe failed"
                 );
                 tokio::select! {
-                    () = tokio::time::sleep(backoff) => {}
+                    () = tokio::time::sleep(backoff.next_delay()) => {}
                     _ = shutdown.changed() => break 'outer,
                 }
-                backoff = (backoff * 2).min(MAX_BACKOFF);
                 continue;
             }
         };
@@ -578,10 +576,9 @@ pub async fn run_telemetry_loop(
         }
 
         tokio::select! {
-            () = tokio::time::sleep(backoff) => {}
+            () = tokio::time::sleep(backoff.next_delay()) => {}
             _ = shutdown.changed() => break 'outer,
         }
-        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 
     shutdown_dispatcher(dispatch_tx, dispatch_handle).await;

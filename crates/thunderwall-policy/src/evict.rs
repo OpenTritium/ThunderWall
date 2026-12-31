@@ -37,50 +37,29 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use std::net::IpAddr;
 use thunderwall_common::hash::{extract_etld1, is_two_part_suffix};
 use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, IpCidr, Ja4Hash};
 
 use crate::compiler::PolicySnapshot;
 use crate::dataset::LiveDataSetStore;
-use crate::index::PacketMeta;
 use crate::ir::{CmpOp, CompiledRule, ExprArena, ExprNode, FieldId, StrOp};
 use crate::logic::{self, BoolStep, TriBool, from_bool};
 use crate::{CandidateMask2048, RuleAction, RuleMode};
+use thunderwall_common::PacketMeta;
 
 /// Sentinel stored for rules that cannot match any established fingerprint.
 const NO_ROOT: u32 = u32::MAX;
 
 /// Compact established-flow fingerprint derived from an L0 `AllowFlowMap` entry and its
 /// canonical tuple.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EstablishedFingerprint {
-    pub src_ip: [u8; 16],
-    pub dst_ip: [u8; 16],
-    pub ip_version: u8,
-    pub ip_proto: u8,
-    pub src_port: u16,
-    pub dst_port: u16,
-    pub vlan_id: u16,
+    pub meta: PacketMeta,
     pub sni_hash: DomainHash,
     pub etld1_hash: Etld1Hash,
     pub ja4_hash: Ja4Hash,
     pub app_proto_id: AppProtoId,
-}
-
-impl EstablishedFingerprint {
-    /// Converts the L3/L4 portion of this fingerprint to a [`PacketMeta`] for bit-vector lookup.
-    #[inline]
-    pub const fn to_packet_meta(&self) -> PacketMeta {
-        PacketMeta {
-            src_ip: self.src_ip,
-            dst_ip: self.dst_ip,
-            ip_version: self.ip_version,
-            ip_proto: self.ip_proto,
-            src_port: self.src_port,
-            dst_port: self.dst_port,
-            vlan_id: self.vlan_id,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,8 +88,7 @@ enum EvictNode {
     CmpIp {
         field: FieldId,
         eq: bool,
-        addr: [u8; 16],
-        ip_version: u8,
+        addr: IpAddr,
     },
     InCidrList {
         field: FieldId,
@@ -349,17 +327,15 @@ impl EvictionIndex {
                     range: start..self.u64_pool.len(),
                 }
             }
-            ExprNode::CmpIp {
-                field,
-                eq,
-                addr,
-                ip_version,
-            } if matches!(field, FieldId::SrcIp | FieldId::DstIp) => EvictNode::CmpIp {
-                field: *field,
-                eq: *eq,
-                addr: *addr,
-                ip_version: *ip_version,
-            },
+            ExprNode::CmpIp { field, eq, addr }
+                if matches!(field, FieldId::SrcIp | FieldId::DstIp) =>
+            {
+                EvictNode::CmpIp {
+                    field: *field,
+                    eq: *eq,
+                    addr: *addr,
+                }
+            }
             ExprNode::InCidrList { field, range }
                 if matches!(field, FieldId::SrcIp | FieldId::DstIp) =>
             {
@@ -642,19 +618,9 @@ impl EvictionIndex {
                 let actual = read_meta_u64(*field, fp);
                 from_bool(self.u64_pool[range.clone()].contains(&actual))
             }
-            EvictNode::CmpIp {
-                field,
-                eq,
-                addr,
-                ip_version,
-            } => {
+            EvictNode::CmpIp { field, eq, addr } => {
                 let ip = read_ip(*field, fp);
-                let matched = fp.ip_version == *ip_version
-                    && if *ip_version == 4 {
-                        ip[..4] == addr[..4]
-                    } else {
-                        ip[..] == addr[..]
-                    };
+                let matched = ip == *addr;
                 from_bool(matched == *eq)
             }
             EvictNode::InCidrList { field, range } => {
@@ -662,7 +628,7 @@ impl EvictionIndex {
                 from_bool(
                     self.cidr_pool[range.clone()]
                         .iter()
-                        .any(|cidr| cidr.matches_bytes(ip, fp.ip_version)),
+                        .any(|cidr| cidr.contains(ip)),
                 )
             }
             EvictNode::HashCmp { eq, hash } => {
@@ -784,7 +750,7 @@ impl PolicySnapshot {
         if eviction.is_empty() {
             return None;
         }
-        let meta = fp.to_packet_meta();
+        let meta = fp.meta;
         let mut candidates = self.index().candidates(&meta);
         candidates.and_with(&eviction.active_mask);
         if candidates.is_empty() {
@@ -874,19 +840,19 @@ fn lower_cmp_str(field: FieldId, op: StrOp, raw: &str) -> EvictNode {
 #[inline]
 fn read_meta_u64(field: FieldId, fp: &EstablishedFingerprint) -> u64 {
     match field {
-        FieldId::IpProto => u64::from(fp.ip_proto),
-        FieldId::DstPort => u64::from(fp.dst_port),
-        FieldId::SrcPort => u64::from(fp.src_port),
-        FieldId::VlanId => u64::from(fp.vlan_id),
+        FieldId::IpProto => u64::from(fp.meta.ip_proto),
+        FieldId::DstPort => u64::from(fp.meta.dst_port),
+        FieldId::SrcPort => u64::from(fp.meta.src_port),
+        FieldId::VlanId => u64::from(fp.meta.vlan_id),
         _ => 0,
     }
 }
 
 #[inline]
-const fn read_ip(field: FieldId, fp: &EstablishedFingerprint) -> &[u8; 16] {
+const fn read_ip(field: FieldId, fp: &EstablishedFingerprint) -> IpAddr {
     match field {
-        FieldId::SrcIp => &fp.src_ip,
-        _ => &fp.dst_ip,
+        FieldId::SrcIp => fp.meta.ips.src(),
+        _ => fp.meta.ips.dst(),
     }
 }
 

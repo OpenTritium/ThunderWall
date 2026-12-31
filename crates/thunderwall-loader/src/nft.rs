@@ -12,14 +12,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use thunderwall_common::{FailMode, MAX_QUEUES_PER_PORT};
 
-/// Base `ct mark` / `meta mark` value for allowed offloaded flows (low 24 bits hold generation).
-pub const NFQ_MARK_ALLOW_BASE: u32 = 0xA000_0000;
 /// `ct mark` / `meta mark` value for silently dropped offloaded flows.
-pub const NFQ_MARK_BLOCK: u32 = 0xB000_0000;
+pub(crate) const NFQ_MARK_BLOCK: u32 = 0xB000_0000;
 /// Transient `meta mark` value requesting TCP RST rejection before committing `NFQ_MARK_BLOCK`.
-pub const NFQ_MARK_BLOCK_RST: u32 = 0xB000_0001;
-
-const ALLOW_GEN_MASK: u32 = 0x00FF_FFFF;
+pub(crate) const NFQ_MARK_BLOCK_RST: u32 = NFQ_MARK_BLOCK | 1;
 
 /// Validated `nftables` table identifier (`1..=63`, starts with ASCII letter or `'_'`,
 /// remaining characters in `[a-zA-Z0-9_-]`).
@@ -246,13 +242,17 @@ impl NfqueueRange {
 pub struct AllowGen(NonZeroU32);
 
 impl AllowGen {
+    // The low 24 bits carry the generation. The prefix identifies an allow mark.
+    const MASK: u32 = 0x00FF_FFFF;
+    const MARK_BASE: u32 = 0xA000_0000;
+
     /// Initial generation (`1`).
     pub const INITIAL: Self = Self(NonZeroU32::MIN);
 
     /// Wraps `raw` if it lies within `1..=0x00FF_FFFF`.
     #[inline]
     pub const fn new(raw: u32) -> Option<Self> {
-        if raw > ALLOW_GEN_MASK {
+        if raw > Self::MASK {
             return None;
         }
         let Some(nz) = NonZeroU32::new(raw) else {
@@ -265,7 +265,7 @@ impl AllowGen {
     #[inline]
     #[must_use]
     pub const fn next(self) -> Self {
-        let next = (self.0.get() + 1) & ALLOW_GEN_MASK;
+        let next = (self.0.get() + 1) & Self::MASK;
         match NonZeroU32::new(next) {
             Some(nz) => Self(nz),
             None => Self::INITIAL,
@@ -281,7 +281,7 @@ impl AllowGen {
     /// Returns the full `ct mark` / `meta mark` encoding this generation.
     #[inline]
     pub const fn mark(self) -> u32 {
-        NFQ_MARK_ALLOW_BASE | self.0.get()
+        Self::MARK_BASE | self.0.get()
     }
 }
 

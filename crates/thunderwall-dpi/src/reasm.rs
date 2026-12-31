@@ -6,15 +6,11 @@ use core::net::IpAddr;
 
 use foldhash::fast::RandomState;
 
-/// Fixed page size in bytes.
-pub const PAGE_SIZE: usize = 1024;
-/// Default maximum reassembly window per flow (32 KiB).
-pub const DEFAULT_MAX_FLOW_BYTES: usize = 32_768;
-/// Maximum number of pages assignable to a single flow (`32_768 / 1024 = 32`).
-pub const MAX_PAGES_PER_FLOW: usize = DEFAULT_MAX_FLOW_BYTES / PAGE_SIZE;
+use crate::presence;
+use crate::types::{NO_SLOT, probe_table_len};
 
-const BITMAP_WORDS: usize = PAGE_SIZE / 64;
-const NONE_PAGE: u32 = u32::MAX;
+const PAGE_SIZE: usize = 1024;
+const BITMAP_WORDS: usize = presence::words_for(PAGE_SIZE);
 
 /// Errors returned by [`ReasmSlab`] when inserting a TCP segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +42,7 @@ impl std::error::Error for ReasmError {}
 /// Per-flow TCP reassembly cursor and page map backed by [`ReasmSlab`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReasmStream {
-    pages: [u32; MAX_PAGES_PER_FLOW],
+    pages: [u32; ReasmStream::MAX_PAGES],
     source: Option<IpAddr>,
     base_seq: u32,
     contiguous_len: u32,
@@ -64,10 +60,15 @@ impl Default for ReasmStream {
 }
 
 impl ReasmStream {
+    /// Hard upper bound for a flow's TCP reassembly window.
+    pub const MAX_BYTES: usize = 32 * 1024;
+    /// Page slots needed for a full window.
+    pub const MAX_PAGES: usize = Self::MAX_BYTES.div_ceil(PAGE_SIZE);
+
     /// Creates an empty stream whose `base_seq` is set by the first non-empty segment.
     pub const fn new() -> Self {
         Self {
-            pages: [NONE_PAGE; MAX_PAGES_PER_FLOW],
+            pages: [NO_SLOT; ReasmStream::MAX_PAGES],
             source: None,
             base_seq: 0,
             contiguous_len: 0,
@@ -148,17 +149,15 @@ impl ReasmPage {
 
     #[inline]
     fn is_present(&self, offset: usize) -> bool {
-        let word = offset / 64;
-        let bit = offset % 64;
-        (self.present[word] & (1u64 << bit)) != 0
+        let (word, bit) = presence::location(offset);
+        (self.present[word] & bit) != 0
     }
 
     #[inline]
     fn set_byte(&mut self, offset: usize, value: u8) {
-        let word = offset / 64;
-        let bit = offset % 64;
+        let (word, bit) = presence::location(offset);
         self.data[offset] = value;
-        self.present[word] |= 1u64 << bit;
+        self.present[word] |= bit;
     }
 
     #[inline]
@@ -210,36 +209,30 @@ impl ReasmSlab {
     /// # Panics
     /// Panics if `total_pages > u32::MAX as usize`.
     pub fn new(total_pages: usize) -> Self {
-        Self::with_limits(total_pages, DEFAULT_MAX_FLOW_BYTES, None)
+        Self::with_limits(total_pages, ReasmStream::MAX_BYTES, None)
     }
 
     /// Creates a slab with explicit per-flow byte cap and optional per-source page quota.
     ///
     /// # Panics
     /// Panics if `total_pages > u32::MAX as usize`, `max_flow_bytes == 0`, or
-    /// `max_flow_bytes > DEFAULT_MAX_FLOW_BYTES`.
+    /// `max_flow_bytes > ReasmStream::MAX_BYTES`.
     pub fn with_limits(
         total_pages: usize,
         max_flow_bytes: usize,
         max_pages_per_source: Option<usize>,
     ) -> Self {
+        let page_count = u32::try_from(total_pages).expect("total_pages exceeds u32 index space");
         assert!(
-            u32::try_from(total_pages).is_ok(),
-            "total_pages exceeds u32 index space"
-        );
-        assert!(
-            max_flow_bytes > 0 && max_flow_bytes <= DEFAULT_MAX_FLOW_BYTES,
-            "max_flow_bytes must be within 1..={DEFAULT_MAX_FLOW_BYTES}"
+            max_flow_bytes > 0 && max_flow_bytes <= ReasmStream::MAX_BYTES,
+            "max_flow_bytes must be within 1..={}",
+            ReasmStream::MAX_BYTES
         );
 
         let pages: Box<[ReasmPage]> = (0..total_pages).map(|_| ReasmPage::empty()).collect();
-        let free_list: Box<[u32]> = (0..total_pages).map(|idx| idx as u32).collect();
+        let free_list: Box<[u32]> = (0..page_count).collect();
         let (src_quotas, src_mask) = if max_pages_per_source.is_some() && total_pages > 0 {
-            let cap = total_pages
-                .checked_mul(2)
-                .and_then(usize::checked_next_power_of_two)
-                .expect("source quota table overflow")
-                .max(16);
+            let cap = probe_table_len(total_pages).max(16);
             (
                 vec![SrcQuotaEntry::default(); cap].into_boxed_slice(),
                 cap - 1,
@@ -350,7 +343,7 @@ impl ReasmSlab {
         let last_page = (end - 1) / PAGE_SIZE;
         let needed_pages = stream.pages[first_page..=last_page]
             .iter()
-            .filter(|&&idx| idx == NONE_PAGE)
+            .filter(|&&idx| idx == NO_SLOT)
             .count();
 
         if needed_pages > self.free_top {
@@ -369,7 +362,7 @@ impl ReasmSlab {
                 entry.pages_used += needed_pages as u32;
             }
             for slot in &mut stream.pages[first_page..=last_page] {
-                if *slot == NONE_PAGE {
+                if *slot == NO_SLOT {
                     self.free_top -= 1;
                     *slot = self.free_list[self.free_top];
                     stream.page_count += 1;
@@ -415,12 +408,12 @@ impl ReasmSlab {
     pub fn release(&mut self, stream: &mut ReasmStream) {
         let freed = u32::from(stream.page_count);
         for slot in &mut stream.pages {
-            if *slot != NONE_PAGE {
+            if *slot != NO_SLOT {
                 let page_idx = *slot as usize;
                 self.pages[page_idx].clear_bitmap();
                 self.free_list[self.free_top] = *slot;
                 self.free_top += 1;
-                *slot = NONE_PAGE;
+                *slot = NO_SLOT;
             }
         }
         if freed > 0 && self.max_pages_per_source.is_some() {
@@ -436,7 +429,7 @@ impl ReasmSlab {
         for (rel, &byte) in slice.iter().enumerate() {
             let pos = start + rel;
             let page_idx = stream.pages[pos / PAGE_SIZE];
-            if page_idx == NONE_PAGE {
+            if page_idx == NO_SLOT {
                 continue;
             }
             let page = &self.pages[page_idx as usize];
@@ -456,10 +449,7 @@ impl ReasmSlab {
             let n = remaining.len().min(PAGE_SIZE - off);
             let end = off + n;
             page.data[off..end].copy_from_slice(&remaining[..n]);
-            page.present[off / 64..end / 64].fill(u64::MAX);
-            if !end.is_multiple_of(64) {
-                page.present[end / 64] = (1u64 << (end % 64)) - 1;
-            }
+            presence::mark_appended(&mut page.present, off, end);
             pos += n;
             remaining = &remaining[n..];
         }
@@ -482,19 +472,15 @@ impl ReasmSlab {
         let limit = stream.highest_end();
         while pos < limit {
             let page_idx = stream.pages[pos / PAGE_SIZE];
-            if page_idx == NONE_PAGE {
+            if page_idx == NO_SLOT {
                 break;
             }
             let page = &self.pages[page_idx as usize];
             let page_off = pos % PAGE_SIZE;
-            let word_idx = page_off / 64;
-            let bit_off = page_off % 64;
-            let shifted = page.present[word_idx] >> bit_off;
-            let avail_in_word = (!shifted).trailing_zeros() as usize;
-            let max_in_word = (64 - bit_off).min(limit - pos);
-            let step = avail_in_word.min(max_in_word);
-            pos += step;
-            if step < max_in_word {
+            let page_end = PAGE_SIZE.min(page_off + (limit - pos));
+            let gap = presence::first_gap(&page.present, page_off, page_end);
+            pos += gap - page_off;
+            if gap < page_end {
                 break;
             }
         }
@@ -562,7 +548,7 @@ mod tests {
 
     #[test]
     fn source_quota_compares_all_octets_and_the_address_family() {
-        let mut slab = ReasmSlab::with_limits(8, DEFAULT_MAX_FLOW_BYTES, Some(1));
+        let mut slab = ReasmSlab::with_limits(8, ReasmStream::MAX_BYTES, Some(1));
         let v4 = IpAddr::from([10, 0, 0, 65]);
         let mut bytes = [0u8; 16];
         bytes[..4].copy_from_slice(&[10, 0, 0, 65]);
@@ -653,13 +639,13 @@ mod tests {
         let mut slab = ReasmSlab::new(64);
         let mut stream = ReasmStream::new();
 
-        let full = vec![0x42u8; DEFAULT_MAX_FLOW_BYTES];
+        let full = vec![0x42u8; ReasmStream::MAX_BYTES];
         assert_eq!(
             slab.push(&mut stream, 1, &full).unwrap(),
-            DEFAULT_MAX_FLOW_BYTES
+            ReasmStream::MAX_BYTES
         );
         assert_eq!(
-            slab.push(&mut stream, 1 + DEFAULT_MAX_FLOW_BYTES as u32, b"Z"),
+            slab.push(&mut stream, 1 + ReasmStream::MAX_BYTES as u32, b"Z"),
             Err(ReasmError::Truncated)
         );
         assert!(stream.is_truncated());
@@ -667,7 +653,7 @@ mod tests {
         // Overlap in the in-bounds prefix of an oversized segment is still flagged as overlap.
         let mut stream2 = ReasmStream::new();
         assert_eq!(slab.push(&mut stream2, 0, b"ABCD").unwrap(), 4);
-        let mut bad = vec![b'Z'; DEFAULT_MAX_FLOW_BYTES + 10];
+        let mut bad = vec![b'Z'; ReasmStream::MAX_BYTES + 10];
         bad[0] = b'Q';
         assert_eq!(
             slab.push(&mut stream2, 0, &bad),
@@ -677,7 +663,7 @@ mod tests {
 
     #[test]
     fn pool_exhaustion_source_quota_and_release_reuse() {
-        let mut slab = ReasmSlab::with_limits(4, DEFAULT_MAX_FLOW_BYTES, Some(2));
+        let mut slab = ReasmSlab::with_limits(4, ReasmStream::MAX_BYTES, Some(2));
         let mut s1 = ReasmStream::for_source(ip(7));
         let mut s2 = ReasmStream::for_source(ip(7));
         let mut s3 = ReasmStream::for_source(ip(9));
@@ -735,7 +721,7 @@ mod tests {
 
     #[test]
     fn source_quota_churn_leaves_no_tombstones_and_preserves_collision_chains() {
-        let mut slab = ReasmSlab::with_limits(8, DEFAULT_MAX_FLOW_BYTES, Some(2));
+        let mut slab = ReasmSlab::with_limits(8, ReasmStream::MAX_BYTES, Some(2));
         let cap = slab.src_quotas.len();
         let page = [b'q'; PAGE_SIZE];
 

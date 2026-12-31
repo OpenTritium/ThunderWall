@@ -136,18 +136,13 @@ fn leaf_eq(arena: &ExprArena, node_a: &ExprNode, node_b: &ExprNode) -> bool {
                 field: fa,
                 eq: ea,
                 addr: aa,
-                ip_version: va,
             },
             ExprNode::CmpIp {
                 field: fb,
                 eq: eb,
                 addr: ab,
-                ip_version: vb,
             },
-        ) => {
-            let len = if *va == 4 { 4 } else { 16 };
-            fa == fb && ea == eb && va == vb && aa[..len] == ab[..len]
-        }
+        ) => fa == fb && ea == eb && aa == ab,
         (
             ExprNode::InCidrList {
                 field: fa,

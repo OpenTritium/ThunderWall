@@ -20,9 +20,7 @@ pub use escalator::{
     AutoEscalator, EscalationAction, EscalatorConfig, VerdictSignal, extract_verdict_signal,
 };
 pub use heuristics::{
-    DnsMessageKind, EXACT_SET_CAP, ExactSetThreshold, HeuristicAction, HeuristicConfig,
-    HeuristicEngine, HeuristicKind, HeuristicMode, HeuristicSignal, Hll64,
-    extract_heuristic_signal,
+    DnsMessageKind, ExactSetThreshold, HeuristicAction, HeuristicConfig, HeuristicEngine,
+    HeuristicKind, HeuristicMode, HeuristicSignal, Hll64, extract_heuristic_signal,
 };
 pub use webhook::{WebhookConfig, serve_webhook};
-pub use window::parse_ip_pair;

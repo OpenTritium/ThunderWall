@@ -1,8 +1,7 @@
 //! Zero-allocation multi-record TLS `ClientHello` parser with `FoxIO` `JA4` fingerprinting.
 
 use thunderwall_common::InlineStr;
-
-use crate::hash::extract_etld1;
+use thunderwall_common::hash::extract_etld1;
 
 mod extensions;
 mod ja4;
@@ -14,7 +13,8 @@ mod tests;
 use extensions::{ParsedExtensions, parse_extensions};
 pub use ja4::Ja4Fingerprint;
 use ja4::{Ja4Collector, is_ip_literal};
-use view::{CollectedRecords, HandshakeView, ParsedClientHelloMeta, RecordSpan, TlsErrorStatus};
+pub(super) use view::TlsErrorStatus;
+use view::{CollectedRecords, HandshakeView, ParsedClientHelloMeta, RecordSpan};
 
 /// Maximum TLS `ClientHello` handshake body size accepted before reporting [`TlsParseStatus::Truncated`].
 pub const MAX_TLS_HANDSHAKE_BYTES: usize = 32_768;
@@ -22,7 +22,7 @@ pub const MAX_TLS_HANDSHAKE_BYTES: usize = 32_768;
 const TLS_CONTENT_HANDSHAKE: u8 = 0x16;
 const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 const TLS_RECORD_HEADER_LEN: usize = 5;
-const TLS_HANDSHAKE_HEADER_LEN: usize = 4;
+pub(super) const TLS_HANDSHAKE_HEADER_LEN: usize = 4;
 
 const EXT_SERVER_NAME: u16 = 0x0000;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
@@ -31,7 +31,10 @@ const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 const EXT_ECH: u16 = 0xfe0d;
 
 const MAX_RECORDS: usize = 128;
-const MAX_TLS_STR_BYTES: usize = 255;
+const MAX_TLS_STR_BYTES: usize = u8::MAX as usize;
+
+/// Inline ALPN value shared by TLS parsing, QUIC migration and policy evaluation.
+pub type Alpn = InlineStr<MAX_TLS_STR_BYTES>;
 
 /// Transport discriminator stamped as the first byte of a [`Ja4Fingerprint`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -97,7 +100,7 @@ impl SniField {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TlsScratch {
     sni: SniField,
-    alpn: InlineStr<MAX_TLS_STR_BYTES>,
+    alpn: Alpn,
 }
 
 impl Default for TlsScratch {
@@ -111,7 +114,7 @@ impl TlsScratch {
     pub const fn new() -> Self {
         Self {
             sni: SniField::Absent,
-            alpn: InlineStr::EMPTY,
+            alpn: Alpn::EMPTY,
         }
     }
 
@@ -167,20 +170,10 @@ pub fn parse_client_hello_body<'s>(
     scratch: &'s mut TlsScratch,
 ) -> TlsParseStatus<'s> {
     scratch.clear();
-    if hs.is_empty() {
-        return TlsParseStatus::NeedMore;
-    }
-    if hs[0] != TLS_HANDSHAKE_CLIENT_HELLO {
-        return TlsParseStatus::NotTls;
-    }
-    if hs.len() < TLS_HANDSHAKE_HEADER_LEN {
-        return TlsParseStatus::NeedMore;
-    }
-    let body_len = read_u24(&hs[1..4]);
-    if body_len > MAX_TLS_HANDSHAKE_BYTES {
-        return TlsParseStatus::Truncated;
-    }
-    let hs_end = TLS_HANDSHAKE_HEADER_LEN + body_len;
+    let hs_end = match client_hello_len(hs) {
+        Ok(len) => len,
+        Err(err) => return err.into_status(),
+    };
     if hs.len() < hs_end {
         return TlsParseStatus::NeedMore;
     }
@@ -311,11 +304,34 @@ fn parse_client_hello_view(
     })
 }
 
+/// Fast record-type check for optional enrichment before parsing a full handshake.
+#[inline]
+pub fn starts_with_handshake_record(payload: &[u8]) -> bool {
+    payload.first() == Some(&TLS_CONTENT_HANDSHAKE)
+}
+
+/// Decode a raw handshake prefix shared by TLS records and QUIC CRYPTO streams.
+/// The returned length includes the header. The body may still be incomplete.
+#[inline]
+pub(super) fn client_hello_len(hs: &[u8]) -> Result<usize, TlsErrorStatus> {
+    match hs {
+        [TLS_HANDSHAKE_CLIENT_HELLO, hi, mid, lo, ..] => {
+            let len = u32::from_be_bytes([0, *hi, *mid, *lo]) as usize;
+            if len > MAX_TLS_HANDSHAKE_BYTES {
+                return Err(TlsErrorStatus::Truncated);
+            }
+            Ok(TLS_HANDSHAKE_HEADER_LEN + len)
+        }
+        [] | [TLS_HANDSHAKE_CLIENT_HELLO, ..] => Err(TlsErrorStatus::NeedMore),
+        _ => Err(TlsErrorStatus::NotTls),
+    }
+}
+
 fn collect_client_hello_records(payload: &[u8]) -> Result<CollectedRecords, TlsErrorStatus> {
     if payload.is_empty() {
         return Err(TlsErrorStatus::NeedMore);
     }
-    if payload[0] != TLS_CONTENT_HANDSHAKE {
+    if !starts_with_handshake_record(payload) {
         return Err(TlsErrorStatus::NotTls);
     }
     if payload.len() >= 2 && payload[1] != 0x03 {
@@ -368,16 +384,13 @@ fn collect_client_hello_records(payload: &[u8]) -> Result<CollectedRecords, TlsE
 
         // Fail fast on non-ClientHello or oversized handshake headers even in a partial first record.
         let avail_len = rec_len.min(payload.len() - rec_data_start);
-        if total_len == 0 && avail_len >= 1 && payload[rec_data_start] != TLS_HANDSHAKE_CLIENT_HELLO
+        if total_len == 0 && avail_len >= TLS_HANDSHAKE_HEADER_LEN {
+            required_hs_len = Some(client_hello_len(&payload[rec_data_start..])?);
+        } else if total_len == 0
+            && avail_len > 0
+            && payload[rec_data_start] != TLS_HANDSHAKE_CLIENT_HELLO
         {
             return Err(TlsErrorStatus::NotTls);
-        }
-        if total_len == 0 && avail_len >= TLS_HANDSHAKE_HEADER_LEN {
-            let body_len = read_u24(&payload[rec_data_start + 1..rec_data_start + 4]);
-            if body_len > MAX_TLS_HANDSHAKE_BYTES {
-                return Err(TlsErrorStatus::Truncated);
-            }
-            required_hs_len = Some(TLS_HANDSHAKE_HEADER_LEN + body_len);
         } else if rec_len > MAX_TLS_HANDSHAKE_BYTES && required_hs_len.is_none() {
             return Err(TlsErrorStatus::Truncated);
         }
@@ -400,21 +413,11 @@ fn collect_client_hello_records(payload: &[u8]) -> Result<CollectedRecords, TlsE
 
         if required_hs_len.is_none() && total_len >= TLS_HANDSHAKE_HEADER_LEN {
             let hdr_view = HandshakeView::new(payload, &spans[..span_count], total_len);
-            if hdr_view.byte_at(0) != Some(TLS_HANDSHAKE_CLIENT_HELLO) {
-                return Err(TlsErrorStatus::NotTls);
+            let mut header = [0; TLS_HANDSHAKE_HEADER_LEN];
+            for (idx, byte) in header.iter_mut().enumerate() {
+                *byte = hdr_view.byte_at(idx).ok_or(TlsErrorStatus::NeedMore)?;
             }
-            let (Some(b1), Some(b2), Some(b3)) = (
-                hdr_view.byte_at(1),
-                hdr_view.byte_at(2),
-                hdr_view.byte_at(3),
-            ) else {
-                return Err(TlsErrorStatus::NeedMore);
-            };
-            let body_len = read_u24(&[b1, b2, b3]);
-            if body_len > MAX_TLS_HANDSHAKE_BYTES {
-                return Err(TlsErrorStatus::Truncated);
-            }
-            required_hs_len = Some(TLS_HANDSHAKE_HEADER_LEN + body_len);
+            required_hs_len = Some(client_hello_len(&header)?);
         } else if required_hs_len.is_none() && total_len > MAX_TLS_HANDSHAKE_BYTES {
             return Err(TlsErrorStatus::Truncated);
         }
@@ -424,9 +427,4 @@ fn collect_client_hello_records(payload: &[u8]) -> Result<CollectedRecords, TlsE
 #[inline]
 const fn is_grease(val: u16) -> bool {
     (val & 0x0f0f) == 0x0a0a && (val >> 8) == (val & 0x00ff)
-}
-
-#[inline]
-const fn read_u24(bytes: &[u8]) -> usize {
-    ((bytes[0] as usize) << 16) | ((bytes[1] as usize) << 8) | (bytes[2] as usize)
 }

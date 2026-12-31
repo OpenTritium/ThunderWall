@@ -8,97 +8,67 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
-/// `NETLINK_NETFILTER` protocol number (`<linux/netlink.h>`).
-pub const NETLINK_NETFILTER: i32 = 12;
-/// `SOL_NETLINK` socket option level (`<linux/socket.h>`).
-pub const SOL_NETLINK: i32 = 270;
-/// `NETLINK_NO_ENOBUFS` socket option (`<linux/netlink.h>`).
-pub const NETLINK_NO_ENOBUFS: i32 = 5;
+// Offline replay keeps the wire codec independent of libc. Pin each field to its wire
+// width here and check its value against the Linux bindings in every live build.
+macro_rules! netlink_fields {
+    ($($name:ident: $ty:ty = $value:expr;)+) => {$(
+        const $name: $ty = $value;
+        #[cfg(all(target_os = "linux", feature = "nfqueue"))]
+        const _: () = assert!(libc::$name == $value);
+    )+};
+}
 
-/// `NLMSG_ERROR` control message type.
-pub const NLMSG_ERROR: u16 = 0x0002;
-/// `NLM_F_REQUEST` netlink flag.
-pub const NLM_F_REQUEST: u16 = 0x0001;
-/// `NLM_F_ACK` netlink flag.
-pub const NLM_F_ACK: u16 = 0x0004;
+netlink_fields! {
+    NLMSG_ERROR: u16 = 0x0002;
+    NLM_F_REQUEST: u16 = 0x0001;
+    NLM_F_ACK: u16 = 0x0004;
+    NFNETLINK_V0: u8 = 0;
+    NFNL_SUBSYS_QUEUE: u16 = 3;
+    NFQNL_MSG_PACKET: u16 = 0;
+    NFQNL_MSG_VERDICT: u16 = 1;
+    NFQNL_MSG_CONFIG: u16 = 2;
+    NFQNL_CFG_CMD_BIND: u8 = 1;
+    NFQNL_CFG_CMD_UNBIND: u8 = 2;
+    NFQNL_COPY_PACKET: u8 = 2;
+    NFQA_PACKET_HDR: u16 = 1;
+    NFQA_VERDICT_HDR: u16 = 2;
+    NFQA_MARK: u16 = 3;
+    NFQA_IFINDEX_INDEV: u16 = 5;
+    NFQA_IFINDEX_OUTDEV: u16 = 6;
+    NFQA_PAYLOAD: u16 = 10;
+    NFQA_SKB_INFO: u16 = 14;
+    NFQA_CFG_CMD: u16 = 1;
+    NFQA_CFG_PARAMS: u16 = 2;
+    NFQA_CFG_QUEUE_MAXLEN: u16 = 3;
+    NFQA_CFG_MASK: u16 = 4;
+    NFQA_CFG_FLAGS: u16 = 5;
+    NFQA_CFG_F_FAIL_OPEN: u32 = 1 << 0;
+    NFQA_SKB_CSUMNOTREADY: u32 = 1 << 0;
+    NF_DROP: u32 = 0;
+    NF_ACCEPT: u32 = 1;
+}
 
-/// `NLMSG_HDRLEN` (bytes).
-pub const NLMSG_HDRLEN: usize = 16;
-/// `sizeof(struct nfgenmsg)` (bytes).
-pub const NFGENMSG_LEN: usize = 4;
-/// `NLA_HDRLEN` (bytes).
-pub const NLA_HDRLEN: usize = 4;
-
-/// `NFNETLINK_V0` header version.
-pub const NFNETLINK_V0: u8 = 0;
-/// `NFNL_SUBSYS_QUEUE` subsystem identifier.
-pub const NFNL_SUBSYS_QUEUE: u16 = 3;
-
-/// `NFQNL_MSG_PACKET` (kernel -> userspace).
-pub const NFQNL_MSG_PACKET: u16 = 0;
-/// `NFQNL_MSG_VERDICT` (userspace -> kernel).
-pub const NFQNL_MSG_VERDICT: u16 = 1;
-/// `NFQNL_MSG_CONFIG` (userspace -> kernel).
-pub const NFQNL_MSG_CONFIG: u16 = 2;
-/// `NFQNL_MSG_VERDICT_BATCH` (userspace -> kernel).
-pub const NFQNL_MSG_VERDICT_BATCH: u16 = 3;
-
-/// `NFQNL_CFG_CMD_BIND`.
-pub const NFQNL_CFG_CMD_BIND: u8 = 1;
-/// `NFQNL_CFG_CMD_UNBIND`.
-pub const NFQNL_CFG_CMD_UNBIND: u8 = 2;
-
-/// `NFQNL_COPY_PACKET`.
-pub const NFQNL_COPY_PACKET: u8 = 2;
-
-/// `NFQA_PACKET_HDR`.
-pub const NFQA_PACKET_HDR: u16 = 1;
-/// `NFQA_VERDICT_HDR`.
-pub const NFQA_VERDICT_HDR: u16 = 2;
-/// `NFQA_MARK`.
-pub const NFQA_MARK: u16 = 3;
-/// `NFQA_IFINDEX_INDEV`.
-pub const NFQA_IFINDEX_INDEV: u16 = 5;
-/// `NFQA_IFINDEX_OUTDEV`.
-pub const NFQA_IFINDEX_OUTDEV: u16 = 6;
-/// `NFQA_PAYLOAD`.
-pub const NFQA_PAYLOAD: u16 = 10;
-/// `NFQA_SKB_INFO`.
-pub const NFQA_SKB_INFO: u16 = 14;
-
-/// `NFQA_CFG_CMD`.
-pub const NFQA_CFG_CMD: u16 = 1;
-/// `NFQA_CFG_PARAMS`.
-pub const NFQA_CFG_PARAMS: u16 = 2;
-/// `NFQA_CFG_QUEUE_MAXLEN`.
-pub const NFQA_CFG_QUEUE_MAXLEN: u16 = 3;
-/// `NFQA_CFG_MASK`.
-pub const NFQA_CFG_MASK: u16 = 4;
-/// `NFQA_CFG_FLAGS`.
-pub const NFQA_CFG_FLAGS: u16 = 5;
-
-/// `NFQA_CFG_F_FAIL_OPEN` (accept packets when queue overflows or daemon vanishes).
-pub const NFQA_CFG_F_FAIL_OPEN: u32 = 1 << 0;
-
-/// `NFQA_SKB_CSUMNOTREADY` (L4 checksum is `CHECKSUM_PARTIAL` on locally originated skb).
-pub const NFQA_SKB_CSUMNOTREADY: u32 = 1 << 0;
-
-/// Netfilter verdict `NF_DROP`.
-pub const NF_DROP: u32 = 0;
-/// Netfilter verdict `NF_ACCEPT`.
-pub const NF_ACCEPT: u32 = 1;
-
+const NLMSG_HDRLEN: usize = 16;
+const NFGENMSG_LEN: usize = 4;
+const NLA_HDRLEN: usize = 4;
 const NLA_TYPE_MASK: u16 = 0x3FFF;
-const MIN_CONFIG_BUF_LEN: usize = 64;
-const MIN_CMD_BUF_LEN: usize = 28;
-const MIN_VERDICT_BUF_LEN: usize = 40;
+#[cfg(all(target_os = "linux", feature = "nfqueue"))]
+const _: () = {
+    assert!(NLMSG_HDRLEN == size_of::<libc::nlmsghdr>());
+    assert!(NLA_HDRLEN == size_of::<libc::nlattr>());
+    // libc exposes the complemented mask as a signed C int. Only the wire's low 16 bits apply.
+    assert!(NLA_TYPE_MASK == libc::NLA_TYPE_MASK.cast_unsigned() as u16);
+};
 
-/// Default maximum packet copy length (`0xFFFF`, covers standard and GRO-disabled packets).
-pub const DEFAULT_NFQ_COPY_RANGE: u32 = 0xFFFF;
-/// Default per-queue kernel backlog before fail-open / drop kicks in.
-pub const DEFAULT_NFQ_QUEUE_MAXLEN: u32 = 4_096;
-/// Default netlink socket receive buffer (4 MiB, best-effort).
-pub const DEFAULT_NFQ_RCVBUF_BYTES: u32 = 4 * 1024 * 1024;
+const MSG_PREFIX_LEN: usize = NLMSG_HDRLEN + NFGENMSG_LEN;
+const fn attr_len(payload_len: usize) -> usize {
+    align4(NLA_HDRLEN + payload_len)
+}
+pub(crate) const CMD_MSG_LEN: usize = MSG_PREFIX_LEN + attr_len(4);
+// Packed copy parameters, queue length, flag mask and flags.
+pub(crate) const CONFIG_MSG_LEN: usize = MSG_PREFIX_LEN + attr_len(5) + 3 * attr_len(4);
+const VERDICT_MSG_LEN: usize = MSG_PREFIX_LEN + attr_len(8);
+pub(crate) const MARKED_VERDICT_MSG_LEN: usize = VERDICT_MSG_LEN + attr_len(4);
 
 /// Encoding error for `NFQUEUE` netlink messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,25 +102,10 @@ impl NfqueueConfig {
     pub const fn new(queue_num: u16, fail_open: bool) -> Self {
         Self {
             queue_num,
-            copy_range: const {
-                match NonZeroU32::new(DEFAULT_NFQ_COPY_RANGE) {
-                    Some(v) => v,
-                    None => panic!("DEFAULT_NFQ_COPY_RANGE must be non-zero"),
-                }
-            },
-            queue_maxlen: const {
-                match NonZeroU32::new(DEFAULT_NFQ_QUEUE_MAXLEN) {
-                    Some(v) => v,
-                    None => panic!("DEFAULT_NFQ_QUEUE_MAXLEN must be non-zero"),
-                }
-            },
+            copy_range: const { NonZeroU32::new(u16::MAX as u32).unwrap() },
+            queue_maxlen: const { NonZeroU32::new(4_096).unwrap() },
             fail_open,
-            rcvbuf_bytes: const {
-                match NonZeroU32::new(DEFAULT_NFQ_RCVBUF_BYTES) {
-                    Some(v) => v,
-                    None => panic!("DEFAULT_NFQ_RCVBUF_BYTES must be non-zero"),
-                }
-            },
+            rcvbuf_bytes: const { NonZeroU32::new(4 * 1024 * 1024).unwrap() },
         }
     }
 }
@@ -208,7 +163,7 @@ fn write_header(buf: &mut [u8], total_len: usize, msg_type: u16, flags: u16, seq
 
 fn write_nlattr(buf: &mut [u8], offset: usize, attr_type: u16, payload: &[u8]) -> usize {
     let raw_len = NLA_HDRLEN + payload.len();
-    let padded_len = align4(raw_len);
+    let padded_len = attr_len(payload.len());
     buf[offset..offset + 2].copy_from_slice(&(raw_len as u16).to_ne_bytes());
     buf[offset + 2..offset + 4].copy_from_slice(&attr_type.to_ne_bytes());
     buf[offset + NLA_HDRLEN..offset + raw_len].copy_from_slice(payload);
@@ -225,15 +180,10 @@ fn encode_cfg_cmd(
     seq: u32,
     flags: u16,
 ) -> Result<usize, NfqueueConfigError> {
-    if buf.len() < MIN_CMD_BUF_LEN {
+    if buf.len() < CMD_MSG_LEN {
         return Err(NfqueueConfigError::BufferTooSmall);
     }
-    let off = write_nlattr(
-        buf,
-        NLMSG_HDRLEN + NFGENMSG_LEN,
-        NFQA_CFG_CMD,
-        &[cmd, 0, 0, 0],
-    );
+    let off = write_nlattr(buf, MSG_PREFIX_LEN, NFQA_CFG_CMD, &[cmd, 0, 0, 0]);
     write_header(
         buf,
         off,
@@ -248,7 +198,7 @@ fn encode_cfg_cmd(
 /// Encodes an `NFQNL_CFG_CMD_BIND` netlink request with `NLM_F_ACK`.
 ///
 /// # Errors
-/// Returns [`NfqueueConfigError::BufferTooSmall`] if `buf.len() < 28`.
+/// Returns [`NfqueueConfigError::BufferTooSmall`] if the command message does not fit.
 pub fn encode_bind_msg(
     buf: &mut [u8],
     queue_num: u16,
@@ -266,7 +216,7 @@ pub fn encode_bind_msg(
 /// Encodes a best-effort `NFQNL_CFG_CMD_UNBIND` netlink request (no ACK requested).
 ///
 /// # Errors
-/// Returns [`NfqueueConfigError::BufferTooSmall`] if `buf.len() < 28`.
+/// Returns [`NfqueueConfigError::BufferTooSmall`] if the command message does not fit.
 pub fn encode_unbind_msg(
     buf: &mut [u8],
     queue_num: u16,
@@ -281,20 +231,20 @@ pub fn encode_unbind_msg(
 /// delivery unless GSO is explicitly disabled on the interface.
 ///
 /// # Errors
-/// Returns [`NfqueueConfigError::BufferTooSmall`] if `buf.len() < 64`.
+/// Returns [`NfqueueConfigError::BufferTooSmall`] if the configuration message does not fit.
 pub fn encode_config_msg(
     buf: &mut [u8],
     cfg: NfqueueConfig,
     seq: u32,
 ) -> Result<usize, NfqueueConfigError> {
-    if buf.len() < MIN_CONFIG_BUF_LEN {
+    if buf.len() < CONFIG_MSG_LEN {
         return Err(NfqueueConfigError::BufferTooSmall);
     }
     let mut params = [0u8; 5];
     params[0..4].copy_from_slice(&cfg.copy_range.get().to_be_bytes());
     params[4] = NFQNL_COPY_PACKET;
 
-    let mut off = NLMSG_HDRLEN + NFGENMSG_LEN;
+    let mut off = MSG_PREFIX_LEN;
     off = write_nlattr(buf, off, NFQA_CFG_PARAMS, &params);
     off = write_nlattr(
         buf,
@@ -326,7 +276,7 @@ pub fn encode_config_msg(
 /// When `mark` is `None`, `NFQA_MARK` is omitted so the packet's existing `skb->mark` is preserved.
 ///
 /// # Errors
-/// Returns [`NfqueueConfigError::BufferTooSmall`] if `buf.len() < 40`.
+/// Returns [`NfqueueConfigError::BufferTooSmall`] if the verdict and its optional mark do not fit.
 pub fn encode_verdict_msg(
     buf: &mut [u8],
     queue_num: u16,
@@ -335,7 +285,12 @@ pub fn encode_verdict_msg(
     mark: Option<u32>,
     seq: u32,
 ) -> Result<usize, NfqueueConfigError> {
-    if buf.len() < MIN_VERDICT_BUF_LEN {
+    let required = if mark.is_some() {
+        MARKED_VERDICT_MSG_LEN
+    } else {
+        VERDICT_MSG_LEN
+    };
+    if buf.len() < required {
         return Err(NfqueueConfigError::BufferTooSmall);
     }
     let mut vhdr = [0u8; 8];
@@ -343,7 +298,7 @@ pub fn encode_verdict_msg(
     vhdr[0..4].copy_from_slice(&verdict.to_be_bytes());
     vhdr[4..8].copy_from_slice(&packet_id.to_be_bytes());
 
-    let mut off = write_nlattr(buf, NLMSG_HDRLEN + NFGENMSG_LEN, NFQA_VERDICT_HDR, &vhdr);
+    let mut off = write_nlattr(buf, MSG_PREFIX_LEN, NFQA_VERDICT_HDR, &vhdr);
     if let Some(m) = mark {
         off = write_nlattr(buf, off, NFQA_MARK, &m.to_be_bytes());
     }
@@ -465,10 +420,10 @@ fn parse_packet_body(body: &[u8]) -> Option<NfqueuePacket<'_>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod fixtures {
     use super::*;
 
-    fn build_packet_msg(
+    pub(crate) fn build_packet_msg(
         queue_num: u16,
         packet_id: u32,
         hw_proto: u16,
@@ -483,7 +438,7 @@ mod tests {
         phdr[4..6].copy_from_slice(&hw_proto.to_be_bytes());
         phdr[6] = hook;
 
-        let mut off = NLMSG_HDRLEN + NFGENMSG_LEN;
+        let mut off = MSG_PREFIX_LEN;
         off = write_nlattr(&mut buf, off, NFQA_PACKET_HDR, &phdr);
         off = write_nlattr(&mut buf, off, NFQA_IFINDEX_INDEV, &3u32.to_be_bytes());
         off = write_nlattr(&mut buf, off, NFQA_IFINDEX_OUTDEV, &4u32.to_be_bytes());
@@ -501,14 +456,50 @@ mod tests {
         buf.truncate(off);
         buf
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::build_packet_msg;
+    use super::*;
+
+    #[test]
+    fn message_lengths_match_encoder_boundaries() {
+        let mut buf = [0u8; CONFIG_MSG_LEN];
+        let cfg = NfqueueConfig::new(1, true);
+        let too_small = Err(NfqueueConfigError::BufferTooSmall);
+        assert_eq!(encode_config_msg(&mut buf, cfg, 1), Ok(CONFIG_MSG_LEN));
+        assert_eq!(
+            encode_config_msg(&mut buf[..CONFIG_MSG_LEN - 1], cfg, 1),
+            too_small
+        );
+        assert_eq!(
+            encode_bind_msg(&mut buf[..CMD_MSG_LEN], 1, 1),
+            Ok(CMD_MSG_LEN)
+        );
+        assert_eq!(
+            encode_unbind_msg(&mut buf[..CMD_MSG_LEN - 1], 1, 1),
+            too_small
+        );
+        for (mark, expected) in [(None, VERDICT_MSG_LEN), (Some(99), MARKED_VERDICT_MSG_LEN)] {
+            assert_eq!(
+                encode_verdict_msg(&mut buf[..expected], 1, 2, true, mark, 3),
+                Ok(expected)
+            );
+            assert_eq!(
+                encode_verdict_msg(&mut buf[..expected - 1], 1, 2, true, mark, 3),
+                too_small
+            );
+        }
+    }
 
     #[test]
     fn config_defaults_and_message_encoders_match_kernel_layout() {
         let defaults = NfqueueConfig::new(7, true);
         assert_eq!(defaults.queue_num, 7);
-        assert_eq!(defaults.copy_range.get(), DEFAULT_NFQ_COPY_RANGE);
-        assert_eq!(defaults.queue_maxlen.get(), DEFAULT_NFQ_QUEUE_MAXLEN);
-        assert_eq!(defaults.rcvbuf_bytes.get(), DEFAULT_NFQ_RCVBUF_BYTES);
+        assert_eq!(defaults.copy_range.get(), 0xFFFF);
+        assert_eq!(defaults.queue_maxlen.get(), 4_096);
+        assert_eq!(defaults.rcvbuf_bytes.get(), 4 * 1024 * 1024);
         assert!(defaults.fail_open);
 
         let mut small = [0u8; 16];
@@ -641,12 +632,7 @@ mod tests {
         let mut no_payload = vec![0u8; 64];
         let mut phdr = [0u8; 7];
         phdr[0..4].copy_from_slice(&1u32.to_be_bytes());
-        let off = write_nlattr(
-            &mut no_payload,
-            NLMSG_HDRLEN + NFGENMSG_LEN,
-            NFQA_PACKET_HDR,
-            &phdr,
-        );
+        let off = write_nlattr(&mut no_payload, MSG_PREFIX_LEN, NFQA_PACKET_HDR, &phdr);
         write_header(
             &mut no_payload,
             off,

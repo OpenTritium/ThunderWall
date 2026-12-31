@@ -4,16 +4,15 @@
 //! - Zero heap allocation after construction
 //! - Strict byte-level overlap detection (RFC 5722 / RFC 8200)
 //! - Bounded in-flight datagrams and per-datagram byte cap
-//! - Fail-closed expiry capped at [`DEFAULT_FRAG_TIMEOUT_MS`] (50 ms)
+//! - Fail-closed expiry after a configurable timeout (50 ms by default)
 
 use core::fmt;
+use core::net::{Ipv4Addr, Ipv6Addr};
+use thunderwall_common::IpVersion;
 
-/// Default maximum number of concurrently active fragmented datagrams.
-pub const DEFAULT_MAX_DATAGRAMS: usize = 64;
-/// Default maximum reassembled datagram size in bytes.
-pub const DEFAULT_MAX_DATAGRAM_BYTES: usize = 16_384;
-/// Default maximum time a fragmented datagram may remain incomplete (milliseconds).
-pub const DEFAULT_FRAG_TIMEOUT_MS: u64 = 50;
+use thunderwall_common::wire::FRAG_UNIT;
+
+use crate::presence;
 
 /// Maximum legal IPv4/IPv6 non-jumbogram payload length representable by 16-bit offset/length.
 const MAX_IP_DATAGRAM_BYTES: usize = u16::MAX as usize;
@@ -23,14 +22,14 @@ const MAX_IP_DATAGRAM_BYTES: usize = u16::MAX as usize;
 pub enum FragAddrs {
     /// `IPv4` addresses and 16-bit identification field.
     V4 {
-        src: [u8; 4],
-        dst: [u8; 4],
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
         ident: u16,
     },
     /// `IPv6` addresses and 32-bit fragment identification field.
     V6 {
-        src: [u8; 16],
-        dst: [u8; 16],
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
         ident: u32,
     },
 }
@@ -48,7 +47,13 @@ pub struct FragKey {
 
 impl FragKey {
     /// Constructs a canonical `IPv4` fragment key.
-    pub const fn ipv4(src: [u8; 4], dst: [u8; 4], ident: u16, ip_proto: u8, vlan_id: u16) -> Self {
+    pub const fn ipv4(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        ident: u16,
+        ip_proto: u8,
+        vlan_id: u16,
+    ) -> Self {
         Self {
             addrs: FragAddrs::V4 { src, dst, ident },
             ip_proto,
@@ -58,8 +63,8 @@ impl FragKey {
 
     /// Constructs a canonical `IPv6` fragment key preserving the full 32-bit identification.
     pub const fn ipv6(
-        src: [u8; 16],
-        dst: [u8; 16],
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
         ident: u32,
         ip_proto: u8,
         vlan_id: u16,
@@ -73,10 +78,10 @@ impl FragKey {
 
     /// Returns the IP version (`4` or `6`).
     #[inline]
-    pub const fn ip_version(&self) -> u8 {
+    pub const fn ip_version(&self) -> IpVersion {
         match self.addrs {
-            FragAddrs::V4 { .. } => 4,
-            FragAddrs::V6 { .. } => 6,
+            FragAddrs::V4 { .. } => IpVersion::V4,
+            FragAddrs::V6 { .. } => IpVersion::V6,
         }
     }
 }
@@ -190,11 +195,7 @@ impl Default for IpFragReasm {
 impl IpFragReasm {
     /// Creates a reassembler with default capacity, byte cap, and 50 ms hold timeout.
     pub fn new() -> Self {
-        Self::with_config(
-            DEFAULT_MAX_DATAGRAMS,
-            DEFAULT_MAX_DATAGRAM_BYTES,
-            DEFAULT_FRAG_TIMEOUT_MS,
-        )
+        Self::with_config(64, 16 * 1024, 50)
     }
 
     /// Creates a reassembler with explicit capacity, per-datagram byte cap, and hold timeout.
@@ -209,7 +210,7 @@ impl IpFragReasm {
             "max_datagram_bytes must be within 1..={MAX_IP_DATAGRAM_BYTES}"
         );
 
-        let bitmap_words = max_datagram_bytes.div_ceil(64);
+        let bitmap_words = presence::words_for(max_datagram_bytes);
         let total_buf_bytes = max_datagrams
             .checked_mul(max_datagram_bytes)
             .expect("fragment buffer slab overflow");
@@ -338,8 +339,8 @@ impl IpFragReasm {
         if input.payload.is_empty() {
             return Err(FragError::Malformed);
         }
-        if !input.frag_offset_bytes.is_multiple_of(8)
-            || (input.more_fragments && !input.payload.len().is_multiple_of(8))
+        if !input.frag_offset_bytes.is_multiple_of(FRAG_UNIT)
+            || (input.more_fragments && !input.payload.len().is_multiple_of(usize::from(FRAG_UNIT)))
         {
             return Err(FragError::InvalidOffset);
         }
@@ -407,8 +408,8 @@ impl IpFragReasm {
 
         for (i, &byte) in input.payload.iter().enumerate() {
             let pos = offset + i;
-            let word_idx = base_word + (pos / 64);
-            let bit = 1u64 << (pos % 64);
+            let (word, bit) = presence::location(pos);
+            let word_idx = base_word + word;
             if (self.bitmaps[word_idx] & bit) != 0 {
                 if self.buffers[base_byte + pos] != byte {
                     return Err(FragError::OverlapDetected);

@@ -12,12 +12,12 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use thunderwall_api::{OverrideTtl, constant_time_eq};
 use thunderwall_common::IpCidr;
+use thunderwall_rpc::connection::http1;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -25,9 +25,7 @@ use tokio::sync::Semaphore;
 use crate::allowlist::IpAllowlist;
 use crate::client::{ControlClient, OverrideTargetKind};
 
-const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024;
-const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const SATURATED_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_CONCURRENT_CONNS: usize = 64;
 
@@ -218,11 +216,7 @@ where
                             )
                         }
                     });
-                    if let Err(err) = http1::Builder::new()
-                        .max_buf_size(MAX_HEADER_BYTES)
-                        .header_read_timeout(READ_TIMEOUT)
-                        .timer(TokioTimer::new())
-                        .keep_alive(false)
+                    if let Err(err) = http1::single_request()
                         .serve_connection(io, service)
                         .await
                     {
@@ -276,7 +270,7 @@ async fn handle_request(
                 return payload_too_large_response();
             }
             let collected = match tokio::time::timeout(
-                READ_TIMEOUT,
+                http1::READ_TIMEOUT,
                 Limited::new(body, MAX_BODY_BYTES).collect(),
             )
             .await
@@ -785,19 +779,19 @@ mod tests {
             false,
             None,
             cfg.default_ttl_sec,
-            thunderwall_api::MAX_OVERRIDE_TTL_SEC + 1,
+            OverrideTtl::MAX_SEC + 1,
         )
         .expect("valid over-max test config");
         let err = parse_ban_request(
             BanRequest {
                 ip: Some("198.51.100.7".to_owned()),
-                ttl_sec: Some(thunderwall_api::MAX_OVERRIDE_TTL_SEC + 1),
+                ttl_sec: Some(OverrideTtl::MAX_SEC + 1),
                 ..empty_ban_request()
             },
             &over_max_cfg,
             &allowlist,
         )
-        .expect_err("TTL above MAX_OVERRIDE_TTL_SEC must be rejected");
+        .expect_err("TTL above OverrideTtl::MAX_SEC must be rejected");
         assert_eq!(
             err,
             (StatusCode::BAD_REQUEST, "ttl_sec exceeds max override TTL")

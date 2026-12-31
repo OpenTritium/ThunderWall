@@ -4,17 +4,18 @@
 pub mod support;
 
 use std::io::Cursor;
+use std::net::Ipv4Addr;
 use support::internet_checksum;
 
-use thunderwall_common::{FACT_DNS, FACT_FET, FACT_TLS, PortRange};
+use thunderwall_common::{FactMask, PortRange};
 use thunderwall_engine::{InspectionPipeline, PipelineConfig};
 use thunderwall_io::{PcapIo, write_pcap};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
 #[expect(clippy::too_many_arguments)]
 fn build_eth_ipv4_tcp(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
     src_port: u16,
     dst_port: u16,
     seq: u32,
@@ -33,8 +34,8 @@ fn build_eth_ipv4_tcp(
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 6; // TCP
-    ip[12..16].copy_from_slice(&src_ip);
-    ip[16..20].copy_from_slice(&dst_ip);
+    ip[12..16].copy_from_slice(&src_ip.octets());
+    ip[16..20].copy_from_slice(&dst_ip.octets());
     let ip_csum = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
     frame.extend_from_slice(&ip);
@@ -50,8 +51,8 @@ fn build_eth_ipv4_tcp(
     tcp[20..].copy_from_slice(payload);
 
     let mut pseudo = Vec::with_capacity(12 + tcp_len);
-    pseudo.extend_from_slice(&src_ip);
-    pseudo.extend_from_slice(&dst_ip);
+    pseudo.extend_from_slice(&src_ip.octets());
+    pseudo.extend_from_slice(&dst_ip.octets());
     pseudo.push(0);
     pseudo.push(6);
     pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
@@ -66,8 +67,8 @@ fn build_eth_ipv4_tcp(
 }
 
 fn build_eth_ipv4_udp(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
     src_port: u16,
     dst_port: u16,
     payload: &[u8],
@@ -84,8 +85,8 @@ fn build_eth_ipv4_udp(
     ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 17; // UDP
-    ip[12..16].copy_from_slice(&src_ip);
-    ip[16..20].copy_from_slice(&dst_ip);
+    ip[12..16].copy_from_slice(&src_ip.octets());
+    ip[16..20].copy_from_slice(&dst_ip.octets());
     let ip_csum = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
     frame.extend_from_slice(&ip);
@@ -177,7 +178,7 @@ fn build_dns_query(txid: u16, qname: &str, qtype: u16) -> Vec<u8> {
     buf
 }
 
-fn build_dns_a_response(txid: u16, qname: &str, ip: [u8; 4], ttl: u32) -> Vec<u8> {
+fn build_dns_a_response(txid: u16, qname: &str, ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend_from_slice(&txid.to_be_bytes());
     buf.extend_from_slice(&0x8180u16.to_be_bytes()); // QR=1, NOERROR
@@ -196,7 +197,7 @@ fn build_dns_a_response(txid: u16, qname: &str, ip: [u8; 4], ttl: u32) -> Vec<u8
     buf.extend_from_slice(&1u16.to_be_bytes()); // IN
     buf.extend_from_slice(&ttl.to_be_bytes());
     buf.extend_from_slice(&4u16.to_be_bytes());
-    buf.extend_from_slice(&ip);
+    buf.extend_from_slice(&ip.octets());
     buf
 }
 
@@ -309,8 +310,8 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
 
     // 1. Bad-checksum TLS decoy targeting evil.com must be rejected before DPI.
     let bad_csum_pkt = build_eth_ipv4_tcp(
-        [10, 0, 0, 1],
-        [93, 184, 216, 34],
+        [10, 0, 0, 1].into(),
+        [93, 184, 216, 34].into(),
         50001,
         443,
         1,
@@ -321,8 +322,8 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
 
     // 2. Normal HTTPS flow (allowed.example.com) -> ALLOW, only TLS requested (no DNS/HTTP).
     let benign_tls = build_eth_ipv4_tcp(
-        [10, 0, 0, 1],
-        [93, 184, 216, 34],
+        [10, 0, 0, 1].into(),
+        [93, 184, 216, 34].into(),
         50002,
         443,
         1,
@@ -335,8 +336,8 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
     let pq_ch = build_tls_client_hello("sub.evil.com", 1900, false);
     assert!(pq_ch.len() > 1900);
     let pq_seg1 = build_eth_ipv4_tcp(
-        [10, 0, 0, 2],
-        [1, 2, 3, 4],
+        [10, 0, 0, 2].into(),
+        [1, 2, 3, 4].into(),
         50003,
         443,
         100,
@@ -345,8 +346,8 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
         false,
     );
     let pq_seg2 = build_eth_ipv4_tcp(
-        [10, 0, 0, 2],
-        [1, 2, 3, 4],
+        [10, 0, 0, 2].into(),
+        [1, 2, 3, 4].into(),
         50003,
         443,
         1000,
@@ -356,27 +357,32 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
     );
 
     // 4. Port-53 non-DNS encrypted tunnel packet -> DROP.
-    let port53_fet =
-        build_eth_ipv4_udp([10, 0, 0, 3], [8, 8, 8, 8], 51000, 53, &pseudo_random(180));
+    let port53_fet = build_eth_ipv4_udp(
+        [10, 0, 0, 3].into(),
+        [8, 8, 8, 8].into(),
+        51000,
+        53,
+        &pseudo_random(180),
+    );
 
     // 5. Normal DNS query + response -> populates DnsCache; subsequent mismatched SNI -> DROP.
     let dns_q = build_eth_ipv4_udp(
-        [10, 0, 0, 4],
-        [8, 8, 8, 8],
+        [10, 0, 0, 4].into(),
+        [8, 8, 8, 8].into(),
         52000,
         53,
         &build_dns_query(0x4242, "cdn.safe.example", 1),
     );
     let dns_r = build_eth_ipv4_udp(
-        [8, 8, 8, 8],
-        [10, 0, 0, 4],
+        [8, 8, 8, 8].into(),
+        [10, 0, 0, 4].into(),
         53,
         52000,
-        &build_dns_a_response(0x4242, "cdn.safe.example", [203, 0, 113, 9], 120),
+        &build_dns_a_response(0x4242, "cdn.safe.example", [203, 0, 113, 9].into(), 120),
     );
     let mismatch_tls = build_eth_ipv4_tcp(
-        [10, 0, 0, 4],
-        [203, 0, 113, 9],
+        [10, 0, 0, 4].into(),
+        [203, 0, 113, 9].into(),
         52001,
         443,
         1,
@@ -390,8 +396,8 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
     let mut ov_conflict = ov_ch[10..40].to_vec();
     ov_conflict[4] ^= 0xff;
     let ov_seg1 = build_eth_ipv4_tcp(
-        [10, 0, 0, 5],
-        [1, 1, 1, 1],
+        [10, 0, 0, 5].into(),
+        [1, 1, 1, 1].into(),
         53000,
         443,
         1,
@@ -400,8 +406,8 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
         false,
     );
     let ov_seg2 = build_eth_ipv4_tcp(
-        [10, 0, 0, 5],
-        [1, 1, 1, 1],
+        [10, 0, 0, 5].into(),
+        [1, 1, 1, 1].into(),
         53000,
         443,
         11,
@@ -412,8 +418,8 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
 
     // 7. HTTP/1.1 blocked Host -> DROP.
     let http_req = build_eth_ipv4_tcp(
-        [10, 0, 0, 6],
-        [192, 0, 2, 1],
+        [10, 0, 0, 6].into(),
+        [192, 0, 2, 1].into(),
         54000,
         80,
         1,
@@ -422,7 +428,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
         false,
     );
 
-    // 8. >32 KiB padding extension TLS ClientHello -> FACT_DPI_TRUNCATED -> DROP.
+    // 8. >32 KiB padding extension TLS ClientHello -> FactMask::DPI_TRUNCATED -> DROP.
     let huge_ch = build_tls_client_hello("allowed.example.com", 33_000, false);
     let mut packets = vec![
         (1_000_000_000, bad_csum_pkt),
@@ -442,8 +448,8 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
         packets.push((
             8_000_000_000 + (idx as u64) * 1_000,
             build_eth_ipv4_tcp(
-                [10, 0, 0, 7],
-                [1, 2, 3, 5],
+                [10, 0, 0, 7].into(),
+                [1, 2, 3, 5].into(),
                 55000,
                 443,
                 seq,
@@ -458,8 +464,8 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
     packets.push((
         9_000_000_000,
         build_eth_ipv4_tcp(
-            [10, 0, 0, 8],
-            [1, 2, 3, 6],
+            [10, 0, 0, 8].into(),
+            [1, 2, 3, 6].into(),
             56000,
             2222,
             1,
@@ -481,15 +487,15 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
         report
             .decisions()
             .iter()
-            .find(|d| d.flow_key.ep0_port == port || d.flow_key.ep1_port == port)
+            .find(|d| d.flow_key.ports().contains(&port))
             .unwrap_or_else(|| panic!("missing decision for port {port}: {:?}", report.decisions()))
     };
 
     let d_benign = by_port(50002);
     assert_eq!(d_benign.action, RuleAction::Allow);
     assert!(d_benign.flags.tls_has_ech());
-    assert_ne!(d_benign.facts_requested & FACT_TLS, 0);
-    assert_eq!(d_benign.facts_requested & FACT_DNS, 0);
+    assert!(d_benign.facts_requested.intersects(FactMask::TLS));
+    assert!(!d_benign.facts_requested.intersects(FactMask::DNS));
 
     let d_pq = by_port(50003);
     assert_eq!(d_pq.action, RuleAction::Drop);
@@ -499,7 +505,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
     assert_eq!(d_port53.action, RuleAction::Drop);
     assert!(!d_port53.flags.dns_valid_proto());
     assert!(d_port53.flags.fet_yes());
-    assert_ne!(d_port53.facts_requested & FACT_FET, 0);
+    assert!(d_port53.facts_requested.intersects(FactMask::FET));
 
     let d_mismatch = by_port(52001);
     assert_eq!(d_mismatch.action, RuleAction::Drop);
@@ -520,7 +526,10 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
     let d_l4 = by_port(56000);
     assert_eq!(d_l4.action, RuleAction::Drop);
     assert_eq!(d_l4.matched_rule_index, Some(6));
-    assert_eq!(d_l4.facts_requested, 0, "pure L3/L4 rule must skip all DPI");
+    assert!(
+        d_l4.facts_requested.is_empty(),
+        "pure L3/L4 rule must skip all DPI"
+    );
 }
 
 #[test]

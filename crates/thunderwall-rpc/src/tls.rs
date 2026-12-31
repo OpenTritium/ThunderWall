@@ -19,16 +19,14 @@ use rustls::server::WebPkiClientVerifier;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::EngineState;
-use crate::transport::one_shot_connector;
+use crate::transport::{one_shot_connector, serve_connections, until_shutdown};
 
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
-const MAX_CONCURRENT_CONNS: usize = 128;
-const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Server-side TLS / optional mTLS configuration with hot-reload polling interval.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -483,69 +481,31 @@ where
     let watcher_task =
         spawn_tls_reload_watcher(Arc::clone(&tls), state, reload_notify, sd_rx.clone());
 
-    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
-    let mut accept_sd = sd_rx.clone();
-    let res = loop {
-        tokio::select! {
-            changed = accept_sd.changed() => {
-                if changed.is_err() || *accept_sd.borrow() {
-                    break Ok(());
-                }
+    serve_connections(
+        "tls",
+        sd_rx,
+        || listener.accept(),
+        |tcp, peer_addr, stop| {
+            let acceptor = tls.current();
+            let srv = Arc::clone(&server);
+            async move {
+                let Ok(Ok(tls_stream)) =
+                    tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
+                else {
+                    return;
+                };
+                let info = ConnectionInfo::new().with_peer_addr(peer_addr);
+                let _ = srv
+                    .serve_connection(tls_stream, info, until_shutdown(stop))
+                    .await;
             }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((tcp, peer_addr)) => {
-                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                            tracing::warn!(
-                                max_conns = MAX_CONCURRENT_CONNS,
-                                peer = %peer_addr,
-                                "RPC_TLS max concurrent connections reached; dropping connection"
-                            );
-                            continue;
-                        };
-                        let acceptor = tls.current();
-                        let srv = Arc::clone(&server);
-                        let mut conn_sd = sd_rx.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            let Ok(Ok(tls_stream)) =
-                                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
-                            else {
-                                return;
-                            };
-                            let info = ConnectionInfo::new().with_peer_addr(peer_addr);
-                            let _ = srv
-                                .serve_connection(tls_stream, info, async move {
-                                    if !*conn_sd.borrow() {
-                                        let _ = conn_sd.changed().await;
-                                    }
-                                })
-                                .await;
-                        });
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            retry_ms = ACCEPT_ERROR_BACKOFF.as_millis(),
-                            "RPC_TLS accept failed; retrying"
-                        );
-                        tokio::select! {
-                            changed = accept_sd.changed() => {
-                                if changed.is_err() || *accept_sd.borrow() {
-                                    break Ok(());
-                                }
-                            }
-                            () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
-                        }
-                    }
-                }
-            }
-        }
-    };
+        },
+    )
+    .await;
 
     watcher_task.abort();
     sd_task.abort();
-    res
+    Ok(())
 }
 
 /// Binds `addr` and serves `router` over TLS / mTLS with hot credential rotation.

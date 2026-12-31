@@ -13,9 +13,8 @@ use std::net::Ipv4Addr;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use thunderwall_api::Stage0Patch;
 
-use thunderwall_api::{DirSnapshot, FileWatchConfig};
+use thunderwall_api::{DirSnapshot, FileWatchConfig, Stage0Patch};
 use thunderwall_policy::{
     IpCidr, PolicyCompiler, PolicySnapshot, PortRange, RuleAction, RuleMode, RuleSpec,
 };
@@ -23,8 +22,6 @@ use thunderwall_policy::{
 const RULES_FILE_NAME: &str = "rules.conf";
 const IP_TAG_V4_FILE_NAME: &str = "ip_tag_v4.list";
 const STAGE0_DENY_FILE_NAME: &str = "stage0_deny.list";
-const DEFAULT_MAX_PACKETS: u32 = 16;
-const DEFAULT_MAX_BYTES: u32 = 16_384;
 
 /// Parsed contents of `rules.conf` ready for atomic swap onto the L1 pipeline.
 #[derive(Clone, Debug)]
@@ -102,7 +99,7 @@ pub struct DirReloader {
     watch_cfg: FileWatchConfig,
     snapshot: DirSnapshot,
     pending: FileReloadEvent,
-    prev_ip_tags: BTreeMap<[u8; 4], NonZeroU32>,
+    prev_ip_tags: BTreeMap<Ipv4Addr, NonZeroU32>,
     prev_deny_cidrs: BTreeSet<IpCidr>,
 }
 
@@ -237,7 +234,7 @@ impl DirReloader {
         }
     }
 
-    fn plan_tags(&mut self, next: &BTreeMap<[u8; 4], NonZeroU32>) {
+    fn plan_tags(&mut self, next: &BTreeMap<Ipv4Addr, NonZeroU32>) {
         let mut dirty = BTreeSet::new();
         self.pending.datasets.retain(|patch| {
             if let Stage0Patch::IpTagV4 { upserts, deletes } = patch {
@@ -336,17 +333,9 @@ pub fn parse_rules_file(contents: &str) -> Result<ParsedRulesFile, String> {
         let dst_ports = parse_ports(tokens[5], line_no)?;
 
         specs.push(RuleSpec {
-            priority,
-            id: id.to_owned(),
-            src_cidrs: Vec::new(),
-            dst_cidrs: Vec::new(),
             ip_protos,
             dst_ports,
-            cel_expr: cel_expr.to_owned(),
-            action,
-            mode,
-            max_packets: DEFAULT_MAX_PACKETS,
-            max_bytes: DEFAULT_MAX_BYTES,
+            ..RuleSpec::new(priority, id.to_owned(), cel_expr.to_owned(), action, mode)
         });
     }
 
@@ -368,7 +357,7 @@ pub fn parse_rules_file(contents: &str) -> Result<ParsedRulesFile, String> {
 ///
 /// # Errors
 /// Returns an error if any line has an invalid IPv4 address, invalid or zero tag, or extra tokens.
-pub fn parse_ip_tag_v4_file(contents: &str) -> Result<BTreeMap<[u8; 4], NonZeroU32>, String> {
+pub fn parse_ip_tag_v4_file(contents: &str) -> Result<BTreeMap<Ipv4Addr, NonZeroU32>, String> {
     let mut entries = BTreeMap::new();
     for (idx, raw_line) in contents.lines().enumerate() {
         let line_no = idx + 1;
@@ -394,7 +383,7 @@ pub fn parse_ip_tag_v4_file(contents: &str) -> Result<BTreeMap<[u8; 4], NonZeroU
         if let Some(extra) = parts.next() {
             return Err(format!("line {line_no}: unexpected extra token '{extra}'"));
         }
-        entries.insert(ip.octets(), tag);
+        entries.insert(ip, tag);
     }
     Ok(entries)
 }

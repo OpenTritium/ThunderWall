@@ -3,7 +3,7 @@ use thunderwall_common::InlineStr;
 use super::ja4::Ja4Collector;
 use super::view::HandshakeView;
 use super::{
-    EXT_ALPN, EXT_ECH, EXT_SERVER_NAME, EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_VERSIONS,
+    Alpn, EXT_ALPN, EXT_ECH, EXT_SERVER_NAME, EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_VERSIONS,
     MAX_TLS_STR_BYTES, SniField, TlsScratch, is_grease,
 };
 
@@ -148,7 +148,7 @@ fn parse_alpn_ext(
         ja4.has_alpn = true;
         ja4.alpn_first = tmp[0];
         ja4.alpn_last = tmp[proto_len - 1];
-        if let Some(alpn) = InlineStr::<MAX_TLS_STR_BYTES>::try_from_bytes(&tmp[..proto_len]) {
+        if let Some(alpn) = Alpn::try_from_bytes(&tmp[..proto_len]) {
             scratch.alpn = alpn;
         }
     }

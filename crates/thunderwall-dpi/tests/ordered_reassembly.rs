@@ -1,13 +1,11 @@
 //! Verify prefix presence across partial words, multiple pages and reuse.
-use thunderwall_dpi::{
-    DEFAULT_MAX_FLOW_BYTES, MAX_PAGES_PER_FLOW, ReasmError, ReasmSlab, ReasmStream,
-};
+use thunderwall_dpi::{ReasmError, ReasmSlab, ReasmStream};
 
 #[test]
 fn prefix_copy_preserves_byte_occupancy() {
-    let mut slab = ReasmSlab::new(MAX_PAGES_PER_FLOW);
+    let mut slab = ReasmSlab::new(ReasmStream::MAX_PAGES);
     let mut stream = ReasmStream::new();
-    let mut bytes = vec![0u8; DEFAULT_MAX_FLOW_BYTES];
+    let mut bytes = vec![0u8; ReasmStream::MAX_BYTES];
     let seq = u32::MAX - 41;
     for len in [
         1,
@@ -22,14 +20,14 @@ fn prefix_copy_preserves_byte_occupancy() {
         1025,
         1460,
         2048,
-        DEFAULT_MAX_FLOW_BYTES,
+        ReasmStream::MAX_BYTES,
     ] {
         let data: Vec<_> = (0..len).map(|i| i.to_le_bytes()[0]).collect();
         assert_eq!(slab.push(&mut stream, seq, &data), Ok(len));
         assert_eq!(slab.push(&mut stream, seq, &data), Ok(len));
         assert_eq!(slab.copy_contiguous(&stream, &mut bytes), len);
         assert_eq!(&bytes[..len], &data);
-        if len < DEFAULT_MAX_FLOW_BYTES {
+        if len < ReasmStream::MAX_BYTES {
             let next = seq.wrapping_add(u32::try_from(len).unwrap());
             assert_eq!(slab.push(&mut stream, next, &[0x7c]), Ok(len + 1));
         }
@@ -39,6 +37,6 @@ fn prefix_copy_preserves_byte_occupancy() {
             Err(ReasmError::OverlapDetected)
         );
         slab.release(&mut stream);
-        assert_eq!(slab.free_pages(), MAX_PAGES_PER_FLOW);
+        assert_eq!(slab.free_pages(), ReasmStream::MAX_PAGES);
     }
 }

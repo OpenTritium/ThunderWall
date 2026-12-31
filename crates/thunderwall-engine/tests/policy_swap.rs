@@ -4,15 +4,13 @@
 pub mod support;
 
 use support::{client_hello_record, tcp_frame};
-use thunderwall_common::{CanonicalFlowKey, PortRange};
+use thunderwall_common::{CanonicalFlowKey, PortRange, TcpFlags};
 use thunderwall_engine::{
     FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport,
 };
-use thunderwall_io::parse::{TCP_ACK, TCP_PSH};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
-const CLIENT: [u8; 4] = [10, 0, 0, 10];
-const SERVER: [u8; 4] = [93, 184, 216, 34];
+use support::{CLIENT, SERVER};
 
 fn tls_rule(priority: u32, id: &str, cel: &str, action: RuleAction) -> RuleSpec {
     RuleSpec {
@@ -91,7 +89,7 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
             443,
             1,
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &hello_allowed,
         ),
         10,
@@ -142,7 +140,7 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
             52001,
             100,
             expected_ack_1,
-            TCP_ACK,
+            TcpFlags::ACK,
             b"",
         ),
         11,
@@ -163,7 +161,7 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
             443,
             1,
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &hello_allowed,
         ),
         12,
@@ -188,7 +186,7 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
             443,
             1,
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &hello_blocked,
         ),
         13,
@@ -212,7 +210,7 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
             443,
             1,
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &hello_ok,
         ),
         14,
@@ -229,7 +227,7 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
             52003,
             200,
             expected_ack_3,
-            TCP_ACK,
+            TcpFlags::ACK,
             b"",
         ),
         15,
@@ -265,7 +263,7 @@ fn install_snapshot_with_no_pending_allows_preserves_existing_flows() {
             443,
             1,
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &hello_allowed,
         ),
         10,
@@ -279,7 +277,7 @@ fn install_snapshot_with_no_pending_allows_preserves_existing_flows() {
             53001,
             100,
             expected_ack_a,
-            TCP_ACK,
+            TcpFlags::ACK,
             b"",
         ),
         10,
@@ -301,7 +299,7 @@ fn install_snapshot_with_no_pending_allows_preserves_existing_flows() {
             443,
             1,
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &hello_blocked,
         ),
         10,
@@ -323,7 +321,7 @@ fn install_snapshot_with_no_pending_allows_preserves_existing_flows() {
             443,
             1,
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &hello_allowed[..split],
         ),
         10,
@@ -366,7 +364,7 @@ fn install_snapshot_with_no_pending_allows_preserves_existing_flows() {
             443,
             1u32.wrapping_add(split as u32),
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &hello_allowed[split..],
         ),
         11,
@@ -403,7 +401,7 @@ fn install_snapshot_invalidates_multiple_pending_allows() {
                     443,
                     1,
                     0,
-                    TCP_PSH | TCP_ACK,
+                    TcpFlags::PSH.with(TcpFlags::ACK),
                     &hello_allowed,
                 ),
                 10,
@@ -422,7 +420,7 @@ fn install_snapshot_invalidates_multiple_pending_allows() {
                     443,
                     1,
                     0,
-                    TCP_PSH | TCP_ACK,
+                    TcpFlags::PSH.with(TcpFlags::ACK),
                     &hello_ok
                 ),
                 10,
@@ -441,7 +439,16 @@ fn install_snapshot_invalidates_multiple_pending_allows() {
     assert!(
         pipeline
             .inspect_frame(
-                &tcp_frame(SERVER, CLIENT, 443, 54001, 100, ack_deny, TCP_ACK, b""),
+                &tcp_frame(
+                    SERVER,
+                    CLIENT,
+                    443,
+                    54001,
+                    100,
+                    ack_deny,
+                    TcpFlags::ACK,
+                    b""
+                ),
                 11,
                 &mut rep,
             )
@@ -451,7 +458,7 @@ fn install_snapshot_invalidates_multiple_pending_allows() {
     assert!(
         pipeline
             .inspect_frame(
-                &tcp_frame(SERVER, CLIENT, 443, 54002, 100, ack_ok, TCP_ACK, b""),
+                &tcp_frame(SERVER, CLIENT, 443, 54002, 100, ack_ok, TcpFlags::ACK, b""),
                 11,
                 &mut rep,
             )
@@ -468,7 +475,7 @@ fn install_snapshot_invalidates_multiple_pending_allows() {
             443,
             1,
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &hello_allowed,
         ),
         12,
@@ -487,7 +494,7 @@ fn install_snapshot_invalidates_multiple_pending_allows() {
             443,
             1,
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &hello_ok,
         ),
         12,
@@ -497,7 +504,7 @@ fn install_snapshot_invalidates_multiple_pending_allows() {
     assert!(out_ok.offload().is_none());
     let off_ok = pipeline
         .inspect_frame(
-            &tcp_frame(SERVER, CLIENT, 443, 54002, 100, ack_ok, TCP_ACK, b""),
+            &tcp_frame(SERVER, CLIENT, 443, 54002, 100, ack_ok, TcpFlags::ACK, b""),
             12,
             &mut rep,
         )
@@ -515,7 +522,16 @@ fn dataset_refresh_cancels_pending_tcp_and_generation_rollover_clears_confirmed_
         let mut pipeline = InspectionPipeline::new(policy_v1(), &PipelineConfig::default());
         let mut report = PipelineReport::default();
         let hello = client_hello_record("allowed.example");
-        let client = tcp_frame(CLIENT, SERVER, 54001, 443, 1, 0, TCP_PSH | TCP_ACK, &hello);
+        let client = tcp_frame(
+            CLIENT,
+            SERVER,
+            54001,
+            443,
+            1,
+            0,
+            TcpFlags::PSH.with(TcpFlags::ACK),
+            &hello,
+        );
         let peer = tcp_frame(
             SERVER,
             CLIENT,
@@ -523,7 +539,7 @@ fn dataset_refresh_cancels_pending_tcp_and_generation_rollover_clears_confirmed_
             54001,
             100,
             1 + hello.len() as u32,
-            TCP_ACK,
+            TcpFlags::ACK,
             b"",
         );
         let first = pipeline.inspect_frame(&client, 10, &mut report);
@@ -568,7 +584,7 @@ fn dataset_refresh_cancels_pending_tcp_and_generation_rollover_clears_confirmed_
             54001,
             100,
             1 + hello.len() as u32,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             b"response",
         );
         assert!(
@@ -599,7 +615,16 @@ fn pending_index_handles_multiple_words_eviction_reset_and_repeated_publication(
     let mut report = PipelineReport::default();
     let hello = client_hello_record("allowed.example");
     for port in 50000..50140 {
-        let client = tcp_frame(CLIENT, SERVER, port, 443, 1, 0, TCP_PSH | TCP_ACK, &hello);
+        let client = tcp_frame(
+            CLIENT,
+            SERVER,
+            port,
+            443,
+            1,
+            0,
+            TcpFlags::PSH.with(TcpFlags::ACK),
+            &hello,
+        );
         let _ = p.inspect_frame(&client, 1, &mut report);
     }
     assert_eq!(p.pending_allow_count(), 130);
@@ -617,7 +642,7 @@ fn pending_index_handles_multiple_words_eviction_reset_and_repeated_publication(
         50129,
         100,
         1 + hello.len() as u32,
-        TCP_ACK,
+        TcpFlags::ACK,
         b"",
     );
     assert_eq!(
@@ -648,7 +673,16 @@ fn aborted_grants_require_a_new_client_decision_and_a_new_confirmation() {
         let mut pipeline = InspectionPipeline::new(policy_v1(), &PipelineConfig::default());
         let mut report = PipelineReport::default();
         let hello = client_hello_record("allowed.example");
-        let client = tcp_frame(CLIENT, SERVER, 54001, 443, 1, 0, TCP_PSH | TCP_ACK, &hello);
+        let client = tcp_frame(
+            CLIENT,
+            SERVER,
+            54001,
+            443,
+            1,
+            0,
+            TcpFlags::PSH.with(TcpFlags::ACK),
+            &hello,
+        );
         let peer = tcp_frame(
             SERVER,
             CLIENT,
@@ -656,7 +690,7 @@ fn aborted_grants_require_a_new_client_decision_and_a_new_confirmation() {
             54001,
             100,
             1 + hello.len() as u32,
-            TCP_ACK,
+            TcpFlags::ACK,
             b"",
         );
         let first = pipeline.inspect_frame(&client, 10, &mut report);
@@ -698,7 +732,16 @@ fn delivery_is_bound_to_the_exact_pipeline_flow_instance_and_snapshot() {
     let mut other = InspectionPipeline::new(policy_v1(), &PipelineConfig::default());
     let mut report = PipelineReport::default();
     let hello = client_hello_record("allowed.example");
-    let client = tcp_frame(CLIENT, SERVER, 54001, 443, 1, 0, TCP_PSH | TCP_ACK, &hello);
+    let client = tcp_frame(
+        CLIENT,
+        SERVER,
+        54001,
+        443,
+        1,
+        0,
+        TcpFlags::PSH.with(TcpFlags::ACK),
+        &hello,
+    );
     let peer = tcp_frame(
         SERVER,
         CLIENT,
@@ -706,7 +749,7 @@ fn delivery_is_bound_to_the_exact_pipeline_flow_instance_and_snapshot() {
         54001,
         100,
         1 + hello.len() as u32,
-        TCP_ACK,
+        TcpFlags::ACK,
         b"",
     );
     let mut submit = |pipeline: &mut InspectionPipeline| {
@@ -759,7 +802,16 @@ fn selective_revocation_uses_saved_facts_and_preserves_unrelated_flows() {
         let mut probes = Vec::new();
         for (sport, name) in [(52001, "allowed.example"), (52002, "ok.example")] {
             let hello = client_hello_record(name);
-            let client = tcp_frame(CLIENT, SERVER, sport, 443, 1, 0, TCP_PSH | TCP_ACK, &hello);
+            let client = tcp_frame(
+                CLIENT,
+                SERVER,
+                sport,
+                443,
+                1,
+                0,
+                TcpFlags::PSH.with(TcpFlags::ACK),
+                &hello,
+            );
             let peer = tcp_frame(
                 SERVER,
                 CLIENT,
@@ -767,7 +819,7 @@ fn selective_revocation_uses_saved_facts_and_preserves_unrelated_flows() {
                 sport,
                 100,
                 1 + hello.len() as u32,
-                TCP_ACK,
+                TcpFlags::ACK,
                 b"",
             );
             let first = pipeline.inspect_frame(&client, 1, &mut report);
@@ -833,7 +885,16 @@ fn selective_revocation_uses_saved_facts_and_preserves_unrelated_flows() {
 #[test]
 fn live_reports_keep_counters_and_replay_records_each_decision_once() {
     let hello = client_hello_record("allowed.example");
-    let client = tcp_frame(CLIENT, SERVER, 54002, 443, 1, 0, TCP_PSH | TCP_ACK, &hello);
+    let client = tcp_frame(
+        CLIENT,
+        SERVER,
+        54002,
+        443,
+        1,
+        0,
+        TcpFlags::PSH.with(TcpFlags::ACK),
+        &hello,
+    );
     let peer = tcp_frame(
         SERVER,
         CLIENT,
@@ -841,7 +902,7 @@ fn live_reports_keep_counters_and_replay_records_each_decision_once() {
         54002,
         100,
         1 + hello.len() as u32,
-        TCP_ACK,
+        TcpFlags::ACK,
         b"",
     );
     for (mut report, recording) in [

@@ -1,14 +1,20 @@
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use thunderwall_common::PacketMeta;
 use thunderwall_common::hash::{fnv1a_64, fnv1a_64_ascii_lower};
-use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, FACT_L3_L4, Ja4Hash};
+use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, FactMask, Ja4Hash};
 use thunderwall_policy::{
-    EstablishedFingerprint, FactView, FieldId, LKG_FORMAT_VERSION, LKG_MAGIC, LkgError, PacketMeta,
-    ParseErrorKind, PolicyCompiler, PortRange, RuleAction, RuleMode, RuleSpec, decode_lkg,
-    encode_lkg, load_lkg_file, parse_expr, save_lkg_atomic,
+    EstablishedFingerprint, FactView, FieldId, LkgError, ParseErrorKind, PolicyCompiler, PortRange,
+    RuleAction, RuleMode, RuleSpec, decode_lkg, encode_lkg, load_lkg_file, parse_expr,
+    save_lkg_atomic,
 };
+
+// Independent v1 wire values keep the compatibility check separate from the codec.
+const RULES_V1_MAGIC: &[u8; 8] = b"TWLKG001";
+const RULES_V1_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct DnsFacts {
@@ -52,22 +58,16 @@ fn rule(id: &str, priority: u32, cel_expr: &str, action: RuleAction) -> RuleSpec
 }
 
 fn fp_v4(
-    dst_ip: [u8; 4],
+    dst_ip: Ipv4Addr,
     ip_proto: u8,
     dst_port: u16,
     sni: Option<&str>,
     etld1: Option<&str>,
     ja4: Option<&str>,
 ) -> EstablishedFingerprint {
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 5], dst_ip, ip_proto, 51_000, dst_port, 0);
+    let meta = PacketMeta::from_ipv4([10, 0, 0, 5].into(), dst_ip, 51_000, dst_port, ip_proto, 0);
     EstablishedFingerprint {
-        src_ip: meta.src_ip,
-        dst_ip: meta.dst_ip,
-        ip_version: meta.ip_version,
-        ip_proto: meta.ip_proto,
-        src_port: meta.src_port,
-        dst_port: meta.dst_port,
-        vlan_id: meta.vlan_id,
+        meta,
         sni_hash: sni.map_or(DomainHash::ZERO, DomainHash::from_domain),
         etld1_hash: etld1.map_or(Etld1Hash::ZERO, Etld1Hash::from_etld1),
         ja4_hash: ja4.map_or(Ja4Hash::ZERO, |j| Ja4Hash::from_ja4_bytes(j.as_bytes())),
@@ -185,15 +185,15 @@ fn dns_symbolic_qtype_and_rcode_match_numeric_ir_and_eval() {
     )
     .expect("numeric policy compiles");
 
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 1], [8, 8, 8, 8], 17, 50_000, 53, 0);
+    let meta = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [8, 8, 8, 8].into(), 50_000, 53, 17, 0);
     for (qtype, rcode) in [(1, 0), (16, 0), (10, 0), (5, 0), (28, 3), (1, 5)] {
         let mut s_facts = DnsFacts {
             dns_qtype: qtype,
             dns_rcode: rcode,
         };
         let mut n_facts = s_facts;
-        let s_out = sym_policy.eval_lazy(&meta, &mut s_facts, FACT_L3_L4, |m, _| m);
-        let n_out = num_policy.eval_lazy(&meta, &mut n_facts, FACT_L3_L4, |m, _| m);
+        let s_out = sym_policy.eval_lazy(&meta, &mut s_facts, FactMask::L3_L4, |m, _| m);
+        let n_out = num_policy.eval_lazy(&meta, &mut n_facts, FactMask::L3_L4, |m, _| m);
         assert_eq!(s_out, n_out, "mismatch for qtype={qtype}, rcode={rcode}");
     }
 }
@@ -280,10 +280,10 @@ fn lkg_roundtrip_and_atomic_file_persistence() {
     let encoded_a = encode_lkg("v42-2026-12-30", RuleAction::Allow, &rules).unwrap();
     let encoded_b = encode_lkg("v42-2026-12-30", RuleAction::Allow, &rules).unwrap();
     assert_eq!(encoded_a, encoded_b, "encoding must be deterministic");
-    assert_eq!(&encoded_a[..8], LKG_MAGIC);
+    assert_eq!(&encoded_a[..8], RULES_V1_MAGIC);
     assert_eq!(
         u32::from_le_bytes(encoded_a[8..12].try_into().unwrap()),
-        LKG_FORMAT_VERSION
+        RULES_V1_VERSION
     );
 
     let decoded = decode_lkg(&encoded_a).expect("valid LKG decodes");
@@ -410,12 +410,12 @@ fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_count
 
     // Crafted oversized rule_count WITH a valid checksum must fail with LimitExceeded.
     let mut crafted = Vec::new();
-    crafted.extend_from_slice(LKG_MAGIC);
-    crafted.extend_from_slice(&LKG_FORMAT_VERSION.to_le_bytes());
+    crafted.extend_from_slice(RULES_V1_MAGIC);
+    crafted.extend_from_slice(&RULES_V1_VERSION.to_le_bytes());
     crafted.extend_from_slice(&4u32.to_le_bytes()); // body_len = 4
     crafted.push(0); // Allow
     crafted.extend_from_slice(&[0; 3]); // reserved
-    crafted.extend_from_slice(&99_999u32.to_le_bytes()); // rule_count > MAX_LKG_RULES
+    crafted.extend_from_slice(&99_999u32.to_le_bytes()); // rule_count > CandidateMask2048::MAX_RULES
     crafted.extend_from_slice(&0u32.to_le_bytes()); // empty version
     let csum = fnv1a_64(&crafted);
     crafted.extend_from_slice(&csum.to_le_bytes());
@@ -437,8 +437,8 @@ fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_count
 
     // Crafted oversized version string length WITH valid checksum must fail with LimitExceeded.
     let mut big_str = Vec::new();
-    big_str.extend_from_slice(LKG_MAGIC);
-    big_str.extend_from_slice(&LKG_FORMAT_VERSION.to_le_bytes());
+    big_str.extend_from_slice(RULES_V1_MAGIC);
+    big_str.extend_from_slice(&RULES_V1_VERSION.to_le_bytes());
     big_str.extend_from_slice(&4u32.to_le_bytes()); // body_len = 4
     big_str.push(0); // Allow
     big_str.extend_from_slice(&[0; 3]); // reserved
@@ -538,7 +538,7 @@ fn evict_matches_exact_sni_wildcard_etld1_ja4_and_l3_l4_case_insensitively() {
 
     // Shadow rule must NOT evict.
     let shadowed_fp = fp_v4(
-        [93, 184, 216, 34],
+        [93, 184, 216, 34].into(),
         6,
         443,
         Some("shadowed.example.com"),
@@ -549,7 +549,7 @@ fn evict_matches_exact_sni_wildcard_etld1_ja4_and_l3_l4_case_insensitively() {
 
     // Exact SNI match (case-insensitive).
     let exact_fp = fp_v4(
-        [93, 184, 216, 34],
+        [93, 184, 216, 34].into(),
         6,
         443,
         Some("bad.example.com"),
@@ -560,7 +560,7 @@ fn evict_matches_exact_sni_wildcard_etld1_ja4_and_l3_l4_case_insensitively() {
 
     // Wildcard `.EVIL.COM` matches `rand123.evil.com` via etld1_hash.
     let wild_fp = fp_v4(
-        [203, 0, 113, 10],
+        [203, 0, 113, 10].into(),
         6,
         443,
         Some("rand123.evil.com"),
@@ -571,7 +571,7 @@ fn evict_matches_exact_sni_wildcard_etld1_ja4_and_l3_l4_case_insensitively() {
 
     // Bare apex `evil.com` does NOT match `.evil.com`.
     let apex_fp = fp_v4(
-        [203, 0, 113, 10],
+        [203, 0, 113, 10].into(),
         6,
         443,
         Some("evil.com"),
@@ -582,7 +582,7 @@ fn evict_matches_exact_sni_wildcard_etld1_ja4_and_l3_l4_case_insensitively() {
 
     // Exact JA4 match (case-insensitive).
     let ja4_fp = fp_v4(
-        [203, 0, 113, 20],
+        [203, 0, 113, 20].into(),
         6,
         443,
         Some("innocent.example.org"),
@@ -592,14 +592,14 @@ fn evict_matches_exact_sni_wildcard_etld1_ja4_and_l3_l4_case_insensitively() {
     assert_eq!(policy.should_evict_established(&ja4_fp), Some(3));
 
     // IP/CIDR + port match (no TLS hashes required).
-    let cidr_hit = fp_v4([198, 51, 100, 42], 6, 8443, None, None, None);
+    let cidr_hit = fp_v4([198, 51, 100, 42].into(), 6, 8443, None, None, None);
     assert_eq!(policy.should_evict_established(&cidr_hit), Some(4));
-    let cidr_wrong_port = fp_v4([198, 51, 100, 42], 6, 443, None, None, None);
+    let cidr_wrong_port = fp_v4([198, 51, 100, 42].into(), 6, 443, None, None, None);
     assert_eq!(policy.should_evict_established(&cidr_wrong_port), None);
 
     // Two-part public suffix `tls.etld1 == "tracker.co.uk"`.
     let etld_fp = fp_v4(
-        [203, 0, 113, 30],
+        [203, 0, 113, 30].into(),
         6,
         443,
         Some("cdn.tracker.co.uk"),
@@ -616,7 +616,14 @@ fn evict_matches_exact_sni_wildcard_etld1_ja4_and_l3_l4_case_insensitively() {
         ("foo.notevil.net", "notevil.net"),
         ("benign.co.uk", "benign.co.uk"),
     ] {
-        let fp = fp_v4([203, 0, 113, 99], 6, 443, Some(sni), Some(etld1), None);
+        let fp = fp_v4(
+            [203, 0, 113, 99].into(),
+            6,
+            443,
+            Some(sni),
+            Some(etld1),
+            None,
+        );
         assert_eq!(
             policy.should_evict_established(&fp),
             None,
@@ -682,7 +689,7 @@ fn evict_respects_higher_priority_allow_and_three_valued_logic() {
     let policy = compile_precedence_policy();
 
     let trusted = fp_v4(
-        [1, 1, 1, 1],
+        [1, 1, 1, 1].into(),
         6,
         443,
         Some("trusted.evil.com"),
@@ -692,7 +699,7 @@ fn evict_respects_higher_priority_allow_and_three_valued_logic() {
     assert_eq!(policy.should_evict_established(&trusted), None);
 
     let untrusted = fp_v4(
-        [1, 1, 1, 1],
+        [1, 1, 1, 1].into(),
         6,
         443,
         Some("dga99.evil.com"),
@@ -702,7 +709,7 @@ fn evict_respects_higher_priority_allow_and_three_valued_logic() {
     assert_eq!(policy.should_evict_established(&untrusted), Some(3));
 
     let partial = fp_v4(
-        [1, 1, 1, 1],
+        [1, 1, 1, 1].into(),
         6,
         443,
         Some("safe.partial.org"),
@@ -712,7 +719,7 @@ fn evict_respects_higher_priority_allow_and_three_valued_logic() {
     assert_eq!(policy.should_evict_established(&partial), None);
 
     let or_hit = fp_v4(
-        [1, 1, 1, 1],
+        [1, 1, 1, 1].into(),
         6,
         443,
         Some("c2.example.org"),
@@ -721,11 +728,11 @@ fn evict_respects_higher_priority_allow_and_three_valued_logic() {
     );
     assert_eq!(policy.should_evict_established(&or_hit), Some(4));
 
-    let no_sni = fp_v4([1, 1, 1, 1], 6, 8443, None, None, None);
+    let no_sni = fp_v4([1, 1, 1, 1].into(), 6, 8443, None, None, None);
     assert_eq!(policy.should_evict_established(&no_sni), None);
 
     let good_sni = fp_v4(
-        [1, 1, 1, 1],
+        [1, 1, 1, 1].into(),
         6,
         8443,
         Some("good.example.net"),
@@ -735,7 +742,7 @@ fn evict_respects_higher_priority_allow_and_three_valued_logic() {
     assert_eq!(policy.should_evict_established(&good_sni), None);
 
     let other_sni = fp_v4(
-        [1, 1, 1, 1],
+        [1, 1, 1, 1].into(),
         6,
         8443,
         Some("other.example.net"),
@@ -761,7 +768,7 @@ fn evict_long_and_chain_keeps_constant_stack() {
     .expect("long and chain compiles");
 
     let hit = fp_v4(
-        [1, 1, 1, 1],
+        [1, 1, 1, 1].into(),
         6,
         443,
         Some("target.example.com"),
@@ -771,7 +778,7 @@ fn evict_long_and_chain_keeps_constant_stack() {
     assert_eq!(policy.should_evict_established(&hit), Some(0));
 
     let miss_port = fp_v4(
-        [1, 1, 1, 1],
+        [1, 1, 1, 1].into(),
         6,
         10_050,
         Some("target.example.com"),
@@ -805,9 +812,16 @@ fn scaling_50_vs_2000_rules_checks_candidates_and_eviction_timing() {
     let snap_50 = build_policy(50);
     let snap_2000 = build_policy(2000);
 
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 5], [10, 0, 42, 7], 6, 51_000, 443, 0);
+    let meta = PacketMeta::from_ipv4(
+        [10, 0, 0, 5].into(),
+        [10, 0, 42, 7].into(),
+        51_000,
+        443,
+        6,
+        0,
+    );
     let fp_miss = fp_v4(
-        [10, 0, 42, 7],
+        [10, 0, 42, 7].into(),
         6,
         443,
         Some("clean.example.org"),
@@ -815,7 +829,7 @@ fn scaling_50_vs_2000_rules_checks_candidates_and_eviction_timing() {
         None,
     );
     let fp_hit_2000 = fp_v4(
-        [10, 7, 249, 7],
+        [10, 7, 249, 7].into(),
         6,
         443,
         Some("bad-1999.example.com"),
@@ -824,8 +838,8 @@ fn scaling_50_vs_2000_rules_checks_candidates_and_eviction_timing() {
     );
 
     let mut facts = DnsFacts::default();
-    let out_50 = snap_50.eval_lazy(&meta, &mut facts, FACT_L3_L4, |m, _| m);
-    let out_2000 = snap_2000.eval_lazy(&meta, &mut facts, FACT_L3_L4, |m, _| m);
+    let out_50 = snap_50.eval_lazy(&meta, &mut facts, FactMask::L3_L4, |m, _| m);
+    let out_2000 = snap_2000.eval_lazy(&meta, &mut facts, FactMask::L3_L4, |m, _| m);
     assert!(
         out_50.candidates_checked <= 2,
         "50-rule candidates_checked={}",

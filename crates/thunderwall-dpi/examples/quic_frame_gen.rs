@@ -12,6 +12,11 @@ use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 use std::process::ExitCode;
 
+use thunderwall_common::{
+    EtherType, IpProto,
+    checksum::{ipv4_pseudo_sum, ones_complement_checksum},
+    wire::{ETH_HDR_LEN, IPV4_MIN_HDR_LEN, UDP_HDR_LEN},
+};
 use thunderwall_dpi::{
     Aes128, QuicCid, QuicCryptoReasm, QuicInitialKeys, QuicInitialOutcome, QuicLongKind,
     QuicPacketClass, QuicVersion, TlsParseStatus, TlsScratch, classify_quic_packet,
@@ -20,8 +25,6 @@ use thunderwall_dpi::{
 
 const SRC_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x01, 0x01];
 const DST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x01, 0x02];
-const ETH_TYPE_IPV4: u16 = 0x0800;
-const IP_PROTO_UDP: u8 = 17;
 const QUIC_DST_PORT: u16 = 443;
 const DEFAULT_DCID: [u8; 8] = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
 const INITIAL_PN: u64 = 0;
@@ -322,52 +325,9 @@ fn seal_initial_packet(
     seal_initial_packet_with_keys(version, dcid, scid, &keys, pn, pn_len, frames)
 }
 
-fn ones_complement_sum(mut sum: u32, bytes: &[u8]) -> u32 {
-    let (chunks, remainder) = bytes.as_chunks::<2>();
-    for chunk in chunks {
-        sum += u32::from(u16::from_be_bytes(*chunk));
-    }
-    if let Some(&last) = remainder.first() {
-        sum += u32::from(last) << 8;
-    }
-    sum
-}
-
-fn finish_checksum(mut sum: u32) -> u16 {
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn ipv4_header_checksum(header: &[u8]) -> u16 {
-    finish_checksum(ones_complement_sum(0, header))
-}
-
-fn udp_ipv4_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], udp_segment: &[u8]) -> u16 {
-    let udp_len = (udp_segment.len() as u16).to_be_bytes();
-    let pseudo_hdr = [
-        src_ip[0],
-        src_ip[1],
-        src_ip[2],
-        src_ip[3],
-        dst_ip[0],
-        dst_ip[1],
-        dst_ip[2],
-        dst_ip[3],
-        0,
-        IP_PROTO_UDP,
-        udp_len[0],
-        udp_len[1],
-    ];
-    let sum = ones_complement_sum(ones_complement_sum(0, &pseudo_hdr), udp_segment);
-    let csum = finish_checksum(sum);
-    if csum == 0 { 0xffff } else { csum }
-}
-
 fn build_eth_ipv4_udp(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
     src_port: u16,
     dst_port: u16,
     payload: &[u8],
@@ -380,30 +340,30 @@ fn build_eth_ipv4_udp(
 fn build_eth_ipv4_udp_macs(
     src_mac: [u8; 6],
     dst_mac: [u8; 6],
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
     src_port: u16,
     dst_port: u16,
     payload: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let udp_len = u16::try_from(8 + payload.len())
+    let udp_len = u16::try_from(UDP_HDR_LEN + payload.len())
         .map_err(|_| "UDP payload exceeds u16 length".to_owned())?;
-    let ip_len = u16::try_from(20 + usize::from(udp_len))
+    let ip_len = u16::try_from(IPV4_MIN_HDR_LEN + usize::from(udp_len))
         .map_err(|_| "IPv4 packet exceeds u16 length".to_owned())?;
 
-    let mut frame = Vec::with_capacity(14 + usize::from(ip_len));
+    let mut frame = Vec::with_capacity(ETH_HDR_LEN + usize::from(ip_len));
     frame.extend_from_slice(&dst_mac);
     frame.extend_from_slice(&src_mac);
-    frame.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+    frame.extend_from_slice(&EtherType::IPV4.to_be_bytes());
 
-    let mut ip = [0u8; 20];
+    let mut ip = [0u8; IPV4_MIN_HDR_LEN];
     ip[0] = 0x45;
     ip[2..4].copy_from_slice(&ip_len.to_be_bytes());
     ip[8] = 64;
-    ip[9] = IP_PROTO_UDP;
-    ip[12..16].copy_from_slice(&src_ip);
-    ip[16..20].copy_from_slice(&dst_ip);
-    let ip_csum = ipv4_header_checksum(&ip);
+    ip[9] = IpProto::UDP.raw();
+    ip[12..16].copy_from_slice(&src_ip.octets());
+    ip[16..20].copy_from_slice(&dst_ip.octets());
+    let ip_csum = ones_complement_checksum(0, &ip);
     ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
     frame.extend_from_slice(&ip);
 
@@ -411,8 +371,12 @@ fn build_eth_ipv4_udp_macs(
     udp[0..2].copy_from_slice(&src_port.to_be_bytes());
     udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
     udp[4..6].copy_from_slice(&udp_len.to_be_bytes());
-    udp[8..].copy_from_slice(payload);
-    let udp_csum = udp_ipv4_checksum(src_ip, dst_ip, &udp);
+    udp[UDP_HDR_LEN..].copy_from_slice(payload);
+    let pseudo = ipv4_pseudo_sum(src_ip, dst_ip, IpProto::UDP.raw(), u32::from(udp_len));
+    let udp_csum = match ones_complement_checksum(pseudo, &udp) {
+        0 => u16::MAX, // A zero field would disable UDP checksumming on IPv4.
+        value => value,
+    };
     udp[6..8].copy_from_slice(&udp_csum.to_be_bytes());
     frame.extend_from_slice(&udp);
     Ok(frame)
@@ -487,9 +451,8 @@ fn verify_initial_payload(
     Ok(())
 }
 
-fn parse_ipv4(raw: &str) -> Result<[u8; 4], String> {
+fn parse_ipv4(raw: &str) -> Result<Ipv4Addr, String> {
     raw.parse::<Ipv4Addr>()
-        .map(|ip| ip.octets())
         .map_err(|_| format!("invalid IPv4 address: {raw}"))
 }
 

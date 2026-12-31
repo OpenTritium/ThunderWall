@@ -2,6 +2,7 @@
 //! The embedded service and the loader apply the same canonical changes.
 
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::num::NonZeroU32;
 
 use buffa::EnumValue;
@@ -163,13 +164,13 @@ impl ControlWriter {
 
 #[derive(Default, Debug)]
 struct EmbeddedMaps {
-    tags: HashMap<[u8; 4], NonZeroU32>,
+    tags: HashMap<Ipv4Addr, NonZeroU32>,
     deny: HashMap<IpCidr, NonZeroU32>,
     bypass: HashMap<IpCidr, NonZeroU32>,
 }
 
 impl Stage0Maps for EmbeddedMaps {
-    fn ip_tags(&mut self) -> &mut impl Stage0Map<[u8; 4]> {
+    fn ip_tags(&mut self) -> &mut impl Stage0Map<Ipv4Addr> {
         &mut self.tags
     }
     fn deny(&mut self) -> &mut impl Stage0Map<IpCidr> {
@@ -179,7 +180,11 @@ impl Stage0Maps for EmbeddedMaps {
         &mut self.bypass
     }
     // The embedded service has no GLOBAL_CFG kernel map.
-    fn set_active(&mut self, _flag: u32, _active: bool) -> Result<(), String> {
+    fn set_active(
+        &mut self,
+        _flag: thunderwall_common::ConfigFlags,
+        _active: bool,
+    ) -> Result<(), String> {
         Ok(())
     }
 }

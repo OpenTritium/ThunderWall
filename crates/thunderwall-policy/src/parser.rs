@@ -3,7 +3,7 @@
 use std::fmt;
 use std::net::IpAddr;
 
-use thunderwall_common::IpCidr;
+use thunderwall_common::{FactMask, IpCidr};
 
 use crate::ir::{self, CmpOp, ExprArena, ExprNode, FieldId, FieldType, StrOp};
 
@@ -53,7 +53,7 @@ impl std::error::Error for ParseError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedExpr {
     pub root: u32,
-    pub needed_facts: u32,
+    pub needed_facts: FactMask,
     pub arena: ExprArena,
 }
 
@@ -79,7 +79,7 @@ pub fn parse_expr(input: &str) -> Result<ParsedExpr, ParseError> {
 ///
 /// # Errors
 /// Returns [`ParseError`] on invalid syntax, unknown fields, type errors, or `DoS` limit breaches.
-pub fn parse_into_arena(input: &str, arena: &mut ExprArena) -> Result<(u32, u32), ParseError> {
+pub fn parse_into_arena(input: &str, arena: &mut ExprArena) -> Result<(u32, FactMask), ParseError> {
     if input.trim().is_empty() {
         return Err(ParseError::new(
             ParseErrorKind::SyntaxError,
@@ -93,7 +93,7 @@ pub fn parse_into_arena(input: &str, arena: &mut ExprArena) -> Result<(u32, u32)
         pos: 0,
         depth: 0,
         nodes_added: 0,
-        needed_facts: 0,
+        needed_facts: FactMask::EMPTY,
         arena,
     };
     let result = (|| {
@@ -286,7 +286,7 @@ struct Parser<'a> {
     pos: usize,
     depth: usize,
     nodes_added: usize,
-    needed_facts: u32,
+    needed_facts: FactMask,
     arena: &'a mut ExprArena,
 }
 
@@ -716,19 +716,10 @@ impl Parser<'_> {
                         format!("invalid IP literal {value:?} for field '{}'", field.name()),
                     )
                 })?;
-                let (addr, ip_version) = match ip {
-                    IpAddr::V4(v4) => {
-                        let mut buf = [0u8; 16];
-                        buf[..4].copy_from_slice(&v4.octets());
-                        (buf, 4)
-                    }
-                    IpAddr::V6(v6) => (v6.octets(), 6),
-                };
                 ExprNode::CmpIp {
                     field,
                     eq,
-                    addr,
-                    ip_version,
+                    addr: ip,
                 }
             }
             _ => {

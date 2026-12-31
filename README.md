@@ -7,6 +7,8 @@ ThunderWall focuses strictly on **packet I/O, deep traffic identification, split
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md) — Architecture design, current implementation matrix, and honest boundaries
+- [IP addresses and flow keys](docs/ip-addresses.md) — Rust IP types, packet direction, BPF and RPC formats
+- [Constants and Rust API migration](docs/constants.md) — protocol values, map names, defaults and compatibility checks
 - [Snapshot publication and API migration](docs/snapshot-publication.md) — worker installation, RPC receipts, delivery and recovery
 - [docs/deployment-runbook.md](docs/deployment-runbook.md) — PVE dedicated VM (preferred), Docker/Compose rolling upgrades, operations flags/log markers, and Debian 13 KVM verification notes
 - [docs/todo.md](docs/todo.md) — Remaining physical-hardware-gated backlog and explicit non-goals

@@ -2,108 +2,17 @@
 
 use std::fmt;
 
-use thunderwall_common::CanonicalFlowKey;
-pub use thunderwall_common::{IpProto, NormFlags, TcpFlags, VlanId};
+use thunderwall_common::wire::{
+    ARP_IPV4_LEN, ETH_HDR_LEN, FRAG_UNIT, IPV4_FRAG_OFFSET_MASK, IPV4_MF, MAX_IPV6_EXT_HEADERS,
+    MAX_VLAN_TAGS, VLAN_HDR_LEN,
+};
+use thunderwall_common::{
+    ArpInfo, CanonicalFlowKey, EtherType, IpAddrPair, IpProto, IpVersion, NormFlags, TcpFlags,
+    VlanId,
+};
 
-/// `EtherType` for `IPv4`.
-pub const ETH_TYPE_IPV4: u16 = 0x0800;
-/// `EtherType` for `ARP`.
-pub const ETH_TYPE_ARP: u16 = 0x0806;
-/// `EtherType` for IEEE `802.1Q` customer VLAN tag.
-pub const ETH_TYPE_VLAN: u16 = 0x8100;
-/// `EtherType` for `IPv6`.
-pub const ETH_TYPE_IPV6: u16 = 0x86DD;
-/// `EtherType` for IEEE `802.1ad` `QinQ` service VLAN tag.
-pub const ETH_TYPE_QINQ: u16 = 0x88A8;
-/// `EtherType` for `GRE` Transparent Ethernet Bridging (`GRETAP`).
-pub const ETH_TYPE_TEB: u16 = 0x6558;
-
-/// `IPv6` Hop-by-Hop Options extension header.
-pub const IP_PROTO_HOPOPT: u8 = 0;
-/// `ICMP` protocol number.
-pub const IP_PROTO_ICMP: u8 = 1;
-/// `IPv4`-in-`IP` (`IPIP`) encapsulation protocol number.
-pub const IP_PROTO_IPIP: u8 = 4;
-/// `TCP` protocol number.
-pub const IP_PROTO_TCP: u8 = 6;
-/// `UDP` protocol number.
-pub const IP_PROTO_UDP: u8 = 17;
-/// `IPv6` encapsulation (`6in4` / `6in6`) protocol number.
-pub const IP_PROTO_IPV6_ENCAP: u8 = 41;
-/// `IPv6` Routing extension header.
-pub const IP_PROTO_ROUTING: u8 = 43;
-/// `IPv6` Fragment extension header.
-pub const IP_PROTO_FRAGMENT: u8 = 44;
-/// Generic Routing Encapsulation (`GRE`) protocol number.
-pub const IP_PROTO_GRE: u8 = 47;
-/// Authentication Header (`AH`).
-pub const IP_PROTO_AH: u8 = 51;
-/// `ICMPv6` protocol number.
-pub const IP_PROTO_ICMPV6: u8 = 58;
-/// `IPv6` Destination Options extension header.
-pub const IP_PROTO_DSTOPT: u8 = 60;
-
-/// Maximum stacked VLAN tags (`802.1Q` / `QinQ`) allowed per frame.
-pub const MAX_VLAN_TAGS: usize = 2;
-/// Maximum `IPv6` extension headers walked per packet.
-pub const MAX_IPV6_EXT_HEADERS: usize = 4;
 /// Maximum nested L3 tunnel encapsulations (`GRE` / `IPIP` / `IPv6-in-IP`) allowed per frame.
-pub const MAX_TUNNEL_LAYERS: usize = 2;
-
-/// `TCP` FIN flag.
-pub const TCP_FIN: u8 = 0x01;
-/// `TCP` SYN flag.
-pub const TCP_SYN: u8 = 0x02;
-/// `TCP` RST flag.
-pub const TCP_RST: u8 = 0x04;
-/// `TCP` PSH flag.
-pub const TCP_PSH: u8 = 0x08;
-/// `TCP` ACK flag.
-pub const TCP_ACK: u8 = 0x10;
-/// `TCP` URG flag.
-pub const TCP_URG: u8 = 0x20;
-
-/// IPv4 options contain Loose or Strict Source Routing (`LSRR` `0x83` / `SSRR` `0x89`).
-pub const NORM_IPV4_SOURCE_ROUTE: u16 = 1 << 0;
-/// IPv4 options are truncated or contain an invalid TLV length.
-pub const NORM_IPV4_MALFORMED_OPTS: u16 = 1 << 1;
-/// TCP header reserved bits (`byte[12] & 0x0E`) are non-zero (preserves RFC 3540/9331 `0x01` `AccECN`).
-pub const NORM_TCP_RESERVED_BITS: u16 = 1 << 2;
-/// TCP control flags form an invalid or evasion combination.
-pub const NORM_TCP_INVALID_FLAGS: u16 = 1 << 3;
-/// TCP options are truncated, out-of-bounds, or violate fixed RFC option lengths.
-pub const NORM_TCP_MALFORMED_OPTS: u16 = 1 << 4;
-/// Bitmask of unambiguous L3/L4 normalization violations rejected in strict mode.
-pub const NORM_STRICT_REJECT_MASK: u16 = NORM_IPV4_SOURCE_ROUTE
-    | NORM_IPV4_MALFORMED_OPTS
-    | NORM_TCP_RESERVED_BITS
-    | NORM_TCP_INVALID_FLAGS
-    | NORM_TCP_MALFORMED_OPTS;
-
-/// IP header version discriminator (`IPv4` or `IPv6`).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum IpVersion {
-    V4 = 4,
-    V6 = 6,
-}
-
-impl IpVersion {
-    /// Returns the numeric wire IP version (`4` or `6`).
-    #[inline]
-    pub const fn as_u8(self) -> u8 {
-        self as u8
-    }
-}
-
-impl fmt::Display for IpVersion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::V4 => f.write_str("IPv4"),
-            Self::V6 => f.write_str("IPv6"),
-        }
-    }
-}
+const MAX_TUNNEL_LAYERS: usize = 2;
 
 /// Fragmentation metadata present only on fragmented `IPv4`/`IPv6` packets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -112,6 +21,20 @@ pub struct IpFragInfo {
     pub offset: u16,
     /// `true` when the `MF` (More Fragments) flag is set.
     pub more_fragments: bool,
+}
+
+impl IpFragInfo {
+    /// Decodes the IPv4 Flags/Fragment Offset field. DF alone does not indicate a fragment.
+    #[inline]
+    pub const fn from_ipv4_field(field: u16) -> Option<Self> {
+        if field & (IPV4_MF | IPV4_FRAG_OFFSET_MASK) == 0 {
+            return None;
+        }
+        Some(Self {
+            offset: (field & IPV4_FRAG_OFFSET_MASK) * FRAG_UNIT,
+            more_fragments: field & IPV4_MF != 0,
+        })
+    }
 }
 
 /// Parsed L4 header fields discriminated by transport protocol.
@@ -147,9 +70,7 @@ pub enum ParsedFrame<'a> {
 pub struct TunnelMeta {
     pub depth: u8,
     pub outer_proto: IpProto,
-    pub outer_ip_version: IpVersion,
-    pub outer_src_ip: [u8; 16],
-    pub outer_dst_ip: [u8; 16],
+    pub outer_ips: IpAddrPair,
     pub gre_key: Option<u32>,
 }
 
@@ -162,7 +83,6 @@ pub struct ParsedIp<'a> {
     pub src_mac: [u8; 6],
     /// Outermost `VLAN` ID ([`VlanId::UNTAGGED`] when untagged).
     pub vlan_id: VlanId,
-    pub ip_version: IpVersion,
     pub ip_proto: IpProto,
     /// `IPv4` TTL or `IPv6` Hop Limit.
     pub hop_limit: u8,
@@ -180,6 +100,17 @@ pub struct ParsedIp<'a> {
 }
 
 impl ParsedIp<'_> {
+    #[inline]
+    pub const fn ip_version(&self) -> IpVersion {
+        self.flow_key.ip_version()
+    }
+
+    /// Addresses and ports in packet order, including for reverse-direction traffic.
+    #[inline]
+    pub const fn packet_meta(&self) -> thunderwall_common::PacketMeta {
+        thunderwall_common::PacketMeta::from_flow(&self.flow_key, self.is_forward)
+    }
+
     /// Returns the L4 source port (`0` for non-`TCP`/`UDP` protocols or non-first fragments).
     #[inline]
     pub const fn src_port(&self) -> u16 {
@@ -242,17 +173,6 @@ impl ParsedIp<'_> {
             }
         )
     }
-}
-
-/// Decoded Ethernet/`IPv4` `ARP` summary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ArpInfo {
-    pub sender_ip: [u8; 4],
-    pub target_ip: [u8; 4],
-    pub sender_mac: [u8; 6],
-    /// Outermost VLAN ID (`0` when untagged).
-    pub vlan_id: u16,
-    pub op: u16,
 }
 
 /// Rejection reasons emitted by [`parse_frame`].
@@ -356,12 +276,12 @@ impl std::error::Error for ParseError {}
 pub fn parse_frame(frame: &[u8]) -> Result<ParsedFrame<'_>, ParseError> {
     let eth = parse_eth_header(frame)?;
     match eth.ethertype {
-        ETH_TYPE_IPV4 | ETH_TYPE_IPV6 => {
+        EtherType::IPV4 | EtherType::IPV6 => {
             parse_ip_bounded(eth.src_mac, eth.vlan_id, eth.ethertype, eth.payload, false)
                 .map(ParsedFrame::Ip)
         }
-        ETH_TYPE_ARP => parse_arp(eth.payload, eth.vlan_id.raw()).map(ParsedFrame::Arp),
-        other => Err(ParseError::UnsupportedEtherType(other)),
+        EtherType::ARP => parse_arp(eth.payload, eth.vlan_id.raw()).map(ParsedFrame::Arp),
+        other => Err(ParseError::UnsupportedEtherType(other.raw())),
     }
 }
 
@@ -391,8 +311,8 @@ pub fn parse_ip_packet_with_l4_csum(
         return Err(ParseError::TruncatedIpv4);
     };
     let ethertype = match first >> 4 {
-        4 => ETH_TYPE_IPV4,
-        6 => ETH_TYPE_IPV6,
+        4 => EtherType::IPV4,
+        6 => EtherType::IPV6,
         other => return Err(ParseError::InvalidIpv4Version(other)),
     };
     parse_ip_bounded([0; 6], VlanId::UNTAGGED, ethertype, ip, trust_l4_csum)
@@ -402,38 +322,50 @@ mod ip;
 mod l4;
 
 use ip::parse_ip_bounded;
-struct EthHeader<'a> {
-    src_mac: [u8; 6],
-    vlan_id: VlanId,
-    ethertype: u16,
-    payload: &'a [u8],
+pub use ip::{Ipv6Fragment, find_ipv6_fragment};
+
+/// Ethernet header after a bounded VLAN walk, with the original payload borrowed in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EthHeader<'a> {
+    pub src_mac: [u8; 6],
+    /// The outermost tag supplies the flow key, including on `QinQ` frames.
+    pub vlan_id: VlanId,
+    pub ethertype: EtherType,
+    /// Bytes after the final `EtherType`, including any Ethernet padding.
+    pub payload: &'a [u8],
 }
 
-fn parse_eth_header(frame: &[u8]) -> Result<EthHeader<'_>, ParseError> {
-    if frame.len() < 14 {
+/// Decodes just the Ethernet and VLAN headers, leaving higher layers untouched.
+///
+/// # Errors
+/// Returns a truncation error for an incomplete header or [`ParseError::TooManyVlans`]
+/// if the stack exceeds [`MAX_VLAN_TAGS`].
+#[inline]
+pub fn parse_eth_header(frame: &[u8]) -> Result<EthHeader<'_>, ParseError> {
+    if frame.len() < ETH_HDR_LEN {
         return Err(ParseError::TruncatedEthernet);
     }
 
     let mut src_mac = [0u8; 6];
     src_mac.copy_from_slice(&frame[6..12]);
-    let mut ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    let mut offset = 14usize;
+    let mut ethertype = EtherType::from_be_bytes([frame[12], frame[13]]);
+    let mut offset = ETH_HDR_LEN;
     let mut vlan_id = VlanId::UNTAGGED;
     let mut vlan_count = 0usize;
 
-    while ethertype == ETH_TYPE_VLAN || ethertype == ETH_TYPE_QINQ {
+    while ethertype.is_vlan() {
         if vlan_count >= MAX_VLAN_TAGS {
             return Err(ParseError::TooManyVlans);
         }
-        if frame.len() < offset + 4 {
+        if frame.len() < offset + VLAN_HDR_LEN {
             return Err(ParseError::TruncatedVlan);
         }
         let tci = u16::from_be_bytes([frame[offset], frame[offset + 1]]);
         if vlan_count == 0 {
-            vlan_id = VlanId::new(tci & 0x0FFF).unwrap_or(VlanId::UNTAGGED);
+            vlan_id = VlanId::from_tci(tci);
         }
-        ethertype = u16::from_be_bytes([frame[offset + 2], frame[offset + 3]]);
-        offset += 4;
+        ethertype = EtherType::from_be_bytes([frame[offset + 2], frame[offset + 3]]);
+        offset += VLAN_HDR_LEN;
         vlan_count += 1;
     }
 
@@ -446,32 +378,10 @@ fn parse_eth_header(frame: &[u8]) -> Result<EthHeader<'_>, ParseError> {
 }
 
 fn parse_arp(payload: &[u8], vlan_id: u16) -> Result<ArpInfo, ParseError> {
-    if payload.len() < 28 {
-        return Err(ParseError::MalformedArp);
-    }
-    let htype = u16::from_be_bytes([payload[0], payload[1]]);
-    let ptype = u16::from_be_bytes([payload[2], payload[3]]);
-    let hlen = payload[4];
-    let plen = payload[5];
-    if htype != 1 || ptype != ETH_TYPE_IPV4 || hlen != 6 || plen != 4 {
-        return Err(ParseError::MalformedArp);
-    }
-
-    let op = u16::from_be_bytes([payload[6], payload[7]]);
-    let mut sender_mac = [0u8; 6];
-    let mut sender_ip = [0u8; 4];
-    let mut target_ip = [0u8; 4];
-    sender_mac.copy_from_slice(&payload[8..14]);
-    sender_ip.copy_from_slice(&payload[14..18]);
-    target_ip.copy_from_slice(&payload[24..28]);
-
-    Ok(ArpInfo {
-        sender_ip,
-        target_ip,
-        sender_mac,
-        vlan_id,
-        op,
-    })
+    let header = payload
+        .first_chunk::<ARP_IPV4_LEN>()
+        .ok_or(ParseError::MalformedArp)?;
+    ArpInfo::from_header(header, vlan_id).ok_or(ParseError::MalformedArp)
 }
 
 #[cfg(test)]

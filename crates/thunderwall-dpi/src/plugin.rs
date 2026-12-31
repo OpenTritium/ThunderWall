@@ -2,27 +2,35 @@
 //!
 //! Implementations (such as `thunderwall-wasm`) attach to `InspectionPipeline` via
 //! [`AppPluginDispatcher`] and populate objective [`AppPluginFacts`] only when policy
-//! rules request `thunderwall_common::FACT_PLUGIN`.
+//! rules request `thunderwall_common::FactMask::PLUGIN`.
 
 use core::fmt;
 
-use thunderwall_common::InlineStr;
-
-/// Maximum printable `ASCII` bytes in [`AppPluginFacts::proto_name`].
-pub const MAX_PLUGIN_PROTO_LEN: usize = 23;
-
-/// Maximum printable `ASCII` bytes in [`AppPluginFacts::detail`].
-pub const MAX_PLUGIN_DETAIL_LEN: usize = 31;
+use thunderwall_common::{InlineStr, IpVersion};
 
 /// Packet/flow metadata passed to an [`AppPluginDispatcher`] invocation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppPluginInput {
     pub src_port: u16,
     pub dst_port: u16,
     pub ip_proto: u8,
-    pub ip_version: u8,
+    pub ip_version: IpVersion,
     pub is_reverse: bool,
     pub call_index: u32,
+}
+
+impl AppPluginInput {
+    /// Empty metadata for a packet with a known address family.
+    pub const fn new(ip_version: IpVersion) -> Self {
+        Self {
+            src_port: 0,
+            dst_port: 0,
+            ip_proto: 0,
+            ip_version,
+            is_reverse: false,
+            call_index: 0,
+        }
+    }
 }
 
 /// Evaluation status emitted by an [`AppPluginDispatcher`].
@@ -40,11 +48,16 @@ pub struct AppPluginFacts {
     pub done: bool,
     pub tag_id: u16,
     pub aux_u32: u32,
-    pub proto_name: InlineStr<MAX_PLUGIN_PROTO_LEN>,
-    pub detail: InlineStr<MAX_PLUGIN_DETAIL_LEN>,
+    pub proto_name: InlineStr<{ Self::MAX_PROTO_NAME_LEN }>,
+    pub detail: InlineStr<{ Self::MAX_DETAIL_LEN }>,
 }
 
 impl AppPluginFacts {
+    /// Maximum printable ASCII bytes in the plugin protocol name.
+    pub const MAX_PROTO_NAME_LEN: usize = 23;
+    /// Maximum printable ASCII bytes in the plugin detail string.
+    pub const MAX_DETAIL_LEN: usize = 31;
+
     /// Returns the validated protocol name slice.
     #[inline]
     pub fn proto_name(&self) -> &str {
@@ -58,7 +71,7 @@ impl AppPluginFacts {
     }
 }
 
-/// Zero-dependency hook invoked lazily by `InspectionPipeline` when `FACT_PLUGIN` is requested.
+/// Zero-dependency hook invoked lazily by `InspectionPipeline` when `FactMask::PLUGIN` is requested.
 pub trait AppPluginDispatcher: fmt::Debug {
     /// Inspects one packet or contiguous TCP prefix for optional plugin facts.
     fn inspect_packet(
@@ -94,7 +107,7 @@ mod tests {
             ),
         };
         assert_eq!(populated.proto_name(), "zerotier");
-        assert_eq!(populated.detail().len(), MAX_PLUGIN_DETAIL_LEN);
+        assert_eq!(populated.detail().len(), AppPluginFacts::MAX_DETAIL_LEN);
 
         let rejected = AppPluginFacts {
             proto_name: InlineStr::from_printable_ascii_clamped(b"bad\nname", 8),

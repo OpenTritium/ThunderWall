@@ -1,6 +1,4 @@
-//! Shared IP-byte parsing and two-bucket sliding-window helpers for `thunderwall-l2`.
-
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+//! Shared action conversion and two-bucket sliding-window helpers for `thunderwall-l2`.
 
 use buffa::EnumValue;
 use thunderwall_api::Action as ApiAction;
@@ -16,28 +14,6 @@ pub fn proto_action_to_api(action: EnumValue<Action>) -> ApiAction {
             ApiAction::Unspecified
         }
     }
-}
-
-/// Parses a raw 4-byte IPv4 or 16-byte IPv6 slice into an [`IpAddr`].
-pub fn parse_ip_bytes(bytes: &[u8]) -> Option<IpAddr> {
-    match bytes.len() {
-        4 => {
-            let mut octets = [0u8; 4];
-            octets.copy_from_slice(bytes);
-            Some(IpAddr::V4(Ipv4Addr::from(octets)))
-        }
-        16 => {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(bytes);
-            Some(IpAddr::V6(Ipv6Addr::from(octets)))
-        }
-        _ => None,
-    }
-}
-
-/// Parses a raw `(src, dst)` IP byte-slice pair into `(IpAddr, IpAddr)`.
-pub fn parse_ip_pair(src: &[u8], dst: &[u8]) -> Option<(IpAddr, IpAddr)> {
-    Some((parse_ip_bytes(src)?, parse_ip_bytes(dst)?))
 }
 
 /// Fixed-size two-bucket sliding window retaining the current and immediately preceding bucket.
@@ -116,32 +92,5 @@ mod tests {
         db.cur = 44;
         db.clear();
         assert_eq!((db.cur, db.prev), (0, 0));
-    }
-
-    #[test]
-    fn parse_ip_bytes_handles_v4_v6_and_rejects_other_lengths() {
-        assert_eq!(
-            parse_ip_bytes(&[192, 0, 2, 1]),
-            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
-        );
-        let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
-        assert_eq!(parse_ip_bytes(&v6.octets()), Some(IpAddr::V6(v6)));
-        assert_eq!(parse_ip_bytes(&[]), None);
-        assert_eq!(parse_ip_bytes(&[1, 2, 3]), None);
-    }
-
-    #[test]
-    fn parse_ip_pair_requires_both_endpoints_valid() {
-        let v4_a = [192, 0, 2, 1];
-        let v4_b = [198, 51, 100, 2];
-        assert_eq!(
-            parse_ip_pair(&v4_a, &v4_b),
-            Some((
-                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
-            ))
-        );
-        assert_eq!(parse_ip_pair(&[1, 2, 3], &v4_b), None);
-        assert_eq!(parse_ip_pair(&v4_a, &[]), None);
     }
 }

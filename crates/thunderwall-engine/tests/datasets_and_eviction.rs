@@ -6,21 +6,18 @@ pub mod support;
 use std::num::NonZeroUsize;
 use support::tcp_frame;
 
+use thunderwall_common::TcpFlags;
 use thunderwall_common::hash::fnv1a_64_ascii_lower;
-use thunderwall_common::{
-    AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FLOW_STATE_ALLOW, PortRange,
-};
+use thunderwall_common::{AllowFlowState, AllowFlowVal, BlockFlowVal, CanonicalFlowKey, PortRange};
 use thunderwall_engine::{
     AllowEntry, EvictMapOps, FlowInvalidation, InspectionPipeline, InspectionSnapshot,
     PacketVerdict, PipelineConfig, PipelineReport, run_eviction_scan,
 };
-use thunderwall_io::parse::{TCP_ACK, TCP_PSH};
 use thunderwall_policy::{
     LiveDataSetKind, LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec,
 };
 
-const CLIENT: [u8; 4] = [10, 0, 0, 10];
-const SERVER: [u8; 4] = [93, 184, 216, 34];
+use support::{CLIENT, SERVER};
 
 fn client_hello_record(sni: &str) -> Vec<u8> {
     support::client_hello_record_with_random(sni, 0x42)
@@ -66,7 +63,16 @@ impl EvictMapOps for FakeEvictOps {
 fn eager_tls_fingerprints_enable_retroactive_sni_eviction_on_empty_policy() {
     let empty_policy = PolicyCompiler::compile(&[], RuleAction::Allow).expect("empty policy");
     let hello = client_hello_record("retro.example");
-    let pkt1 = tcp_frame(CLIENT, SERVER, 51000, 443, 1, 1, TCP_PSH | TCP_ACK, &hello);
+    let pkt1 = tcp_frame(
+        CLIENT,
+        SERVER,
+        51000,
+        443,
+        1,
+        1,
+        TcpFlags::PSH.with(TcpFlags::ACK),
+        &hello,
+    );
     let pkt2 = tcp_frame(
         SERVER,
         CLIENT,
@@ -74,7 +80,7 @@ fn eager_tls_fingerprints_enable_retroactive_sni_eviction_on_empty_policy() {
         51000,
         1,
         1 + hello.len() as u32,
-        TCP_ACK,
+        TcpFlags::ACK,
         &[],
     );
 
@@ -92,7 +98,7 @@ fn eager_tls_fingerprints_enable_retroactive_sni_eviction_on_empty_policy() {
         .expect("lazy offload");
     assert_eq!(lazy_off.decision().sni_hash, 0);
 
-    // Eager fingerprint mode captures sni_hash, etld1_hash, and ja4_hash without setting FACT_TLS.
+    // Eager fingerprint mode captures sni_hash, etld1_hash, and ja4_hash without setting FactMask::TLS.
     let cfg = PipelineConfig {
         eager_tls_fingerprints: true,
         ..PipelineConfig::default()
@@ -108,7 +114,7 @@ fn eager_tls_fingerprints_enable_retroactive_sni_eviction_on_empty_policy() {
         .offload()
         .copied()
         .expect("eager offload");
-    assert_eq!(off.decision().facts_requested, 0);
+    assert!(off.decision().facts_requested.is_empty());
     assert_eq!(
         off.decision().sni_hash,
         fnv1a_64_ascii_lower(b"retro.example")
@@ -141,7 +147,7 @@ fn eager_tls_fingerprints_enable_retroactive_sni_eviction_on_empty_policy() {
                 etld1_hash: off.decision().etld1_hash,
                 ja4_hash: off.decision().ja4_hash,
                 flow_gen: 7,
-                state: FLOW_STATE_ALLOW,
+                state: AllowFlowState::ALLOW,
                 ..AllowFlowVal::default()
             },
         }],
@@ -187,7 +193,7 @@ fn live_domain_and_ja4_datasets_enforce_and_hot_swap_without_recompiling_rules()
         443,
         1,
         1,
-        TCP_PSH | TCP_ACK,
+        TcpFlags::PSH.with(TcpFlags::ACK),
         &client_hello_record("evil.example"),
     );
     let f_wild = tcp_frame(
@@ -197,7 +203,7 @@ fn live_domain_and_ja4_datasets_enforce_and_hot_swap_without_recompiling_rules()
         443,
         1,
         1,
-        TCP_PSH | TCP_ACK,
+        TcpFlags::PSH.with(TcpFlags::ACK),
         &client_hello_record("a.sub.bad.org"),
     );
     let f_ok = tcp_frame(
@@ -207,7 +213,7 @@ fn live_domain_and_ja4_datasets_enforce_and_hot_swap_without_recompiling_rules()
         443,
         1,
         1,
-        TCP_PSH | TCP_ACK,
+        TcpFlags::PSH.with(TcpFlags::ACK),
         &client_hello_record("ok.example"),
     );
     assert_eq!(
@@ -248,7 +254,7 @@ fn live_domain_and_ja4_datasets_enforce_and_hot_swap_without_recompiling_rules()
         443,
         1,
         1,
-        TCP_PSH | TCP_ACK,
+        TcpFlags::PSH.with(TcpFlags::ACK),
         &client_hello_record("evil.example"),
     );
     // domain_deny was cleared, so ja4_deny catches this ClientHello either way; verify clearing lets it pass.
@@ -268,7 +274,7 @@ fn live_domain_and_ja4_datasets_enforce_and_hot_swap_without_recompiling_rules()
         443,
         1,
         1,
-        TCP_PSH | TCP_ACK,
+        TcpFlags::PSH.with(TcpFlags::ACK),
         &client_hello_record("evil.example"),
     );
     assert_eq!(
@@ -315,7 +321,7 @@ fn live_domain_and_ja4_datasets_enforce_and_hot_swap_without_recompiling_rules()
         443,
         1,
         1,
-        TCP_PSH | TCP_ACK,
+        TcpFlags::PSH.with(TcpFlags::ACK),
         &client_hello_record("custom.example"),
     );
     assert_eq!(
@@ -329,7 +335,7 @@ fn live_domain_and_ja4_datasets_enforce_and_hot_swap_without_recompiling_rules()
         443,
         1,
         1,
-        TCP_PSH | TCP_ACK,
+        TcpFlags::PSH.with(TcpFlags::ACK),
         &client_hello_record("allowed.example"),
     );
     assert_eq!(
@@ -401,7 +407,7 @@ fn shadow_drop_does_not_mask_an_enforced_dataset_decision() {
             443,
             1,
             1,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &client_hello_record(sni),
         );
         let outcome = pipe.inspect_frame(&frame, 1, &mut report);
@@ -429,7 +435,7 @@ fn partial_tls_waits_for_the_deny_set_even_after_a_non_tls_match() {
                 443,
                 seq,
                 1,
-                TCP_PSH | TCP_ACK,
+                TcpFlags::PSH.with(TcpFlags::ACK),
                 payload,
             )
         };
@@ -478,7 +484,7 @@ fn confirmed_dataset_drop_precedes_unrelated_pending_plugin() {
                 443,
                 1,
                 1,
-                TCP_PSH | TCP_ACK,
+                TcpFlags::PSH.with(TcpFlags::ACK),
                 &client_hello_record(sni),
             );
             pipe.inspect_frame(&frame, 1, &mut report)

@@ -7,10 +7,11 @@ use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 
-use crate::afxdp_abi::{
-    RingDepth, ValidatedAfXdpConfig, XDP_PACKET_HEADROOM, XDP_RING_NEED_WAKEUP, XdpDesc,
-    XdpRingOffset,
-};
+use crate::afxdp_abi::{RingDepth, ValidatedAfXdpConfig, XdpDesc};
+use libc::XDP_RING_NEED_WAKEUP;
+
+/// Additional UMEM headroom reserved by this backend (bytes).
+const XDP_PACKET_HEADROOM: u32 = 256;
 
 /// Page-aligned contiguous memory region shared across paired `AF_XDP` sockets.
 pub struct UmemRegion {
@@ -204,7 +205,7 @@ impl Drop for MmapGuard {
 
 pub fn validate_ring_offsets(
     map_len: usize,
-    offsets: XdpRingOffset,
+    offsets: libc::xdp_ring_offset,
     t_align: usize,
 ) -> io::Result<(usize, usize, usize, usize)> {
     let prod_off = usize::try_from(offsets.producer)
@@ -271,7 +272,7 @@ impl<T: Copy> MmapRing<T> {
         fd: RawFd,
         pgoff: u64,
         size: RingDepth,
-        offsets: XdpRingOffset,
+        offsets: libc::xdp_ring_offset,
     ) -> io::Result<Self> {
         let size_u32 = size.get();
         let desc_off = usize::try_from(offsets.desc)

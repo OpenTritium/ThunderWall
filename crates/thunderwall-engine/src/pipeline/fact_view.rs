@@ -1,13 +1,14 @@
 //! Zero-allocation fact view bridging `thunderwall-dpi` into `thunderwall-policy`.
 
+use std::net::IpAddr;
 use thunderwall_common::InlineStr;
+use thunderwall_common::hash::extract_etld1;
 use thunderwall_dpi::AppPluginFacts;
-use thunderwall_dpi::hash::extract_etld1;
 use thunderwall_dpi::parsers::dns::DnsFacts;
 use thunderwall_dpi::parsers::http::HttpFacts;
 use thunderwall_dpi::parsers::ja4t::Ja4tFacts;
 use thunderwall_dpi::parsers::ndp::{NdpFacts, NdpMessage};
-use thunderwall_dpi::parsers::tls::{Ja4Fingerprint, SniField};
+use thunderwall_dpi::parsers::tls::{Alpn, Ja4Fingerprint, SniField};
 use thunderwall_dpi::parsers::tunnels::{OpenVpnFacts, SshFacts, WireGuardKind};
 use thunderwall_io::parse::TunnelMeta;
 use thunderwall_policy::{FactView, FieldId, LiveDataSetKind, LiveDataSetStore};
@@ -200,7 +201,7 @@ pub struct LiveFactView<'a, 'd> {
     pub dns: DnsView,
     pub http: Option<HttpFacts<'a>>,
     pub tls_sni: SniField,
-    pub tls_alpn: InlineStr<255>,
+    pub tls_alpn: Alpn,
     pub tls_ja4: Option<Ja4Fingerprint>,
     pub flags: FactFlags,
     pub quic: QuicViewState,
@@ -220,7 +221,7 @@ impl Default for LiveFactView<'_, '_> {
             dns: DnsView::Uninspected,
             http: None,
             tls_sni: SniField::Absent,
-            tls_alpn: InlineStr::EMPTY,
+            tls_alpn: Alpn::EMPTY,
             tls_ja4: None,
             flags: FactFlags::EMPTY,
             quic: QuicViewState::default(),
@@ -385,25 +386,12 @@ impl FactView for LiveFactView<'_, '_> {
         }
     }
 
-    fn get_ip(&self, field: FieldId) -> ([u8; 16], u8) {
+    fn get_ip(&self, field: FieldId) -> Option<IpAddr> {
         match field {
-            FieldId::NdpTargetIp => self
-                .ndp
-                .and_then(|n| n.msg.target_ip())
-                .map_or(([0u8; 16], 0), |ip| (ip, 6)),
-            FieldId::TunnelOuterSrcIp => self
-                .tunnel
-                .filter(|t| t.depth > 0)
-                .map_or(([0u8; 16], 0), |t| {
-                    (t.outer_src_ip, t.outer_ip_version.as_u8())
-                }),
-            FieldId::TunnelOuterDstIp => self
-                .tunnel
-                .filter(|t| t.depth > 0)
-                .map_or(([0u8; 16], 0), |t| {
-                    (t.outer_dst_ip, t.outer_ip_version.as_u8())
-                }),
-            _ => ([0u8; 16], 0),
+            FieldId::NdpTargetIp => self.ndp?.msg.target_ip().map(IpAddr::V6),
+            FieldId::TunnelOuterSrcIp => Some(self.tunnel.filter(|t| t.depth > 0)?.outer_ips.src()),
+            FieldId::TunnelOuterDstIp => Some(self.tunnel.filter(|t| t.depth > 0)?.outer_ips.dst()),
+            _ => None,
         }
     }
 
@@ -437,8 +425,6 @@ pub fn copy_tls_fields_to_view(
         SniField::Absent
     };
     view.flags.set(FactFlags::TLS_HAS_ECH, has_ech);
-    view.tls_alpn = alpn
-        .and_then(InlineStr::try_from_str)
-        .unwrap_or(InlineStr::EMPTY);
+    view.tls_alpn = alpn.and_then(Alpn::try_from_str).unwrap_or(Alpn::EMPTY);
     view.tls_ja4 = Some(ja4);
 }

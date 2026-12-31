@@ -4,175 +4,24 @@
 
 pub mod support;
 
+use std::net::Ipv4Addr;
+use support::quic::{crypto_frame, seal_initial_packet};
 use support::{client_hello_record, tcp_frame, udp_frame};
-use thunderwall_common::{CanonicalFlowKey, PortRange};
-use thunderwall_dpi::{
-    Aes128, QUIC_VERSION_1, QUIC_VERSION_2, QuicCid, QuicInitialKeys, QuicVersion,
-};
+use thunderwall_common::{CanonicalFlowKey, PortRange, TcpFlags};
+use thunderwall_dpi::QuicVersion;
 use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
-use thunderwall_io::parse::{TCP_ACK, TCP_PSH, TCP_RST};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
-const CLIENT: [u8; 4] = [10, 0, 0, 10];
-const SERVER: [u8; 4] = [93, 184, 216, 34];
-const HIGH_CLIENT: [u8; 4] = [198, 51, 100, 20];
-const LOW_SERVER: [u8; 4] = [10, 10, 0, 1];
-
-const GHASH_R: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
-const AEAD_TAG_LEN: usize = 16;
-const HP_SAMPLE_LEN: usize = 16;
-const HP_SAMPLE_OFFSET: usize = 4;
-
-fn gf128_mul(x: u128, y: u128) -> u128 {
-    let mut z = 0u128;
-    let mut v = y;
-    for i in 0..128 {
-        let bit = (x >> (127 - i)) & 1;
-        let mask = 0u128.wrapping_sub(bit);
-        z ^= v & mask;
-        let lsb = v & 1;
-        let r_mask = 0u128.wrapping_sub(lsb);
-        v = (v >> 1) ^ (GHASH_R & r_mask);
-    }
-    z
-}
-
-fn ghash_update_padded(acc: &mut u128, subkey: u128, data: &[u8]) {
-    let (chunks, remainder) = data.as_chunks::<16>();
-    for chunk in chunks {
-        *acc ^= u128::from_be_bytes(*chunk);
-        *acc = gf128_mul(*acc, subkey);
-    }
-    if !remainder.is_empty() {
-        let mut block = [0u8; 16];
-        block[..remainder.len()].copy_from_slice(remainder);
-        *acc ^= u128::from_be_bytes(block);
-        *acc = gf128_mul(*acc, subkey);
-    }
-}
-
-fn inc32(block: &mut [u8; 16]) {
-    let ctr = u32::from_be_bytes([block[12], block[13], block[14], block[15]]);
-    block[12..16].copy_from_slice(&ctr.wrapping_add(1).to_be_bytes());
-}
-
-fn aes128_gcm_encrypt_in_place(
-    key: &[u8; 16],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    buf: &mut [u8],
-) -> [u8; 16] {
-    let cipher = Aes128::new(key);
-    let subkey = u128::from_be_bytes(cipher.encrypt_block([0u8; 16]));
-    let mut j0 = [0u8; 16];
-    j0[..12].copy_from_slice(nonce);
-    j0[15] = 1;
-    let mut ctr = j0;
-    inc32(&mut ctr);
-    let (chunks, remainder) = buf.as_chunks_mut::<16>();
-    for chunk in chunks {
-        let ks = cipher.encrypt_block(ctr);
-        for (b, &k) in chunk.iter_mut().zip(ks.iter()) {
-            *b ^= k;
-        }
-        inc32(&mut ctr);
-    }
-    if !remainder.is_empty() {
-        let ks = cipher.encrypt_block(ctr);
-        for (b, &k) in remainder.iter_mut().zip(ks.iter()) {
-            *b ^= k;
-        }
-    }
-    let mut acc = 0u128;
-    ghash_update_padded(&mut acc, subkey, aad);
-    ghash_update_padded(&mut acc, subkey, buf);
-    let mut len_block = [0u8; 16];
-    len_block[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
-    len_block[8..].copy_from_slice(&((buf.len() as u64) * 8).to_be_bytes());
-    acc ^= u128::from_be_bytes(len_block);
-    acc = gf128_mul(acc, subkey);
-    let mut tag = acc.to_be_bytes();
-    let j0_mask = cipher.encrypt_block(j0);
-    for (t, &m) in tag.iter_mut().zip(j0_mask.iter()) {
-        *t ^= m;
-    }
-    tag
-}
-
-fn encode_varint(val: u64, out: &mut Vec<u8>) {
-    if val < (1 << 6) {
-        out.push(val as u8);
-    } else if val < (1 << 14) {
-        out.extend_from_slice(&((val as u16) | 0x4000).to_be_bytes());
-    } else {
-        panic!("test varint out of range");
-    }
-}
-
-fn seal_quic_initial_custom(
-    version: u32,
-    dcid: &[u8],
-    scid: &[u8],
-    frames: &[u8],
-    pkt_type_bits: u8,
-) -> Vec<u8> {
-    let keys = QuicInitialKeys::derive(
-        QuicVersion::from_raw(version).expect("valid version"),
-        QuicCid::parse(dcid).expect("valid dcid"),
-    );
-    let pn_len = 2usize;
-    let pn = 1u64;
-
-    let mut payload = frames.to_vec();
-    let mut hdr_prefix = vec![0xc0 | (pkt_type_bits << 4) | ((pn_len as u8) - 1)];
-    hdr_prefix.extend_from_slice(&version.to_be_bytes());
-    hdr_prefix.push(dcid.len() as u8);
-    hdr_prefix.extend_from_slice(dcid);
-    hdr_prefix.push(scid.len() as u8);
-    hdr_prefix.extend_from_slice(scid);
-    encode_varint(0, &mut hdr_prefix);
-
-    let min_pkt = hdr_prefix.len() + 2 + pn_len + payload.len() + AEAD_TAG_LEN;
-    if min_pkt < 1200 {
-        payload.resize(payload.len() + (1200 - min_pkt), 0x00);
-    }
-    let length = (pn_len + payload.len() + AEAD_TAG_LEN) as u64;
-    hdr_prefix.extend_from_slice(&((length as u16) | 0x4000).to_be_bytes());
-    let pn_offset = hdr_prefix.len();
-    let pn_be = pn.to_be_bytes();
-    hdr_prefix.extend_from_slice(&pn_be[8 - pn_len..]);
-
-    let mut nonce = keys.iv;
-    for i in 0..8 {
-        nonce[4 + i] ^= pn_be[i];
-    }
-    let tag = aes128_gcm_encrypt_in_place(&keys.key, &nonce, &hdr_prefix, &mut payload);
-    let mut packet = hdr_prefix;
-    packet.extend_from_slice(&payload);
-    packet.extend_from_slice(&tag);
-
-    let sample: [u8; HP_SAMPLE_LEN] = packet
-        [pn_offset + HP_SAMPLE_OFFSET..pn_offset + HP_SAMPLE_OFFSET + HP_SAMPLE_LEN]
-        .try_into()
-        .expect("sample len");
-    let mask = Aes128::new(&keys.hp).encrypt_block(sample);
-    packet[0] ^= mask[0] & 0x0f;
-    for i in 0..pn_len {
-        packet[pn_offset + i] ^= mask[1 + i];
-    }
-    packet
-}
+use support::{CLIENT, SERVER};
+const HIGH_CLIENT: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 20);
+const LOW_SERVER: Ipv4Addr = Ipv4Addr::new(10, 10, 0, 1);
 
 fn seal_quic_initial(sni: &str) -> Vec<u8> {
     let hs = support::client_hello_handshake(sni, 0x22);
-    let mut frames = vec![0x06];
-    encode_varint(0, &mut frames);
-    encode_varint(hs.len() as u64, &mut frames);
-    frames.extend_from_slice(&hs);
-
+    let frames = crypto_frame(0, &hs);
     let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
     let scid = [0x01, 0x02, 0x03, 0x04];
-    seal_quic_initial_custom(QUIC_VERSION_1, &dcid, &scid, &frames, 0)
+    seal_initial_packet(QuicVersion::V1, &dcid, &scid, 1, 2, &frames)
 }
 
 fn rule(id: &str, dst_port: u16, proto: u8, cel: &str) -> RuleSpec {
@@ -210,7 +59,16 @@ fn tcp_allow_requires_peer_ack_before_single_offload() {
 
     // 1. Single-direction ClientHello must forward without offloading.
     let out1 = p.inspect_frame(
-        &tcp_frame(CLIENT, SERVER, 51001, 443, 1, 0, TCP_PSH | TCP_ACK, &hello),
+        &tcp_frame(
+            CLIENT,
+            SERVER,
+            51001,
+            443,
+            1,
+            0,
+            TcpFlags::PSH.with(TcpFlags::ACK),
+            &hello,
+        ),
         10,
         &mut rep,
     );
@@ -227,7 +85,7 @@ fn tcp_allow_requires_peer_ack_before_single_offload() {
             443,
             1,
             expected_ack.wrapping_add(100),
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &hello,
         ),
         10,
@@ -245,7 +103,7 @@ fn tcp_allow_requires_peer_ack_before_single_offload() {
             51001,
             100,
             expected_ack - 1,
-            TCP_ACK,
+            TcpFlags::ACK,
             b"",
         ),
         10,
@@ -263,7 +121,7 @@ fn tcp_allow_requires_peer_ack_before_single_offload() {
             51001,
             100,
             expected_ack,
-            TCP_RST | TCP_ACK,
+            TcpFlags::RST.with(TcpFlags::ACK),
             b"",
         ),
         10,
@@ -280,7 +138,7 @@ fn tcp_allow_requires_peer_ack_before_single_offload() {
             51001,
             100,
             expected_ack,
-            TCP_RST | TCP_ACK,
+            TcpFlags::RST.with(TcpFlags::ACK),
             b"reset",
         ),
         10,
@@ -291,7 +149,16 @@ fn tcp_allow_requires_peer_ack_before_single_offload() {
 
     // 5. Peer empty ACK covering expected_ack confirms and emits offload once.
     let confirm = p.inspect_frame(
-        &tcp_frame(SERVER, CLIENT, 443, 51001, 100, expected_ack, TCP_ACK, b""),
+        &tcp_frame(
+            SERVER,
+            CLIENT,
+            443,
+            51001,
+            100,
+            expected_ack,
+            TcpFlags::ACK,
+            b"",
+        ),
         10,
         &mut rep,
     );
@@ -310,7 +177,16 @@ fn tcp_allow_requires_peer_ack_before_single_offload() {
 
     // 6. Subsequent packets on confirmed flow emit no second offload.
     let after = p.inspect_frame(
-        &tcp_frame(SERVER, CLIENT, 443, 51001, 100, expected_ack, TCP_ACK, b""),
+        &tcp_frame(
+            SERVER,
+            CLIENT,
+            443,
+            51001,
+            100,
+            expected_ack,
+            TcpFlags::ACK,
+            b"",
+        ),
         10,
         &mut rep,
     );
@@ -340,7 +216,7 @@ fn tcp_allow_confirms_on_server_payload_and_seq_wraparound() {
             443,
             start_seq,
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &hello,
         ),
         20,
@@ -351,7 +227,16 @@ fn tcp_allow_confirms_on_server_payload_and_seq_wraparound() {
 
     // Pre-wraparound ACK must NOT confirm.
     let pre_wrap = p.inspect_frame(
-        &tcp_frame(SERVER, CLIENT, 443, 51002, 500, u32::MAX - 5, TCP_ACK, b""),
+        &tcp_frame(
+            SERVER,
+            CLIENT,
+            443,
+            51002,
+            500,
+            u32::MAX - 5,
+            TcpFlags::ACK,
+            b"",
+        ),
         20,
         &mut rep,
     );
@@ -365,7 +250,7 @@ fn tcp_allow_confirms_on_server_payload_and_seq_wraparound() {
             51002,
             500,
             expected_ack,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             b"\x16\x03\x03\x00\x04test",
         ),
         20,
@@ -388,7 +273,7 @@ fn tcp_allow_confirms_on_server_payload_and_seq_wraparound() {
             443,
             expected_ack,
             509,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             b"app",
         ),
         20,
@@ -405,7 +290,7 @@ fn tcp_allow_confirms_on_server_payload_and_seq_wraparound() {
             443,
             start_seq,
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &hello,
         ),
         20,
@@ -420,7 +305,7 @@ fn tcp_allow_confirms_on_server_payload_and_seq_wraparound() {
             51003,
             700,
             expected_ack.wrapping_sub(1),
-            TCP_ACK,
+            TcpFlags::ACK,
             b"",
         ),
         20,
@@ -435,7 +320,7 @@ fn tcp_allow_confirms_on_server_payload_and_seq_wraparound() {
             51003,
             700,
             expected_ack,
-            TCP_ACK,
+            TcpFlags::ACK,
             b"",
         ),
         20,
@@ -461,7 +346,16 @@ fn enforced_drop_offloads_immediately_without_peer_confirmation() {
     let hello = client_hello_record("blocked.example");
 
     let out = p.inspect_frame(
-        &tcp_frame(CLIENT, SERVER, 51004, 443, 1, 0, TCP_PSH | TCP_ACK, &hello),
+        &tcp_frame(
+            CLIENT,
+            SERVER,
+            51004,
+            443,
+            1,
+            0,
+            TcpFlags::PSH.with(TcpFlags::ACK),
+            &hello,
+        ),
         30,
         &mut rep,
     );
@@ -475,7 +369,16 @@ fn enforced_drop_offloads_immediately_without_peer_confirmation() {
     );
 
     let out2 = p.inspect_frame(
-        &tcp_frame(CLIENT, SERVER, 51004, 443, 1, 0, TCP_PSH | TCP_ACK, &hello),
+        &tcp_frame(
+            CLIENT,
+            SERVER,
+            51004,
+            443,
+            1,
+            0,
+            TcpFlags::PSH.with(TcpFlags::ACK),
+            &hello,
+        ),
         30,
         &mut rep,
     );
@@ -495,7 +398,16 @@ fn http1_keepalive_never_offloads_allow_and_drops_admin_request_two() {
     let req1 = b"GET /ok HTTP/1.1\r\nHost: ex\r\n\r\n";
     let seq1 = 1u32;
     let out1 = p.inspect_frame(
-        &tcp_frame(CLIENT, SERVER, 52001, 80, seq1, 0, TCP_PSH | TCP_ACK, req1),
+        &tcp_frame(
+            CLIENT,
+            SERVER,
+            52001,
+            80,
+            seq1,
+            0,
+            TcpFlags::PSH.with(TcpFlags::ACK),
+            req1,
+        ),
         40,
         &mut rep,
     );
@@ -508,7 +420,7 @@ fn http1_keepalive_never_offloads_allow_and_drops_admin_request_two() {
     let seq2 = seq1.wrapping_add(req1.len() as u32);
     // Peer empty ACK and HTTP response must never trigger ALLOW offload.
     let ack1 = p.inspect_frame(
-        &tcp_frame(SERVER, CLIENT, 80, 52001, 10, seq2, TCP_ACK, b""),
+        &tcp_frame(SERVER, CLIENT, 80, 52001, 10, seq2, TcpFlags::ACK, b""),
         40,
         &mut rep,
     );
@@ -524,7 +436,7 @@ fn http1_keepalive_never_offloads_allow_and_drops_admin_request_two() {
             52001,
             10,
             seq2,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             resp1,
         ),
         40,
@@ -543,7 +455,7 @@ fn http1_keepalive_never_offloads_allow_and_drops_admin_request_two() {
             80,
             seq2,
             10 + resp1.len() as u32,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             non_http,
         ),
         40,
@@ -564,7 +476,7 @@ fn http1_keepalive_never_offloads_allow_and_drops_admin_request_two() {
             80,
             seq3,
             10 + resp1.len() as u32,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &req2[..split],
         ),
         40,
@@ -581,7 +493,7 @@ fn http1_keepalive_never_offloads_allow_and_drops_admin_request_two() {
             80,
             seq3.wrapping_add(split as u32),
             10 + resp1.len() as u32,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &req2[split..],
         ),
         40,
@@ -606,7 +518,7 @@ fn http1_keepalive_never_offloads_allow_and_drops_admin_request_two() {
             80,
             seq3,
             10 + resp1.len() as u32,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             req2,
         ),
         40,
@@ -624,7 +536,7 @@ fn http1_keepalive_never_offloads_allow_and_drops_admin_request_two() {
             80,
             1,
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             req1,
         ),
         41,
@@ -640,7 +552,7 @@ fn http1_keepalive_never_offloads_allow_and_drops_admin_request_two() {
             52002,
             1,
             1 + req1.len() as u32,
-            TCP_ACK,
+            TcpFlags::ACK,
             b"",
         ),
         41,
@@ -655,7 +567,7 @@ fn http1_keepalive_never_offloads_allow_and_drops_admin_request_two() {
             80,
             1 + req1.len() as u32,
             1,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             req2,
         ),
         41,
@@ -693,7 +605,7 @@ fn reset_flow_and_lru_eviction_clear_pending_allow_state() {
             443,
             1,
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &allowed,
         ),
         50,
@@ -710,7 +622,7 @@ fn reset_flow_and_lru_eviction_clear_pending_allow_state() {
             53001,
             10,
             1 + allowed.len() as u32,
-            TCP_ACK,
+            TcpFlags::ACK,
             b"",
         ),
         50,
@@ -730,7 +642,7 @@ fn reset_flow_and_lru_eviction_clear_pending_allow_state() {
             443,
             1,
             0,
-            TCP_PSH | TCP_ACK,
+            TcpFlags::PSH.with(TcpFlags::ACK),
             &blocked,
         ),
         51,
@@ -765,7 +677,7 @@ fn reset_flow_and_lru_eviction_clear_pending_allow_state() {
                     443,
                     1,
                     0,
-                    TCP_PSH | TCP_ACK,
+                    TcpFlags::PSH.with(TcpFlags::ACK),
                     &allowed
                 ),
                 60,
@@ -784,7 +696,7 @@ fn reset_flow_and_lru_eviction_clear_pending_allow_state() {
                     443,
                     1,
                     0,
-                    TCP_PSH | TCP_ACK,
+                    TcpFlags::PSH.with(TcpFlags::ACK),
                     &allowed
                 ),
                 61,
@@ -804,7 +716,7 @@ fn reset_flow_and_lru_eviction_clear_pending_allow_state() {
                     443,
                     1,
                     0,
-                    TCP_PSH | TCP_ACK,
+                    TcpFlags::PSH.with(TcpFlags::ACK),
                     &allowed
                 ),
                 62,
@@ -819,7 +731,7 @@ fn reset_flow_and_lru_eviction_clear_pending_allow_state() {
     assert!(
         small
             .inspect_frame(
-                &tcp_frame(SERVER, CLIENT, 443, 53010, 10, ack, TCP_ACK, b""),
+                &tcp_frame(SERVER, CLIENT, 443, 53010, 10, ack, TcpFlags::ACK, b""),
                 63,
                 &mut rep2,
             )
@@ -828,7 +740,7 @@ fn reset_flow_and_lru_eviction_clear_pending_allow_state() {
     );
     // Live flow 53011 ACK must still confirm and offload ALLOW.
     let live_confirm = small.inspect_frame(
-        &tcp_frame(SERVER, CLIENT, 443, 53011, 10, ack, TCP_ACK, b""),
+        &tcp_frame(SERVER, CLIENT, 443, 53011, 10, ack, TcpFlags::ACK, b""),
         63,
         &mut rep2,
     );
@@ -885,7 +797,7 @@ fn quic_initial_requires_server_confirmation_and_pure_l4_udp_stays_stateless() {
 
     // Server Retry must not confirm.
     let mut retry = vec![0xf0];
-    retry.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+    retry.extend_from_slice(&QuicVersion::V1.as_u32().to_be_bytes());
     retry.push(client_scid.len() as u8);
     retry.extend_from_slice(&client_scid);
     retry.push(server_scid.len() as u8);
@@ -898,8 +810,7 @@ fn quic_initial_requires_server_confirmation_and_pure_l4_udp_stays_stateless() {
     );
 
     // Server Initial with wrong version or wrong DCID must not confirm.
-    let wrong_ver =
-        seal_quic_initial_custom(QUIC_VERSION_2, &client_scid, &server_scid, &[0x01], 1);
+    let wrong_ver = seal_initial_packet(QuicVersion::V2, &client_scid, &server_scid, 1, 2, &[0x01]);
     assert!(
         p.inspect_frame(
             &udp_frame(SERVER, CLIENT, 443, 54002, &wrong_ver),
@@ -909,12 +820,13 @@ fn quic_initial_requires_server_confirmation_and_pure_l4_udp_stays_stateless() {
         .offload()
         .is_none()
     );
-    let wrong_dcid = seal_quic_initial_custom(
-        QUIC_VERSION_1,
+    let wrong_dcid = seal_initial_packet(
+        QuicVersion::V1,
         &[0x99, 0x99, 0x99, 0x99],
         &server_scid,
+        1,
+        2,
         &[0x01],
-        0,
     );
     assert!(
         p.inspect_frame(
@@ -928,7 +840,7 @@ fn quic_initial_requires_server_confirmation_and_pure_l4_udp_stays_stateless() {
 
     // Matching Server Initial confirms and offloads ALLOW exactly once.
     let server_init =
-        seal_quic_initial_custom(QUIC_VERSION_1, &client_scid, &server_scid, &[0x01], 0);
+        seal_initial_packet(QuicVersion::V1, &client_scid, &server_scid, 1, 2, &[0x01]);
     let confirm = p.inspect_frame(
         &udp_frame(SERVER, CLIENT, 443, 54002, &server_init),
         70,
