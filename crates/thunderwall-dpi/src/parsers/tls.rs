@@ -381,12 +381,7 @@ fn parse_tls_core<'a>(
         return Err(TlsErrorStatus::NotTls);
     }
 
-    let mut sni: Option<&'a str> = None;
-    let mut etld1: Option<&'a str> = None;
-    let mut alpn: Option<&'a str> = None;
-    let mut has_sni = false;
-    let mut has_ech = false;
-    let mut max_supported_ver: Option<u16> = None;
+    let mut ext = ParsedExtensions::default();
 
     if pos < hs_end {
         let exts_len_u16 = view.u16_at(pos).ok_or(TlsErrorStatus::NotTls)?;
@@ -401,30 +396,25 @@ fn parse_tls_core<'a>(
             pos,
             exts_end,
             &mut ja4,
-            &mut sni,
-            &mut etld1,
-            &mut alpn,
-            &mut has_sni,
-            &mut has_ech,
-            &mut max_supported_ver,
+            &mut ext,
             scratch.as_deref_mut(),
         ) {
             return Err(TlsErrorStatus::NotTls);
         }
     }
 
-    let tls_version = max_supported_ver.unwrap_or(legacy_version);
-    let effective_sni = scratch.as_deref().map_or(sni, TlsScratch::sni);
-    let has_domain_sni = has_sni && !effective_sni.is_some_and(is_ip_literal);
+    let tls_version = ext.max_supported_ver.unwrap_or(legacy_version);
+    let effective_sni = scratch.as_deref().map_or(ext.sni, TlsScratch::sni);
+    let has_domain_sni = ext.has_sni && !effective_sni.is_some_and(is_ip_literal);
     ja4.write_ja4(tls_version, has_domain_sni, ja4_out);
 
     Ok(TlsFacts {
         tls_version,
-        sni,
-        etld1,
-        has_sni,
-        has_ech,
-        alpn,
+        sni: ext.sni,
+        etld1: ext.etld1,
+        has_sni: ext.has_sni,
+        has_ech: ext.has_ech,
+        alpn: ext.alpn,
         ja4: *ja4_out,
     })
 }
@@ -538,18 +528,22 @@ fn collect_client_hello_records(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct ParsedExtensions<'a> {
+    sni: Option<&'a str>,
+    etld1: Option<&'a str>,
+    alpn: Option<&'a str>,
+    has_sni: bool,
+    has_ech: bool,
+    max_supported_ver: Option<u16>,
+}
+
 fn parse_extensions<'a>(
     view: &HandshakeView<'a>,
     mut pos: usize,
     exts_end: usize,
     ja4: &mut Ja4Collector,
-    sni: &mut Option<&'a str>,
-    etld1: &mut Option<&'a str>,
-    alpn: &mut Option<&'a str>,
-    has_sni: &mut bool,
-    has_ech: &mut bool,
-    max_supported_ver: &mut Option<u16>,
+    out: &mut ParsedExtensions<'a>,
     mut scratch: Option<&mut TlsScratch>,
 ) -> bool {
     while pos < exts_end {
@@ -572,21 +566,33 @@ fn parse_extensions<'a>(
                     view,
                     ext_data,
                     ext_len,
-                    sni,
-                    etld1,
-                    has_sni,
+                    &mut out.sni,
+                    &mut out.etld1,
+                    &mut out.has_sni,
                     scratch.as_deref_mut(),
                 ) {
                     return false;
                 }
             }
             EXT_ALPN => {
-                if !parse_alpn_ext(view, ext_data, ext_len, ja4, alpn, scratch.as_deref_mut()) {
+                if !parse_alpn_ext(
+                    view,
+                    ext_data,
+                    ext_len,
+                    ja4,
+                    &mut out.alpn,
+                    scratch.as_deref_mut(),
+                ) {
                     return false;
                 }
             }
             EXT_SUPPORTED_VERSIONS => {
-                if !parse_supported_versions_ext(view, ext_data, ext_len, max_supported_ver) {
+                if !parse_supported_versions_ext(
+                    view,
+                    ext_data,
+                    ext_len,
+                    &mut out.max_supported_ver,
+                ) {
                     return false;
                 }
             }
@@ -595,7 +601,7 @@ fn parse_extensions<'a>(
                     return false;
                 }
             }
-            EXT_ECH => *has_ech = true,
+            EXT_ECH => out.has_ech = true,
             _ => {}
         }
 

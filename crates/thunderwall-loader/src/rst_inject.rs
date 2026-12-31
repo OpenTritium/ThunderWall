@@ -234,6 +234,19 @@ fn cidr_v6_matches(ip: &[u8; 16], prefix_len: u8, network: &[u8; 16]) -> bool {
     (u128::from_be_bytes(*ip) & mask) == (u128::from_be_bytes(*network) & mask)
 }
 
+struct RstFrameSpec<'a> {
+    dst_mac: &'a [u8],
+    src_mac: &'a [u8],
+    vlan_id: u16,
+    ip_version: u8,
+    src_ip: &'a [u8; 16],
+    dst_ip: &'a [u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+}
+
 /// Synthesizes a bidirectional TCP `RST|ACK` frame pair with zero heap allocation.
 ///
 /// Returns `(to_b_buf, to_b_len, to_a_buf, to_a_len)` where `to_b` is sent out `iface_b`
@@ -242,67 +255,58 @@ pub fn build_tcp_rst_pair(meta: &RstFlowMeta) -> ([u8; 80], usize, [u8; 80], usi
     let mut to_b = [0u8; 80];
     let len_b = write_rst_frame(
         &mut to_b,
-        &meta.eth_a_to_b[0..6],
-        &meta.eth_a_to_b[6..12],
-        meta.vlan_id,
-        meta.ip_version,
-        &meta.ep_a_ip,
-        &meta.ep_b_ip,
-        meta.ep_a_port,
-        meta.ep_b_port,
-        meta.a_next_seq,
-        meta.b_next_seq,
+        &RstFrameSpec {
+            dst_mac: &meta.eth_a_to_b[0..6],
+            src_mac: &meta.eth_a_to_b[6..12],
+            vlan_id: meta.vlan_id,
+            ip_version: meta.ip_version,
+            src_ip: &meta.ep_a_ip,
+            dst_ip: &meta.ep_b_ip,
+            src_port: meta.ep_a_port,
+            dst_port: meta.ep_b_port,
+            seq: meta.a_next_seq,
+            ack: meta.b_next_seq,
+        },
     );
 
     let mut to_a = [0u8; 80];
     let len_a = write_rst_frame(
         &mut to_a,
-        &meta.eth_a_to_b[6..12],
-        &meta.eth_a_to_b[0..6],
-        meta.vlan_id,
-        meta.ip_version,
-        &meta.ep_b_ip,
-        &meta.ep_a_ip,
-        meta.ep_b_port,
-        meta.ep_a_port,
-        meta.b_next_seq,
-        meta.a_next_seq,
+        &RstFrameSpec {
+            dst_mac: &meta.eth_a_to_b[6..12],
+            src_mac: &meta.eth_a_to_b[0..6],
+            vlan_id: meta.vlan_id,
+            ip_version: meta.ip_version,
+            src_ip: &meta.ep_b_ip,
+            dst_ip: &meta.ep_a_ip,
+            src_port: meta.ep_b_port,
+            dst_port: meta.ep_a_port,
+            seq: meta.b_next_seq,
+            ack: meta.a_next_seq,
+        },
     );
     (to_b, len_b, to_a, len_a)
 }
 
-#[expect(clippy::too_many_arguments)]
-fn write_rst_frame(
-    buf: &mut [u8; 80],
-    dst_mac: &[u8],
-    src_mac: &[u8],
-    vlan_id: u16,
-    ip_version: u8,
-    src_ip: &[u8; 16],
-    dst_ip: &[u8; 16],
-    src_port: u16,
-    dst_port: u16,
-    seq: u32,
-    ack: u32,
-) -> usize {
-    let ethertype = if ip_version == 6 {
+fn write_rst_frame(buf: &mut [u8; 80], spec: &RstFrameSpec<'_>) -> usize {
+    let ethertype = if spec.ip_version == 6 {
         ETH_TYPE_IPV6
     } else {
         ETH_TYPE_IPV4
     };
-    buf[0..6].copy_from_slice(dst_mac);
-    buf[6..12].copy_from_slice(src_mac);
+    buf[0..6].copy_from_slice(spec.dst_mac);
+    buf[6..12].copy_from_slice(spec.src_mac);
     let mut off = 12usize;
-    if vlan_id != 0 {
+    if spec.vlan_id != 0 {
         buf[off..off + 2].copy_from_slice(&ETH_TYPE_VLAN.to_be_bytes());
-        buf[off + 2..off + 4].copy_from_slice(&(vlan_id & 0x0FFF).to_be_bytes());
+        buf[off + 2..off + 4].copy_from_slice(&(spec.vlan_id & 0x0FFF).to_be_bytes());
         off += VLAN_HDR_LEN;
     }
     buf[off..off + 2].copy_from_slice(&ethertype.to_be_bytes());
     off += 2;
 
     let l3_off = off;
-    let l4_off = if ip_version == 6 {
+    let l4_off = if spec.ip_version == 6 {
         off + IPV6_HDR_LEN
     } else {
         off + IPV4_HDR_LEN
@@ -310,31 +314,34 @@ fn write_rst_frame(
 
     // Build 20-byte TCP RST|ACK header.
     let mut tcp = [0u8; TCP_HDR_LEN];
-    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
-    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
-    tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+    tcp[0..2].copy_from_slice(&spec.src_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&spec.dst_port.to_be_bytes());
+    tcp[4..8].copy_from_slice(&spec.seq.to_be_bytes());
+    tcp[8..12].copy_from_slice(&spec.ack.to_be_bytes());
     tcp[12] = 0x50;
     tcp[13] = TCP_RST | TCP_ACK;
-    let pseudo_sum = if ip_version == 6 {
-        sum_bytes(src_ip) + sum_bytes(dst_ip) + u32::from(IP_PROTO_TCP) + (TCP_HDR_LEN as u32)
+    let pseudo_sum = if spec.ip_version == 6 {
+        sum_bytes(spec.src_ip)
+            + sum_bytes(spec.dst_ip)
+            + u32::from(IP_PROTO_TCP)
+            + (TCP_HDR_LEN as u32)
     } else {
-        sum_bytes(&src_ip[..4])
-            + sum_bytes(&dst_ip[..4])
+        sum_bytes(&spec.src_ip[..4])
+            + sum_bytes(&spec.dst_ip[..4])
             + u32::from(IP_PROTO_TCP)
             + (TCP_HDR_LEN as u32)
     };
     let tcp_csum = finalize_checksum(pseudo_sum + sum_bytes(&tcp));
     tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
-    if ip_version == 6 {
+    if spec.ip_version == 6 {
         let mut ip = [0u8; IPV6_HDR_LEN];
         ip[0] = 0x60;
         ip[4..6].copy_from_slice(&(TCP_HDR_LEN as u16).to_be_bytes());
         ip[6] = IP_PROTO_TCP;
         ip[7] = 64;
-        ip[8..24].copy_from_slice(src_ip);
-        ip[24..40].copy_from_slice(dst_ip);
+        ip[8..24].copy_from_slice(spec.src_ip);
+        ip[24..40].copy_from_slice(spec.dst_ip);
         buf[l3_off..l4_off].copy_from_slice(&ip);
     } else {
         let mut ip = [0u8; IPV4_HDR_LEN];
@@ -343,8 +350,8 @@ fn write_rst_frame(
         ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
         ip[8] = 64;
         ip[9] = IP_PROTO_TCP;
-        ip[12..16].copy_from_slice(&src_ip[..4]);
-        ip[16..20].copy_from_slice(&dst_ip[..4]);
+        ip[12..16].copy_from_slice(&spec.src_ip[..4]);
+        ip[16..20].copy_from_slice(&spec.dst_ip[..4]);
         let ip_csum = finalize_checksum(sum_bytes(&ip));
         ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
         buf[l3_off..l4_off].copy_from_slice(&ip);
