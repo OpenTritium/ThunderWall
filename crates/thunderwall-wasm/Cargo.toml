@@ -10,6 +10,14 @@ name = "tw-wasm-pack"
 path = "src/bin/tw-wasm-pack.rs"
 required-features = ["pack"]
 
+[[test]]
+name = "sandbox_plugins"
+required-features = ["compile"]
+
+[[test]]
+name = "tier_b_pack"
+required-features = ["compile"]
+
 [features]
 default = ["compile"]
 compile = ["wasmtime/cranelift"]

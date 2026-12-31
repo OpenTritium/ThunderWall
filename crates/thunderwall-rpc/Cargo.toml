@@ -5,25 +5,45 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["server"]
+server = [
+    "dep:bytes",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:thunderwall-api",
+    "dep:thunderwall-common",
+    "dep:thunderwall-policy",
+    "dep:tokio",
+    "dep:tokio-rustls",
+    "dep:tokio-stream",
+    "dep:tower",
+    "dep:tracing",
+]
+
 [dependencies]
 buffa = { workspace = true, features = ["json"] }
-bytes.workspace = true
+bytes = { workspace = true, optional = true }
 connectrpc = { workspace = true, features = ["json", "server", "client"] }
-http.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
-rustls.workspace = true
-rustls-pki-types.workspace = true
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 serde.workspace = true
-thunderwall-api.workspace = true
-thunderwall-common.workspace = true
-thunderwall-policy.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
-tokio-rustls.workspace = true
-tokio-stream.workspace = true
-tower.workspace = true
-tracing.workspace = true
+thunderwall-api = { workspace = true, optional = true }
+thunderwall-common = { workspace = true, optional = true }
+thunderwall-policy = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tokio-rustls = { workspace = true, optional = true }
+tokio-stream = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
 [build-dependencies]
 connectrpc-build.workspace = true
@@ -32,6 +52,22 @@ connectrpc-build.workspace = true
 clap.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
+
+[[example]]
+name = "tw-ctrl-probe"
+required-features = ["server"]
+
+[[test]]
+name = "hooks"
+required-features = ["server"]
+
+[[test]]
+name = "ops_hardening"
+required-features = ["server"]
+
+[[test]]
+name = "rpc_roundtrip"
+required-features = ["server"]
 
 [lints]
 workspace = true
