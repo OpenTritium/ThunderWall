@@ -9,7 +9,8 @@
 | 要改的契约 | 定义位置 | 一致性检查 |
 | --- | --- | --- |
 | 以太网、VLAN、IP 协议和 TCP 标志 | [common/types.rs](../crates/thunderwall-common/src/types.rs) 中的 `EtherType`、`VlanId`、`IpProto`、`TcpFlags`、`NormFlags` | 开启 Linux I/O 后，测试将协议编号与 `libc` 逐项对照 |
-| 报头长度、分片偏移和解析上限 | [common/wire.rs](../crates/thunderwall-common/src/wire.rs) | XDP 和用户态共用上限。用户态的普通解析与分片重组共用 [IPv6 扩展头遍历](../crates/thunderwall-io/src/parse/ip.rs) |
+| 链路层、IP 和传输层报头长度、分片偏移和解析上限 | [common/wire.rs](../crates/thunderwall-common/src/wire.rs) | XDP 和用户态共用上限。用户态的普通解析与分片重组共用 [IPv6 扩展头遍历](../crates/thunderwall-io/src/parse/ip.rs) |
+| 邻居发现 | [common/arp.rs](../crates/thunderwall-common/src/arp.rs) 解码以太网 IPv4 ARP 并定义事件 ABI。[common/ndp.rs](../crates/thunderwall-common/src/ndp.rs) 定义 NDP 消息类型、固定头长度和字段 | [DPI](../crates/thunderwall-dpi/src/parsers/ndp.rs) 处理选项、校验和与 MAC 一致性。[策略解析器](../crates/thunderwall-policy/src/parser.rs) 将符号名映射到同一组 `NdpType` |
 | 事实请求、遥测信号、配置和覆盖表 | [common/masks.rs](../crates/thunderwall-common/src/masks.rs) | `FactMask`、`EvasionSignals`、`ConfigFlags`、`OverrideMask` 是独立类型。位位置由测试固定 |
 | BPF map 名称、固定路径与热重启 | [common/maps.rs](../crates/thunderwall-common/src/maps.rs) 的 `PinnedMap` 和 [eBPF 声明](../crates/thunderwall-ebpf/src/main.rs) | `check-all.sh` 用 `aya-obj` 读取编译后的 ELF，对比全部持久化 map 名称 |
 | Linux 接口与可移植编解码 | [AF_XDP](../crates/thunderwall-io/src/afxdp_abi.rs)、[NFQUEUE](../crates/thunderwall-io/src/nfqueue_abi.rs)、[BPF 系统调用](../crates/thunderwall-loader/src/syscall_evict.rs) | Linux 实现直接用 `libc` 和 `aya_obj::generated`。离线编解码保留定宽字段，在启用 Linux 后端时做编译期校验 |
@@ -28,6 +29,7 @@
 | 原调用 | 新调用 |
 | --- | --- |
 | `common::proto` 或 `io::parse` 的 `ETH_TYPE_*`、`IP_PROTO_*`、`TCP_*`、`NORM_*` | 从 `thunderwall_common` 导入对应类型。IPv6 封装用 `IpProto::IP6IP`，TCP 指纹入口 `parse_ja4t` 直接接收 `TcpFlags` |
+| `thunderwall_dpi::NdpMessage` 和数字消息类型 | 从 `thunderwall_common` 导入 `NdpMessage` 和 `NdpType`。`msg.msg_type()` 返回枚举，取协议号用 `.raw()`。从 `facts.options` 读取 `link_mac`、`has_slaac` 和 `has_rdnss`。CEL 字段名及数值保持不变 |
 | `PINNED_MAP_NAMES`、手写 map 名称 | 遍历 `PinnedMap::ALL`，查找用 `PinnedMap::GLOBAL_CFG` 等。访问 ELF 或文件路径时调用 `name()` |
 | `GlobalCfg.l2_flags`、`CFG_FLAG_*`、`L2_FLAG_*` | `GlobalCfg.flags` 与 `ConfigFlags`。覆盖表用 `OverrideTarget::map()` 和 `OverrideMap::mask()` |
 | `FLOW_STATE_*`、手写封禁来源 | `AllowFlowState`、`BlockReason`。未命中规则仍用 `NO_MATCHED_RULE`，规则编号零是有效值 |

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::net::IpAddr;
 
-use thunderwall_common::{FactMask, IpCidr};
+use thunderwall_common::{FactMask, IpCidr, IpProto, NdpType};
 
 use crate::ir::{self, CmpOp, ExprArena, ExprNode, FieldId, FieldType, StrOp};
 
@@ -728,19 +728,21 @@ fn parse_symbolic_u64(field: FieldId, symbol: &str) -> Result<u64, ParseError> {
             _ => None,
         },
         FieldId::NdpType => match upper.as_str() {
-            "RS" => Some(133),
-            "RA" => Some(134),
-            "NS" => Some(135),
-            "NA" => Some(136),
-            "REDIRECT" => Some(137),
+            "RS" => Some(NdpType::Rs),
+            "RA" => Some(NdpType::Ra),
+            "NS" => Some(NdpType::Ns),
+            "NA" => Some(NdpType::Na),
+            "REDIRECT" => Some(NdpType::Redirect),
             _ => None,
-        },
+        }
+        .map(|kind| u64::from(kind.raw())),
         FieldId::TunnelProto => match upper.as_str() {
-            "IPIP" => Some(4),
-            "IPV6" | "IP6IP" | "IPV6_ENCAP" => Some(41),
-            "GRE" => Some(47),
+            "IPIP" => Some(IpProto::IPIP),
+            "IPV6" | "IP6IP" | "IPV6_ENCAP" => Some(IpProto::IP6IP),
+            "GRE" => Some(IpProto::GRE),
             _ => None,
-        },
+        }
+        .map(|proto| u64::from(proto.raw())),
         _ => None,
     };
     code.ok_or_else(|| {
@@ -751,6 +753,20 @@ fn parse_symbolic_u64(field: FieldId, symbol: &str) -> Result<u64, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ndp_symbols_resolve_to_the_shared_message_types() {
+        for (name, kind) in [
+            ("rs", NdpType::Rs),
+            ("RA", NdpType::Ra),
+            ("ns", NdpType::Ns),
+            ("Na", NdpType::Na),
+            ("Redirect", NdpType::Redirect),
+        ] {
+            assert_eq!(parse_symbolic_u64(FieldId::NdpType, name).unwrap(), u64::from(kind.raw()));
+        }
+        assert!(parse_symbolic_u64(FieldId::NdpType, "ECHO").is_err());
+    }
 
     #[test]
     fn in_dataset_rejects_unsupported_string_fields_and_accepts_supported_fields() {

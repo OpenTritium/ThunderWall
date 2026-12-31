@@ -15,6 +15,7 @@ mod inline;
 pub mod ip;
 mod maps;
 mod masks;
+mod ndp;
 mod types;
 
 pub mod wire;
@@ -29,6 +30,7 @@ pub use inline::{InlineStr, InlineVec};
 pub use ip::{IpAddrPair, IpVersion};
 pub use maps::PinnedMap;
 pub use masks::{ConfigFlags, EvasionSignals, FactMask, OverrideMap, OverrideMask};
+pub use ndp::{NdpHeader, NdpMessage, NdpType};
 pub use types::{
     DomainHash, EtherType, Etld1Hash, IpProto, Ipv6Extension, Ja4Hash, L3Mtu, MonotonicNs, MonotonicSec, NormFlags,
     PortRange, TcpFlags, VlanId,

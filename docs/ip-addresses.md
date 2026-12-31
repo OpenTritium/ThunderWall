@@ -10,6 +10,7 @@
 | 同一层 IP 报头 | [`IpAddrPair`](../crates/thunderwall-common/src/ip.rs) 的 `V4` 和 `V6` 分支各持有两个同族的标准库地址。`version()` 从分支推导版本 |
 | 网段 | [`Ipv4Cidr`、`Ipv6Cidr`、`IpCidr`](../crates/thunderwall-common/src/cidr.rs) 在构造时规范化网络地址，匹配使用 `contains` |
 | 报文和遥测 | [`PacketMeta`](../crates/thunderwall-common/src/flow_key.rs) 按报文方向保存地址和端口。`ParsedIp::packet_meta()` 可恢复原始方向 |
+| 邻居发现 | [`ArpInfo`](../crates/thunderwall-common/src/arp.rs) 的发送方和目标地址为 `Ipv4Addr`。[`NdpMessage::target_ip()`](../crates/thunderwall-common/src/ndp.rs) 返回 `Option<Ipv6Addr>`，Redirect 取目标地址，与报文中的目的地址区分 |
 | 双向流 | `CanonicalFlowKey` 按地址、端口依次排序，方向单独返回。`ips()` 和 `ports()` 只读，首项都指向端点 0 |
 | DNS 缓存 | 客户端和应答地址各用一个 `IpAddr`。同一条记录可包含两种地址族，例如 IPv4 客户端收到 AAAA 应答 |
 

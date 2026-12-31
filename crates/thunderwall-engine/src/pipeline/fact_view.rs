@@ -1,15 +1,14 @@
 //! Zero-allocation fact view bridging `thunderwall-dpi` into `thunderwall-policy`.
 
 use std::net::IpAddr;
-use thunderwall_common::InlineStr;
 use thunderwall_common::hash::extract_etld1;
-use thunderwall_dpi::AppPluginFacts;
+use thunderwall_common::{InlineStr, NdpMessage};
 use thunderwall_dpi::parsers::dns::DnsFacts;
 use thunderwall_dpi::parsers::http::HttpFacts;
 use thunderwall_dpi::parsers::ja4t::Ja4tFacts;
-use thunderwall_dpi::parsers::ndp::{NdpFacts, NdpMessage};
 use thunderwall_dpi::parsers::tls::{Alpn, Ja4Fingerprint, SniField};
 use thunderwall_dpi::parsers::tunnels::{OpenVpnFacts, SshFacts, WireGuardKind};
+use thunderwall_dpi::{AppPluginFacts, NdpFacts};
 use thunderwall_io::parse::TunnelMeta;
 use thunderwall_policy::{FactView, FieldId, LiveDataSetKind, LiveDataSetStore};
 
@@ -282,8 +281,8 @@ impl FactView for LiveFactView<'_, '_> {
             FieldId::NdpNaOverride => {
                 self.ndp.is_some_and(|n| matches!(n.msg, NdpMessage::Na { is_override: true, .. }))
             }
-            FieldId::NdpHasSlaac => self.ndp.is_some_and(|n| matches!(n.msg, NdpMessage::Ra { has_slaac: true, .. })),
-            FieldId::NdpHasRdnss => self.ndp.is_some_and(|n| matches!(n.msg, NdpMessage::Ra { has_rdnss: true, .. })),
+            FieldId::NdpHasSlaac => self.ndp.is_some_and(|n| n.options.has_slaac),
+            FieldId::NdpHasRdnss => self.ndp.is_some_and(|n| n.options.has_rdnss),
             FieldId::NdpMacMismatch => self.ndp.is_some_and(|n| n.mac_mismatch),
             FieldId::TunnelPresent => self.tunnel.is_some_and(|t| t.depth > 0),
             FieldId::TunnelHasGreKey => self.tunnel.is_some_and(|t| t.depth > 0 && t.gre_key.is_some()),
@@ -311,7 +310,7 @@ impl FactView for LiveFactView<'_, '_> {
             FieldId::TcpWindow => self.ja4t.map_or(0, |j| u64::from(j.window)),
             FieldId::TcpMss => self.ja4t.and_then(|j| j.mss).map_or(0, u64::from),
             FieldId::TcpWscale => self.ja4t.and_then(|j| j.wscale).map_or(0, u64::from),
-            FieldId::NdpType => self.ndp.map_or(0, |n| u64::from(n.msg.msg_type())),
+            FieldId::NdpType => self.ndp.map_or(0, |n| u64::from(n.msg.msg_type().raw())),
             FieldId::NdpRouterLifetime => self.ndp.map_or(0, |n| match n.msg {
                 NdpMessage::Ra { router_lifetime, .. } => u64::from(router_lifetime),
                 _ => 0,
