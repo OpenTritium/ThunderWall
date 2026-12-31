@@ -29,7 +29,7 @@ use thunderwall_io::afxdp_linux::{
 };
 use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP};
 use thunderwall_io::umem::FramePool;
-use thunderwall_loader::cli::{self, Config, MAX_QUEUES_PER_PORT};
+use thunderwall_loader::cli::{self, Config, DeployMode, MAX_QUEUES_PER_PORT};
 use thunderwall_loader::control_bridge::{
     OverrideTracker, ParsedCidr, PodGlobalCfg, PodKey, parse_cidr,
 };
@@ -38,10 +38,15 @@ use thunderwall_loader::file_reload::DirReloader;
 use thunderwall_loader::live_control;
 use thunderwall_loader::live_control::{Core0ControlCtx, LiveControlMaps};
 use thunderwall_loader::map_pin::{self, required_map, required_map_mut, take_required_map};
+use thunderwall_loader::nfq_worker::{NfqWorkerParams, spawn_nfq_worker};
+use thunderwall_loader::nft::{
+    NftMode, NftRenderConfig, apply_nft_ruleset, check_side_router_sysctls, delete_nft_table,
+    next_allow_gen, render_nft_ruleset,
+};
 #[cfg(feature = "rpc")]
 use thunderwall_loader::rpc_runtime::{
     ChannelControlHook, ControlCmd, DEFAULT_CMD_QUEUE_CAPACITY, DEFAULT_CMD_TIMEOUT,
-    RpcRuntimeConfig, RpcRuntimeHandle, spawn_rpc_runtime,
+    DataSetPatchKind, RpcRuntimeConfig, RpcRuntimeHandle, spawn_rpc_runtime,
 };
 use thunderwall_loader::syscall_evict::SyscallEvictProg;
 #[cfg(feature = "wasm-aot")]
@@ -49,12 +54,14 @@ use thunderwall_loader::wasm_bridge::WasmPluginBundle;
 use thunderwall_loader::worker::{
     self, FragWorkerParams, L1WorkerParams, PodWorkerState, WorkerHandle,
 };
+#[cfg(feature = "rpc")]
+use thunderwall_policy::{LiveDataSetKind, save_datasets_lkg_atomic};
 use thunderwall_policy::{
     LiveDataSetStore, PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec,
-    WILDCARD_RULE_WARN_THRESHOLD, load_datasets_lkg_file, load_lkg_file,
+    WILDCARD_RULE_WARN_THRESHOLD, load_datasets_lkg_file, load_lkg_file, save_lkg_atomic,
 };
 #[cfg(feature = "rpc")]
-use thunderwall_rpc::{BindMode, EngineState, WorkerStatus};
+use thunderwall_rpc::{BindMode, EngineState, HookError, PatchHookResult, WorkerStatus};
 
 const RING_DEPTH: u32 = 256;
 const UMEM_FRAMES: u32 = 2048; // 4 * 2 * 256
@@ -117,10 +124,70 @@ fn deny_rule(
 
 fn compile_policy(
     deny_snis: &[String],
+    deny_cidrs: &[String],
+    deny_tag_ips: &[std::net::Ipv4Addr],
     deny_ssh: bool,
     default_action: RuleAction,
 ) -> Result<PolicySnapshot, Box<dyn std::error::Error>> {
-    let mut rules = Vec::with_capacity(deny_snis.len() + 1);
+    let mut rules =
+        Vec::with_capacity(deny_snis.len() + deny_cidrs.len() * 2 + deny_tag_ips.len() * 2 + 1);
+    for (idx, cidr) in deny_cidrs.iter().enumerate() {
+        rules.push(RuleSpec {
+            priority: 1,
+            id: format!("deny-cidr-src-{idx}"),
+            src_cidrs: vec![cidr.clone()],
+            dst_cidrs: Vec::new(),
+            ip_protos: Vec::new(),
+            dst_ports: Vec::new(),
+            cel_expr: String::new(),
+            action: RuleAction::Drop,
+            mode: RuleMode::Enforce,
+            max_packets: 1,
+            max_bytes: 0,
+        });
+        rules.push(RuleSpec {
+            priority: 1,
+            id: format!("deny-cidr-dst-{idx}"),
+            src_cidrs: Vec::new(),
+            dst_cidrs: vec![cidr.clone()],
+            ip_protos: Vec::new(),
+            dst_ports: Vec::new(),
+            cel_expr: String::new(),
+            action: RuleAction::Drop,
+            mode: RuleMode::Enforce,
+            max_packets: 1,
+            max_bytes: 0,
+        });
+    }
+    for (idx, ip) in deny_tag_ips.iter().enumerate() {
+        let cidr = format!("{ip}/32");
+        rules.push(RuleSpec {
+            priority: 1,
+            id: format!("deny-tag-src-{idx}"),
+            src_cidrs: vec![cidr.clone()],
+            dst_cidrs: Vec::new(),
+            ip_protos: Vec::new(),
+            dst_ports: Vec::new(),
+            cel_expr: String::new(),
+            action: RuleAction::Drop,
+            mode: RuleMode::Enforce,
+            max_packets: 1,
+            max_bytes: 0,
+        });
+        rules.push(RuleSpec {
+            priority: 1,
+            id: format!("deny-tag-dst-{idx}"),
+            src_cidrs: Vec::new(),
+            dst_cidrs: vec![cidr],
+            ip_protos: Vec::new(),
+            dst_ports: Vec::new(),
+            cel_expr: String::new(),
+            action: RuleAction::Drop,
+            mode: RuleMode::Enforce,
+            max_packets: 1,
+            max_bytes: 0,
+        });
+    }
     for (idx, sni) in deny_snis.iter().enumerate() {
         rules.push(deny_rule(
             (idx as u32) + 10,
@@ -402,7 +469,7 @@ fn spawn_all_workers(
     cfg: &Config,
     queue_pairs: Vec<QueuePair>,
     shared: &SharedWorkerCtx<'_>,
-    #[cfg(feature = "rpc")] telemetry_ring_shared: Option<Arc<DualTelemetryRing>>,
+    #[cfg(feature = "rpc")] telemetry_ring_shared: Option<&Arc<DualTelemetryRing>>,
 ) -> Result<Vec<WorkerHandle>, Box<dyn std::error::Error>> {
     let maps_dir = shared.maps_dir;
     let egress_l3_mtu = shared.egress_l3_mtu;
@@ -449,7 +516,7 @@ fn spawn_all_workers(
             frag_tx: frag_sender.clone(),
             tx_inject_rx: (q == 0).then(|| inject_receiver_slot.take()).flatten(),
             #[cfg(feature = "rpc")]
-            telemetry_ring: telemetry_ring_shared.clone(),
+            telemetry_ring: telemetry_ring_shared.cloned(),
             #[cfg(feature = "wasm-aot")]
             wasm_plugins: wasm_bundle.clone(),
         })?);
@@ -476,7 +543,7 @@ fn spawn_all_workers(
             frag_rx,
             tx_inject_tx,
             #[cfg(feature = "rpc")]
-            telemetry_ring: telemetry_ring_shared,
+            telemetry_ring: telemetry_ring_shared.cloned(),
             #[cfg(feature = "wasm-aot")]
             wasm_plugins: wasm_bundle,
         })?);
@@ -912,9 +979,13 @@ fn load_cold_start_lkg(cfg: &Config) -> Result<InitialState, Box<dyn std::error:
     let mut lkg_version = None;
     let mut lkg_policy = None;
     let mut loaded_datasets = LiveDataSetStore::new();
+    let include_stage0_rules = cfg.mode.is_nfqueue();
+    let has_cli_rules = !cfg.deny_snis.is_empty()
+        || cfg.deny_ssh
+        || (include_stage0_rules && (!cfg.deny_cidrs.is_empty() || !cfg.deny_tag_ips.is_empty()));
     if let Some(dir) = &cfg.lkg_dir {
         std::fs::create_dir_all(dir)?;
-        if cfg.deny_snis.is_empty() && !cfg.deny_ssh && cfg.watch_dir.is_none() {
+        if !has_cli_rules && cfg.watch_dir.is_none() {
             let policy_path = dir.join("policy.lkg");
             match load_lkg_file(&policy_path) {
                 Ok(lkg) => match PolicyCompiler::compile(&lkg.rules, lkg.default_action) {
@@ -947,9 +1018,26 @@ fn load_cold_start_lkg(cfg: &Config) -> Result<InitialState, Box<dyn std::error:
             Err(err) => eprintln!("WARN LKG_LOAD kind=datasets err={err}"),
         }
     }
-    let policy = match lkg_policy {
-        Some(snap) => snap,
-        None => compile_policy(&cfg.deny_snis, cfg.deny_ssh, cfg.default_action)?,
+    let policy = if let Some(snap) = lkg_policy {
+        snap
+    } else {
+        let cidrs: &[String] = if include_stage0_rules {
+            &cfg.deny_cidrs
+        } else {
+            &[]
+        };
+        let tags: &[std::net::Ipv4Addr] = if include_stage0_rules {
+            &cfg.deny_tag_ips
+        } else {
+            &[]
+        };
+        compile_policy(
+            &cfg.deny_snis,
+            cidrs,
+            tags,
+            cfg.deny_ssh,
+            cfg.default_action,
+        )?
     };
     let initial_wildcards = policy.wildcard_l3_l4_rule_count();
     if initial_wildcards > WILDCARD_RULE_WARN_THRESHOLD {
@@ -964,12 +1052,427 @@ fn load_cold_start_lkg(cfg: &Config) -> Result<InitialState, Box<dyn std::error:
     })
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn build_nft_render_config(cfg: &Config, allow_gen: u32) -> Result<NftRenderConfig, String> {
+    let mode = match cfg.mode {
+        DeployMode::Host => NftMode::Host {
+            iface: cfg.iface.clone(),
+            mgmt_tcp_ports: cfg.allow_mgmt_ports.clone(),
+        },
+        DeployMode::SideRouter => NftMode::SideRouter {
+            iface: cfg
+                .iface
+                .clone()
+                .ok_or_else(|| "--mode side-router requires --iface".to_owned())?,
+            snat_ipv4: !cfg.no_snat,
+        },
+        DeployMode::Inline | DeployMode::Span => {
+            return Err("nftables config is only valid in host or side-router mode".to_owned());
+        }
+    };
+    Ok(NftRenderConfig {
+        table_name: cfg.nft_table.clone(),
+        mode,
+        nfq_base: cfg.nfq_base,
+        queues: cfg.queues,
+        fail_mode: cfg.fail_mode,
+        allow_gen,
+    })
+}
+
+fn bump_nfq_allow_gen(
+    cfg: &Config,
+    allow_gen: &std::sync::atomic::AtomicU32,
+) -> Result<(), String> {
+    let next = next_allow_gen(allow_gen.load(Ordering::Relaxed));
+    allow_gen.store(next, Ordering::Relaxed);
+    if cfg.manage_nft {
+        let script = render_nft_ruleset(&build_nft_render_config(cfg, next)?)?;
+        apply_nft_ruleset(&script)?;
+    }
+    Ok(())
+}
+
+fn spawn_all_nfq_workers(
+    cfg: &Config,
+    policy_arc: &Arc<PolicySnapshot>,
+    datasets_arc: &Arc<LiveDataSetStore>,
+    allow_gen: &Arc<std::sync::atomic::AtomicU32>,
+    shutdown: &Arc<AtomicBool>,
+    #[cfg(feature = "rpc")] telemetry_ring_shared: Option<&Arc<DualTelemetryRing>>,
+) -> Result<Vec<WorkerHandle>, Box<dyn std::error::Error>> {
+    #[cfg(feature = "wasm-aot")]
+    let wasm_bundle = if cfg.wasm_plugins.is_empty() {
+        None
+    } else {
+        // SAFETY: Operator-provided `.cwasm` paths must come from a trusted compatible build.
+        Some(unsafe {
+            WasmPluginBundle::load_bundle(&cfg.wasm_plugins, cfg.wasm_max_mem_bytes, cfg.wasm_fuel)?
+        })
+    };
+
+    let mut workers = Vec::with_capacity(cfg.queues as usize);
+    for q in 0..cfg.queues {
+        let cpu_id = cfg
+            .cpus
+            .as_ref()
+            .and_then(|list| list.get(q as usize).copied());
+        workers.push(spawn_nfq_worker(NfqWorkerParams {
+            worker_id: q,
+            queue_num: cfg.nfq_base + q as u16,
+            cpu_id,
+            fail_mode: cfg.fail_mode,
+            send_rst: cfg.send_rst,
+            eager_tls_fingerprints: cfg.eager_tls_fingerprints,
+            allow_gen: Arc::clone(allow_gen),
+            initial_policy: Arc::clone(policy_arc),
+            initial_datasets: Arc::clone(datasets_arc),
+            shutdown: Arc::clone(shutdown),
+            #[cfg(feature = "rpc")]
+            telemetry_ring: telemetry_ring_shared.cloned(),
+            #[cfg(feature = "wasm-aot")]
+            wasm_plugins: wasm_bundle.clone(),
+        })?);
+    }
+    Ok(workers)
+}
+
+fn apply_nfq_watch_event(
+    cfg: &Config,
+    workers: &[WorkerHandle],
+    allow_gen: &std::sync::atomic::AtomicU32,
+    event: thunderwall_loader::file_reload::FileReloadEvent,
+) {
+    for warning in event.warnings {
+        eprintln!("WARN WATCH_RELOAD {warning}");
+    }
+    if let Some(parsed) = event.rules {
+        let rule_count = parsed.snapshot.rule_count();
+        let default_action = parsed.snapshot.default_action();
+        let snap_arc = Arc::new(parsed.snapshot);
+        worker::broadcast_policy(workers, &snap_arc, Duration::from_secs(2));
+        if parsed.evict_existing
+            && let Err(err) = bump_nfq_allow_gen(cfg, allow_gen)
+        {
+            eprintln!("WARN NFQ_EVICT err={err}");
+        }
+        if let Some(dir) = cfg.lkg_dir.as_deref()
+            && let Err(err) = save_lkg_atomic(
+                &dir.join("policy.lkg"),
+                "watch-dir",
+                default_action,
+                snap_arc.source_rules(),
+            )
+        {
+            eprintln!("WARN LKG_SAVE kind=policy err={err}");
+        }
+        println!(
+            "WATCH_POLICY rules={rule_count} evict={}",
+            parsed.evict_existing
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+    if event.ip_tag_v4.is_some() || event.stage0_deny.is_some() {
+        eprintln!(
+            "WARN WATCH_DATASET unsupported in --mode {}; encode IP/CIDR rules in rules.conf",
+            cfg.mode.as_str()
+        );
+    }
+}
+
+#[cfg(feature = "rpc")]
+struct NfqPatchCmd {
+    kind: DataSetPatchKind,
+    upserts: Vec<(String, u32)>,
+    deletes: Vec<String>,
+    replace_all: bool,
+    evict_existing: bool,
+}
+
+#[cfg(feature = "rpc")]
+fn handle_nfq_patch_dataset_cmd(
+    cfg: &Config,
+    workers: &[WorkerHandle],
+    allow_gen: &std::sync::atomic::AtomicU32,
+    datasets: &mut LiveDataSetStore,
+    cmd: &NfqPatchCmd,
+) -> Result<PatchHookResult, HookError> {
+    let ds_kind = match &cmd.kind {
+        DataSetPatchKind::Domain { set_id } => (LiveDataSetKind::Domain, set_id),
+        DataSetPatchKind::Ja4 { set_id } => (LiveDataSetKind::Ja4, set_id),
+        _ => {
+            return Err(HookError::new(
+                "UNIMPLEMENTED",
+                "Stage 0 eBPF dataset patches are unavailable in NFQUEUE modes",
+            ));
+        }
+    };
+    let up: Vec<String> = cmd.upserts.iter().map(|(k, _)| k.clone()).collect();
+    datasets
+        .apply_patch(ds_kind.1, ds_kind.0, &up, &cmd.deletes, cmd.replace_all)
+        .map_err(|e| HookError::new("INVALID_ARGUMENT", e))?;
+    worker::broadcast_datasets(workers, &Arc::new(datasets.clone()), Duration::from_secs(2));
+    if cmd.evict_existing
+        && let Err(err) = bump_nfq_allow_gen(cfg, allow_gen)
+    {
+        eprintln!("WARN NFQ_EVICT err={err}");
+    }
+    if let Some(dir) = cfg.lkg_dir.as_deref()
+        && let Err(err) = save_datasets_lkg_atomic(&dir.join("datasets.lkg"), datasets)
+    {
+        eprintln!("WARN LKG_SAVE kind=datasets err={err}");
+    }
+    Ok(PatchHookResult {
+        applied_upserts: u32::try_from(up.len()).unwrap_or(u32::MAX),
+        applied_deletes: u32::try_from(cmd.deletes.len()).unwrap_or(u32::MAX),
+        evicted_flows: 0,
+    })
+}
+
+#[cfg(feature = "rpc")]
+fn drain_nfq_rpc_cmds(
+    cfg: &Config,
+    session: &RpcSession,
+    workers: &[WorkerHandle],
+    allow_gen: &std::sync::atomic::AtomicU32,
+    datasets: &mut LiveDataSetStore,
+) {
+    let watch_dir_owns_policy = cfg.watch_dir.is_some();
+    while let Ok(cmd) = session.cmd_rx.try_recv() {
+        match cmd {
+            ControlCmd::ApplyPolicy {
+                version,
+                snapshot,
+                evict_existing,
+                reply,
+                ..
+            } => {
+                if watch_dir_owns_policy {
+                    let _ = reply.send(Err(HookError::new(
+                        "FAILED_PRECONDITION",
+                        "ApplyRuleSet is disabled while --watch-dir owns policy",
+                    )));
+                    continue;
+                }
+                worker::broadcast_policy(workers, &snapshot, Duration::from_secs(2));
+                if evict_existing && let Err(err) = bump_nfq_allow_gen(cfg, allow_gen) {
+                    eprintln!("WARN NFQ_EVICT err={err}");
+                }
+                if let Some(dir) = cfg.lkg_dir.as_deref()
+                    && let Err(err) = save_lkg_atomic(
+                        &dir.join("policy.lkg"),
+                        &version,
+                        snapshot.default_action(),
+                        snapshot.source_rules(),
+                    )
+                {
+                    eprintln!("WARN LKG_SAVE kind=policy err={err}");
+                }
+                let _ = reply.send(Ok(0));
+            }
+            ControlCmd::UpsertOverride { reply, .. } => {
+                let _ = reply.send(Err(HookError::new(
+                    "UNIMPLEMENTED",
+                    "UpsertFlowOverride is unavailable in NFQUEUE modes",
+                )));
+            }
+            ControlCmd::PatchDataSet {
+                kind,
+                upserts,
+                deletes,
+                replace_all,
+                evict_existing,
+                reply,
+            } => {
+                let res = handle_nfq_patch_dataset_cmd(
+                    cfg,
+                    workers,
+                    allow_gen,
+                    datasets,
+                    &NfqPatchCmd {
+                        kind,
+                        upserts,
+                        deletes,
+                        replace_all,
+                        evict_existing,
+                    },
+                );
+                let _ = reply.send(res);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "rpc")]
+fn update_nfq_rpc_metrics(session: &RpcSession, workers: &[WorkerHandle], tick_ns: u64) {
+    session.state.set_rss_bytes(live_control::read_rss_bytes());
+    let drop_low = session.ring.dropped_low_total();
+    let drop_high = session.ring.dropped_high_total();
+    let statuses: Vec<WorkerStatus> = workers
+        .iter()
+        .map(|w| {
+            let hb = w.counters.last_heartbeat_ns.load(Ordering::Relaxed);
+            WorkerStatus {
+                worker_id: w.worker_id,
+                last_heartbeat_age_ms: tick_ns.saturating_sub(hb) / 1_000_000,
+                overloaded: w.counters.overloaded.load(Ordering::Relaxed),
+                rx_packets: w.counters.rx_packets.load(Ordering::Relaxed),
+                active_flows: w.counters.active_flows.load(Ordering::Relaxed),
+                stage2_flows: w.counters.stage2_flows.load(Ordering::Relaxed),
+                dropped_low_prio_events: drop_low,
+                dropped_high_prio_events: drop_high,
+                ..WorkerStatus::default()
+            }
+        })
+        .collect();
+    session.state.set_workers(statuses);
+}
+
+fn shutdown_nfq_daemon(
+    cfg: &Config,
+    shutdown: &AtomicBool,
+    workers: Vec<WorkerHandle>,
+    #[cfg(feature = "rpc")] rpc_session: Option<RpcSession>,
+    stop_reason: &str,
+) {
+    shutdown.store(true, Ordering::Relaxed);
+    let (mut rx_total, mut tx_total, mut drop_total) = (0u64, 0u64, 0u64);
+    for w in workers {
+        rx_total += w.counters.rx_packets.load(Ordering::Relaxed);
+        tx_total += w.counters.tx_packets.load(Ordering::Relaxed);
+        drop_total += w.counters.drop_packets.load(Ordering::Relaxed);
+        match w.join.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => eprintln!("WARN nfq_worker={} exit_err={err}", w.worker_id),
+            Err(_) => eprintln!("WARN nfq_worker={} panicked", w.worker_id),
+        }
+    }
     #[cfg(feature = "rpc")]
-    let mut cfg = cli::parse_args()?;
-    #[cfg(not(feature = "rpc"))]
-    let cfg = cli::parse_args()?;
-    install_shutdown_handlers()?;
+    if let Some(session) = rpc_session {
+        session.handle.shutdown();
+    }
+    if cfg.manage_nft
+        && !cfg.keep_nft_on_exit
+        && let Err(err) = delete_nft_table(&cfg.nft_table)
+    {
+        eprintln!("WARN NFT_DELETE table={} err={err}", cfg.nft_table);
+    }
+    println!("STOP reason={stop_reason} rx={rx_total} tx={tx_total} drop={drop_total}");
+}
+
+fn run_nfqueue_daemon(
+    #[cfg(feature = "rpc")] cfg: &mut Config,
+    #[cfg(not(feature = "rpc"))] cfg: &Config,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if cfg.mode == DeployMode::SideRouter
+        && let Some(iface) = cfg.iface.as_deref()
+    {
+        for warning in check_side_router_sysctls(iface)? {
+            eprintln!("WARN SYSCTL {warning}");
+        }
+    }
+    let init = load_cold_start_lkg(cfg)?;
+    #[cfg(feature = "rpc")]
+    let lkg_version = init.lkg_version;
+    let policy_arc = Arc::new(init.policy);
+    #[cfg(feature = "rpc")]
+    let mut datasets_store = init.datasets.clone();
+    let datasets_arc = Arc::new(init.datasets);
+    let allow_gen = Arc::new(std::sync::atomic::AtomicU32::new(1));
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    #[cfg(feature = "rpc")]
+    let rpc_session =
+        maybe_start_rpc_session(cfg.rpc.take(), cfg.default_action, lkg_version.as_deref())?;
+    let workers = spawn_all_nfq_workers(
+        cfg,
+        &policy_arc,
+        &datasets_arc,
+        &allow_gen,
+        &shutdown,
+        #[cfg(feature = "rpc")]
+        rpc_session.as_ref().map(|s| &s.ring),
+    )?;
+
+    if cfg.manage_nft {
+        let script = render_nft_ruleset(&build_nft_render_config(cfg, 1)?)?;
+        apply_nft_ruleset(&script)?;
+    }
+    let mut reloader = match cfg.watch_dir.clone() {
+        Some(dir) => {
+            let mut r = DirReloader::new(dir, WATCH_POLL_INTERVAL)?;
+            if let Some(ev) = r.poll()? {
+                apply_nfq_watch_event(cfg, &workers, &allow_gen, ev);
+            }
+            Some(r)
+        }
+        None => None,
+    };
+
+    println!(
+        "READY mode={} iface={} queues={} nfq_base={} nft_table={} manage_nft={}",
+        cfg.mode.as_str(),
+        cfg.iface.as_deref().unwrap_or("any"),
+        cfg.queues,
+        cfg.nfq_base,
+        cfg.nft_table,
+        cfg.manage_nft
+    );
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+
+    let start = Instant::now();
+    let mut last_watch_poll = Instant::now();
+    let mut last_ctrl_tick = Instant::now();
+    let stop_reason = loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            break "signal";
+        }
+        if let Some(secs) = cfg.max_seconds
+            && start.elapsed() >= Duration::from_secs(secs)
+        {
+            break "timeout";
+        }
+        #[cfg(feature = "rpc")]
+        if let Some(session) = rpc_session.as_ref() {
+            drain_nfq_rpc_cmds(cfg, session, &workers, &allow_gen, &mut datasets_store);
+        }
+        if let Some(r) = reloader.as_mut()
+            && last_watch_poll.elapsed() >= r.poll_interval()
+        {
+            match r.poll() {
+                Ok(Some(ev)) => apply_nfq_watch_event(cfg, &workers, &allow_gen, ev),
+                Ok(None) => {}
+                Err(err) => eprintln!("WARN WATCH_POLL err={err}"),
+            }
+            last_watch_poll = Instant::now();
+        }
+        #[cfg(feature = "rpc")]
+        if last_ctrl_tick.elapsed() >= CONTROL_TICK_INTERVAL {
+            if let Some(session) = rpc_session.as_ref() {
+                let tick_ns = clock_monotonic_ns()?;
+                update_nfq_rpc_metrics(session, &workers, tick_ns);
+            }
+            last_ctrl_tick = Instant::now();
+        }
+        #[cfg(not(feature = "rpc"))]
+        let _ = &mut last_ctrl_tick;
+        std::thread::sleep(COORDINATOR_SLEEP);
+    };
+
+    shutdown_nfq_daemon(
+        cfg,
+        &shutdown,
+        workers,
+        #[cfg(feature = "rpc")]
+        rpc_session,
+        stop_reason,
+    );
+    Ok(())
+}
+
+fn run_xdp_daemon(
+    #[cfg(feature = "rpc")] mut cfg: Config,
+    #[cfg(not(feature = "rpc"))] cfg: Config,
+) -> Result<(), Box<dyn std::error::Error>> {
     let init = load_cold_start_lkg(&cfg)?;
     #[cfg(feature = "rpc")]
     let lkg_version = init.lkg_version;
@@ -1020,7 +1523,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         queue_pairs,
         &shared,
         #[cfg(feature = "rpc")]
-        rpc_session.as_ref().map(|s| Arc::clone(&s.ring)),
+        rpc_session.as_ref().map(|s| &s.ring),
     )?;
 
     print_ready(&cfg, ifindex_a, ifindex_b, &pin_a, &pin_b);
@@ -1061,6 +1564,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "rpc")]
+    let mut cfg = cli::parse_args()?;
+    #[cfg(not(feature = "rpc"))]
+    let cfg = cli::parse_args()?;
+    if cfg.print_nft {
+        print!(
+            "{}",
+            render_nft_ruleset(&build_nft_render_config(&cfg, 1)?)?
+        );
+        return Ok(());
+    }
+    install_shutdown_handlers()?;
+    if cfg.mode.is_nfqueue() {
+        #[cfg(feature = "rpc")]
+        return run_nfqueue_daemon(&mut cfg);
+        #[cfg(not(feature = "rpc"))]
+        return run_nfqueue_daemon(&cfg);
+    }
+    run_xdp_daemon(cfg)
 }
 
 #[cfg(test)]

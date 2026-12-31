@@ -314,7 +314,10 @@ pub fn spawn_frag_worker(params: FragWorkerParams) -> Result<WorkerHandle, Strin
     })
 }
 
-fn pipeline_config(eager_tls_fingerprints: bool, eager_fet_telemetry: bool) -> PipelineConfig {
+pub(crate) fn pipeline_config(
+    eager_tls_fingerprints: bool,
+    eager_fet_telemetry: bool,
+) -> PipelineConfig {
     PipelineConfig {
         eager_tls_fingerprints,
         eager_fet_telemetry,
@@ -531,7 +534,7 @@ fn handle_lifecycle_ctrl(
     }
 }
 
-fn emit_verdict_if_enabled(
+pub(crate) fn emit_verdict_if_enabled(
     outcome: PacketOutcome,
     last_decision: Option<&FlowDecision>,
     allow_pending: bool,
@@ -556,7 +559,7 @@ fn emit_verdict_if_enabled(
     let _ = (outcome, last_decision, allow_pending);
 }
 
-fn emit_allow_verdict_if_enabled(
+pub(crate) fn emit_allow_verdict_if_enabled(
     off: &FlowOffload,
     #[cfg(feature = "rpc")] telemetry_ring: Option<&DualTelemetryRing>,
 ) {

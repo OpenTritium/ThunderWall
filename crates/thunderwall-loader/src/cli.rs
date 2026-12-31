@@ -12,6 +12,8 @@ use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
 use thunderwall_common::FailMode;
 use thunderwall_io::afxdp_linux::parse_cpu_list;
 use thunderwall_policy::RuleAction;
+
+use crate::nft::{validate_iface_name, validate_nft_table_name};
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::BindMode;
 #[cfg(feature = "rpc")]
@@ -29,13 +31,83 @@ use crate::wasm_bridge;
 /// Maximum queues per data-plane port supported by `QUEUE_TO_WORKER_MAP` / `XSKMAP`.
 pub const MAX_QUEUES_PER_PORT: u32 = 32;
 
+/// Default `nftables` table name used in single-interface `NFQUEUE` modes.
+pub const DEFAULT_NFT_TABLE: &str = "thunderwall";
+
+/// Operating topology for `thunderwall-loader`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeployMode {
+    /// Dual-NIC L2 transparent inline bridge (`XDP` + `AF_XDP` + `DEVMAP`).
+    Inline,
+    /// Passive SPAN mirror receiver (`XDP` + `AF_XDP`, drops allowed copies).
+    Span,
+    /// Single-host local `INPUT`/`OUTPUT` protection (`NFQUEUE` + `nftables ct mark`).
+    Host,
+    /// Single-interface one-arm `FORWARD` side-router (`NFQUEUE` + `nftables ct mark` + optional SNAT).
+    SideRouter,
+}
+
+impl DeployMode {
+    /// Returns `true` for modes backed by Linux `NFQUEUE` + `nftables` instead of XDP/`AF_XDP`.
+    #[inline]
+    pub const fn is_nfqueue(self) -> bool {
+        matches!(self, Self::Host | Self::SideRouter)
+    }
+
+    /// Returns the eBPF `GlobalCfg::deploy_mode` discriminator for XDP modes.
+    #[inline]
+    pub const fn as_ebpf_u32(self) -> u32 {
+        match self {
+            Self::Span => 1,
+            Self::Inline | Self::Host | Self::SideRouter => 0,
+        }
+    }
+
+    /// Returns the canonical CLI mode label.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inline => "inline",
+            Self::Span => "span",
+            Self::Host => "host",
+            Self::SideRouter => "side-router",
+        }
+    }
+}
+
+/// Parses a `--mode` CLI value (`inline`, `span`, `host`, or `side-router`).
+///
+/// # Errors
+/// Returns an error if `raw` is not one of the four supported modes.
+pub fn parse_deploy_mode(raw: &str) -> Result<DeployMode, String> {
+    match raw {
+        "inline" => Ok(DeployMode::Inline),
+        "span" => Ok(DeployMode::Span),
+        "host" => Ok(DeployMode::Host),
+        "side-router" => Ok(DeployMode::SideRouter),
+        other => Err(format!(
+            "invalid --mode: {other} (expected inline, span, host, or side-router)"
+        )),
+    }
+}
+
 /// Parsed and validated CLI configuration for `thunderwall-loader`.
 #[derive(Debug)]
 #[expect(clippy::struct_excessive_bools)]
 pub struct Config {
+    pub mode: DeployMode,
     pub bpf_obj: PathBuf,
     pub iface_a: String,
     pub iface_b: String,
+    pub iface: Option<String>,
+    pub nfq_base: u16,
+    pub nft_table: String,
+    pub manage_nft: bool,
+    pub keep_nft_on_exit: bool,
+    pub print_nft: bool,
+    pub no_snat: bool,
+    pub allow_mgmt_ports: Vec<u16>,
+    pub allow_host_default_drop: bool,
     pub pin_dir: PathBuf,
     pub xdp_mode: XdpMode,
     pub fail_mode: FailMode,
@@ -427,14 +499,24 @@ pub fn parse_args() -> Result<Config, String> {
 
 #[expect(clippy::struct_excessive_bools)]
 struct RawCoreArgs {
+    mode: Option<DeployMode>,
+    span_flag: bool,
     bpf_obj: Option<PathBuf>,
     iface_a: Option<String>,
     iface_b: Option<String>,
+    iface: Option<String>,
+    nfq_base: u16,
+    nft_table: String,
+    manage_nft: bool,
+    keep_nft_on_exit: bool,
+    print_nft: bool,
+    no_snat: bool,
+    allow_mgmt_ports: Vec<u16>,
+    allow_host_default_drop: bool,
     pin_dir: PathBuf,
     xdp_mode: XdpMode,
     fail_mode: FailMode,
     default_action: RuleAction,
-    deploy_mode: u32,
     queues: u32,
     single_cpu: Option<usize>,
     cpus_list: Option<Vec<usize>>,
@@ -463,14 +545,24 @@ struct RawCoreArgs {
 impl RawCoreArgs {
     fn new() -> Self {
         Self {
+            mode: None,
+            span_flag: false,
             bpf_obj: None,
             iface_a: None,
             iface_b: None,
+            iface: None,
+            nfq_base: 0,
+            nft_table: DEFAULT_NFT_TABLE.to_owned(),
+            manage_nft: false,
+            keep_nft_on_exit: false,
+            print_nft: false,
+            no_snat: false,
+            allow_mgmt_ports: Vec::new(),
+            allow_host_default_drop: false,
             pin_dir: PathBuf::from("/sys/fs/bpf/thunderwall"),
             xdp_mode: XdpMode::Driver,
             fail_mode: FailMode::Open,
             default_action: RuleAction::Allow,
-            deploy_mode: 0,
             queues: 1,
             single_cpu: None,
             cpus_list: None,
@@ -497,11 +589,49 @@ impl RawCoreArgs {
         }
     }
 
+    fn consume_nfq_flag(
+        &mut self,
+        flag: &str,
+        it: &mut impl Iterator<Item = String>,
+    ) -> Result<bool, String> {
+        match flag {
+            "--mode" => self.mode = Some(parse_deploy_mode(&next_value(it, "--mode")?)?),
+            "--iface" => self.iface = Some(next_value(it, "--iface")?),
+            "--nfq-base" => {
+                let s = next_value(it, "--nfq-base")?;
+                self.nfq_base = s
+                    .parse::<u16>()
+                    .map_err(|e| format!("bad --nfq-base: {e}"))?;
+            }
+            "--nft-table" => self.nft_table = next_value(it, "--nft-table")?,
+            "--manage-nft" => self.manage_nft = true,
+            "--keep-nft-on-exit" => self.keep_nft_on_exit = true,
+            "--print-nft" => self.print_nft = true,
+            "--no-snat" => self.no_snat = true,
+            "--allow-mgmt-port" => {
+                let s = next_value(it, "--allow-mgmt-port")?;
+                let port = s
+                    .parse::<u16>()
+                    .map_err(|e| format!("bad --allow-mgmt-port: {e}"))?;
+                if port == 0 {
+                    return Err("--allow-mgmt-port must be in 1..=65535".to_owned());
+                }
+                self.allow_mgmt_ports.push(port);
+            }
+            "--allow-host-default-drop" => self.allow_host_default_drop = true,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     fn consume_flag(
         &mut self,
         flag: &str,
         it: &mut impl Iterator<Item = String>,
     ) -> Result<(), String> {
+        if self.consume_nfq_flag(flag, it)? {
+            return Ok(());
+        }
         match flag {
             "--bpf-obj" => self.bpf_obj = Some(PathBuf::from(next_value(it, "--bpf-obj")?)),
             "--iface-a" => self.iface_a = Some(next_value(it, "--iface-a")?),
@@ -518,7 +648,7 @@ impl RawCoreArgs {
             "--default-action" => {
                 self.default_action = parse_default_action(&next_value(it, "--default-action")?)?;
             }
-            "--span" => self.deploy_mode = 1,
+            "--span" => self.span_flag = true,
             "--queues" => {
                 let s = next_value(it, "--queues")?;
                 self.queues = s.parse::<u32>().map_err(|e| format!("bad --queues: {e}"))?;
@@ -592,6 +722,87 @@ impl RawCoreArgs {
     }
 }
 
+fn validate_and_resolve_mode(core: &RawCoreArgs) -> Result<DeployMode, String> {
+    let mode = match (core.mode, core.span_flag) {
+        (Some(m), true) if m != DeployMode::Span => {
+            return Err(format!(
+                "--span cannot be combined with --mode {}",
+                m.as_str()
+            ));
+        }
+        (Some(m), _) => m,
+        (None, true) => DeployMode::Span,
+        (None, false) => DeployMode::Inline,
+    };
+
+    if !mode.is_nfqueue() {
+        if core.iface.is_some()
+            || core.manage_nft
+            || core.keep_nft_on_exit
+            || core.print_nft
+            || core.no_snat
+            || !core.allow_mgmt_ports.is_empty()
+            || core.allow_host_default_drop
+        {
+            return Err(format!(
+                "--iface/--manage-nft/--keep-nft-on-exit/--print-nft/--no-snat/--allow-mgmt-port/--allow-host-default-drop require --mode host or --mode side-router (got {})",
+                mode.as_str()
+            ));
+        }
+        return Ok(mode);
+    }
+
+    if core.bpf_obj.is_some() || core.iface_a.is_some() || core.iface_b.is_some() {
+        return Err(format!(
+            "--bpf-obj/--iface-a/--iface-b cannot be used with --mode {}",
+            mode.as_str()
+        ));
+    }
+    if core.frag_worker {
+        return Err(format!(
+            "--frag-worker is unsupported in --mode {} (conntrack defragments packets before NFQUEUE)",
+            mode.as_str()
+        ));
+    }
+    validate_nft_table_name(&core.nft_table)?;
+    if let Some(ifname) = core.iface.as_deref() {
+        validate_iface_name(ifname)?;
+    }
+    let end = u32::from(core.nfq_base)
+        .checked_add(core.queues)
+        .ok_or_else(|| "NFQUEUE queue range overflow".to_owned())?;
+    if end > 65_536 {
+        return Err(format!(
+            "NFQUEUE range {}..{end} exceeds maximum queue id 65535",
+            core.nfq_base
+        ));
+    }
+    match mode {
+        DeployMode::Host => {
+            if core.no_snat {
+                return Err("--no-snat is only valid with --mode side-router".to_owned());
+            }
+            if core.default_action == RuleAction::Drop && !core.allow_host_default_drop {
+                return Err(
+                    "--mode host with --default-action drop risks host lockout; pass --allow-host-default-drop to confirm".to_owned(),
+                );
+            }
+        }
+        DeployMode::SideRouter => {
+            if core.iface.is_none() {
+                return Err("--mode side-router requires --iface <name>".to_owned());
+            }
+            if !core.allow_mgmt_ports.is_empty() || core.allow_host_default_drop {
+                return Err(
+                    "--allow-mgmt-port and --allow-host-default-drop are only valid with --mode host".to_owned(),
+                );
+            }
+        }
+        DeployMode::Inline | DeployMode::Span => unreachable!(),
+    }
+    Ok(mode)
+}
+
 /// Parses command-line arguments from an arbitrary iterator.
 ///
 /// # Errors
@@ -610,6 +821,16 @@ pub fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Config,
         core.consume_flag(&arg, &mut it)?;
     }
 
+    let mode = validate_and_resolve_mode(&core)?;
+    let (bpf_obj, iface_a, iface_b) = if mode.is_nfqueue() {
+        (PathBuf::new(), String::new(), String::new())
+    } else {
+        (
+            core.bpf_obj.ok_or("required: --bpf-obj <path>")?,
+            core.iface_a.ok_or("required: --iface-a <name>")?,
+            core.iface_b.ok_or("required: --iface-b <name>")?,
+        )
+    };
     let cpus = parse_cpu_assignment(core.single_cpu, core.cpus_list, core.queues)?;
     #[cfg(feature = "rpc")]
     let rpc = rpc_args.build()?;
@@ -628,14 +849,24 @@ pub fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Config,
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(Config {
-        bpf_obj: core.bpf_obj.ok_or("required: --bpf-obj <path>")?,
-        iface_a: core.iface_a.ok_or("required: --iface-a <name>")?,
-        iface_b: core.iface_b.ok_or("required: --iface-b <name>")?,
+        mode,
+        bpf_obj,
+        iface_a,
+        iface_b,
+        iface: core.iface,
+        nfq_base: core.nfq_base,
+        nft_table: core.nft_table,
+        manage_nft: core.manage_nft,
+        keep_nft_on_exit: core.keep_nft_on_exit,
+        print_nft: core.print_nft,
+        no_snat: core.no_snat,
+        allow_mgmt_ports: core.allow_mgmt_ports,
+        allow_host_default_drop: core.allow_host_default_drop,
         pin_dir: core.pin_dir,
         xdp_mode: core.xdp_mode,
         fail_mode: core.fail_mode,
         default_action: core.default_action,
-        deploy_mode: core.deploy_mode,
+        deploy_mode: mode.as_ebpf_u32(),
         queues: core.queues,
         cpus,
         frag_worker: core.frag_worker,
@@ -771,5 +1002,134 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn parse_nfqueue_modes_validate_flags_and_safety_guards() {
+        let host = parse_args_from(
+            [
+                "--mode",
+                "host",
+                "--manage-nft",
+                "--allow-mgmt-port",
+                "22",
+                "--nfq-base",
+                "10",
+                "--queues",
+                "2",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(host.mode, DeployMode::Host);
+        assert!(host.manage_nft);
+        assert_eq!(host.allow_mgmt_ports, vec![22]);
+        assert_eq!(host.nfq_base, 10);
+        assert_eq!(host.queues, 2);
+
+        // Host default-drop requires explicit confirmation.
+        assert!(
+            parse_args_from(
+                ["--mode", "host", "--default-action", "drop"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_from(
+                [
+                    "--mode",
+                    "host",
+                    "--default-action",
+                    "drop",
+                    "--allow-host-default-drop",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+            )
+            .is_ok()
+        );
+
+        let sr = parse_args_from(
+            [
+                "--mode",
+                "side-router",
+                "--iface",
+                "eth0",
+                "--manage-nft",
+                "--no-snat",
+                "--nft-table",
+                "tw_sr",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(sr.mode, DeployMode::SideRouter);
+        assert!(sr.no_snat);
+        assert_eq!(sr.nft_table, "tw_sr");
+    }
+
+    #[test]
+    fn parse_nfqueue_modes_reject_invalid_combinations() {
+        // Side-router requires --iface and forbids --frag-worker / --allow-mgmt-port / XDP flags.
+        assert!(parse_args_from(["--mode", "side-router"].into_iter().map(str::to_owned)).is_err());
+        assert!(
+            parse_args_from(
+                ["--mode", "side-router", "--iface", "eth0", "--frag-worker"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_from(
+                [
+                    "--mode",
+                    "side-router",
+                    "--iface",
+                    "eth0",
+                    "--allow-mgmt-port",
+                    "22",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_from(
+                ["--mode", "host", "--bpf-obj", "/tmp/x.o"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_from(
+                ["--mode", "host", "--nfq-base", "65535", "--queues", "2"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_from(
+                [
+                    "--bpf-obj",
+                    "/tmp/x.o",
+                    "--iface-a",
+                    "eth1",
+                    "--iface-b",
+                    "eth2",
+                    "--manage-nft",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+            )
+            .is_err()
+        );
     }
 }

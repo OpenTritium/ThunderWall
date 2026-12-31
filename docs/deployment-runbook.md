@@ -258,3 +258,50 @@ sudo ip link set eth1 promisc off && sudo ip link set eth2 promisc off
 - **`bpftool prog run` `ctx_in`**：Linux `bpf_prog_test_run_xdp` 不会自动填充 `xdp_md.data_end`，须在字节偏移 `4` 写入 `data.len() as u32`，并在偏移 `12`（`ingress_ifindex`）写入客体真实网卡索引（如 `lo=1`）。
 - **`ip netns exec` 私有 `/sys` 挂载**：每次 `ip netns exec` 会创建独立的 `/sys` 挂载命名空间，在测试 netns 内启动 `thunderwall-loader` 时需在同一条命令内先 `mount -t bpf bpffs /sys/fs/bpf && mkdir -p /sys/fs/bpf/thunderwall && exec thunderwall-loader ...`。
 - **测试 `veth` IPv6 噪声**：新建 netns `veth` 会发送 IPv6 RS/NS 帧，编写精确 `L1_PKT` 丢弃断言时建议禁用测试 netns IPv6 并按探测帧长度锚定匹配。
+
+---
+
+## 5. 单口模式部署（`host` 本机防护与 `side-router` 旁路由）
+
+除双口 L2 透明串接（`--mode inline` / `--mode span`，`XDP + AF_XDP`）外，`thunderwall-loader` 提供两类单口运行模式，共享同一套 DPI、策略、数据集与可选 Wasm/RPC 控制面，数据面基于纯 Rust `NETLINK_NETFILTER` `NFQUEUE` 与 `nftables` 双链 `ct mark` 大象流卸载（不改主路由、不自研 NAT/Conntrack）：
+
+| 模式 | 适用场景 | 关键挂载点 | 默认行为 |
+| :--- | :--- | :--- | :--- |
+| **`host`** | Linux VPS / 云主机抗爆破、防 C2 外联 | `inet input` / `output`（`priority 0` 检视 + `priority 5` 提交） | 自动放行 `lo`、ICMPv6 NDP、DHCP 与 `--allow-mgmt-port`；`--default-action drop` 须显式确认 `--allow-host-default-drop` |
+| **`side-router`** | HomeLab / 中小办公室单口旁路由（DHCP 网关指向本机） | `inet forward`（`priority 0` 检视 + `priority 5` 提交）+ 可选 `postrouting masquerade` | 默认开启 IPv4 SNAT（`--no-snat` 可关闭），强制回程对称穿过 `nf_conntrack` |
+
+### 5.1 为什么用 `ct mark` 而非 `tcx ingress` 查 5 元组
+
+在开启 `MASQUERADE` 的旁路由上，去程在 `tcx ingress` 看到的是终端真实源 IP/端口，而回程在反 NAT 之前看到的是旁路由自身 IP/映射端口，双向无法命中同一条 5 元组表。挂载在 Netfilter `inet forward`（或 `input`/`output`）并由 `ct mark` 承载大象流放行/阻断标记，天然对齐 `nf_conntrack` 双向流；已判定大象流在内核直接 `accept`/`drop`，不进入用户态 `NFQUEUE`。
+
+### 5.2 `side-router` 前置 sysctl 强校验
+
+```bash
+sudo sysctl -w net.ipv4.ip_forward=1
+sudo sysctl -w net.ipv4.conf.all.send_redirects=0
+sudo sysctl -w net.ipv4.conf.eth0.send_redirects=0
+# 若为严格 rp_filter=1，建议改为松散模式 2（启动会打印 WARN SYSCTL）：
+sudo sysctl -w net.ipv4.conf.all.rp_filter=2
+sudo sysctl -w net.ipv4.conf.eth0.rp_filter=2
+```
+
+- 启动 `--mode side-router` 时会硬校验 `ip_forward=1` 与 `all`/`<iface>` 的 `send_redirects=0`，否则拒绝启动（避免 Linux 发送 ICMP Redirect 诱导终端绕开旁路由）。
+
+### 5.3 启动与预览 `nftables` 规则
+
+```bash
+# 仅预览生成的规则，不改动内核
+thunderwall-loader --mode side-router --iface eth0 --queues 2 --print-nft
+thunderwall-loader --mode host --allow-mgmt-port 22 --print-nft
+
+# 托管 nftables 表运行旁路由（先绑定 NFQUEUE 再原子应用规则，SIGTERM 自动删表）
+sudo thunderwall-loader --mode side-router --iface eth0 --queues 2 --manage-nft \
+  --deny-sni blocked.example --deny-ssh --send-rst
+
+# 托管 nftables 表运行本机防护（保留 SSH 管理端口）
+sudo thunderwall-loader --mode host --allow-mgmt-port 22 --manage-nft \
+  --deny-sni blocked.example --deny-ssh --send-rst
+```
+
+> [!WARNING]
+> **Fail-Open 与物理掉电边界**：`thunderwall-loader` 进程崩溃或被 `SIGKILL` 强杀时，默认 `--fail-mode open` 会启用 `queue flags bypass`，内核立即直通放行而不中断业务。但**单口旁路由主机整机断电或死机没有物理继电器 Bypass**，终端默认网关指向它时必然断网；高可用场景须配合 Keepalived/VRRP 做主备，对物理掉电零容忍的核心干线仍应使用双口串联 + 硬件 Bypass 网卡。

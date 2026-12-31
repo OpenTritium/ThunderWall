@@ -28,7 +28,7 @@ thunderwall-api = { path = "../thunderwall-api" }
 thunderwall-common = { path = "../thunderwall-common" }
 thunderwall-dpi = { path = "../thunderwall-dpi" }
 thunderwall-engine = { path = "../thunderwall-engine" }
-thunderwall-io = { path = "../thunderwall-io", features = ["afxdp"] }
+thunderwall-io = { path = "../thunderwall-io", features = ["afxdp", "nfqueue"] }
 thunderwall-policy = { path = "../thunderwall-policy" }
 thunderwall-rpc = { path = "../thunderwall-rpc", optional = true }
 thunderwall-wasm = { path = "../thunderwall-wasm", default-features = false, optional = true }

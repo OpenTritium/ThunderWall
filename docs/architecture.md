@@ -460,6 +460,7 @@ flowchart LR
 | **控制面与运维加固 (`thunderwall-rpc`, `thunderwall-loader`)** | ConnectRPC 0.10 + `buffa` 0.9（`uds`/`tls_token`/`tls_mtls`/受限 `plaintext`）、Bearer RBAC、Prometheus `GET /metrics` & `GET /healthz`（默认 loopback）、`rustls`+`ring` 定时/`SIGHUP` mTLS 热轮换（LKG 保护、不断存量流）、`TW-REV-1` 反向出站 HTTP/2 穿 NAT 纳管（`250ms -> 5s` 重连退避） | 零 `aws-lc`/`openssl`；Debian 13 KVM 实测 Prometheus 指标、热轮换零中断与真实 `iptables MASQUERADE` NAT 反向纳管通过 |
 | **Tier B Wasm 插件 (`thunderwall-wasm`, `plugins/tier-b/`)** | 官方 10 个零导入、无 WASI ABI v1 `.wat` 插件（`zerotier`/`socks5`/`socks4`/`h2c`/`ike`/`smb`/`rdp`/`dhcp`/`llmnr_nbns`/`modbus`）、`tw-wasm-pack`（`--features pack`）AOT `.cwasm` 与 `manifest.sha256` 校验、无 Cranelift `thunderwall-loader --features wasm-aot` | `sha256sum -c` 10/10 OK；全部插件实机拦截与恶意 Fuel 耗尽/trap 故障隔离通过 |
 | **Tier C 旁路服务 (`thunderwall-l2`)** | 独立进程订阅 `StreamFlowEvents`：双桶滑窗自动升级封禁（`IpAllowlist` 保护）、跨流启发式（`Hll64` 慢速 DNS 隧道 + `NXDOMAIN` 客户端归因、`ExactSet32` `Hysteria2` 跳跃、`PT` 扇出、`VLESS`/`MTProto`、`Stratum`，`--heuristics`/`--heuristics-shadow`）、有界 HTTP/1.1 JSON Webhook（`GET /healthz`、`POST /v1/ban`） | `SIGKILL` 强杀旁路转发面零中断；自动封禁、白名单 `403`、启发式 Enforce/Shadow 实测零误封通过 |
+| **单口模式 (`host` / `side-router`)** | 纯 Rust 零依赖 `nfqueue_abi` + 零 FFI `NETLINK_NETFILTER` `NfqueueSocket`（`thunderwall-io --features nfqueue`），复用 `InspectionPipeline::inspect_ip_packet`（`NFQA_SKB_CSUMNOTREADY` 仅跳过 L4 校验、仍校验 IPv4 头校验和）；`nftables` 双链 `ct mark`（`priority 0` 检视 + `priority 5` 提交与可选 `TCP RST`）大象流卸载 + 可选 `masquerade` SNAT；`side-router` 强制校验 `ip_forward=1` 与 `send_redirects=0` | `inline`/`span`、`host`、`side-router` 正交解耦；不引入 `XDP_TX + bpf_fib_lookup` 也不自研 NAT/Conntrack；`queue flags bypass` 保证崩溃秒级 Fail-Open |
 
 ### 尚存诚实边界
 
@@ -468,3 +469,4 @@ flowchart LR
 3. 受 Linux `net/xdp/xsk.c:xsk_rcv_check` 要求 `(dev, queue_id)` 匹配约束，跨队列分片收敛在用户态 `tw-frag` 线程完成，`GLOBAL_CFG.frag_xsk_slot` 保持 `FRAG_SLOT_INGRESS`。
 4. 主动 `send_rst` 属于尽力而为 TCP 干扰（对 QUIC/UDP 无效）；可靠阻断仍须依赖 Tier 1B 串接或上游 ACL/FlowSpec。
 5. `DOMAIN`/`JA4` 实时集合运行在 Stage 1（L1 worker 零堆匹配），而非 eBPF L0 map；L0 继续专注 `IP_TAG_V4_MAP`/`STAGE0_DENY`/`STAGE0_BYPASS` 无状态拦截。
+6. 单口 `side-router` / `host` 模式走 `NFQUEUE` + `nftables ct mark` 而非 `XDP_TX`：崩溃/被 `SIGKILL` 时由 `queue flags bypass` 自动 Fail-Open，但单口旁路由主机**整机掉电或死机没有物理 Bypass**（默认网关指向它时必然断网，生产高可用须配合 Keepalived/VRRP 主备）。

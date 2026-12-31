@@ -541,10 +541,9 @@ mod tests {
         assert!(warnings[0].contains("all.rp_filter=1"));
 
         write(&conf_all.join("rp_filter"), "0");
-        assert!(
-            check_side_router_sysctls_in(&root, "eth0")
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            check_side_router_sysctls_in(&root, "eth0").unwrap(),
+            Vec::<String>::new()
         );
 
         let _ = std::fs::remove_dir_all(&root);
