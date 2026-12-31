@@ -281,6 +281,10 @@ pub fn decode_varint(bytes: &[u8]) -> Option<(u64, usize)> {
 /// Tracks every written byte offset with a bitmap to detect conflicting overlapping bytes
 /// (fail-closed) while accepting identical retransmissions idempotently.
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "inline state flags avoid extra indirection or heap allocation on the QUIC hot path"
+)]
 pub struct QuicCryptoReasm {
     buf: [u8; MAX_QUIC_CRYPTO_BYTES],
     bitmap: [u64; BITMAP_WORDS],
@@ -290,6 +294,10 @@ pub struct QuicCryptoReasm {
     overlap_detected: bool,
     truncated: bool,
     last_version: u32,
+    last_dcid: [u8; MAX_CID_LEN],
+    last_dcid_len: u8,
+    has_dcid: bool,
+    retry_reset_done: bool,
 }
 
 impl Default for QuicCryptoReasm {
@@ -323,6 +331,10 @@ impl QuicCryptoReasm {
             overlap_detected: false,
             truncated: false,
             last_version: 0,
+            last_dcid: [0; MAX_CID_LEN],
+            last_dcid_len: 0,
+            has_dcid: false,
+            retry_reset_done: false,
         }
     }
 
@@ -335,6 +347,10 @@ impl QuicCryptoReasm {
         self.overlap_detected = false;
         self.truncated = false;
         self.last_version = 0;
+        self.last_dcid = [0; MAX_CID_LEN];
+        self.last_dcid_len = 0;
+        self.has_dcid = false;
+        self.retry_reset_done = false;
     }
 
     /// Returns the contiguous reassembled prefix starting at offset 0.
@@ -531,6 +547,28 @@ impl QuicCryptoReasm {
         if (unprotected_first & 0x0c) != 0 {
             return Err(QuicInitialOutcome::DecryptFailed);
         }
+
+        // Only after authentication succeeds may a DCID change (RFC 9000 §8.1.2 Retry) reset the
+        // in-progress CRYPTO buffer, preventing unauthenticated spoofed packets from wiping state.
+        if self.has_dcid && header.dcid != &self.last_dcid[..usize::from(self.last_dcid_len)] {
+            if self.retry_reset_done {
+                return Err(QuicInitialOutcome::DecryptFailed);
+            }
+            self.bitmap = [0; BITMAP_WORDS];
+            self.contiguous_len = 0;
+            self.highest_end = 0;
+            self.packet_count = 0;
+            self.overlap_detected = false;
+            self.truncated = false;
+            self.retry_reset_done = true;
+        }
+        let dcid_len = header.dcid.len();
+        self.last_dcid[..dcid_len].copy_from_slice(header.dcid);
+        #[expect(clippy::cast_possible_truncation)]
+        {
+            self.last_dcid_len = dcid_len as u8;
+        }
+        self.has_dcid = true;
 
         self.packet_count += 1;
         self.last_version = header.version;
@@ -1422,5 +1460,132 @@ mod tests {
         assert_eq!(parse_quic_long_header(&pkt[..pkt.len() - 3]), None);
         assert_eq!(parse_quic_long_header(&short_ok), None);
         assert_eq!(parse_quic_long_header(&[]), None);
+    }
+
+    #[test]
+    fn retry_dcid_change_resets_crypto_only_after_authentication_and_at_most_once() {
+        let dcid1 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let dcid2 = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11];
+        let dcid3 = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04];
+        let hs1 = build_client_hello("first.example.com", 1600, false);
+        let hs2 = build_client_hello("retry-ok.example.com", 1600, false);
+        let split = 900usize;
+
+        let frag1_d1 = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid1,
+            &[1, 2, 3, 4],
+            &[],
+            0,
+            2,
+            &crypto_frame(0, &hs1[..split]),
+            true,
+        );
+        let frag2_d1 = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid1,
+            &[1, 2, 3, 4],
+            &[],
+            1,
+            2,
+            &crypto_frame(split, &hs1[split..]),
+            true,
+        );
+        let mut forged_d2 = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid2,
+            &[1, 2, 3, 4],
+            &[0x99; 8],
+            0,
+            2,
+            &crypto_frame(0, &hs2[..split]),
+            true,
+        );
+        forged_d2[700] ^= 0xff;
+
+        let mut reasm = QuicCryptoReasm::new();
+        let mut scratch = TlsScratch::new();
+        let mut ja4 = [0u8; 36];
+
+        // Negative (anti-spoof): forged Initial with a new DCID must NOT wipe buffered state.
+        assert_eq!(
+            reasm.process_initial(&frag1_d1, &mut ja4, &mut scratch),
+            QuicInitialOutcome::NeedMore
+        );
+        assert_eq!(
+            reasm.process_initial(&forged_d2, &mut ja4, &mut scratch),
+            QuicInitialOutcome::DecryptFailed
+        );
+        let QuicInitialOutcome::Complete(orig_facts) =
+            reasm.process_initial(&frag2_d1, &mut ja4, &mut scratch)
+        else {
+            panic!("expected original DCID1 handshake to survive forged DCID2 packet");
+        };
+        assert_eq!(orig_facts.sni, Some("first.example.com"));
+
+        // Positive: authenticated DCID1 -> DCID2 Retry resets CRYPTO cleanly with no overlap error.
+        let frag1_d2 = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid2,
+            &[1, 2, 3, 4],
+            &[0x77; 16],
+            0,
+            2,
+            &crypto_frame(0, &hs2[..split]),
+            true,
+        );
+        let frag2_d2 = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid2,
+            &[1, 2, 3, 4],
+            &[0x77; 16],
+            1,
+            2,
+            &crypto_frame(split, &hs2[split..]),
+            true,
+        );
+        reasm.reset();
+        assert_eq!(
+            reasm.process_initial(&frag1_d1, &mut ja4, &mut scratch),
+            QuicInitialOutcome::NeedMore
+        );
+        assert_eq!(
+            reasm.process_initial(&frag1_d2, &mut ja4, &mut scratch),
+            QuicInitialOutcome::NeedMore
+        );
+        assert!(!reasm.has_overlap());
+        assert_eq!(reasm.packet_count(), 1);
+        let QuicInitialOutcome::Complete(retry_facts) =
+            reasm.process_initial(&frag2_d2, &mut ja4, &mut scratch)
+        else {
+            panic!("expected Complete after authenticated Retry DCID2 ClientHello");
+        };
+        assert_eq!(retry_facts.sni, Some("retry-ok.example.com"));
+        assert!(core::str::from_utf8(&ja4).unwrap().starts_with('q'));
+
+        // Negative (single-Retry cap): a second DCID change (DCID2 -> DCID3) must be rejected.
+        let frag1_d3 = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid3,
+            &[1, 2, 3, 4],
+            &[0x55; 8],
+            0,
+            2,
+            &crypto_frame(0, &hs2[..split]),
+            true,
+        );
+        reasm.reset();
+        assert_eq!(
+            reasm.process_initial(&frag1_d1, &mut ja4, &mut scratch),
+            QuicInitialOutcome::NeedMore
+        );
+        assert_eq!(
+            reasm.process_initial(&frag1_d2, &mut ja4, &mut scratch),
+            QuicInitialOutcome::NeedMore
+        );
+        assert_eq!(
+            reasm.process_initial(&frag1_d3, &mut ja4, &mut scratch),
+            QuicInitialOutcome::DecryptFailed
+        );
     }
 }

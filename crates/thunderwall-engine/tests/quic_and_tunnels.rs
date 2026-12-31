@@ -1345,3 +1345,94 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
     assert_eq!(r_mid_done.decisions[0].action, RuleAction::Allow);
     assert_eq!(exh_pipe.free_stage2_slots(), 1);
 }
+
+#[test]
+fn quic_retry_dcid_change_resets_crypto_buffer_in_pipeline() {
+    let rules = vec![RuleSpec {
+        priority: 1,
+        id: "block-retry-evil".to_owned(),
+        src_cidrs: Vec::new(),
+        dst_cidrs: Vec::new(),
+        ip_protos: vec![17],
+        dst_ports: vec![(443, 443)],
+        cel_expr: "tls.sni == 'retry-evil.example'".to_owned(),
+        action: RuleAction::Drop,
+        mode: RuleMode::Enforce,
+        max_packets: 16,
+        max_bytes: 16_384,
+    }];
+    let cfg = PipelineConfig {
+        flow_capacity: 8,
+        stage2_capacity: 2,
+        ..PipelineConfig::default()
+    };
+    let mut pipe = InspectionPipeline::new(
+        PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
+        &cfg,
+    );
+
+    let dcid1 = [0x21u8; 8];
+    let dcid2 = [0x42u8; 8];
+    let hs1 = build_client_hello("first.example", 1600, false);
+    let hs2 = build_client_hello("retry-evil.example", 1600, false);
+    let split = 900usize;
+
+    let p1 = seal_initial_packet(
+        QUIC_VERSION_1,
+        &dcid1,
+        &[1, 2, 3, 4],
+        0,
+        2,
+        &crypto_frame(0, &hs1[..split]),
+    );
+    let mut forged = seal_initial_packet(
+        QUIC_VERSION_1,
+        &dcid2,
+        &[1, 2, 3, 4],
+        0,
+        2,
+        &crypto_frame(0, &hs2[..split]),
+    );
+    forged[700] ^= 0x55;
+    let r1 = seal_initial_packet(
+        QUIC_VERSION_1,
+        &dcid2,
+        &[1, 2, 3, 4],
+        0,
+        2,
+        &crypto_frame(0, &hs2[..split]),
+    );
+    let r2 = seal_initial_packet(
+        QUIC_VERSION_1,
+        &dcid2,
+        &[1, 2, 3, 4],
+        1,
+        2,
+        &crypto_frame(split, &hs2[split..]),
+    );
+
+    let frames = vec![
+        (
+            1_000_000_000,
+            build_eth_ipv4_udp([10, 0, 9, 1], [1, 1, 1, 1], 59_001, 443, &p1),
+        ),
+        (
+            1_001_000_000,
+            build_eth_ipv4_udp([10, 0, 9, 1], [1, 1, 1, 1], 59_001, 443, &forged),
+        ),
+        (
+            1_002_000_000,
+            build_eth_ipv4_udp([10, 0, 9, 1], [1, 1, 1, 1], 59_001, 443, &r1),
+        ),
+        (
+            1_003_000_000,
+            build_eth_ipv4_udp([10, 0, 9, 1], [1, 1, 1, 1], 59_001, 443, &r2),
+        ),
+    ];
+    let report = run_batch(&mut pipe, &frames);
+    assert_eq!(report.decisions.len(), 1);
+    assert_eq!(report.decisions[0].action, RuleAction::Drop);
+    assert_eq!(report.decisions[0].matched_rule_id, Some(0));
+    assert!(!report.decisions[0].tcp_overlap);
+    assert_eq!(pipe.free_stage2_slots(), cfg.stage2_capacity);
+}

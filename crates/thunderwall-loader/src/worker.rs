@@ -921,6 +921,32 @@ impl WorkerCore {
     }
 }
 
+struct BurstTxState {
+    tx_enqueued: bool,
+    deferred_allows: [Option<FlowOffload>; BURST],
+    deferred_len: usize,
+}
+
+impl BurstTxState {
+    const fn new() -> Self {
+        Self {
+            tx_enqueued: false,
+            deferred_allows: [None; BURST],
+            deferred_len: 0,
+        }
+    }
+
+    fn record_allow(&mut self, off: FlowOffload) -> Option<FlowOffload> {
+        if self.deferred_len < BURST {
+            self.deferred_allows[self.deferred_len] = Some(off);
+            self.deferred_len += 1;
+            None
+        } else {
+            Some(off)
+        }
+    }
+}
+
 fn forward_reassembled_l1(
     core: &mut WorkerCore,
     len: usize,
@@ -928,6 +954,7 @@ fn forward_reassembled_l1(
     now_sec: u32,
     sock_tx: &mut AfXdpSocket,
     pool: &mut FramePool,
+    burst: &mut BurstTxState,
 ) {
     let ipv6_frag_id = core.frag_bridge.last_ipv6_frag_id();
     let inspected = core.inspect_reassembled(len, now_sec, None);
@@ -968,9 +995,11 @@ fn forward_reassembled_l1(
             && sock_tx.tx_enqueue_batch(&tx_descs[..frag_count])
         {
             core.tx_total += frag_count as u64;
-            sock_tx.wakeup_tx_if_needed();
-            if let Some(off) = &inspected.deferred_allow {
-                core.commit_deferred_allow(off, now_sec);
+            burst.tx_enqueued = true;
+            if let Some(off) = inspected.deferred_allow
+                && let Some(overflow) = burst.record_allow(off)
+            {
+                core.commit_deferred_allow(&overflow, now_sec);
             }
             println!(
                 "L1_FRAG status=reassembled_forward len={len} frags={frag_count} dir={dir} verdict={label}"
@@ -994,9 +1023,10 @@ fn process_l1_rx_desc(
     dir_is_a: bool,
     desc: XdpDesc,
     tick_ns: u64,
-    now_sec: u32,
     counters: &WorkerCounters,
+    burst: &mut BurstTxState,
 ) {
+    let now_sec = (tick_ns / 1_000_000_000) as u32;
     let dir = if dir_is_a { "A->B" } else { "B->A" };
     let (sock_rx, sock_tx) = if dir_is_a {
         (&mut params.sock_a, &mut params.sock_b)
@@ -1041,9 +1071,11 @@ fn process_l1_rx_desc(
             let mut label = inspected.label;
             if inspected.should_forward && core.deploy_mode == 0 && sock_tx.tx_enqueue(desc) {
                 core.tx_total += 1;
-                sock_tx.wakeup_tx_if_needed();
-                if let Some(off) = &inspected.deferred_allow {
-                    core.commit_deferred_allow(off, now_sec);
+                burst.tx_enqueued = true;
+                if let Some(off) = inspected.deferred_allow
+                    && let Some(overflow) = burst.record_allow(off)
+                {
+                    core.commit_deferred_allow(&overflow, now_sec);
                 }
             } else {
                 if inspected.deferred_allow.is_some() {
@@ -1080,7 +1112,7 @@ fn process_l1_rx_desc(
         }
         FragBridgeResult::Reassembled { len } => {
             let _ = params.pool.release_cq_addr(desc.addr);
-            forward_reassembled_l1(core, len, dir, now_sec, sock_tx, &mut params.pool);
+            forward_reassembled_l1(core, len, dir, now_sec, sock_tx, &mut params.pool, burst);
         }
     }
     let _ = std::io::stdout().flush();
@@ -1189,6 +1221,7 @@ fn run_l1_worker(
             *inflight = inflight.saturating_sub(n);
             core.rx_total += n as u64;
             work += n;
+            let mut burst = BurstTxState::new();
             for &desc in &rx_buf[..n] {
                 process_l1_rx_desc(
                     &mut core,
@@ -1196,9 +1229,19 @@ fn run_l1_worker(
                     dir_is_a,
                     desc,
                     tick_ns,
-                    now_sec,
                     counters,
+                    &mut burst,
                 );
+            }
+            if burst.tx_enqueued {
+                if dir_is_a {
+                    params.sock_b.wakeup_tx_if_needed();
+                } else {
+                    params.sock_a.wakeup_tx_if_needed();
+                }
+            }
+            for off in burst.deferred_allows[..burst.deferred_len].iter().flatten() {
+                core.commit_deferred_allow(off, now_sec);
             }
         }
 
