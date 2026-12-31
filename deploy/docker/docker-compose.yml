@@ -104,7 +104,11 @@ services:
   # 0o600 UDS directory for StreamFlowEvents / UpsertFlowOverride.
   #
   # thunderwall-l2:
-  #   image: your-registry/thunderwall-l2:latest
+  #   build:
+  #     context: ../..
+  #     dockerfile: deploy/docker/Dockerfile
+  #     target: l2-prebuilt
+  #   image: thunderwall-l2:latest
   #   container_name: thunderwall-l2
   #   cap_drop:
   #     - ALL

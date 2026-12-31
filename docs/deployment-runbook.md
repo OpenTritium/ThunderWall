@@ -145,7 +145,7 @@ sudo systemctl enable --now thunderwall.service
 |  | `--send-rst` | 对策略阻断 TCP 流主动注入双向 `TCP RST\|ACK`（亦支持 Tier 1A `--span --send-rst`；RPC `UpsertFlowOverride(send_rst=true)` 无需此参数） |
 |  | `--no-eager-tls` | 关闭默认开启的空策略 TLS/QUIC 指纹预采集（关闭后空策略存量流无法按 SNI/JA4 回溯驱逐） |
 |  | `--default-action allow\|drop\|shadow` | 设置启动初始策略与 RPC `ApplyRuleSet` 的默认动作（默认 `allow`；`rules.conf` 中的 `@default_action` 会覆盖文件热加载快照） |
-| **Wasm AOT 插件（`--features wasm-aot`）** | `--wasm-plugin <path>` / `--wasm-fuel <n>` / `--wasm-max-mem-kib <n>` | 仅加载由 `tw-wasm-pack` 预编译的信任 `.cwasm` 制品（拒绝原始 `.wasm`；`tw-wasm-pack` 显式输出 `0644` Unix 权限，便于非 root 账号读取），官方 10 插件包见 [plugins/tier-b/](../plugins/tier-b/) |
+| **Wasm AOT 插件（`--features wasm-aot`）** | `--wasm-plugin <name>:<path>[:tcp\|udp][:ports]` / `--wasm-fuel <n>` / `--wasm-max-mem-kib <n>` | 仅加载由 `tw-wasm-pack` 预编译的信任 `.cwasm` 制品（拒绝原始 `.wasm`；`tw-wasm-pack` 显式输出 `0644` Unix 权限，便于非 root 账号读取），官方 10 插件包见 [plugins/tier-b/](../plugins/tier-b/) |
 | **Prometheus 指标（`--features rpc`）** | `--metrics-bind <addr>` / `--unsafe-allow-metrics-non-loopback` | 默认仅允许 loopback；基于 `hyper` 暴露 `GET /metrics`（`0.0.4` 文本格式）与 `GET /healthz`（`405`/`404`、头上限 `8 KiB`、超时 `5s`、并发 `32`） |
 | **mTLS 热轮换（`--features rpc`）** | `--rpc-tls-cert` / `--rpc-tls-key` / `--rpc-tls-client-ca` / `--rpc-tls-reload-ms` | 纯 `rustls`+`ring`，定时检测内容指纹变更并响应 **`SIGHUP`** 即时原子热轮换；PEM 损坏保留 LKG 且存量 HTTP/2 流零中断 |
 | **反向出站穿 NAT（`--features rpc`）** | `--reverse-connect <host:port>` / `--reverse-agent-id <id>` / `--reverse-tls-{ca,sni,cert,key}` / `--unsafe-allow-plaintext-reverse` | 默认拒绝非 loopback 明文远端隧道；断线按 `250ms -> 5s` 退避重连，拨号前热重载客户端 TLS 凭证 |
@@ -271,6 +271,7 @@ sudo ip link set eth1 promisc off && sudo ip link set eth2 promisc off
 ### 4.4 Debian 13 KVM 验证与 eBPF 工具注意事项
 
 - **推荐使用 Debian 13 (`trixie`) `nocloud` qcow2 镜像**（Linux `6.12` LTS，自带 BTF 与 `AF_XDP`），搭配 `virtio-net-pci`（支持 `XDP_DRV` + `AF_XDP XDP_COPY`）。
+- **一键实机快照回归脚本**：`./scripts/kvm-e2e.sh` 固定以 `-enable-kvm -snapshot` 启动镜像（不改动基础镜像），自动执行 6 个内核场景（`tw-wasm-pack` 10 插件与 `0644` 权限、`XDP_DRV` 挂载/卸载、`SIGKILL` Fail-Open 与 `reused=23`/`action=replaced` 热重启、`hyper`/Webhook `413` 与 `/v1/ban`、`--watch-dir` `@evict_existing true` 原子驱逐、以及 `socks5.cwasm` 实流拦截与 `NFQUEUE` 回环拦截校验）。
 - **`aya-ebpf 0.3` ELF 段限制**：产出旧式 `maps` ELF 段，`bpftool prog load`（libbpf v1.0+）会拒绝加载；加载与 pin 必须通过 `thunderwall-loader`（`aya 0.16`）。
 - **`aya 0.16` `BPF_PROG_TYPE_SYSCALL` 边界**：`aya-ebpf 0.3` 与 `aya 0.16` 尚未提供 `BPF_PROG_TYPE_SYSCALL` 程序类型封装，因此 `thunderwall-loader/src/syscall_evict.rs` 直接组装可休眠驱逐字节码并通过 `SYS_bpf`（`BPF_PROG_LOAD` + `BPF_PROG_TEST_RUN`）执行原子 `flow_gen`-checked 驱逐；加载失败时输出 `WARN EVICT_PROG` 至 `stderr` 并回退用户态驱逐。
 - **`./scripts/check-all.sh` eBPF 验证**：脚本会自动把 `$HOME/.cargo/bin` 前置到 `PATH`，实跑 `bpfel-unknown-none` 的 `cargo +nightly clippy -- -D warnings`、`--release` ELF 构建，并在存在 `llvm-objdump` 时校验 `xdp` 与 `maps` 段；仅在缺少 `bpf-linker`/nightly 的环境中才应设置 `SKIP_BPF_BUILD=1` 跳过。

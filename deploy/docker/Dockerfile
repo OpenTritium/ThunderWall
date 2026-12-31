@@ -25,6 +25,13 @@
 #         --build-arg BPF_LINKER_VERSION=<version> \
 #         --build-arg LOADER_FEATURES=rpc,wasm-aot
 #
+#   - l2 (full in-Docker build of the unprivileged `thunderwall-l2` Tier C sidecar):
+#       docker build -f deploy/docker/Dockerfile --target l2 -t thunderwall-l2:latest .
+#
+#   - l2-prebuilt (fast packaging of pre-built `target/release/thunderwall-l2`):
+#       cargo build --release -p thunderwall-l2
+#       docker build -f deploy/docker/Dockerfile --target l2-prebuilt -t thunderwall-l2:latest .
+#
 # Note: Build context is the repository root (`../..` from `deploy/docker/`).
 # For smaller build contexts during frequent `runtime-prebuilt` packaging, operators
 # may maintain a local `.dockerignore` excluding unrelated `target/` artifacts.
@@ -81,6 +88,9 @@ RUN cargo "+${RUST_NIGHTLY}" build \
     && cargo "+${RUST_NIGHTLY}" build \
         -p thunderwall-loader \
         --features "${LOADER_FEATURES}" \
+        --release \
+    && cargo "+${RUST_NIGHTLY}" build \
+        -p thunderwall-l2 \
         --release
 
 FROM debian:trixie-slim AS runtime-base
@@ -103,6 +113,27 @@ COPY --from=builder \
 COPY --from=builder \
     /src/crates/thunderwall-ebpf/target/bpfel-unknown-none/release/thunderwall-ebpf \
     /usr/lib/thunderwall/thunderwall-ebpf
+
+FROM debian:trixie-slim AS l2-base
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/thunderwall-l2"]
+
+FROM l2-base AS l2
+
+COPY --from=builder \
+    /src/target/release/thunderwall-l2 \
+    /usr/local/bin/thunderwall-l2
+
+FROM l2-base AS l2-prebuilt
+
+COPY target/release/thunderwall-l2 \
+    /usr/local/bin/thunderwall-l2
 
 # Default target (last stage): fast packaging from pre-built host release artifacts.
 FROM runtime-base AS runtime-prebuilt
