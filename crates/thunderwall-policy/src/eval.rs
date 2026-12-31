@@ -5,12 +5,7 @@ use crate::RuleMode;
 use crate::compiler::PolicySnapshot;
 use crate::index::PacketMeta;
 use crate::ir::{ExprNode, FactView, FieldId, StrOp};
-
-/// Fixed evaluation stack capacity (zero recursion, zero heap allocation).
-///
-/// Parser caps combined paren and unary `!` nesting at `MAX_EXPR_DEPTH = 32`,
-/// bounding maximum active frames to `<= 2 * (32 + 1) = 66`.
-const EVAL_STACK_CAP: usize = 128;
+use crate::logic::{self, BoolStep};
 
 /// Result of evaluating a packet/flow against a [`PolicySnapshot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,13 +24,6 @@ pub struct EvalOutcome {
 pub struct FactEnsureOutcome {
     pub provided: u32,
     pub pending: u32,
-}
-
-#[derive(Clone, Copy)]
-enum EvalFrame {
-    OnTrue(u32),
-    OnFalse(u32),
-    Invert,
 }
 
 impl PolicySnapshot {
@@ -166,64 +154,17 @@ impl PolicySnapshot {
 
     #[inline]
     fn eval_expr<V: FactView>(&self, root: u32, meta: &PacketMeta, view: &V) -> bool {
-        let mut stack = [EvalFrame::Invert; EVAL_STACK_CAP];
-        let mut sp = 0usize;
-        let mut curr = root;
-
-        loop {
-            let mut val = match &self.arena.nodes[curr as usize] {
-                ExprNode::Not(child) => {
-                    if sp >= EVAL_STACK_CAP {
-                        return false;
-                    }
-                    stack[sp] = EvalFrame::Invert;
-                    sp += 1;
-                    curr = *child;
-                    continue;
-                }
-                ExprNode::And(lhs, rhs) => {
-                    if sp >= EVAL_STACK_CAP {
-                        return false;
-                    }
-                    stack[sp] = EvalFrame::OnTrue(*rhs);
-                    sp += 1;
-                    curr = *lhs;
-                    continue;
-                }
-                ExprNode::Or(lhs, rhs) => {
-                    if sp >= EVAL_STACK_CAP {
-                        return false;
-                    }
-                    stack[sp] = EvalFrame::OnFalse(*rhs);
-                    sp += 1;
-                    curr = *lhs;
-                    continue;
-                }
-                node => self.eval_leaf(node, meta, view),
-            };
-
-            // Unwind pending boolean continuations with short-circuit semantics.
-            let next_expr = loop {
-                if sp == 0 {
-                    return val;
-                }
-                sp -= 1;
-                match stack[sp] {
-                    EvalFrame::Invert => val = !val,
-                    EvalFrame::OnTrue(rhs) => {
-                        if val {
-                            break rhs;
-                        }
-                    }
-                    EvalFrame::OnFalse(rhs) => {
-                        if !val {
-                            break rhs;
-                        }
-                    }
-                }
-            };
-            curr = next_expr;
-        }
+        logic::eval_bool_tree(
+            &self.arena.nodes,
+            root,
+            |node| match node {
+                ExprNode::Not(child) => BoolStep::Not(*child),
+                ExprNode::And(lhs, rhs) => BoolStep::And(*lhs, *rhs),
+                ExprNode::Or(lhs, rhs) => BoolStep::Or(*lhs, *rhs),
+                other => BoolStep::Leaf(other),
+            },
+            |node| self.eval_leaf(node, meta, view),
+        )
     }
 
     #[inline]

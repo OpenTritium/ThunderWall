@@ -12,6 +12,7 @@ pub mod evict;
 pub mod index;
 pub mod ir;
 pub mod lkg;
+mod logic;
 pub mod parser;
 pub mod verify;
 

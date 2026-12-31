@@ -44,10 +44,8 @@ use crate::compiler::PolicySnapshot;
 use crate::dataset::LiveDataSetStore;
 use crate::index::PacketMeta;
 use crate::ir::{CmpOp, CompiledRule, ExprArena, ExprNode, FieldId, StrOp};
+use crate::logic::{self, BoolStep, TriBool, from_bool};
 use crate::{CandidateMask2048, RuleAction, RuleMode};
-
-/// Fixed evaluation stack capacity (zero recursion, zero heap allocation on lookup).
-const EVAL_STACK_CAP: usize = 128;
 
 /// Sentinel stored for rules that cannot match any established fingerprint.
 const NO_ROOT: u32 = u32::MAX;
@@ -83,13 +81,6 @@ impl EstablishedFingerprint {
             vlan_id: self.vlan_id,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TriBool {
-    False,
-    True,
-    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,15 +132,6 @@ enum EvictNode {
         field: FieldId,
         set_id_range: Range<usize>,
     },
-}
-
-#[derive(Clone, Copy)]
-enum EvalFrame {
-    Invert,
-    AndRight(u32),
-    AndCombine(TriBool),
-    OrRight(u32),
-    OrCombine(TriBool),
 }
 
 /// Pre-compiled compact index of rules eligible for established-flow eviction checks.
@@ -632,89 +614,17 @@ impl EvictionIndex {
             return TriBool::Unknown;
         }
 
-        let mut stack = [EvalFrame::Invert; EVAL_STACK_CAP];
-        let mut sp = 0usize;
-        let mut curr = root;
-
-        loop {
-            let mut val = match &self.nodes[curr as usize] {
-                EvictNode::Not(child) => {
-                    if sp >= EVAL_STACK_CAP {
-                        return TriBool::Unknown;
-                    }
-                    stack[sp] = EvalFrame::Invert;
-                    sp += 1;
-                    curr = *child;
-                    continue;
-                }
-                EvictNode::And(lhs, rhs) => {
-                    if sp >= EVAL_STACK_CAP {
-                        return TriBool::Unknown;
-                    }
-                    stack[sp] = EvalFrame::AndRight(*rhs);
-                    sp += 1;
-                    curr = *lhs;
-                    continue;
-                }
-                EvictNode::Or(lhs, rhs) => {
-                    if sp >= EVAL_STACK_CAP {
-                        return TriBool::Unknown;
-                    }
-                    stack[sp] = EvalFrame::OrRight(*rhs);
-                    sp += 1;
-                    curr = *lhs;
-                    continue;
-                }
-                node => self.eval_leaf(node, fp, datasets),
-            };
-
-            let next_expr = loop {
-                if sp == 0 {
-                    return val;
-                }
-                sp -= 1;
-                match stack[sp] {
-                    EvalFrame::Invert => val = tri_not(val),
-                    EvalFrame::AndRight(rhs) => match val {
-                        TriBool::False => {
-                            // Short-circuit: False && anything == False.
-                        }
-                        TriBool::True => {
-                            // Identity: True && rhs == rhs (keeps stack O(1) on long chains).
-                            break rhs;
-                        }
-                        TriBool::Unknown => {
-                            if sp >= EVAL_STACK_CAP {
-                                return TriBool::Unknown;
-                            }
-                            stack[sp] = EvalFrame::AndCombine(TriBool::Unknown);
-                            sp += 1;
-                            break rhs;
-                        }
-                    },
-                    EvalFrame::AndCombine(lhs) => val = tri_and(lhs, val),
-                    EvalFrame::OrRight(rhs) => match val {
-                        TriBool::True => {
-                            // Short-circuit: True || anything == True.
-                        }
-                        TriBool::False => {
-                            // Identity: False || rhs == rhs (keeps stack O(1) on long chains).
-                            break rhs;
-                        }
-                        TriBool::Unknown => {
-                            if sp >= EVAL_STACK_CAP {
-                                return TriBool::Unknown;
-                            }
-                            stack[sp] = EvalFrame::OrCombine(TriBool::Unknown);
-                            sp += 1;
-                            break rhs;
-                        }
-                    },
-                    EvalFrame::OrCombine(lhs) => val = tri_or(lhs, val),
-                }
-            };
-            curr = next_expr;
-        }
+        logic::eval_bool_tree(
+            &self.nodes,
+            root,
+            |node| match node {
+                EvictNode::Not(child) => BoolStep::Not(*child),
+                EvictNode::And(lhs, rhs) => BoolStep::And(*lhs, *rhs),
+                EvictNode::Or(lhs, rhs) => BoolStep::Or(*lhs, *rhs),
+                other => BoolStep::Leaf(other),
+            },
+            |node| self.eval_leaf(node, fp, datasets),
+        )
     }
 
     #[inline]
@@ -936,38 +846,6 @@ const fn read_ip(field: FieldId, fp: &EstablishedFingerprint) -> &[u8; 16] {
     match field {
         FieldId::SrcIp => &fp.src_ip,
         _ => &fp.dst_ip,
-    }
-}
-
-#[inline]
-const fn from_bool(b: bool) -> TriBool {
-    if b { TriBool::True } else { TriBool::False }
-}
-
-#[inline]
-const fn tri_not(v: TriBool) -> TriBool {
-    match v {
-        TriBool::False => TriBool::True,
-        TriBool::True => TriBool::False,
-        TriBool::Unknown => TriBool::Unknown,
-    }
-}
-
-#[inline]
-const fn tri_and(lhs: TriBool, rhs: TriBool) -> TriBool {
-    match (lhs, rhs) {
-        (TriBool::False, _) | (_, TriBool::False) => TriBool::False,
-        (TriBool::True, TriBool::True) => TriBool::True,
-        _ => TriBool::Unknown,
-    }
-}
-
-#[inline]
-const fn tri_or(lhs: TriBool, rhs: TriBool) -> TriBool {
-    match (lhs, rhs) {
-        (TriBool::True, _) | (_, TriBool::True) => TriBool::True,
-        (TriBool::False, TriBool::False) => TriBool::False,
-        _ => TriBool::Unknown,
     }
 }
 
