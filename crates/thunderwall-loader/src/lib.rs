@@ -7,6 +7,7 @@ pub mod frag_bridge;
 pub mod lifecycle;
 pub mod live_control;
 pub mod map_pin;
+pub mod nft;
 #[cfg(feature = "rpc")]
 pub mod rpc_runtime;
 pub mod rst_inject;
