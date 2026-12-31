@@ -3,6 +3,7 @@
 // Even an all-ones batch fits exactly in u32. Narrower lanes let LLVM sum more words per vector.
 const MAX_BATCH_WORDS: usize = u32::MAX as usize / u16::MAX as usize;
 
+/// Sums network-order words in an IP packet, padding an odd final byte on the right with zero.
 #[inline]
 pub fn sum_portable(bytes: &[u8]) -> u64 {
     let (words, tail) = bytes.as_chunks::<2>();

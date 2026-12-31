@@ -5,7 +5,6 @@
 //! On x86-64, SSSE3 handles slices from 16 bytes and AVX2 takes over from 128 bytes when available.
 //! Shorter slices and targets without SSSE3 use the portable accumulator.
 
-use self::portable::sum_portable;
 use crate::IpProto;
 use core::net::{Ipv4Addr, Ipv6Addr};
 
@@ -13,15 +12,10 @@ mod portable;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
-/// Sums network-order words in an IP packet, padding an odd final byte on the right with zero.
-#[inline]
-pub fn sum(bytes: &[u8]) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(total) = x86_64::try_sum(bytes) {
-        return total;
-    }
-    sum_portable(bytes)
-}
+#[cfg(not(target_arch = "x86_64"))]
+pub use portable::sum_portable as sum;
+#[cfg(target_arch = "x86_64")]
+pub use x86_64::sum;
 
 /// Folds end-around carries into 16 bits and complements the result.
 #[inline]
@@ -133,8 +127,8 @@ mod tests {
     fn large_all_ff_buffer_exceeding_131kib_does_not_overflow() {
         let buf = std::vec![0xFFu8; 140 * 1024];
         let expected = 71_680u64 * 0xFFFFu64;
-        assert_eq!(sum_portable(&buf), expected);
-        assert_eq!(sum_portable(&buf[..buf.len() - 1]), expected - 0xff);
+        assert_eq!(portable::sum_portable(&buf), expected);
+        assert_eq!(portable::sum_portable(&buf[..buf.len() - 1]), expected - 0xff);
         assert_eq!(sum(&buf), expected);
         assert_eq!(finalize(expected), 0);
         assert!(verify(0, &buf));

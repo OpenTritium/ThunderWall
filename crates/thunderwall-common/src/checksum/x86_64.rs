@@ -2,6 +2,7 @@
 
 extern crate std;
 
+use super::portable::sum_portable;
 use core::{
     arch::x86_64::{
         __m128i, __m256i, _mm_add_epi64, _mm_loadu_si128, _mm_sad_epu8, _mm_setzero_si128, _mm_shuffle_epi8,
@@ -46,40 +47,28 @@ const TAIL_MASK: [u8; AVX_BYTES * 2] = {
     mask
 };
 
+/// Sums network-order words in an IP packet, padding an odd final byte on the right with zero.
 #[inline]
-pub fn try_sum(bytes: &[u8]) -> Option<u64> {
+pub fn sum(bytes: &[u8]) -> u64 {
     // SSSE3 detection folds to true on the Linux x86-64-v2 baseline.
     if bytes.len() < SSE_BYTES || !std::is_x86_feature_detected!("ssse3") {
-        return None;
+        return sum_portable(bytes);
     }
     if bytes.len() >= AVX2_MIN && std::is_x86_feature_detected!("avx2") {
         // SAFETY: Runtime detection includes OS support for AVX state. Four vectors fit.
-        return Some(unsafe { sum_avx2(bytes) });
+        return unsafe { sum_avx2(bytes) };
     }
     // SAFETY: SSSE3 is available and even the shortest input contains a complete vector.
-    Some(unsafe { sum_ssse3(bytes) })
-}
-
-#[inline]
-fn load128(block: &[u8; SSE_BYTES]) -> __m128i {
-    // SAFETY: SSE2 is part of x86-64 and the array holds one full unaligned vector.
-    unsafe { _mm_loadu_si128(block.as_ptr().cast()) }
-}
-
-#[inline]
-fn combine(sums: __m128i) -> u64 {
-    let mut lanes = [0u64; 2];
-    // SAFETY: SSE2 is part of x86-64 and two u64s hold one full vector.
-    unsafe { _mm_storeu_si128(lanes.as_mut_ptr().cast(), sums) };
-    let [low, high] = lanes;
-    (high << 8) + low
+    unsafe { sum_ssse3(bytes) }
 }
 
 #[inline]
 #[target_feature(enable = "ssse3")]
 fn sum_block(block: &[u8; SSE_BYTES], len: usize) -> __m128i {
-    let packed = _mm_shuffle_epi8(load128(block), load128(&SHUFFLE[len]));
-    _mm_sad_epu8(packed, _mm_setzero_si128())
+    let mask = &SHUFFLE[len];
+    // SAFETY: Both arrays hold a full vector and neither load requires alignment.
+    let (data, mask) = unsafe { (_mm_loadu_si128(block.as_ptr().cast()), _mm_loadu_si128(mask.as_ptr().cast())) };
+    _mm_sad_epu8(_mm_shuffle_epi8(data, mask), _mm_setzero_si128())
 }
 
 #[inline]
@@ -100,7 +89,12 @@ fn sum_ssse3(bytes: &[u8]) -> u64 {
         // Reload the last vector. The shuffle masks bytes already included in full blocks.
         sums = _mm_add_epi64(sums, sum_block(bytes.last_chunk().unwrap(), tail.len()));
     }
-    combine(sums)
+
+    let mut lanes = [0u64; 2];
+    // SAFETY: Two u64s hold one full vector for this unaligned store.
+    unsafe { _mm_storeu_si128(lanes.as_mut_ptr().cast(), sums) };
+    let [low, high] = lanes;
+    (high << 8) + low
 }
 
 // Keep the long loop for hosts without AVX2 out of the inlined packet parser.
@@ -114,16 +108,12 @@ fn sum_long_ssse3(blocks: &[[u8; SSE_BYTES]]) -> __m128i {
     sums
 }
 
-#[inline]
-#[target_feature(enable = "avx2")]
-fn load256(bytes: &[u8]) -> __m256i {
-    assert!(bytes.len() >= AVX_BYTES);
-    // SAFETY: The slice contains a full vector. Packet and mask offsets need no alignment.
-    unsafe { _mm256_loadu_si256(bytes.as_ptr().cast()) }
-}
-
 #[target_feature(enable = "avx2")]
 fn sum_avx2(bytes: &[u8]) -> u64 {
+    let load = |block: &[u8; AVX_BYTES]| {
+        // SAFETY: The array holds one full vector and the load requires no alignment.
+        unsafe { _mm256_loadu_si256(block.as_ptr().cast()) }
+    };
     let (blocks, tail) = bytes.as_chunks::<AVX_BYTES>();
     let zero = _mm256_setzero_si256();
     let (mut high, mut low) = match tail {
@@ -131,15 +121,18 @@ fn sum_avx2(bytes: &[u8]) -> u64 {
         [last] => (_mm256_set_epi64x(0, 0, 0, i64::from(*last)), zero),
         _ => {
             // The last vector ends exactly at the slice boundary. Mask out already counted bytes.
-            let last = load256(&bytes[bytes.len() - AVX_BYTES..]);
-            let partial = |offset: usize| _mm256_sad_epu8(_mm256_and_si256(last, load256(&TAIL_MASK[offset..])), zero);
+            let last = load(bytes.last_chunk().unwrap());
+            let partial = |offset: usize| {
+                let mask = load(TAIL_MASK[offset..].first_chunk().unwrap());
+                _mm256_sad_epu8(_mm256_and_si256(last, mask), zero)
+            };
             (partial(tail.len()), partial(tail.len() - 1))
         }
     };
 
     let first_byte = _mm256_set1_epi16(0x00ff);
     let mut add_block = |block: &[u8; AVX_BYTES]| {
-        let data = load256(block);
+        let data = load(block);
         let even = _mm256_and_si256(data, first_byte);
         // SAD against zero sums the high bytes. Against the masked data it sums the low bytes.
         high = _mm256_add_epi64(high, _mm256_sad_epu8(even, zero));
@@ -163,8 +156,7 @@ fn sum_avx2(bytes: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AVX_BYTES, AVX2_MIN, SSE_BYTES, std, sum_ssse3, try_sum};
-    use crate::checksum::{self, sum_portable};
+    use super::{AVX_BYTES, AVX2_MIN, std, sum, sum_portable, sum_ssse3};
 
     #[test]
     fn dispatch_matches_portable_for_every_alignment_and_tail() {
@@ -175,13 +167,11 @@ mod tests {
             for len in lengths {
                 let bytes = &data[offset..offset + len];
                 let expected = sum_portable(bytes);
-                let accelerated = ssse3 && len >= SSE_BYTES;
-                if accelerated && len >= AVX2_MIN {
+                if ssse3 && len >= AVX2_MIN {
                     // SAFETY: Exercise the v2 fallback on AVX2 hosts too.
                     assert_eq!(unsafe { sum_ssse3(bytes) }, expected, "offset={offset}, len={len}");
                 }
-                assert_eq!(try_sum(bytes), accelerated.then_some(expected), "offset={offset}, len={len}");
-                assert_eq!(checksum::sum(bytes), expected, "offset={offset}, len={len}");
+                assert_eq!(sum(bytes), expected, "offset={offset}, len={len}");
             }
         }
     }
