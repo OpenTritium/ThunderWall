@@ -56,10 +56,12 @@ echo "=== [3/5] Non-default workspace crates & ebpf check/clippy + test ==="
 cargo check "${OFFLINE_ARG[@]}" --manifest-path crates/thunderwall-ebpf/Cargo.toml
 
 cargo clippy "${OFFLINE_ARG[@]}" -p thunderwall-rpc --all-targets -- -D warnings
+cargo clippy "${OFFLINE_ARG[@]}" -p thunderwall-rpc --no-default-features --lib -- -D warnings
 cargo test "${OFFLINE_ARG[@]}" -p thunderwall-rpc
 
 cargo clippy "${OFFLINE_ARG[@]}" -p thunderwall-wasm --features pack --all-targets -- -D warnings
 cargo test "${OFFLINE_ARG[@]}" -p thunderwall-wasm --features pack
+cargo test "${OFFLINE_ARG[@]}" -p thunderwall-wasm --no-default-features
 
 cargo clippy "${OFFLINE_ARG[@]}" -p thunderwall-l2 --all-targets -- -D warnings
 cargo test "${OFFLINE_ARG[@]}" -p thunderwall-l2
@@ -144,5 +146,18 @@ do
     exit 1
   fi
 done
+
+# 5) Production thunderwall-l2 must stay decoupled from rpc server/policy/TLS crates.
+L2_FORBIDDEN="$(
+  cargo tree "${OFFLINE_ARG[@]}" -p thunderwall-l2 --edges normal --prefix none \
+    | awk 'NF {print $1}' \
+    | sort -u \
+    | grep -E '^(thunderwall-policy|rustls|tokio-rustls)$' \
+    || true
+)"
+if [[ -n "${L2_FORBIDDEN}" ]]; then
+  echo "FAIL: thunderwall-l2 pulled forbidden server/policy/TLS deps: ${L2_FORBIDDEN}" >&2
+  exit 1
+fi
 
 echo "CHECK_ALL_PASS"
