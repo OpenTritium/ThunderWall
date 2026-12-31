@@ -4,7 +4,6 @@
 //! fixed-word bit-vector intersections and flat, zero-boxing typed predicate nodes with
 //! lazy DPI fact extraction.
 
-mod cidr;
 mod compiler;
 mod dataset;
 mod eval;
@@ -16,7 +15,6 @@ mod logic;
 pub mod parser;
 mod verify;
 
-pub use cidr::{Cidr, CidrParseError};
 pub use compiler::{
     CompileError, CompileErrorCode, PolicyCompiler, PolicySnapshot, RuleSpec,
     WILDCARD_RULE_WARN_THRESHOLD,
@@ -34,6 +32,7 @@ pub use lkg::{
 pub use parser::{
     MAX_EXPR_DEPTH, MAX_EXPR_NODES, ParseError, ParseErrorKind, ParsedExpr, parse_expr,
 };
+pub use thunderwall_common::{CidrParseError, IpCidr, Ipv4Cidr, Ipv6Cidr, PortRange};
 pub use verify::{
     InvariantExpectation, InvariantResult, MAX_VERIFICATION_CELLS, PolicyAnalysis,
     PolicyCounterexample, PolicyInvariant, ShadowedRule, UnreachableReason,

@@ -3,6 +3,7 @@
 
 use std::io::Cursor;
 
+use thunderwall_common::PortRange;
 use thunderwall_engine::{InspectionPipeline, PipelineConfig};
 use thunderwall_io::{PcapIo, write_pcap};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
@@ -124,7 +125,7 @@ fn rule(priority: u32, id: &str, cel: &str, action: RuleAction) -> RuleSpec {
         src_cidrs: Vec::new(),
         dst_cidrs: Vec::new(),
         ip_protos: vec![6],
-        dst_ports: vec![(443, 443)],
+        dst_ports: vec![PortRange::single(443)],
         cel_expr: cel.to_string(),
         action,
         mode: RuleMode::Enforce,

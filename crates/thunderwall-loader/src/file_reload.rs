@@ -9,12 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use thunderwall_api::{DirSnapshot, FileWatchConfig, parse_cidr};
-use thunderwall_policy::{PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec};
+use thunderwall_api::{DirSnapshot, FileWatchConfig};
+use thunderwall_policy::{
+    IpCidr, PolicyCompiler, PolicySnapshot, PortRange, RuleAction, RuleMode, RuleSpec,
+};
 
 const RULES_FILE_NAME: &str = "rules.conf";
 const IP_TAG_V4_FILE_NAME: &str = "ip_tag_v4.list";
@@ -313,7 +315,7 @@ pub fn parse_ip_tag_v4_file(contents: &str) -> Result<BTreeMap<[u8; 4], u32>, St
 /// Blank lines and `#` comments are ignored. Host bits are masked to zero for both IPv4 and IPv6.
 ///
 /// # Errors
-/// Returns an error if any line fails [`parse_cidr`].
+/// Returns an error if any line fails [`IpCidr::parse`].
 pub fn parse_cidr_list_file(contents: &str) -> Result<BTreeSet<String>, String> {
     let mut cidrs = BTreeSet::new();
     for (idx, raw_line) in contents.lines().enumerate() {
@@ -322,27 +324,9 @@ pub fn parse_cidr_list_file(contents: &str) -> Result<BTreeSet<String>, String> 
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (addr, plen) = parse_cidr(line)
+        let canonical = IpCidr::parse(line)
             .map_err(|err| format!("line {line_no}: invalid CIDR '{line}': {err}"))?;
-        let canonical = match addr {
-            IpAddr::V4(v4) => {
-                let mask = if plen == 0 {
-                    0u32
-                } else {
-                    u32::MAX << (32 - plen)
-                };
-                format!("{}/{plen}", Ipv4Addr::from(u32::from(v4) & mask))
-            }
-            IpAddr::V6(v6) => {
-                let mask = if plen == 0 {
-                    0u128
-                } else {
-                    u128::MAX << (128 - plen)
-                };
-                format!("{}/{plen}", Ipv6Addr::from(u128::from(v6) & mask))
-            }
-        };
-        cidrs.insert(canonical);
+        cidrs.insert(canonical.to_string());
     }
     Ok(cidrs)
 }
@@ -463,7 +447,7 @@ fn parse_protos(raw: &str, line_no: usize) -> Result<Vec<u8>, String> {
     Ok(protos)
 }
 
-fn parse_ports(raw: &str, line_no: usize) -> Result<Vec<(u16, u16)>, String> {
+fn parse_ports(raw: &str, line_no: usize) -> Result<Vec<PortRange>, String> {
     if raw == "any" {
         return Ok(Vec::new());
     }
@@ -477,14 +461,13 @@ fn parse_ports(raw: &str, line_no: usize) -> Result<Vec<(u16, u16)>, String> {
                 .map_err(|err| format!("line {line_no}: invalid port start '{start_s}': {err}"))?;
             let end = parse_strict_uint::<u16>(end_s)
                 .map_err(|err| format!("line {line_no}: invalid port end '{end_s}': {err}"))?;
-            if start > end {
-                return Err(format!("line {line_no}: inverted port range '{item}'"));
-            }
-            ports.push((start, end));
+            let range = PortRange::new(start, end)
+                .ok_or_else(|| format!("line {line_no}: inverted port range '{item}'"))?;
+            ports.push(range);
         } else {
             let port = parse_strict_uint::<u16>(item)
                 .map_err(|err| format!("line {line_no}: invalid port '{item}': {err}"))?;
-            ports.push((port, port));
+            ports.push(PortRange::single(port));
         }
     }
     Ok(ports)

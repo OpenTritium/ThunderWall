@@ -1,13 +1,28 @@
-use buffa::EnumValue;
+use std::net::{IpAddr, Ipv4Addr};
 
-use crate::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
-use crate::service::validate_flow_key;
+use buffa::EnumValue;
+use thunderwall_api::OverrideTarget;
+
+use crate::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as ProtoOverrideTarget;
 use crate::state::{EngineState, StoredOverride, lock_inner, now_unix_sec, upsert_flow_override};
 use crate::{Action, FlowKey, FlowOverrideRequest};
 
 fn ip_override_req(ip: &str, action: EnumValue<Action>, ttl_sec: u32) -> FlowOverrideRequest {
     FlowOverrideRequest {
-        target: Some(OverrideTarget::Ip(ip.to_owned())),
+        target: Some(ProtoOverrideTarget::Ip(ip.to_owned())),
+        action,
+        ttl_sec,
+        ..FlowOverrideRequest::default()
+    }
+}
+
+fn flow_override_req(
+    flow: FlowKey,
+    action: EnumValue<Action>,
+    ttl_sec: u32,
+) -> FlowOverrideRequest {
+    FlowOverrideRequest {
+        target: Some(ProtoOverrideTarget::Flow(Box::new(flow))),
         action,
         ttl_sec,
         ..FlowOverrideRequest::default()
@@ -20,9 +35,10 @@ fn expired_overrides_are_pruned_and_cap_enforced() {
     let now = now_unix_sec();
     {
         let mut inner = lock_inner(&state);
-        for i in 0..300u32 {
+        for i in 0..300u16 {
+            let octets = i.to_be_bytes();
             inner.overrides.insert(
-                format!("ip:198.51.100.{i}"),
+                OverrideTarget::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, octets[0], octets[1]))),
                 StoredOverride {
                     priority: 0,
                     expire_unix_sec: now.saturating_sub(1),
@@ -47,8 +63,9 @@ fn expired_overrides_are_pruned_and_cap_enforced() {
     {
         let mut inner = lock_inner(&state);
         for i in 1..cap {
+            let octets = u16::try_from(i).expect("cap fits in u16").to_be_bytes();
             inner.overrides.insert(
-                format!("ip:cap:{i}"),
+                OverrideTarget::Ip(IpAddr::V4(Ipv4Addr::new(10, 0, octets[0], octets[1]))),
                 StoredOverride {
                     priority: 0,
                     expire_unix_sec: now.saturating_add(3600),
@@ -132,7 +149,8 @@ fn flow_override_rejects_invalid_action_when_ttl_positive() {
 }
 
 #[test]
-fn validate_flow_key_rejects_vlan_above_4095() {
+fn flow_override_rejects_vlan_above_4095() {
+    let state = EngineState::default();
     let base = FlowKey {
         src_ip: vec![192, 0, 2, 1],
         dst_ip: vec![198, 51, 100, 1],
@@ -142,12 +160,79 @@ fn validate_flow_key_rejects_vlan_above_4095() {
         vlan_id: 4096,
         ..FlowKey::default()
     };
-    let err = validate_flow_key(&base).expect_err("vlan_id 4096 must be rejected");
-    assert!(err.contains("4095"), "unexpected error: {err}");
+    let nack = upsert_flow_override(
+        &state,
+        &flow_override_req(base.clone(), EnumValue::Known(Action::ACTION_DROP), 60),
+    );
+    assert!(!nack.accepted, "vlan_id 4096 must be rejected");
+    assert_eq!(nack.override_id, 0);
+    assert!(
+        nack.error_detail.contains("4095"),
+        "unexpected error: {}",
+        nack.error_detail
+    );
 
     let ok = FlowKey {
         vlan_id: 4095,
         ..base
     };
-    assert!(validate_flow_key(&ok).is_ok());
+    let ack = upsert_flow_override(
+        &state,
+        &flow_override_req(ok, EnumValue::Known(Action::ACTION_DROP), 60),
+    );
+    assert!(ack.accepted, "{}", ack.error_detail);
+}
+
+#[test]
+fn flow_override_rejects_mixed_ipv4_and_ipv6_flow_key() {
+    let state = EngineState::default();
+    let v4 = vec![192, 0, 2, 1];
+    let v6 = vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    for (src_ip, dst_ip) in [(v4.clone(), v6.clone()), (v6, v4)] {
+        let nack = upsert_flow_override(
+            &state,
+            &flow_override_req(
+                FlowKey {
+                    src_ip,
+                    dst_ip,
+                    src_port: 1234,
+                    dst_port: 443,
+                    ip_proto: 6,
+                    ..FlowKey::default()
+                },
+                EnumValue::Known(Action::ACTION_DROP),
+                60,
+            ),
+        );
+        assert!(!nack.accepted, "mixed IPv4/IPv6 FlowKey must be rejected");
+        assert_eq!(nack.override_id, 0);
+        assert!(
+            nack.error_detail.contains("both be 4 bytes"),
+            "unexpected error: {}",
+            nack.error_detail
+        );
+    }
+}
+
+#[test]
+fn flow_override_rejects_allow_with_send_rst() {
+    let state = EngineState::default();
+    let mut allow_rst = ip_override_req("192.0.2.9", EnumValue::Known(Action::ACTION_ALLOW), 60);
+    allow_rst.send_rst = true;
+    let nack = upsert_flow_override(&state, &allow_rst);
+    assert!(
+        !nack.accepted,
+        "ACTION_ALLOW with send_rst=true must be rejected"
+    );
+    assert_eq!(nack.override_id, 0);
+    assert!(
+        nack.error_detail.contains("ACTION_ALLOW"),
+        "unexpected error: {}",
+        nack.error_detail
+    );
+
+    let mut drop_rst = ip_override_req("192.0.2.9", EnumValue::Known(Action::ACTION_DROP), 60);
+    drop_rst.send_rst = true;
+    let ack = upsert_flow_override(&state, &drop_rst);
+    assert!(ack.accepted, "{}", ack.error_detail);
 }

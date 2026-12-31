@@ -1,25 +1,26 @@
 //! `NFQUEUE` + `nftables` daemon for single-interface `host` and `side-router` modes.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
+use thunderwall_common::FailMode;
 #[cfg(feature = "rpc")]
 use thunderwall_io::afxdp_linux::clock_monotonic_ns;
-use thunderwall_loader::cli::{Config, DeployMode};
+use thunderwall_loader::cli::{Config, NfqTopology, NfqueueConfig};
 use thunderwall_loader::file_reload::{DirReloader, FileReloadEvent};
 use thunderwall_loader::live_control;
 #[cfg(feature = "rpc")]
 use thunderwall_loader::live_control::PatchCmdArgs;
 use thunderwall_loader::nfq_worker::{NfqWorkerParams, spawn_nfq_worker};
 use thunderwall_loader::nft::{
-    NftMode, NftRenderConfig, apply_nft_ruleset, check_side_router_sysctls, delete_nft_table,
-    next_allow_gen, render_nft_ruleset,
+    AllowGen, AtomicAllowGen, NftMode, NftRenderConfig, NonLoopbackIface, apply_nft_ruleset,
+    check_side_router_sysctls, delete_nft_table, render_nft_ruleset,
 };
 #[cfg(feature = "rpc")]
-use thunderwall_loader::rpc_runtime::{ControlCmd, DataSetPatchKind};
+use thunderwall_loader::rpc_runtime::{ControlCmd, DataSetPatchKind, RpcRuntimeConfig};
 use thunderwall_loader::worker::{self, CommonWorkerConfig, WorkerHandle};
 #[cfg(feature = "rpc")]
 use thunderwall_policy::{LiveDataSetKind, save_datasets_lkg_atomic};
@@ -37,38 +38,42 @@ use crate::daemon_common::{
     COORDINATOR_SLEEP, NftTableGuard, WATCH_POLL_INTERVAL, WorkerShutdownGuard, load_cold_start_lkg,
 };
 
-pub fn build_nft_render_config(cfg: &Config, allow_gen: u32) -> Result<NftRenderConfig, String> {
-    let mode = match cfg.mode {
-        DeployMode::Host => NftMode::Host {
-            iface: cfg.iface.clone(),
-            mgmt_tcp_ports: cfg.allow_mgmt_ports.clone(),
+pub fn build_nft_render_config(
+    cfg: &NfqueueConfig,
+    fail_mode: FailMode,
+    allow_gen: AllowGen,
+) -> NftRenderConfig {
+    let mode = match &cfg.topology {
+        NfqTopology::Host {
+            iface,
+            mgmt_tcp_ports,
+            ..
+        } => NftMode::Host {
+            iface: iface.clone(),
+            mgmt_tcp_ports: mgmt_tcp_ports.clone(),
         },
-        DeployMode::SideRouter => NftMode::SideRouter {
-            iface: cfg
-                .iface
-                .clone()
-                .ok_or_else(|| "--mode side-router requires --iface".to_owned())?,
-            snat_ipv4: !cfg.no_snat,
+        NfqTopology::SideRouter { iface, snat_ipv4 } => NftMode::SideRouter {
+            iface: iface.clone(),
+            snat_ipv4: *snat_ipv4,
         },
-        DeployMode::Inline | DeployMode::Span => {
-            return Err("nftables config is only valid in host or side-router mode".to_owned());
-        }
     };
-    Ok(NftRenderConfig {
+    NftRenderConfig {
         table_name: cfg.nft_table.clone(),
         mode,
-        nfq_base: cfg.nfq_base,
-        queues: cfg.queues,
-        fail_mode: cfg.fail_mode,
+        queue_range: cfg.queue_range,
+        fail_mode,
         allow_gen,
-    })
+    }
 }
 
-fn bump_nfq_allow_gen(cfg: &Config, allow_gen: &AtomicU32) -> Result<(), String> {
-    let next = next_allow_gen(allow_gen.load(Ordering::Relaxed));
-    allow_gen.store(next, Ordering::Relaxed);
-    if cfg.manage_nft {
-        let script = render_nft_ruleset(&build_nft_render_config(cfg, next)?)?;
+fn bump_nfq_allow_gen(
+    nfq: &NfqueueConfig,
+    fail_mode: FailMode,
+    allow_gen: &AtomicAllowGen,
+) -> Result<(), String> {
+    let next = allow_gen.advance();
+    if nfq.manage_nft {
+        let script = render_nft_ruleset(&build_nft_render_config(nfq, fail_mode, next));
         apply_nft_ruleset(&script)?;
     }
     Ok(())
@@ -76,21 +81,27 @@ fn bump_nfq_allow_gen(cfg: &Config, allow_gen: &AtomicU32) -> Result<(), String>
 
 fn spawn_all_nfq_workers(
     cfg: &Config,
+    nfq: &NfqueueConfig,
     policy_arc: &Arc<PolicySnapshot>,
     datasets_arc: &Arc<LiveDataSetStore>,
-    allow_gen: &Arc<AtomicU32>,
+    allow_gen: &Arc<AtomicAllowGen>,
     shutdown: &Arc<AtomicBool>,
     #[cfg(feature = "rpc")] telemetry_ring_shared: Option<&Arc<DualTelemetryRing>>,
 ) -> Result<Vec<WorkerHandle>, Box<dyn std::error::Error>> {
     #[cfg(feature = "wasm-aot")]
     let wasm_bundle = load_wasm_bundle(cfg)?;
 
-    let mut workers = Vec::with_capacity(cfg.queues as usize);
-    for q in 0..cfg.queues {
+    let queues = nfq.queue_range.queues().get();
+    let mut workers = Vec::with_capacity(queues as usize);
+    for q in 0..queues {
         let cpu_id = cfg
             .cpus
             .as_ref()
             .and_then(|list| list.get(q as usize).copied());
+        let queue_num = nfq
+            .queue_range
+            .queue_num(q)
+            .ok_or_else(|| format!("NFQUEUE queue offset {q} out of range"))?;
         workers.push(spawn_nfq_worker(NfqWorkerParams {
             common: CommonWorkerConfig {
                 worker_id: q,
@@ -105,7 +116,7 @@ fn spawn_all_nfq_workers(
                 #[cfg(feature = "wasm-aot")]
                 wasm_plugins: wasm_bundle.clone(),
             },
-            queue_num: cfg.nfq_base + q as u16,
+            queue_num,
             fail_mode: cfg.fail_mode,
             allow_gen: Arc::clone(allow_gen),
         })?);
@@ -115,8 +126,9 @@ fn spawn_all_nfq_workers(
 
 fn apply_nfq_watch_event(
     cfg: &Config,
+    nfq: &NfqueueConfig,
     workers: &[WorkerHandle],
-    allow_gen: &AtomicU32,
+    allow_gen: &AtomicAllowGen,
     event: FileReloadEvent,
 ) {
     for warning in event.warnings {
@@ -129,7 +141,7 @@ fn apply_nfq_watch_event(
         live_control::warn_policy_diagnostics(&snap_arc);
         worker::broadcast_policy(workers, &snap_arc, Duration::from_secs(2));
         if parsed.evict_existing
-            && let Err(err) = bump_nfq_allow_gen(cfg, allow_gen)
+            && let Err(err) = bump_nfq_allow_gen(nfq, cfg.fail_mode, allow_gen)
         {
             tracing::warn!(%err, "WARN NFQ_EVICT");
         }
@@ -151,7 +163,7 @@ fn apply_nfq_watch_event(
     }
     if event.ip_tag_v4.is_some() || event.stage0_deny.is_some() {
         tracing::warn!(
-            mode = cfg.mode.as_str(),
+            mode = nfq.topology.as_str(),
             "WARN WATCH_DATASET unsupported; encode IP/CIDR rules in rules.conf"
         );
     }
@@ -160,8 +172,9 @@ fn apply_nfq_watch_event(
 #[cfg(feature = "rpc")]
 fn handle_nfq_patch_dataset_cmd(
     cfg: &Config,
+    nfq: &NfqueueConfig,
     workers: &[WorkerHandle],
-    allow_gen: &AtomicU32,
+    allow_gen: &AtomicAllowGen,
     datasets: &mut LiveDataSetStore,
     cmd: &PatchCmdArgs,
 ) -> Result<PatchHookResult, HookError> {
@@ -181,7 +194,7 @@ fn handle_nfq_patch_dataset_cmd(
         .map_err(|e| HookError::new("INVALID_ARGUMENT", e))?;
     worker::broadcast_datasets(workers, &Arc::new(datasets.clone()), Duration::from_secs(2));
     if cmd.evict_existing
-        && let Err(err) = bump_nfq_allow_gen(cfg, allow_gen)
+        && let Err(err) = bump_nfq_allow_gen(nfq, cfg.fail_mode, allow_gen)
     {
         tracing::warn!(%err, "WARN NFQ_EVICT");
     }
@@ -200,9 +213,10 @@ fn handle_nfq_patch_dataset_cmd(
 #[cfg(feature = "rpc")]
 fn drain_nfq_rpc_cmds(
     cfg: &Config,
+    nfq: &NfqueueConfig,
     session: &RpcSession,
     workers: &[WorkerHandle],
-    allow_gen: &AtomicU32,
+    allow_gen: &AtomicAllowGen,
     datasets: &mut LiveDataSetStore,
 ) {
     let watch_dir_owns_policy = cfg.watch_dir.is_some();
@@ -224,7 +238,9 @@ fn drain_nfq_rpc_cmds(
                 }
                 live_control::warn_policy_diagnostics(&snapshot);
                 worker::broadcast_policy(workers, &snapshot, Duration::from_secs(2));
-                if evict_existing && let Err(err) = bump_nfq_allow_gen(cfg, allow_gen) {
+                if evict_existing
+                    && let Err(err) = bump_nfq_allow_gen(nfq, cfg.fail_mode, allow_gen)
+                {
                     tracing::warn!(%err, "WARN NFQ_EVICT");
                 }
                 if let Some(dir) = cfg.lkg_dir.as_deref()
@@ -255,6 +271,7 @@ fn drain_nfq_rpc_cmds(
             } => {
                 let res = handle_nfq_patch_dataset_cmd(
                     cfg,
+                    nfq,
                     workers,
                     allow_gen,
                     datasets,
@@ -280,7 +297,7 @@ fn update_nfq_rpc_metrics(session: &RpcSession, workers: &[WorkerHandle], tick_n
 }
 
 fn shutdown_nfq_daemon(
-    cfg: &Config,
+    nfq: &NfqueueConfig,
     shutdown: &AtomicBool,
     workers: Vec<WorkerHandle>,
     #[cfg(feature = "rpc")] rpc_session: Option<RpcSession>,
@@ -304,39 +321,41 @@ fn shutdown_nfq_daemon(
     if let Some(session) = rpc_session {
         session.handle.shutdown();
     }
-    if cfg.manage_nft
-        && !cfg.keep_nft_on_exit
-        && let Err(err) = delete_nft_table(&cfg.nft_table)
+    if nfq.manage_nft
+        && !nfq.keep_nft_on_exit
+        && let Err(err) = delete_nft_table(&nfq.nft_table)
     {
-        tracing::warn!(table = %cfg.nft_table, %err, "WARN NFT_DELETE");
+        tracing::warn!(table = %nfq.nft_table, %err, "WARN NFT_DELETE");
     }
     println!("STOP reason={stop_reason} rx={rx_total} tx={tx_total} drop={drop_total}");
 }
 
 fn install_nfq_nft_guard(
-    cfg: &Config,
+    nfq: &NfqueueConfig,
+    fail_mode: FailMode,
 ) -> Result<Option<NftTableGuard>, Box<dyn std::error::Error>> {
-    if !cfg.manage_nft {
+    if !nfq.manage_nft {
         return Ok(None);
     }
-    let script = render_nft_ruleset(&build_nft_render_config(cfg, 1)?)?;
+    let script = render_nft_ruleset(&build_nft_render_config(nfq, fail_mode, AllowGen::INITIAL));
     apply_nft_ruleset(&script)?;
     Ok(Some(NftTableGuard::new(
-        cfg.nft_table.clone(),
-        !cfg.keep_nft_on_exit,
+        nfq.nft_table.clone(),
+        !nfq.keep_nft_on_exit,
     )))
 }
 
 fn init_nfq_reloader(
     cfg: &Config,
+    nfq: &NfqueueConfig,
     workers: &[WorkerHandle],
-    allow_gen: &AtomicU32,
+    allow_gen: &AtomicAllowGen,
 ) -> Result<Option<DirReloader>, Box<dyn std::error::Error>> {
     match cfg.watch_dir.clone() {
         Some(dir) => {
             let mut r = DirReloader::new(dir, WATCH_POLL_INTERVAL)?;
             if let Some(ev) = r.poll()? {
-                apply_nfq_watch_event(cfg, workers, allow_gen, ev);
+                apply_nfq_watch_event(cfg, nfq, workers, allow_gen, ev);
             }
             Ok(Some(r))
         }
@@ -345,13 +364,12 @@ fn init_nfq_reloader(
 }
 
 pub fn run_nfqueue_daemon(
-    #[cfg(feature = "rpc")] cfg: &mut Config,
-    #[cfg(not(feature = "rpc"))] cfg: &Config,
+    cfg: &Config,
+    nfq: &NfqueueConfig,
+    #[cfg(feature = "rpc")] rpc: Option<RpcRuntimeConfig>,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if cfg.mode == DeployMode::SideRouter
-        && let Some(iface) = cfg.iface.as_deref()
-    {
+    if let NfqTopology::SideRouter { iface, .. } = &nfq.topology {
         for warning in check_side_router_sysctls(iface)? {
             tracing::warn!("WARN SYSCTL {warning}");
         }
@@ -363,13 +381,13 @@ pub fn run_nfqueue_daemon(
     #[cfg(feature = "rpc")]
     let mut datasets_store = init.datasets.clone();
     let datasets_arc = Arc::new(init.datasets);
-    let allow_gen = Arc::new(AtomicU32::new(1));
+    let allow_gen = Arc::new(AtomicAllowGen::new(AllowGen::INITIAL));
 
     #[cfg(feature = "rpc")]
-    let rpc_session =
-        maybe_start_rpc_session(cfg.rpc.take(), cfg.default_action, lkg_version.as_deref())?;
+    let rpc_session = maybe_start_rpc_session(rpc, cfg.default_action, lkg_version.as_deref())?;
     let workers = spawn_all_nfq_workers(
         cfg,
+        nfq,
         &policy_arc,
         &datasets_arc,
         &allow_gen,
@@ -381,17 +399,17 @@ pub fn run_nfqueue_daemon(
         shutdown: Arc::clone(shutdown),
     };
 
-    let mut nft_guard = install_nfq_nft_guard(cfg)?;
-    let mut reloader = init_nfq_reloader(cfg, &workers, &allow_gen)?;
+    let mut nft_guard = install_nfq_nft_guard(nfq, cfg.fail_mode)?;
+    let mut reloader = init_nfq_reloader(cfg, nfq, &workers, &allow_gen)?;
 
     println!(
         "READY mode={} iface={} queues={} nfq_base={} nft_table={} manage_nft={}",
-        cfg.mode.as_str(),
-        cfg.iface.as_deref().unwrap_or("any"),
-        cfg.queues,
-        cfg.nfq_base,
-        cfg.nft_table,
-        cfg.manage_nft
+        nfq.topology.as_str(),
+        nfq.topology.iface().map_or("any", NonLoopbackIface::as_str),
+        nfq.queue_range.queues(),
+        nfq.queue_range.base(),
+        nfq.nft_table,
+        nfq.manage_nft
     );
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
@@ -409,13 +427,13 @@ pub fn run_nfqueue_daemon(
         }
         #[cfg(feature = "rpc")]
         if let Some(session) = rpc_session.as_ref() {
-            drain_nfq_rpc_cmds(cfg, session, &workers, &allow_gen, &mut datasets_store);
+            drain_nfq_rpc_cmds(cfg, nfq, session, &workers, &allow_gen, &mut datasets_store);
         }
         if let Some(r) = reloader.as_mut()
             && last_watch_poll.elapsed() >= r.poll_interval()
         {
             match r.poll() {
-                Ok(Some(ev)) => apply_nfq_watch_event(cfg, &workers, &allow_gen, ev),
+                Ok(Some(ev)) => apply_nfq_watch_event(cfg, nfq, &workers, &allow_gen, ev),
                 Ok(None) => {}
                 Err(err) => tracing::warn!(%err, "WARN WATCH_POLL"),
             }
@@ -438,7 +456,7 @@ pub fn run_nfqueue_daemon(
         guard.disarm();
     }
     shutdown_nfq_daemon(
-        cfg,
+        nfq,
         shutdown,
         workers,
         #[cfg(feature = "rpc")]

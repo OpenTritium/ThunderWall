@@ -8,18 +8,17 @@ use std::time::{Duration, Instant};
 use buffa::EnumValue;
 use thunderwall_api::{
     Action as ApiAction, CloseReason, DualTelemetryRing, FlowEventBatch as ApiFlowEventBatch,
-    FlowEventKind, FlowEventRecord, TelemetryFlowKey,
+    FlowEventKind, FlowEventRecord, OverrideOp, OverrideTarget, OverrideTtl, TelemetryFlowKey,
+    ValidatedOverride,
 };
 use thunderwall_common::CanonicalFlowKey;
 use thunderwall_policy::{PolicyCompiler, RuleAction};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
-use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
     Action as RpcAction, BindMode, ControlPlaneHook, DataSetDelta, DataSetEntry, DataSetKind,
-    EngineState, FlowKey, FlowOverrideRequest, HookError, PatchHookResult,
+    EngineState, HookError, PatchHookResult,
 };
 
-use thunderwall_loader::control_bridge::OverrideTargetSpec;
 use thunderwall_loader::rpc_runtime::{
     ChannelControlHook, ControlCmd, DEFAULT_CMD_QUEUE_CAPACITY, DataSetPatchKind, RpcRuntimeConfig,
     convert_event_batch, convert_event_batch_with_policy_version, spawn_rpc_runtime,
@@ -30,39 +29,21 @@ fn make_hook(timeout: Duration) -> (ChannelControlHook, mpsc::Receiver<ControlCm
     (ChannelControlHook::new(tx, timeout), rx)
 }
 
-fn override_req(
-    target: Option<OverrideTarget>,
-    action: EnumValue<RpcAction>,
-    ttl_sec: u32,
-) -> FlowOverrideRequest {
-    FlowOverrideRequest {
+fn ttl(sec: u32) -> OverrideTtl {
+    OverrideTtl::new(sec).expect("non-zero ttl")
+}
+
+fn validated_override(target: OverrideTarget, op: OverrideOp, priority: u32) -> ValidatedOverride {
+    ValidatedOverride {
         target,
-        action,
-        ttl_sec,
-        ..FlowOverrideRequest::default()
+        op,
+        priority,
+        reason: String::new(),
+        source_id: String::new(),
     }
 }
 
-fn flow_target(
-    src_ip: Vec<u8>,
-    dst_ip: Vec<u8>,
-    src_port: u32,
-    dst_port: u32,
-    ip_proto: u32,
-    vlan_id: u32,
-) -> OverrideTarget {
-    OverrideTarget::Flow(Box::new(FlowKey {
-        src_ip,
-        dst_ip,
-        src_port,
-        dst_port,
-        ip_proto,
-        vlan_id,
-        ..FlowKey::default()
-    }))
-}
-
-type RecordedOverride = (u64, OverrideTargetSpec, bool, u32, u32);
+type RecordedOverride = (u64, OverrideTarget, OverrideOp, u32, u32);
 type RecordedPatch = (DataSetPatchKind, Vec<(String, u32)>, Vec<String>, bool);
 
 fn spawn_override_consumer(
@@ -74,18 +55,16 @@ fn spawn_override_consumer(
             let ControlCmd::UpsertOverride {
                 override_id,
                 target,
-                bypass,
-                ttl_sec,
+                op,
                 rule_id,
-                send_rst: _,
-                priority: _,
+                priority,
                 reply,
             } = cmd
             else {
                 panic!("unexpected cmd: {cmd:?}");
             };
             let _ = reply.send(Ok(()));
-            cmds.push((override_id, target, bypass, ttl_sec, rule_id));
+            cmds.push((override_id, target, op, rule_id, priority));
         }
         cmds
     })
@@ -121,26 +100,12 @@ fn spawn_dataset_consumer(
 }
 
 #[test]
-fn override_conversions_accept_all_targets_and_actions() {
-    use OverrideTarget::{Cidr, Ip};
+fn override_forwarding_preserves_all_targets_ops_and_clamps_rule_id() {
     let (hook, rx) = make_hook(Duration::from_millis(200));
     let worker = spawn_override_consumer(rx);
-    let v6: std::net::Ipv6Addr = "2001:db8::42".parse().unwrap();
     let v6_hi: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
     let v6_lo: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
-    let cidr_v6: std::net::Ipv6Addr = "2001:db8:abcd::".parse().unwrap();
-    let allow = EnumValue::Known(RpcAction::ACTION_ALLOW);
-    let drop_a = EnumValue::Known(RpcAction::ACTION_DROP);
     let big_id = u64::from(u32::MAX) + 50;
-    let flow_v4 = flow_target(vec![198, 51, 100, 20], vec![10, 0, 0, 1], 443, 54321, 6, 7);
-    let flow_v6 = flow_target(
-        v6_hi.octets().to_vec(),
-        v6_lo.octets().to_vec(),
-        8443,
-        50000,
-        17,
-        9,
-    );
     let exp_v4 = CanonicalFlowKey::from_ipv4([10, 0, 0, 1], [198, 51, 100, 20], 54321, 443, 6, 7).0;
     let exp_v6 =
         CanonicalFlowKey::from_endpoints(v6_lo.octets(), v6_hi.octets(), 50000, 8443, 17, 6, 9).0;
@@ -148,176 +113,92 @@ fn override_conversions_accept_all_targets_and_actions() {
     let cases = [
         (
             10,
-            override_req(Some(Ip("198.51.100.7".into())), allow, 30),
-            OverrideTargetSpec::Ipv4([198, 51, 100, 7]),
-            true,
-            30,
+            OverrideTarget::parse_ip("198.51.100.7").unwrap(),
+            OverrideOp::Allow { ttl: ttl(30) },
             10,
+            1,
         ),
         (
             11,
-            override_req(Some(Ip("2001:db8::42".into())), drop_a, 60),
-            OverrideTargetSpec::Ipv6(v6.octets()),
-            false,
-            60,
+            OverrideTarget::parse_ip("2001:db8::42").unwrap(),
+            OverrideOp::Drop {
+                ttl: ttl(60),
+                send_rst: true,
+            },
             11,
+            2,
         ),
         (
             12,
-            override_req(Some(Cidr("192.0.2.199/24".into())), drop_a, 90),
-            OverrideTargetSpec::CidrV4 {
-                prefix_len: 24,
-                addr: [192, 0, 2, 0],
+            OverrideTarget::parse_cidr("192.0.2.199/24").unwrap(),
+            OverrideOp::Drop {
+                ttl: ttl(90),
+                send_rst: false,
             },
-            false,
-            90,
             12,
+            3,
         ),
         (
             13,
-            override_req(Some(Cidr("2001:db8:abcd::ffff/48".into())), allow, 120),
-            OverrideTargetSpec::CidrV6 {
-                prefix_len: 48,
-                addr: cidr_v6.octets(),
+            OverrideTarget::parse_cidr("2001:db8:abcd::ffff/48").unwrap(),
+            OverrideOp::Allow { ttl: ttl(120) },
+            13,
+            4,
+        ),
+        (
+            14,
+            OverrideTarget::Flow(exp_v4),
+            OverrideOp::Drop {
+                ttl: ttl(45),
+                send_rst: true,
             },
-            true,
-            120,
-            13,
-        ),
-        (
             14,
-            override_req(Some(flow_v4), drop_a, 45),
-            OverrideTargetSpec::Flow(exp_v4),
-            false,
-            45,
-            14,
+            5,
         ),
-        (
-            15,
-            override_req(Some(flow_v6), allow, 55),
-            OverrideTargetSpec::Flow(exp_v6),
-            true,
-            55,
-            15,
-        ),
+        (15, OverrideTarget::Flow(exp_v6), OverrideOp::Revoke, 15, 6),
         (
             big_id,
-            override_req(Some(Ip("10.1.2.3".into())), drop_a, 15),
-            OverrideTargetSpec::Ipv4([10, 1, 2, 3]),
-            false,
-            15,
+            OverrideTarget::parse_ip("10.1.2.3").unwrap(),
+            OverrideOp::Drop {
+                ttl: ttl(15),
+                send_rst: false,
+            },
             u32::MAX,
+            7,
         ),
     ];
     let expected: Vec<_> = cases
         .iter()
-        .map(|(id, _, target, bypass, ttl, rule_id)| (*id, *target, *bypass, *ttl, *rule_id))
+        .map(|(id, target, op, rule_id, priority)| (*id, *target, *op, *rule_id, *priority))
         .collect();
-    for (id, req, ..) in &cases {
-        hook.on_upsert_override(*id, req).expect("valid override");
+    for (id, target, op, _, priority) in &cases {
+        hook.on_upsert_override(*id, &validated_override(*target, *op, *priority))
+            .expect("valid override");
     }
     drop(hook);
     assert_eq!(worker.join().unwrap(), expected);
 }
 
 #[test]
-fn override_conversions_reject_invalid_requests_before_enqueue() {
+fn on_upsert_override_returns_unavailable_when_channel_closed() {
     let (hook, rx) = make_hook(Duration::from_millis(50));
-    let v6_lo: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
-    let drop_action = EnumValue::Known(RpcAction::ACTION_DROP);
-    let ip_ok = || Some(OverrideTarget::Ip("10.0.0.1".into()));
-
-    let rejected = [
-        override_req(ip_ok(), EnumValue::Known(RpcAction::ACTION_SHADOW_LOG), 30),
-        override_req(ip_ok(), EnumValue::Known(RpcAction::ACTION_UNSPECIFIED), 30),
-        override_req(ip_ok(), EnumValue::Unknown(99), 30),
-        FlowOverrideRequest {
-            send_rst: true,
-            ..override_req(ip_ok(), drop_action, 0)
-        },
-        FlowOverrideRequest {
-            send_rst: true,
-            ..override_req(ip_ok(), EnumValue::Known(RpcAction::ACTION_ALLOW), 30)
-        },
-        override_req(None, drop_action, 30),
-        override_req(
-            Some(OverrideTarget::Ip("not-an-ip".into())),
-            drop_action,
-            30,
-        ),
-        override_req(
-            Some(OverrideTarget::Cidr("192.0.2.1/33".into())),
-            drop_action,
-            30,
-        ),
-        override_req(
-            Some(OverrideTarget::Cidr("2001:db8::1/129".into())),
-            drop_action,
-            30,
-        ),
-        override_req(
-            Some(flow_target(
-                vec![10, 0, 0, 1],
-                v6_lo.octets().to_vec(),
-                1234,
-                443,
-                6,
-                0,
-            )),
-            drop_action,
-            30,
-        ),
-        override_req(
-            Some(flow_target(vec![1; 8], vec![2; 8], 1234, 443, 6, 0)),
-            drop_action,
-            30,
-        ),
-        override_req(
-            Some(flow_target(
-                vec![10, 0, 0, 1],
-                vec![10, 0, 0, 2],
-                65_536,
-                443,
-                6,
-                0,
-            )),
-            drop_action,
-            30,
-        ),
-        override_req(
-            Some(flow_target(
-                vec![10, 0, 0, 1],
-                vec![10, 0, 0, 2],
-                1234,
-                443,
-                256,
-                0,
-            )),
-            drop_action,
-            30,
-        ),
-        override_req(
-            Some(flow_target(
-                vec![10, 0, 0, 1],
-                vec![10, 0, 0, 2],
-                1234,
-                443,
-                6,
-                70_000,
-            )),
-            drop_action,
-            30,
-        ),
-    ];
-    for req in &rejected {
-        let err = hook
-            .on_upsert_override(99, req)
-            .expect_err("invalid override must be rejected");
-        assert_eq!(err.code, "INVALID_ARGUMENT", "req={req:?} err={err:?}");
-    }
-    assert!(
-        rx.try_recv().is_err(),
-        "rejected overrides must not enqueue any command"
+    drop(rx);
+    let err = hook
+        .on_upsert_override(
+            99,
+            &validated_override(
+                OverrideTarget::parse_ip("10.0.0.1").unwrap(),
+                OverrideOp::Drop {
+                    ttl: ttl(30),
+                    send_rst: false,
+                },
+                1,
+            ),
+        )
+        .expect_err("closed channel must fail");
+    assert_eq!(
+        err,
+        HookError::new("UNAVAILABLE", "data plane control channel closed")
     );
 }
 
@@ -980,12 +861,12 @@ fn hook_forwards_revoke_priority_and_dataset_evict() {
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 ControlCmd::UpsertOverride {
-                    ttl_sec,
+                    op,
                     priority,
                     reply,
                     ..
                 } => {
-                    saw_revoke = ttl_sec == 0 && priority == 99;
+                    saw_revoke = op.is_revoke() && priority == 99;
                     let _ = reply.send(Ok(()));
                 }
                 ControlCmd::PatchDataSet {
@@ -1008,12 +889,11 @@ fn hook_forwards_revoke_priority_and_dataset_evict() {
         (saw_revoke, saw_evict)
     });
 
-    let mut revoke = override_req(
-        Some(OverrideTarget::Ip("203.0.113.10".into())),
-        EnumValue::Known(RpcAction::ACTION_UNSPECIFIED),
-        0,
+    let revoke = validated_override(
+        OverrideTarget::parse_ip("203.0.113.10").unwrap(),
+        OverrideOp::Revoke,
+        99,
     );
-    revoke.priority = 99;
     hook.on_upsert_override(0, &revoke)
         .expect("revoke forwarded");
 

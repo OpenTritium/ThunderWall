@@ -1,3 +1,4 @@
+use thunderwall_common::PortRange;
 use thunderwall_common::hash::fnv1a_64_ascii_lower;
 
 use super::*;
@@ -235,7 +236,7 @@ fn wildcard_l3_l4_rule_count_counts_only_fully_wildcard_rules() {
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![6],
-            dst_ports: vec![(443, 443)],
+            dst_ports: vec![PortRange::single(443)],
             cel_expr: "tls.has_sni".to_owned(),
             action: crate::RuleAction::Allow,
             mode: crate::RuleMode::Enforce,
@@ -261,7 +262,7 @@ fn wildcard_l3_l4_rule_count_counts_only_fully_wildcard_rules() {
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: Vec::new(),
-            dst_ports: vec![(0, u16::MAX)],
+            dst_ports: vec![PortRange::ANY],
             cel_expr: String::new(),
             action: crate::RuleAction::Allow,
             mode: crate::RuleMode::Enforce,

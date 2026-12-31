@@ -1,7 +1,7 @@
 use thunderwall_common::{FACT_DNS, FACT_TLS};
 use thunderwall_policy::{
-    FactView, FieldId, LiveDataSetKind, LiveDataSetStore, PacketMeta, PolicyCompiler, RuleAction,
-    RuleMode, RuleSpec,
+    FactView, FieldId, LiveDataSetKind, LiveDataSetStore, PacketMeta, PolicyCompiler, PortRange,
+    RuleAction, RuleMode, RuleSpec,
 };
 
 struct TestView<'a> {
@@ -50,7 +50,7 @@ fn cel_in_dataset_matches_domains_and_ja4_and_tracks_needed_facts() {
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![6],
-            dst_ports: vec![(443, 443)],
+            dst_ports: vec![PortRange::single(443)],
             cel_expr: "tls.sni.inDataSet(\"bad_domains\")".to_owned(),
             action: RuleAction::Drop,
             mode: RuleMode::Enforce,
@@ -63,7 +63,7 @@ fn cel_in_dataset_matches_domains_and_ja4_and_tracks_needed_facts() {
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![6],
-            dst_ports: vec![(443, 443)],
+            dst_ports: vec![PortRange::single(443)],
             cel_expr: "tls.ja4.inDataSet(\"bad_ja4\")".to_owned(),
             action: RuleAction::Drop,
             mode: RuleMode::Enforce,
@@ -76,7 +76,7 @@ fn cel_in_dataset_matches_domains_and_ja4_and_tracks_needed_facts() {
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![17],
-            dst_ports: vec![(53, 53)],
+            dst_ports: vec![PortRange::single(53)],
             cel_expr: "dns.qname.inDataSet(\"bad_domains\")".to_owned(),
             action: RuleAction::Drop,
             mode: RuleMode::Enforce,
@@ -171,7 +171,7 @@ fn cel_in_dataset_rejects_empty_name_and_non_string_field() {
         src_cidrs: Vec::new(),
         dst_cidrs: Vec::new(),
         ip_protos: vec![6],
-        dst_ports: vec![(443, 443)],
+        dst_ports: vec![PortRange::single(443)],
         cel_expr: "tls.sni.inDataSet(\"\")".to_owned(),
         action: RuleAction::Drop,
         mode: RuleMode::Enforce,
@@ -186,7 +186,7 @@ fn cel_in_dataset_rejects_empty_name_and_non_string_field() {
         src_cidrs: Vec::new(),
         dst_cidrs: Vec::new(),
         ip_protos: vec![6],
-        dst_ports: vec![(443, 443)],
+        dst_ports: vec![PortRange::single(443)],
         cel_expr: "dst.port.inDataSet(\"bad_domains\")".to_owned(),
         action: RuleAction::Drop,
         mode: RuleMode::Enforce,

@@ -1,20 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use thunderwall_api::{
-    DualTelemetryRing, FlowEventKind, INTERIM_BYTES_THRESHOLD, INTERIM_INTERVAL_SEC,
-    StatsDeltaTracker,
+    DualTelemetryRing, FlowEventKind, INTERIM_BYTES_THRESHOLD, INTERIM_INTERVAL_SEC, OverrideOp,
+    OverrideTarget, OverrideTtl, StatsDeltaTracker,
 };
 use thunderwall_common::{
-    CFG_FLAG_IP_TAG_ACTIVE, CFG_FLAG_STAGE0_BYPASS_ACTIVE, CanonicalFlowKey, FlowStats,
-    L2_FLAG_ALLOW_STP_A, OVERRIDE_FLAG_BYPASS, OVERRIDE_MASK_CIDR, OVERRIDE_MASK_FLOW,
-    OVERRIDE_MASK_IPV4, OVERRIDE_MASK_IPV6,
+    CFG_FLAG_IP_TAG_ACTIVE, CFG_FLAG_STAGE0_BYPASS_ACTIVE, CanonicalFlowKey, FlowStats, IpCidr,
+    Ipv4Cidr, Ipv6Cidr, L2_FLAG_ALLOW_STP_A, OVERRIDE_FLAG_BYPASS, OVERRIDE_MASK_CIDR,
+    OVERRIDE_MASK_FLOW, OVERRIDE_MASK_IPV4, OVERRIDE_MASK_IPV6,
 };
 use thunderwall_loader::control_bridge::{
-    CanonicalOverrideKey, DataSetMapOps, DeltaSummary, OVERRIDE_REASON_CONTROL, OverrideError,
-    OverrideOps, OverrideTargetSpec, OverrideTracker, PodFlowStats, apply_ip_tag_v4_delta,
-    apply_ip_tag_v4_replace, apply_override, apply_stage0_bypass_cidr_delta,
-    apply_stage0_bypass_cidr_replace, apply_stage0_deny_cidr_delta, apply_stage0_deny_cidr_replace,
-    parse_cidr_v4, parse_cidr_v6, recompute_override_mask, record_stats_sample, sum_per_cpu_stats,
+    DataSetMapOps, DeltaSummary, OVERRIDE_REASON_CONTROL, OverrideError, OverrideOps,
+    OverrideTracker, PodFlowStats, apply_ip_tag_v4_delta, apply_ip_tag_v4_replace, apply_override,
+    apply_stage0_bypass_cidr_delta, apply_stage0_bypass_cidr_replace, apply_stage0_deny_cidr_delta,
+    apply_stage0_deny_cidr_replace, apply_stage0_deny_parsed_delta,
+    apply_stage0_deny_parsed_replace, recompute_override_mask, record_stats_sample,
+    sum_per_cpu_stats,
 };
 
 #[derive(Default)]
@@ -33,47 +35,48 @@ struct FakeOverrideOps {
 impl OverrideOps for FakeOverrideOps {
     fn put_override(
         &mut self,
-        key: &CanonicalOverrideKey,
+        key: &OverrideTarget,
         val: &thunderwall_common::BlockFlowVal,
     ) -> Result<(), String> {
         if self.fail_put {
             return Err("injected override put failure".to_owned());
         }
         match *key {
-            CanonicalOverrideKey::Flow(k) => {
+            OverrideTarget::Flow(k) => {
                 self.flows.insert(k, *val);
             }
-            CanonicalOverrideKey::Ipv4(ip) => {
-                self.ipv4.insert(ip, *val);
+            OverrideTarget::Ip(IpAddr::V4(ip)) => {
+                self.ipv4.insert(ip.octets(), *val);
             }
-            CanonicalOverrideKey::Ipv6(ip) => {
-                self.ipv6.insert(ip, *val);
+            OverrideTarget::Ip(IpAddr::V6(ip)) => {
+                self.ipv6.insert(ip.octets(), *val);
             }
-            CanonicalOverrideKey::CidrV4 { prefix_len, addr } => {
-                self.cidr_v4.insert((prefix_len, addr), *val);
+            OverrideTarget::Cidr(IpCidr::V4(c)) => {
+                self.cidr_v4.insert((c.prefix_len(), c.octets()), *val);
             }
-            CanonicalOverrideKey::CidrV6 { prefix_len, addr } => {
-                self.cidr_v6.insert((prefix_len, addr), *val);
+            OverrideTarget::Cidr(IpCidr::V6(c)) => {
+                self.cidr_v6.insert((c.prefix_len(), c.octets()), *val);
             }
         }
         Ok(())
     }
 
-    fn delete_override(&mut self, key: &CanonicalOverrideKey) -> Result<bool, String> {
+    fn delete_override(&mut self, key: &OverrideTarget) -> Result<bool, String> {
         Ok(match *key {
-            CanonicalOverrideKey::Flow(k) => self.flows.remove(&k).is_some(),
-            CanonicalOverrideKey::Ipv4(ip) => {
-                if self.fail_delete_ipv4 == Some(ip) {
+            OverrideTarget::Flow(k) => self.flows.remove(&k).is_some(),
+            OverrideTarget::Ip(IpAddr::V4(ip)) => {
+                let octets = ip.octets();
+                if self.fail_delete_ipv4 == Some(octets) {
                     return Err("injected ipv4 delete failure".to_owned());
                 }
-                self.ipv4.remove(&ip).is_some()
+                self.ipv4.remove(&octets).is_some()
             }
-            CanonicalOverrideKey::Ipv6(ip) => self.ipv6.remove(&ip).is_some(),
-            CanonicalOverrideKey::CidrV4 { prefix_len, addr } => {
-                self.cidr_v4.remove(&(prefix_len, addr)).is_some()
+            OverrideTarget::Ip(IpAddr::V6(ip)) => self.ipv6.remove(&ip.octets()).is_some(),
+            OverrideTarget::Cidr(IpCidr::V4(c)) => {
+                self.cidr_v4.remove(&(c.prefix_len(), c.octets())).is_some()
             }
-            CanonicalOverrideKey::CidrV6 { prefix_len, addr } => {
-                self.cidr_v6.remove(&(prefix_len, addr)).is_some()
+            OverrideTarget::Cidr(IpCidr::V6(c)) => {
+                self.cidr_v6.remove(&(c.prefix_len(), c.octets())).is_some()
             }
         })
     }
@@ -214,59 +217,16 @@ impl DataSetMapOps for FakeDataSetOps {
     }
 }
 
-#[test]
-fn parse_cidr_v4_masks_host_bits_and_rejects_invalid_inputs() {
-    assert_eq!(parse_cidr_v4("192.0.2.55/24"), Ok((24, [192, 0, 2, 0])));
-    assert_eq!(parse_cidr_v4("198.51.100.42/0"), Ok((0, [0, 0, 0, 0])));
-    assert_eq!(parse_cidr_v4("203.0.113.9/32"), Ok((32, [203, 0, 113, 9])));
-    assert_eq!(parse_cidr_v4("10.1.2.3/8"), Ok((8, [10, 0, 0, 0])));
-
-    for bad in [
-        "",
-        "192.0.2.0",
-        "192.0.2.0/",
-        "192.0.2.0/33",
-        "192.0.2.0/+24",
-        "192.0.2.0/-1",
-        "999.0.2.0/24",
-        "2001:db8::/32",
-    ] {
-        assert!(parse_cidr_v4(bad).is_err(), "expected error for '{bad}'");
-    }
+fn ttl(sec: u32) -> OverrideTtl {
+    OverrideTtl::new(sec).expect("non-zero ttl")
 }
 
-#[test]
-fn parse_cidr_v6_masks_host_bits_and_rejects_invalid_inputs() {
-    assert_eq!(
-        parse_cidr_v6("2001:db8:abcd:1234::1/48"),
-        Ok((
-            48,
-            [
-                0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-            ]
-        ))
-    );
-    assert_eq!(parse_cidr_v6("2001:db8::1/0"), Ok((0, [0u8; 16])));
-    assert_eq!(
-        parse_cidr_v6("2001:db8::1/128"),
-        Ok((
-            128,
-            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
-        ))
-    );
+fn ip4(octets: [u8; 4]) -> OverrideTarget {
+    OverrideTarget::Ip(IpAddr::V4(Ipv4Addr::from(octets)))
+}
 
-    for bad in [
-        "",
-        "2001:db8::",
-        "2001:db8::/",
-        "2001:db8::/129",
-        "2001:db8::/+64",
-        "2001:db8::/-1",
-        "not-an-ip/64",
-        "192.0.2.0/24",
-    ] {
-        assert!(parse_cidr_v6(bad).is_err(), "expected error for '{bad}'");
-    }
+fn ip6(octets: [u8; 16]) -> OverrideTarget {
+    OverrideTarget::Ip(IpAddr::V6(Ipv6Addr::from(octets)))
 }
 
 #[test]
@@ -277,9 +237,9 @@ fn apply_override_covers_all_targets_and_masks_cidr_host_bits() {
 
     let mask = apply_override(
         &mut ops,
-        OverrideTargetSpec::Flow(flow_key),
+        &OverrideTarget::Flow(flow_key),
         false,
-        30,
+        ttl(30),
         1_000,
         11,
     )
@@ -295,9 +255,9 @@ fn apply_override_covers_all_targets_and_masks_cidr_host_bits() {
 
     let mask = apply_override(
         &mut ops,
-        OverrideTargetSpec::Ipv4([192, 0, 2, 10]),
+        &ip4([192, 0, 2, 10]),
         true,
-        10,
+        ttl(10),
         u32::MAX - 5,
         22,
     )
@@ -307,26 +267,15 @@ fn apply_override_covers_all_targets_and_masks_cidr_host_bits() {
     assert_eq!(ops.ipv4[&[192, 0, 2, 10]].flags, OVERRIDE_FLAG_BYPASS);
 
     let v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
-    let mask = apply_override(&mut ops, OverrideTargetSpec::Ipv6(v6), false, 60, 500, 33)
-        .expect("ipv6 override");
+    let mask = apply_override(&mut ops, &ip6(v6), false, ttl(60), 500, 33).expect("ipv6 override");
     assert_eq!(
         mask,
         OVERRIDE_MASK_FLOW | OVERRIDE_MASK_IPV4 | OVERRIDE_MASK_IPV6
     );
     assert_eq!(ops.ipv6[&v6].expire_sec, 560);
 
-    let mask = apply_override(
-        &mut ops,
-        OverrideTargetSpec::CidrV4 {
-            prefix_len: 24,
-            addr: [192, 0, 2, 99],
-        },
-        false,
-        15,
-        100,
-        44,
-    )
-    .expect("cidr v4 override");
+    let c4 = OverrideTarget::Cidr(IpCidr::V4(Ipv4Cidr::new([192, 0, 2, 99], 24).unwrap()));
+    let mask = apply_override(&mut ops, &c4, false, ttl(15), 100, 44).expect("cidr v4 override");
     assert_eq!(
         mask,
         OVERRIDE_MASK_FLOW | OVERRIDE_MASK_IPV4 | OVERRIDE_MASK_IPV6 | OVERRIDE_MASK_CIDR
@@ -334,93 +283,43 @@ fn apply_override_covers_all_targets_and_masks_cidr_host_bits() {
     assert!(ops.cidr_v4.contains_key(&(24, [192, 0, 2, 0])));
     assert!(!ops.cidr_v4.contains_key(&(24, [192, 0, 2, 99])));
 
-    apply_override(
-        &mut ops,
-        OverrideTargetSpec::CidrV6 {
-            prefix_len: 32,
-            addr: [
+    let c6 = OverrideTarget::Cidr(IpCidr::V6(
+        Ipv6Cidr::new(
+            [
                 0x20, 0x01, 0x0d, 0xb8, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
             ],
-        },
-        true,
-        20,
-        200,
-        55,
-    )
-    .expect("cidr v6 override");
+            32,
+        )
+        .unwrap(),
+    ));
+    apply_override(&mut ops, &c6, true, ttl(20), 200, 55).expect("cidr v6 override");
     assert!(ops.cidr_v6.contains_key(&(
         32,
         [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     )));
 
-    assert_eq!(recompute_override_mask(false, false, false, false), 0);
+    assert_eq!(recompute_override_mask(&[0, 0, 0, 0]), 0);
     assert_eq!(
-        recompute_override_mask(true, false, true, false),
+        recompute_override_mask(&[2, 0, 1, 0]),
         OVERRIDE_MASK_FLOW | OVERRIDE_MASK_IPV6
     );
     assert_eq!(
-        recompute_override_mask(true, true, true, true),
+        recompute_override_mask(&[1, 1, 1, 1]),
         OVERRIDE_MASK_FLOW | OVERRIDE_MASK_IPV4 | OVERRIDE_MASK_IPV6 | OVERRIDE_MASK_CIDR
     );
 }
 
 #[test]
 fn apply_override_rejects_invalid_inputs_and_preserves_mask_on_write_failure() {
-    let mut clean = FakeOverrideOps::default();
-    assert!(
-        apply_override(
-            &mut clean,
-            OverrideTargetSpec::Ipv4([1, 1, 1, 1]),
-            false,
-            0,
-            100,
-            1
-        )
-        .is_err()
-    );
-    assert!(
-        apply_override(
-            &mut clean,
-            OverrideTargetSpec::CidrV4 {
-                prefix_len: 33,
-                addr: [1, 1, 1, 1],
-            },
-            false,
-            10,
-            100,
-            1
-        )
-        .is_err()
-    );
-    assert!(
-        apply_override(
-            &mut clean,
-            OverrideTargetSpec::CidrV6 {
-                prefix_len: 129,
-                addr: [0; 16],
-            },
-            false,
-            10,
-            100,
-            1
-        )
-        .is_err()
-    );
-    assert_eq!(clean.mask, 0);
-    assert_eq!(clean.set_mask_calls, 0);
+    assert!(OverrideTtl::new(0).is_err());
+    assert!(Ipv4Cidr::new([1, 1, 1, 1], 33).is_err());
+    assert!(Ipv6Cidr::new([0; 16], 129).is_err());
 
-    clean.fail_put = true;
-    assert!(
-        apply_override(
-            &mut clean,
-            OverrideTargetSpec::Ipv4([1, 1, 1, 1]),
-            false,
-            10,
-            100,
-            1
-        )
-        .is_err()
-    );
+    let mut clean = FakeOverrideOps {
+        fail_put: true,
+        ..FakeOverrideOps::default()
+    };
+    assert!(apply_override(&mut clean, &ip4([1, 1, 1, 1]), false, ttl(10), 100, 1).is_err());
     assert_eq!(clean.mask, 0);
     assert_eq!(clean.set_mask_calls, 0);
 }
@@ -744,40 +643,28 @@ fn override_tracker_reaps_multi_target_entries_and_updates_mask() {
         0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
     ];
 
+    let c4 = OverrideTarget::Cidr(IpCidr::V4(Ipv4Cidr::new(cidr_v4_addr, 24).unwrap()));
+    let c6 = OverrideTarget::Cidr(IpCidr::V6(Ipv6Cidr::new(cidr_v6_addr, 32).unwrap()));
+    let drop5 = OverrideOp::Drop {
+        ttl: ttl(5),
+        send_rst: false,
+    };
+    let allow10 = OverrideOp::Allow { ttl: ttl(10) };
+
     tracker
-        .apply_and_track(&mut ops, OverrideTargetSpec::Flow(flow_key), false, 5, 0, 1)
+        .apply_and_track(&mut ops, OverrideTarget::Flow(flow_key), drop5, 0, 1)
         .expect("flow");
     tracker
-        .apply_and_track(&mut ops, OverrideTargetSpec::Ipv4(v4), false, 5, 0, 2)
+        .apply_and_track(&mut ops, ip4(v4), drop5, 0, 2)
         .expect("ipv4");
     tracker
-        .apply_and_track(
-            &mut ops,
-            OverrideTargetSpec::CidrV4 {
-                prefix_len: 24,
-                addr: cidr_v4_addr,
-            },
-            false,
-            5,
-            0,
-            3,
-        )
+        .apply_and_track(&mut ops, c4, drop5, 0, 3)
         .expect("cidr v4");
     tracker
-        .apply_and_track(&mut ops, OverrideTargetSpec::Ipv6(v6), true, 10, 0, 4)
+        .apply_and_track(&mut ops, ip6(v6), allow10, 0, 4)
         .expect("ipv6");
     tracker
-        .apply_and_track(
-            &mut ops,
-            OverrideTargetSpec::CidrV6 {
-                prefix_len: 32,
-                addr: cidr_v6_addr,
-            },
-            true,
-            10,
-            0,
-            5,
-        )
+        .apply_and_track(&mut ops, c6, allow10, 0, 5)
         .expect("cidr v6");
 
     let all_mask =
@@ -831,15 +718,16 @@ fn override_tracker_refreshes_ttl_and_canonicalizes_cidr_keys() {
     let mut ops = FakeOverrideOps::default();
     let mut tracker = OverrideTracker::new();
 
+    let first = OverrideTarget::Cidr(IpCidr::V4(Ipv4Cidr::new([198, 51, 100, 55], 24).unwrap()));
+    let second = OverrideTarget::Cidr(IpCidr::V4(Ipv4Cidr::new([198, 51, 100, 99], 24).unwrap()));
     tracker
         .apply_and_track(
             &mut ops,
-            OverrideTargetSpec::CidrV4 {
-                prefix_len: 24,
-                addr: [198, 51, 100, 55],
+            first,
+            OverrideOp::Drop {
+                ttl: ttl(5),
+                send_rst: false,
             },
-            false,
-            5,
             10,
             1,
         )
@@ -850,12 +738,11 @@ fn override_tracker_refreshes_ttl_and_canonicalizes_cidr_keys() {
     tracker
         .apply_and_track(
             &mut ops,
-            OverrideTargetSpec::CidrV4 {
-                prefix_len: 24,
-                addr: [198, 51, 100, 99],
+            second,
+            OverrideOp::Drop {
+                ttl: ttl(20),
+                send_rst: false,
             },
-            false,
-            20,
             12,
             2,
         )
@@ -888,16 +775,13 @@ fn override_tracker_leaves_state_untouched_on_apply_failure() {
     };
     let mut tracker = OverrideTracker::new();
 
+    let drop5 = OverrideOp::Drop {
+        ttl: ttl(5),
+        send_rst: false,
+    };
     assert!(
         tracker
-            .apply_and_track(
-                &mut ops,
-                OverrideTargetSpec::Ipv4([192, 0, 2, 1]),
-                false,
-                5,
-                0,
-                1
-            )
+            .apply_and_track(&mut ops, ip4([192, 0, 2, 1]), drop5, 0, 1)
             .is_err()
     );
     assert!(tracker.is_empty());
@@ -907,29 +791,7 @@ fn override_tracker_leaves_state_untouched_on_apply_failure() {
     ops.fail_put = false;
     assert!(
         tracker
-            .apply_and_track(
-                &mut ops,
-                OverrideTargetSpec::Ipv4([192, 0, 2, 1]),
-                false,
-                0,
-                0,
-                1
-            )
-            .is_err()
-    );
-    assert!(
-        tracker
-            .apply_and_track(
-                &mut ops,
-                OverrideTargetSpec::CidrV4 {
-                    prefix_len: 33,
-                    addr: [192, 0, 2, 1],
-                },
-                false,
-                5,
-                0,
-                1,
-            )
+            .apply_and_track(&mut ops, ip4([192, 0, 2, 1]), OverrideOp::Revoke, 0, 1)
             .is_err()
     );
     assert!(tracker.is_empty());
@@ -942,26 +804,16 @@ fn override_tracker_keeps_failing_key_tracked_and_clears_missing_enoent_entries(
     let mut tracker = OverrideTracker::new();
     let failing_ip = [192, 0, 2, 5];
     let missing_ip = [192, 0, 2, 6];
+    let drop5 = OverrideOp::Drop {
+        ttl: ttl(5),
+        send_rst: false,
+    };
 
     tracker
-        .apply_and_track(
-            &mut ops,
-            OverrideTargetSpec::Ipv4(failing_ip),
-            false,
-            5,
-            0,
-            1,
-        )
+        .apply_and_track(&mut ops, ip4(failing_ip), drop5, 0, 1)
         .expect("failing_ip");
     tracker
-        .apply_and_track(
-            &mut ops,
-            OverrideTargetSpec::Ipv4(missing_ip),
-            false,
-            5,
-            0,
-            2,
-        )
+        .apply_and_track(&mut ops, ip4(missing_ip), drop5, 0, 2)
         .expect("missing_ip");
 
     // Simulate external deletion of `missing_ip` (ENOENT / Ok(false)) and delete error on `failing_ip`.
@@ -987,14 +839,7 @@ fn override_tracker_keeps_failing_key_tracked_and_clears_missing_enoent_entries(
 
     // A single externally-deleted (ENOENT / Ok(false)) entry must still be counted and clear mask.
     tracker
-        .apply_and_track(
-            &mut ops,
-            OverrideTargetSpec::Ipv4(missing_ip),
-            false,
-            5,
-            10,
-            3,
-        )
+        .apply_and_track(&mut ops, ip4(missing_ip), drop5, 10, 3)
         .expect("single missing_ip");
     ops.ipv4.remove(&missing_ip);
     assert_eq!(
@@ -1163,13 +1008,10 @@ fn override_tracker_seed_existing_rehydrates_and_reaps_expired_only() {
     ops.cidr_v4.insert(cidr_v4, val_live);
     ops.mask = OVERRIDE_MASK_IPV4 | OVERRIDE_MASK_CIDR;
 
-    tracker.seed_existing(OverrideTargetSpec::Ipv4(ip_expired), 100);
-    tracker.seed_existing(OverrideTargetSpec::Ipv4(ip_live), 120);
+    tracker.seed_existing(ip4(ip_expired), 100);
+    tracker.seed_existing(ip4(ip_live), 120);
     tracker.seed_existing(
-        OverrideTargetSpec::CidrV4 {
-            prefix_len: 24,
-            addr: [198, 51, 100, 77],
-        },
+        OverrideTarget::Cidr(IpCidr::V4(Ipv4Cidr::new([198, 51, 100, 77], 24).unwrap())),
         120,
     );
     assert_eq!(tracker.len(), 3);
@@ -1194,15 +1036,22 @@ fn override_tracker_seed_existing_rehydrates_and_reaps_expired_only() {
     assert_eq!(ops.mask, 0);
 }
 
+fn drop_op(sec: u32) -> OverrideOp {
+    OverrideOp::Drop {
+        ttl: ttl(sec),
+        send_rst: false,
+    }
+}
+
 #[test]
 fn override_tracker_revoke_clears_mask_and_priority_guards_unexpired_entries() {
     let mut ops = FakeOverrideOps::default();
     let mut tracker = OverrideTracker::new();
-    let ip = OverrideTargetSpec::Ipv4([203, 0, 113, 55]);
+    let ip = ip4([203, 0, 113, 55]);
 
     assert_eq!(
         tracker
-            .apply_and_track_with_priority(&mut ops, ip, false, 60, 100, 1, 10)
+            .apply_and_track_with_priority(&mut ops, ip, drop_op(60), 100, 1, 10)
             .expect("manual priority override"),
         OVERRIDE_MASK_IPV4
     );
@@ -1210,7 +1059,7 @@ fn override_tracker_revoke_clears_mask_and_priority_guards_unexpired_entries() {
 
     // Lower-priority overwrite and revoke fail while unexpired.
     let overwrite_err = tracker
-        .apply_and_track_with_priority(&mut ops, ip, true, 60, 120, 2, 5)
+        .apply_and_track_with_priority(&mut ops, ip, OverrideOp::Allow { ttl: ttl(60) }, 120, 2, 5)
         .expect_err("lower-priority overwrite rejected");
     assert_eq!(overwrite_err, OverrideError::HigherPriorityProtected);
     assert_eq!(
@@ -1222,35 +1071,17 @@ fn override_tracker_revoke_clears_mask_and_priority_guards_unexpired_entries() {
         Err(OverrideError::HigherPriorityProtected)
     );
     assert_eq!(
-        tracker.apply_and_track_with_priority(&mut ops, ip, true, 0, 120, 2, 10),
+        tracker.apply_and_track_with_priority(&mut ops, ip, OverrideOp::Revoke, 120, 2, 10),
         Err(OverrideError::InvalidArgument(
-            "override ttl_sec must be greater than zero".to_owned()
-        ))
-    );
-    assert_eq!(
-        tracker.apply_and_track_with_priority(
-            &mut ops,
-            OverrideTargetSpec::CidrV4 {
-                prefix_len: 33,
-                addr: [192, 0, 2, 1],
-            },
-            false,
-            10,
-            120,
-            2,
-            10,
-        ),
-        Err(OverrideError::InvalidArgument(
-            "IPv4 prefix length 33 exceeds maximum 32".to_owned()
+            "override operation must be Allow or Drop".to_owned()
         ))
     );
     ops.fail_put = true;
     assert!(matches!(
         tracker.apply_and_track_with_priority(
             &mut ops,
-            OverrideTargetSpec::Ipv4([203, 0, 113, 56]),
-            false,
-            10,
+            ip4([203, 0, 113, 56]),
+            drop_op(10),
             120,
             2,
             10,
@@ -1273,12 +1104,52 @@ fn override_tracker_revoke_clears_mask_and_priority_guards_unexpired_entries() {
 
     // Once expired, lower-priority writer can replace a formerly higher-priority slot.
     tracker
-        .apply_and_track_with_priority(&mut ops, ip, false, 10, 200, 3, 50)
+        .apply_and_track_with_priority(&mut ops, ip, drop_op(10), 200, 3, 50)
         .expect("high priority short ttl");
     assert_eq!(
         tracker
-            .apply_and_track_with_priority(&mut ops, ip, true, 30, 210, 4, 0)
+            .apply_and_track_with_priority(
+                &mut ops,
+                ip,
+                OverrideOp::Allow { ttl: ttl(30) },
+                210,
+                4,
+                0
+            )
             .expect("overwrite after expiry"),
         OVERRIDE_MASK_IPV4
     );
+}
+
+#[test]
+fn apply_stage0_deny_parsed_delta_and_replace_prune_stale() {
+    let mut ops = FakeDataSetOps::default();
+    let v4_old = Ipv4Cidr::parse("10.1.0.5/16").unwrap();
+    let v6_old = Ipv6Cidr::parse("2001:db8:1::9/48").unwrap();
+    let sum = apply_stage0_deny_parsed_delta(&mut ops, &[v4_old], &[v6_old], &[], &[])
+        .expect("parsed delta");
+    assert_eq!(
+        sum,
+        DeltaSummary {
+            applied_upserts: 2,
+            applied_deletes: 0,
+        }
+    );
+    assert!(ops.deny_v4.contains(&(16, [10, 1, 0, 0])));
+    assert!(ops.deny_v6.contains(&(48, v6_old.octets())));
+
+    let v4_new = Ipv4Cidr::parse("10.2.0.9/16").unwrap();
+    let v6_new = Ipv6Cidr::parse("2001:db8:2::1/48").unwrap();
+    let rsum = apply_stage0_deny_parsed_replace(&mut ops, &[v4_new], &[v6_new], &[v4_new], &[])
+        .expect("parsed replace");
+    assert_eq!(
+        rsum,
+        DeltaSummary {
+            applied_upserts: 2,
+            applied_deletes: 3,
+        }
+    );
+    assert!(ops.deny_v4.is_empty());
+    assert_eq!(ops.deny_v6.len(), 1);
+    assert!(ops.deny_v6.contains(&(48, v6_new.octets())));
 }

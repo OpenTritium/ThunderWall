@@ -6,6 +6,7 @@
 
 use std::io::Cursor;
 
+use thunderwall_common::PortRange;
 use thunderwall_engine::{InspectionPipeline, PipelineConfig};
 use thunderwall_io::{PcapIo, write_pcap};
 use thunderwall_policy::{
@@ -182,7 +183,7 @@ fn build_dns_txt_query(txid: u16, label: &str, domain: &str) -> Vec<u8> {
 fn rule(
     priority: u32,
     id: &str,
-    dst_ports: Vec<(u16, u16)>,
+    dst_ports: Vec<PortRange>,
     ip_protos: Vec<u8>,
     cel: &str,
 ) -> RuleSpec {
@@ -207,14 +208,14 @@ fn split_sni_symbolic_dns_lkg_and_eviction_hash_parity() {
         rule(
             10,
             "block-evil-wildcard",
-            vec![(443, 443)],
+            vec![PortRange::single(443)],
             vec![6],
             "tls.sni.endsWith('.evil.com')",
         ),
         rule(
             20,
             "block-dns-txt-exfil",
-            vec![(53, 53)],
+            vec![PortRange::single(53)],
             vec![17],
             "dns.qtype in ['TXT', 'NULL'] && dns.label_max_len > 48",
         ),

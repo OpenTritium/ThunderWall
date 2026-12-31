@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use thunderwall_common::PortRange;
 use thunderwall_common::hash::fnv1a_64;
 
 use crate::dataset::{DEFAULT_MAX_DATASET_ENTRIES, LiveDataSetKind, LiveDataSetStore};
@@ -152,9 +153,9 @@ pub fn encode_lkg(version: &str, default_action: RuleAction, rules: &[RuleSpec])
             &mut body,
             u32::try_from(rule.dst_ports.len()).expect("dst_ports len fits in u32"),
         );
-        for &(start, end) in &rule.dst_ports {
-            body.extend_from_slice(&start.to_le_bytes());
-            body.extend_from_slice(&end.to_le_bytes());
+        for &range in &rule.dst_ports {
+            body.extend_from_slice(&range.start().to_le_bytes());
+            body.extend_from_slice(&range.end().to_le_bytes());
         }
         write_str(&mut body, &rule.cel_expr);
         body.push(encode_action(rule.action));
@@ -769,13 +770,16 @@ impl<'a> Reader<'a> {
         Ok(self.read_bytes(count)?.to_vec())
     }
 
-    fn read_port_ranges(&mut self) -> Result<Vec<(u16, u16)>, LkgError> {
+    fn read_port_ranges(&mut self) -> Result<Vec<PortRange>, LkgError> {
         let count = self.read_list_len(4, "dst_ports")?;
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
             let start = self.read_u16()?;
             let end = self.read_u16()?;
-            out.push((start, end));
+            let range = PortRange::new(start, end).ok_or_else(|| {
+                LkgError::InvalidFormat(format!("inverted dst_ports range {start}..={end}"))
+            })?;
+            out.push(range);
         }
         Ok(out)
     }
@@ -913,5 +917,57 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"payload");
         assert_eq!(fs::read(&existing_tmp).unwrap(), b"other-writer");
         assert!(!fresh_tmp.exists());
+    }
+
+    #[test]
+    fn decode_lkg_rejects_inverted_port_range() {
+        let rule = RuleSpec {
+            priority: 10,
+            id: "inverted-port".to_owned(),
+            src_cidrs: Vec::new(),
+            dst_cidrs: Vec::new(),
+            ip_protos: vec![6],
+            dst_ports: vec![PortRange::new(80, 443).expect("valid range")],
+            cel_expr: String::new(),
+            action: RuleAction::Drop,
+            mode: RuleMode::Enforce,
+            max_packets: 16,
+            max_bytes: 16_384,
+        };
+        let mut encoded = encode_lkg("v1", RuleAction::Allow, &[rule]);
+        assert_eq!(
+            decode_lkg(&encoded).expect("valid snapshot decodes").rules[0].dst_ports,
+            vec![PortRange::new(80, 443).expect("valid range")]
+        );
+
+        let start_le = 80u16.to_le_bytes();
+        let end_le = 443u16.to_le_bytes();
+        let valid_pair = [start_le[0], start_le[1], end_le[0], end_le[1]];
+        let inverted_pair = [end_le[0], end_le[1], start_le[0], start_le[1]];
+
+        let payload_end = encoded.len() - CHECKSUM_LEN;
+        let body = &mut encoded[HEADER_LEN..payload_end];
+        let pos = body
+            .windows(4)
+            .position(|w| w == valid_pair)
+            .expect("encoded port range present");
+        assert!(
+            body[pos + 1..].windows(4).all(|w| w != valid_pair),
+            "expected unique encoded port range"
+        );
+        body[pos..pos + 4].copy_from_slice(&inverted_pair);
+
+        let checksum = fnv1a_64(&encoded[..payload_end]);
+        encoded[payload_end..].copy_from_slice(&checksum.to_le_bytes());
+
+        match decode_lkg(&encoded) {
+            Err(LkgError::InvalidFormat(msg)) => {
+                assert!(
+                    msg.contains("443") && msg.contains("80"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected InvalidFormat for inverted port range, got {other:?}"),
+        }
     }
 }

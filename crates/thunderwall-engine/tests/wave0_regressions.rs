@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use thunderwall_common::PortRange;
 use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_io::parse::{TCP_ACK, TCP_PSH};
 use thunderwall_policy::{
@@ -127,7 +128,7 @@ fn rule(priority: u32, id: &str, port: u16, cel_expr: &str, action: RuleAction) 
         src_cidrs: Vec::new(),
         dst_cidrs: Vec::new(),
         ip_protos: vec![6],
-        dst_ports: vec![(port, port)],
+        dst_ports: vec![PortRange::single(port)],
         cel_expr: cel_expr.to_owned(),
         action,
         mode: RuleMode::Enforce,

@@ -8,6 +8,7 @@ use std::time::Duration;
 use buffa::EnumValue;
 use connectrpc::client::{ClientConfig, Http2Connection};
 use connectrpc::http::Uri;
+use thunderwall_api::{OverrideTarget as ApiOverrideTarget, ValidatedOverride};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
     Action, ControlPlaneHook, DataSetDelta, DataSetEntry, DataSetKind, EngineState,
@@ -140,15 +141,15 @@ impl ControlPlaneHook for RecordingHook {
     fn on_upsert_override(
         &self,
         override_id: u64,
-        req: &FlowOverrideRequest,
+        req: &ValidatedOverride,
     ) -> Result<(), HookError> {
-        let target_ip = match req.target.as_ref() {
-            Some(OverrideTarget::Ip(ip)) => Some(ip.clone()),
-            _ => None,
+        let target_ip = match req.target {
+            ApiOverrideTarget::Ip(ip) => Some(ip.to_string()),
+            ApiOverrideTarget::Flow(_) | ApiOverrideTarget::Cidr(_) => None,
         };
         self.override_calls.lock().unwrap().push(OverrideCall {
             override_id,
-            ttl_sec: req.ttl_sec,
+            ttl_sec: req.op.ttl_sec(),
             target_ip,
         });
         self.override_result
@@ -602,7 +603,7 @@ impl ControlPlaneHook for ReentrantHook {
     fn on_upsert_override(
         &self,
         override_id: u64,
-        _req: &FlowOverrideRequest,
+        _req: &ValidatedOverride,
     ) -> Result<(), HookError> {
         let state = self.state.get().expect("state initialized");
         assert_eq!(state.override_count() as u64, override_id - 1);
@@ -741,7 +742,7 @@ impl ControlPlaneHook for SerializingHook {
     fn on_upsert_override(
         &self,
         _override_id: u64,
-        _req: &FlowOverrideRequest,
+        _req: &ValidatedOverride,
     ) -> Result<(), HookError> {
         Ok(())
     }

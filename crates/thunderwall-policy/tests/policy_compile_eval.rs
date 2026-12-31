@@ -6,8 +6,8 @@ use thunderwall_common::FACT_L3_L4;
 use thunderwall_common::hash::{fnv1a_64, fnv1a_64_ascii_lower};
 use thunderwall_policy::{
     EstablishedFingerprint, FactView, FieldId, LKG_FORMAT_VERSION, LKG_MAGIC, LkgError, PacketMeta,
-    ParseErrorKind, PolicyCompiler, RuleAction, RuleMode, RuleSpec, decode_lkg, encode_lkg,
-    load_lkg_file, parse_expr, save_lkg_atomic,
+    ParseErrorKind, PolicyCompiler, PortRange, RuleAction, RuleMode, RuleSpec, decode_lkg,
+    encode_lkg, load_lkg_file, parse_expr, save_lkg_atomic,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -251,11 +251,14 @@ fn sample_rules() -> Vec<RuleSpec> {
     r0.src_cidrs = vec!["10.0.0.0/8".to_string(), "192.168.0.0/16".to_string()];
     r0.dst_cidrs = vec!["0.0.0.0/0".to_string()];
     r0.ip_protos = vec![17];
-    r0.dst_ports = vec![(53, 53)];
+    r0.dst_ports = vec![PortRange::single(53)];
 
     let mut r1 = rule("shadow-ech", 20, "tls.has_ech", RuleAction::ShadowLog);
     r1.mode = RuleMode::Shadow;
-    r1.dst_ports = vec![(443, 443), (8443, 8445)];
+    r1.dst_ports = vec![
+        PortRange::single(443),
+        PortRange::new(8443, 8445).expect("valid range"),
+    ];
     r1.max_packets = 8;
     r1.max_bytes = 4096;
 
@@ -457,7 +460,7 @@ fn compile_eviction_matrix_policy() -> thunderwall_policy::PolicySnapshot {
     let mut cidr_rule = rule("drop-c2-cidr", 40, "", RuleAction::Drop);
     cidr_rule.dst_cidrs = vec!["198.51.100.0/24".to_string()];
     cidr_rule.ip_protos = vec![6];
-    cidr_rule.dst_ports = vec![(8443, 8443)];
+    cidr_rule.dst_ports = vec![PortRange::single(8443)];
 
     let mut shadow_drop = rule(
         "shadow-ignore",
@@ -793,7 +796,7 @@ fn scaling_50_vs_2000_rules_checks_candidates_and_eviction_timing() {
             );
             r.dst_cidrs = vec![format!("10.{third}.{fourth}.0/24")];
             r.ip_protos = vec![6];
-            r.dst_ports = vec![(443, 443)];
+            r.dst_ports = vec![PortRange::single(443)];
             rules.push(r);
         }
         PolicyCompiler::compile(&rules, RuleAction::Allow).expect("build scaling policy")

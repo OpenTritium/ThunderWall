@@ -9,7 +9,7 @@ use buffa::EnumValue;
 use connectrpc::client::ClientConfig;
 use connectrpc::http::Uri;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SanType};
-use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
+use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry, ValidatedOverride};
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::metrics::{MetricsConfig, render_prometheus_metrics, serve_metrics_listener};
 use thunderwall_rpc::reverse::{ReverseAgentConfig, ReverseTunnelAcceptor, run_reverse_agent};
@@ -29,7 +29,7 @@ use tokio::sync::{Notify, oneshot, watch};
 
 #[derive(Debug, Default)]
 struct RecordingHook {
-    overrides: Mutex<Vec<FlowOverrideRequest>>,
+    overrides: Mutex<Vec<ValidatedOverride>>,
 }
 
 impl ControlPlaneHook for RecordingHook {
@@ -46,7 +46,7 @@ impl ControlPlaneHook for RecordingHook {
     fn on_upsert_override(
         &self,
         _override_id: u64,
-        req: &FlowOverrideRequest,
+        req: &ValidatedOverride,
     ) -> Result<(), HookError> {
         self.overrides.lock().expect("lock").push(req.clone());
         Ok(())

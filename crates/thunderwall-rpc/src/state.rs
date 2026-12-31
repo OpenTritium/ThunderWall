@@ -6,17 +6,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use buffa::EnumValue;
+use thunderwall_api::{OverrideTarget, ValidatedOverride};
 use thunderwall_policy::{
     PolicyCompiler, PolicySnapshot, RuleAction, WILDCARD_RULE_WARN_THRESHOLD,
 };
 use tokio::sync::broadcast;
 
-use crate::service::{canonical_override_target_key, convert_rules, validate_override_target};
-use crate::types::{
-    ControlPlaneHook, DEFAULT_ENGINE_VERSION, DEFAULT_EVENT_CHANNEL_CAPACITY, MAX_OVERRIDE_TTL_SEC,
-};
+use crate::service::{convert_rules, parse_override_request};
+use crate::types::{ControlPlaneHook, DEFAULT_ENGINE_VERSION, DEFAULT_EVENT_CHANNEL_CAPACITY};
 use crate::{
-    Action, ApplyReceipt, DataSetDelta, DataSetEntry, DataSetKind, EngineStatus, FlowEventBatch,
+    ApplyReceipt, DataSetDelta, DataSetEntry, DataSetKind, EngineStatus, FlowEventBatch,
     FlowOverrideRequest, OverrideReceipt, PatchReceipt, RuleSetSnapshot, WorkerStatus,
 };
 
@@ -47,7 +46,7 @@ pub struct InnerState {
     datasets: HashMap<String, DataSetState>,
     dataset_revision: u64,
     next_override_id: u64,
-    pub overrides: HashMap<String, StoredOverride>,
+    pub overrides: HashMap<OverrideTarget, StoredOverride>,
     active_overrides_synced: Option<u32>,
 }
 
@@ -323,17 +322,16 @@ impl EngineState {
 
     fn prepare_override_slot(
         &self,
-        target_key: &str,
-        req: &FlowOverrideRequest,
+        req: &ValidatedOverride,
         now: u64,
     ) -> Result<(u64, u64), OverrideReceipt> {
         let mut state = self.lock();
         if state.overrides.len() >= OVERRIDE_PRUNE_THRESHOLD {
             state.overrides.retain(|_, v| v.expire_unix_sec > now);
         }
-        if let Some(existing) = state.overrides.get(target_key) {
+        if let Some(existing) = state.overrides.get(&req.target) {
             if existing.expire_unix_sec <= now {
-                state.overrides.remove(target_key);
+                state.overrides.remove(&req.target);
             } else if existing.priority > req.priority {
                 return Err(Self::override_nack(
                     "PERMISSION_DENIED: cannot overwrite or revoke higher-priority override"
@@ -341,10 +339,10 @@ impl EngineState {
                 ));
             }
         }
-        if req.ttl_sec == 0 {
+        if req.op.is_revoke() {
             return Ok((0, state.next_override_id));
         }
-        if !state.overrides.contains_key(target_key)
+        if !state.overrides.contains_key(&req.target)
             && state.overrides.len() >= MAX_TRACKED_OVERRIDES
         {
             return Err(Self::override_nack(format!(
@@ -581,47 +579,27 @@ pub fn patch_data_set(state: &EngineState, req: DataSetDelta) -> PatchReceipt {
 }
 
 pub fn upsert_flow_override(state: &EngineState, req: &FlowOverrideRequest) -> OverrideReceipt {
-    if req.ttl_sec > MAX_OVERRIDE_TTL_SEC {
-        return EngineState::override_nack(format!(
-            "ttl_sec must be in 0..={MAX_OVERRIDE_TTL_SEC}"
-        ));
-    }
-    if req.ttl_sec == 0 && req.send_rst {
-        return EngineState::override_nack(
-            "send_rst cannot be set when revoking an override (ttl_sec == 0)".to_owned(),
-        );
-    }
-    if req.ttl_sec > 0
-        && !matches!(
-            req.action,
-            EnumValue::Known(Action::ACTION_ALLOW | Action::ACTION_DROP)
-        )
-    {
-        return EngineState::override_nack(
-            "action must be ACTION_ALLOW or ACTION_DROP when ttl_sec > 0".to_owned(),
-        );
-    }
-    if let Err(detail) = validate_override_target(req.target.as_ref()) {
-        return EngineState::override_nack(detail);
-    }
+    let parsed = match parse_override_request(req) {
+        Ok(parsed) => parsed,
+        Err(detail) => return EngineState::override_nack(detail),
+    };
 
-    let target_key = canonical_override_target_key(req.target.as_ref());
     let _op_guard = state.lock_control_op();
     let now = now_unix_sec();
-    let (override_id, next_id) = match state.prepare_override_slot(&target_key, req, now) {
+    let (override_id, next_id) = match state.prepare_override_slot(&parsed, now) {
         Ok(pair) => pair,
         Err(nack) => return nack,
     };
 
     if let Some(hook) = &state.hook
-        && let Err(err) = hook.on_upsert_override(override_id, req)
+        && let Err(err) = hook.on_upsert_override(override_id, &parsed)
     {
         return EngineState::override_nack(err.to_string());
     }
 
     let mut inner = state.lock();
-    if req.ttl_sec == 0 {
-        inner.overrides.remove(&target_key);
+    if parsed.op.is_revoke() {
+        inner.overrides.remove(&parsed.target);
         return OverrideReceipt {
             accepted: true,
             override_id: 0,
@@ -631,12 +609,12 @@ pub fn upsert_flow_override(state: &EngineState, req: &FlowOverrideRequest) -> O
         };
     }
 
-    let expire_unix_sec = now.saturating_add(u64::from(req.ttl_sec));
+    let expire_unix_sec = now.saturating_add(u64::from(parsed.op.ttl_sec()));
     inner.next_override_id = next_id;
     inner.overrides.insert(
-        target_key,
+        parsed.target,
         StoredOverride {
-            priority: req.priority,
+            priority: parsed.priority,
             expire_unix_sec,
         },
     );

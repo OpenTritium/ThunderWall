@@ -3,7 +3,8 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use crate::cidr::Cidr;
+use thunderwall_common::{IpCidr, PortRange};
+
 use crate::compiler::PolicySnapshot;
 use crate::ir::{CompiledRule, rule_dst_cidrs, rule_dst_ports, rule_ip_protos, rule_src_cidrs};
 use crate::{RuleAction, RuleMode};
@@ -22,7 +23,7 @@ pub trait IpSpaceAddr: Ord + Copy {
     const ZERO: Self;
     const MAX: Self;
 
-    fn cidr_range(cidr: &Cidr) -> Option<(Self, Self)>;
+    fn cidr_range(cidr: &IpCidr) -> Option<(Self, Self)>;
     fn checked_next(self) -> Option<Self>;
     fn to_ip_bytes(self) -> [u8; 16];
 }
@@ -32,17 +33,11 @@ impl IpSpaceAddr for u32 {
     const ZERO: Self = 0;
     const MAX: Self = Self::MAX;
 
-    fn cidr_range(cidr: &Cidr) -> Option<(Self, Self)> {
-        if cidr.ip_version != Self::IP_VERSION {
-            return None;
+    fn cidr_range(cidr: &IpCidr) -> Option<(Self, Self)> {
+        match *cidr {
+            IpCidr::V4(v4) => Some(v4.range()),
+            IpCidr::V6(_) => None,
         }
-        let start = Self::from_be_bytes([cidr.addr[0], cidr.addr[1], cidr.addr[2], cidr.addr[3]]);
-        let host_mask = match cidr.prefix_len {
-            0 => Self::MAX,
-            32 => 0,
-            p => !0 >> p,
-        };
-        Some((start, start | host_mask))
     }
 
     fn checked_next(self) -> Option<Self> {
@@ -61,17 +56,11 @@ impl IpSpaceAddr for u128 {
     const ZERO: Self = 0;
     const MAX: Self = Self::MAX;
 
-    fn cidr_range(cidr: &Cidr) -> Option<(Self, Self)> {
-        if cidr.ip_version != Self::IP_VERSION {
-            return None;
+    fn cidr_range(cidr: &IpCidr) -> Option<(Self, Self)> {
+        match *cidr {
+            IpCidr::V6(v6) => Some(v6.range()),
+            IpCidr::V4(_) => None,
         }
-        let start = Self::from_be_bytes(cidr.addr);
-        let host_mask = match cidr.prefix_len {
-            0 => Self::MAX,
-            128 => 0,
-            p => !0 >> p,
-        };
-        Some((start, start | host_mask))
     }
 
     fn checked_next(self) -> Option<Self> {
@@ -252,7 +241,7 @@ pub fn verify_invariant_space<A: IpSpaceAddr>(
     InvariantResult::Proven
 }
 
-pub fn cidrs_to_ranges<A: IpSpaceAddr>(cidrs: &[Cidr]) -> Vec<(A, A)> {
+pub fn cidrs_to_ranges<A: IpSpaceAddr>(cidrs: &[IpCidr]) -> Vec<(A, A)> {
     if cidrs.is_empty() {
         return vec![(A::ZERO, A::MAX)];
     }
@@ -260,11 +249,12 @@ pub fn cidrs_to_ranges<A: IpSpaceAddr>(cidrs: &[Cidr]) -> Vec<(A, A)> {
     merge_ranges(raw, A::checked_next)
 }
 
-pub fn ports_to_ranges(ports: &[(u16, u16)]) -> Vec<(u16, u16)> {
+pub fn ports_to_ranges(ports: &[PortRange]) -> Vec<(u16, u16)> {
     if ports.is_empty() {
         return vec![(0, u16::MAX)];
     }
-    merge_ranges(ports.to_vec(), |v| v.checked_add(1))
+    let raw: Vec<(u16, u16)> = ports.iter().map(|r| (r.start(), r.end())).collect();
+    merge_ranges(raw, |v| v.checked_add(1))
 }
 
 fn merge_ranges<T: Ord + Copy>(

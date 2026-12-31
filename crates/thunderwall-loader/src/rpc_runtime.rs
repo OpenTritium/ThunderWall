@@ -5,30 +5,28 @@
 //! [`std::sync::mpsc`] command channel plus [`DualTelemetryRing`].
 
 use std::io;
-use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use buffa::EnumValue;
-use thunderwall_api::{DualTelemetryRing, FlowEventKind, TelemetryFlowKey, TokenAuthorizer};
-use thunderwall_common::CanonicalFlowKey;
+use thunderwall_api::{
+    DualTelemetryRing, FlowEventKind, OverrideOp, OverrideTarget, TelemetryFlowKey,
+    TokenAuthorizer, ValidatedOverride,
+};
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::metrics::{MetricsConfig, serve_metrics_listener};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
-use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::reverse::{ReverseAgentConfig, run_reverse_agent};
 use thunderwall_rpc::tls::{HotReloadClientTls, HotReloadServerTls, serve_tls_listener};
 use thunderwall_rpc::{
     Action as RpcAction, BindMode, ControlPlaneHook, DataSetDelta, DataSetKind, EngineState,
-    FlowEvent, FlowEventBatch as RpcFlowEventBatch, FlowInterimUpdate, FlowKey,
-    FlowOverrideRequest, FlowSummary, FlowVerdict, HookError, PatchHookResult,
-    ThunderwallRpcService, build_router_for_service, serve_uds,
+    FlowEvent, FlowEventBatch as RpcFlowEventBatch, FlowInterimUpdate, FlowKey, FlowSummary,
+    FlowVerdict, HookError, PatchHookResult, ThunderwallRpcService, build_router_for_service,
+    serve_uds,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
-
-use crate::control_bridge::{OverrideTargetSpec, ParsedCidr, parse_cidr};
 
 /// Default bounded capacity of the control-plane-to-L1 command queue.
 pub const DEFAULT_CMD_QUEUE_CAPACITY: usize = 64;
@@ -64,11 +62,9 @@ pub enum ControlCmd {
     },
     UpsertOverride {
         override_id: u64,
-        target: OverrideTargetSpec,
-        bypass: bool,
-        ttl_sec: u32,
+        target: OverrideTarget,
+        op: OverrideOp,
         rule_id: u32,
-        send_rst: bool,
         priority: u32,
         reply: mpsc::SyncSender<Result<(), HookError>>,
     },
@@ -155,18 +151,15 @@ impl ControlPlaneHook for ChannelControlHook {
     fn on_upsert_override(
         &self,
         override_id: u64,
-        req: &FlowOverrideRequest,
+        req: &ValidatedOverride,
     ) -> Result<(), HookError> {
-        let (target, bypass) = convert_override_request(req)?;
         let rule_id = u32::try_from(override_id).unwrap_or(u32::MAX);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let cmd = ControlCmd::UpsertOverride {
             override_id,
-            target,
-            bypass,
-            ttl_sec: req.ttl_sec,
+            target: req.target,
+            op: req.op,
             rule_id,
-            send_rst: req.send_rst,
             priority: req.priority,
             reply: reply_tx,
         };
@@ -199,142 +192,6 @@ impl ControlPlaneHook for ChannelControlHook {
         };
         self.send_and_wait(cmd, &reply_rx)
     }
-}
-
-fn convert_override_request(
-    req: &FlowOverrideRequest,
-) -> Result<(OverrideTargetSpec, bool), HookError> {
-    if req.ttl_sec == 0 {
-        if req.send_rst {
-            return Err(HookError::new(
-                "INVALID_ARGUMENT",
-                "send_rst cannot be set when revoking an override (ttl_sec == 0)",
-            ));
-        }
-        let target = convert_override_target(req.target.as_ref())?;
-        return Ok((target, false));
-    }
-
-    let bypass = match req.action {
-        EnumValue::Known(RpcAction::ACTION_ALLOW) => true,
-        EnumValue::Known(RpcAction::ACTION_DROP) => false,
-        EnumValue::Known(RpcAction::ACTION_SHADOW_LOG) => {
-            return Err(HookError::new(
-                "INVALID_ARGUMENT",
-                "override action ACTION_SHADOW_LOG is not supported",
-            ));
-        }
-        EnumValue::Known(RpcAction::ACTION_UNSPECIFIED) => {
-            return Err(HookError::new(
-                "INVALID_ARGUMENT",
-                "override action must be ACTION_ALLOW or ACTION_DROP",
-            ));
-        }
-        EnumValue::Unknown(raw) => {
-            return Err(HookError::new(
-                "INVALID_ARGUMENT",
-                format!("unknown override action value {raw}"),
-            ));
-        }
-    };
-
-    if req.send_rst && bypass {
-        return Err(HookError::new(
-            "INVALID_ARGUMENT",
-            "send_rst cannot be combined with ACTION_ALLOW",
-        ));
-    }
-    let target = convert_override_target(req.target.as_ref())?;
-    Ok((target, bypass))
-}
-
-fn convert_override_target(
-    target: Option<&OverrideTarget>,
-) -> Result<OverrideTargetSpec, HookError> {
-    match target {
-        None => Err(HookError::new(
-            "INVALID_ARGUMENT",
-            "override target must be specified",
-        )),
-        Some(OverrideTarget::Ip(raw)) => {
-            let ip = raw.parse::<IpAddr>().map_err(|err| {
-                HookError::new("INVALID_ARGUMENT", format!("invalid IP {raw:?}: {err}"))
-            })?;
-            Ok(match ip {
-                IpAddr::V4(v4) => OverrideTargetSpec::Ipv4(v4.octets()),
-                IpAddr::V6(v6) => OverrideTargetSpec::Ipv6(v6.octets()),
-            })
-        }
-        Some(OverrideTarget::Cidr(raw)) => match parse_cidr(raw)
-            .map_err(|err| HookError::new("INVALID_ARGUMENT", err))?
-        {
-            ParsedCidr::V4(prefix_len, addr) => Ok(OverrideTargetSpec::CidrV4 { prefix_len, addr }),
-            ParsedCidr::V6(prefix_len, addr) => Ok(OverrideTargetSpec::CidrV6 { prefix_len, addr }),
-        },
-        Some(OverrideTarget::Flow(flow)) => convert_flow_target(flow),
-    }
-}
-
-fn convert_flow_target(flow: &FlowKey) -> Result<OverrideTargetSpec, HookError> {
-    if flow.src_ip.len() != flow.dst_ip.len() {
-        return Err(HookError::new(
-            "INVALID_ARGUMENT",
-            format!(
-                "flow src_ip ({} bytes) and dst_ip ({} bytes) must match address family",
-                flow.src_ip.len(),
-                flow.dst_ip.len()
-            ),
-        ));
-    }
-
-    let src_port = u16::try_from(flow.src_port).map_err(|_| {
-        HookError::new(
-            "INVALID_ARGUMENT",
-            format!("flow.src_port {} exceeds {}", flow.src_port, u16::MAX),
-        )
-    })?;
-    let dst_port = u16::try_from(flow.dst_port).map_err(|_| {
-        HookError::new(
-            "INVALID_ARGUMENT",
-            format!("flow.dst_port {} exceeds {}", flow.dst_port, u16::MAX),
-        )
-    })?;
-    let ip_proto = u8::try_from(flow.ip_proto).map_err(|_| {
-        HookError::new(
-            "INVALID_ARGUMENT",
-            format!("flow.ip_proto {} exceeds {}", flow.ip_proto, u8::MAX),
-        )
-    })?;
-    let vlan_id = u16::try_from(flow.vlan_id).map_err(|_| {
-        HookError::new(
-            "INVALID_ARGUMENT",
-            format!("flow.vlan_id {} exceeds {}", flow.vlan_id, u16::MAX),
-        )
-    })?;
-
-    let key = match flow.src_ip.len() {
-        4 => {
-            let mut src = [0u8; 4];
-            let mut dst = [0u8; 4];
-            src.copy_from_slice(&flow.src_ip);
-            dst.copy_from_slice(&flow.dst_ip);
-            CanonicalFlowKey::from_ipv4(src, dst, src_port, dst_port, ip_proto, vlan_id).0
-        }
-        16 => {
-            let mut src = [0u8; 16];
-            let mut dst = [0u8; 16];
-            src.copy_from_slice(&flow.src_ip);
-            dst.copy_from_slice(&flow.dst_ip);
-            CanonicalFlowKey::from_endpoints(src, dst, src_port, dst_port, ip_proto, 6, vlan_id).0
-        }
-        len => {
-            return Err(HookError::new(
-                "INVALID_ARGUMENT",
-                format!("flow IP length must be 4 or 16 bytes, got {len}"),
-            ));
-        }
-    };
-    Ok(OverrideTargetSpec::Flow(key))
 }
 
 type ConvertedDataSetDelta = (DataSetPatchKind, Vec<(String, u32)>, Vec<String>, bool);

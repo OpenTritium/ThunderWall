@@ -16,7 +16,8 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
-use thunderwall_api::{constant_time_eq, parse_cidr};
+use thunderwall_api::{OverrideTtl, constant_time_eq};
+use thunderwall_common::IpCidr;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -284,7 +285,81 @@ fn payload_too_large_response() -> Response<Full<Bytes>> {
     )
 }
 
-#[expect(clippy::too_many_lines)]
+#[derive(Debug)]
+struct BanCommand {
+    target: OverrideTargetKind,
+    display_target: String,
+    ttl: OverrideTtl,
+    send_rst: bool,
+    source: String,
+    reason_tag: String,
+    full_reason: String,
+}
+
+fn parse_ban_request(
+    payload: BanRequest,
+    cfg: &WebhookConfig,
+    allowlist: &IpAllowlist,
+) -> Result<BanCommand, (StatusCode, &'static str)> {
+    let raw_ttl = match payload.ttl_sec {
+        None => cfg.default_ttl_sec.min(cfg.max_ttl_sec),
+        Some(0) => return Err((StatusCode::BAD_REQUEST, "ttl_sec must be >= 1")),
+        Some(v) => v.min(cfg.max_ttl_sec),
+    };
+    let ttl = OverrideTtl::new(raw_ttl).map_err(|_| {
+        if raw_ttl == 0 {
+            (StatusCode::BAD_REQUEST, "ttl_sec must be >= 1")
+        } else {
+            (StatusCode::BAD_REQUEST, "ttl_sec exceeds max override TTL")
+        }
+    })?;
+
+    let raw_ip = payload
+        .ip
+        .as_deref()
+        .or(payload.src_ip.as_deref())
+        .or(payload.client_ip.as_deref());
+    let (target, display_target) = match (raw_ip, payload.cidr.as_deref()) {
+        (Some(ip_s), None) => {
+            let Ok(ip) = ip_s.trim().parse::<IpAddr>() else {
+                return Err((StatusCode::BAD_REQUEST, "invalid IP address"));
+            };
+            if allowlist.is_protected_ip(ip) {
+                return Err((StatusCode::FORBIDDEN, "target IP is protected by allowlist"));
+            }
+            (OverrideTargetKind::Ip(ip), ip.to_string())
+        }
+        (None, Some(cidr_s)) => {
+            let Ok(cidr) = IpCidr::parse(cidr_s.trim()) else {
+                return Err((StatusCode::BAD_REQUEST, "invalid CIDR"));
+            };
+            if allowlist.is_protected_cidr(cidr) {
+                return Err((StatusCode::FORBIDDEN, "target CIDR overlaps allowlist"));
+            }
+            (OverrideTargetKind::Cidr(cidr), cidr.to_string())
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "provide exactly one of ip/src_ip/client_ip or cidr",
+            ));
+        }
+    };
+
+    let source = payload.source.unwrap_or_else(|| "webhook".to_owned());
+    let reason_tag = payload.reason.unwrap_or_else(|| "l7-block".to_owned());
+    let full_reason = format!("tw-l2:webhook:{source}:{reason_tag}");
+    Ok(BanCommand {
+        target,
+        display_target,
+        ttl,
+        send_rst: payload.send_rst,
+        source,
+        reason_tag,
+        full_reason,
+    })
+}
+
 async fn handle_ban(
     cfg: &WebhookConfig,
     allowlist: &IpAllowlist,
@@ -318,89 +393,20 @@ async fn handle_ban(
         }
     };
 
-    let ttl_sec = match payload.ttl_sec {
-        None => cfg.default_ttl_sec.min(cfg.max_ttl_sec),
-        Some(0) => {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &ErrorResponse {
-                    error: "ttl_sec must be >= 1",
-                },
-            );
-        }
-        Some(v) => v.min(cfg.max_ttl_sec),
+    let cmd = match parse_ban_request(payload, cfg, allowlist) {
+        Ok(cmd) => cmd,
+        Err((status, error)) => return json_response(status, &ErrorResponse { error }),
     };
 
-    let raw_ip = payload
-        .ip
-        .as_deref()
-        .or(payload.src_ip.as_deref())
-        .or(payload.client_ip.as_deref());
-    let (target, display_target) = match (raw_ip, payload.cidr.as_deref()) {
-        (Some(ip_s), None) => {
-            let Ok(ip) = ip_s.trim().parse::<IpAddr>() else {
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    &ErrorResponse {
-                        error: "invalid IP address",
-                    },
-                );
-            };
-            if allowlist.is_protected_ip(ip) {
-                return json_response(
-                    StatusCode::FORBIDDEN,
-                    &ErrorResponse {
-                        error: "target IP is protected by allowlist",
-                    },
-                );
-            }
-            (OverrideTargetKind::Ip(ip), ip.to_string())
-        }
-        (None, Some(cidr_s)) => {
-            let trimmed = cidr_s.trim();
-            if parse_cidr(trimmed).is_err() {
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    &ErrorResponse {
-                        error: "invalid CIDR",
-                    },
-                );
-            }
-            if allowlist.is_protected_cidr(trimmed).unwrap_or(true) {
-                return json_response(
-                    StatusCode::FORBIDDEN,
-                    &ErrorResponse {
-                        error: "target CIDR overlaps allowlist",
-                    },
-                );
-            }
-            (
-                OverrideTargetKind::Cidr(trimmed.to_owned()),
-                trimmed.to_owned(),
-            )
-        }
-        _ => {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &ErrorResponse {
-                    error: "provide exactly one of ip/src_ip/client_ip or cidr",
-                },
-            );
-        }
-    };
-
-    let source = payload.source.as_deref().unwrap_or("webhook");
-    let reason_tag = payload.reason.as_deref().unwrap_or("l7-block");
-    let full_reason = format!("tw-l2:webhook:{source}:{reason_tag}");
-
+    let ttl_sec = cmd.ttl.get();
     match client
-        .upsert_override(target, ttl_sec, payload.send_rst, full_reason)
+        .upsert_override(cmd.target, cmd.ttl, cmd.send_rst, cmd.full_reason)
         .await
     {
         Ok(receipt) if receipt.accepted => {
             println!(
-                "L2_WEBHOOK_BAN target={display_target} source={source} reason={reason_tag} ttl={ttl_sec} override_id={}",
-                receipt.override_id
+                "L2_WEBHOOK_BAN target={} source={} reason={} ttl={ttl_sec} override_id={}",
+                cmd.display_target, cmd.source, cmd.reason_tag, receipt.override_id
             );
             let _ = std::io::Write::flush(&mut std::io::stdout());
             json_response(
@@ -423,7 +429,7 @@ async fn handle_ban(
         Err(err) => {
             tracing::warn!(
                 target: "thunderwall_l2::webhook",
-                target_ip = %display_target,
+                target_ip = %cmd.display_target,
                 error = %err,
                 "L2_WEBHOOK_BAN upstream RPC error"
             );
@@ -477,7 +483,7 @@ mod tests {
         fn upsert_override(
             &self,
             _target: OverrideTargetKind,
-            _ttl_sec: u32,
+            _ttl: OverrideTtl,
             _send_rst: bool,
             _reason: String,
         ) -> BoxFuture<'_, Result<OverrideResult, String>> {
@@ -639,5 +645,128 @@ mod tests {
 
         let _ = sd_tx.send(());
         srv_task.await.expect("join").expect("ok");
+    }
+
+    fn test_webhook_config() -> WebhookConfig {
+        WebhookConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            unsafe_allow_non_loopback: false,
+            token: None,
+            default_ttl_sec: 60,
+            max_ttl_sec: 300,
+        }
+    }
+
+    fn empty_ban_request() -> BanRequest {
+        BanRequest {
+            ip: None,
+            src_ip: None,
+            client_ip: None,
+            cidr: None,
+            ttl_sec: None,
+            source: None,
+            reason: None,
+            send_rst: false,
+        }
+    }
+
+    #[test]
+    fn parse_ban_request_canonicalizes_cidr_and_clamps_ttl() {
+        let cfg = test_webhook_config();
+        let allowlist = IpAllowlist::from_strings(["10.1.0.0/24"]).expect("allowlist");
+
+        let cmd = parse_ban_request(
+            BanRequest {
+                cidr: Some(" 198.51.100.42/24 ".to_owned()),
+                ttl_sec: Some(999_999),
+                source: Some("caddy".to_owned()),
+                reason: Some("scan".to_owned()),
+                send_rst: true,
+                ..empty_ban_request()
+            },
+            &cfg,
+            &allowlist,
+        )
+        .expect("valid CIDR ban request");
+        let expected_cidr = IpCidr::parse("198.51.100.0/24").unwrap();
+        assert_eq!(cmd.target, OverrideTargetKind::Cidr(expected_cidr));
+        assert_eq!(cmd.display_target, "198.51.100.0/24");
+        assert_eq!(cmd.ttl.get(), 300);
+        assert!(cmd.send_rst);
+        assert_eq!(cmd.full_reason, "tw-l2:webhook:caddy:scan");
+
+        let default_cmd = parse_ban_request(
+            BanRequest {
+                ip: Some("198.51.100.7".to_owned()),
+                ..empty_ban_request()
+            },
+            &cfg,
+            &allowlist,
+        )
+        .expect("default TTL ban request");
+        assert_eq!(default_cmd.ttl.get(), 60);
+        assert_eq!(default_cmd.full_reason, "tw-l2:webhook:webhook:l7-block");
+    }
+
+    #[test]
+    fn parse_ban_request_rejects_invalid_and_protected_inputs() {
+        let cfg = test_webhook_config();
+        let allowlist = IpAllowlist::from_strings(["10.1.0.0/24"]).expect("allowlist");
+
+        let err = parse_ban_request(
+            BanRequest {
+                cidr: Some("10.1.0.0/16".to_owned()),
+                ..empty_ban_request()
+            },
+            &cfg,
+            &allowlist,
+        )
+        .expect_err("allowlisted supernet must be rejected");
+        assert_eq!(
+            err,
+            (StatusCode::FORBIDDEN, "target CIDR overlaps allowlist")
+        );
+
+        let err = parse_ban_request(
+            BanRequest {
+                cidr: Some("not-a-cidr".to_owned()),
+                ..empty_ban_request()
+            },
+            &cfg,
+            &allowlist,
+        )
+        .expect_err("invalid CIDR must be rejected");
+        assert_eq!(err, (StatusCode::BAD_REQUEST, "invalid CIDR"));
+
+        let err = parse_ban_request(
+            BanRequest {
+                ip: Some("198.51.100.7".to_owned()),
+                ttl_sec: Some(0),
+                ..empty_ban_request()
+            },
+            &cfg,
+            &allowlist,
+        )
+        .expect_err("zero TTL must be rejected");
+        assert_eq!(err, (StatusCode::BAD_REQUEST, "ttl_sec must be >= 1"));
+
+        let over_max_cfg = WebhookConfig {
+            max_ttl_sec: thunderwall_api::MAX_OVERRIDE_TTL_SEC + 1,
+            ..cfg
+        };
+        let err = parse_ban_request(
+            BanRequest {
+                ip: Some("198.51.100.7".to_owned()),
+                ttl_sec: Some(thunderwall_api::MAX_OVERRIDE_TTL_SEC + 1),
+                ..empty_ban_request()
+            },
+            &over_max_cfg,
+            &allowlist,
+        )
+        .expect_err("TTL above MAX_OVERRIDE_TTL_SEC must be rejected");
+        assert_eq!(
+            err,
+            (StatusCode::BAD_REQUEST, "ttl_sec exceeds max override TTL")
+        );
     }
 }

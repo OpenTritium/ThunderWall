@@ -3,12 +3,14 @@
 //! Used by single-interface `host` and `side-router` (`NFQUEUE`) modes so decided flows bypass
 //! userspace inside the kernel while traversing `nf_conntrack` and `MASQUERADE` symmetrically.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::io::Write as _;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use thunderwall_common::FailMode;
+use thunderwall_common::{FailMode, MAX_QUEUES_PER_PORT};
 
 /// Base `ct mark` / `meta mark` value for allowed offloaded flows (low 24 bits hold generation).
 pub const NFQ_MARK_ALLOW_BASE: u32 = 0xA000_0000;
@@ -19,133 +21,351 @@ pub const NFQ_MARK_BLOCK_RST: u32 = 0xB000_0001;
 
 const ALLOW_GEN_MASK: u32 = 0x00FF_FFFF;
 
-/// Returns the full `ct mark` / `meta mark` encoding a non-zero policy generation.
-#[inline]
-pub const fn allow_mark(allow_gen: u32) -> u32 {
-    let masked = allow_gen & ALLOW_GEN_MASK;
-    NFQ_MARK_ALLOW_BASE | if masked == 0 { 1 } else { masked }
+/// Validated `nftables` table identifier (`1..=63`, starts with ASCII letter or `'_'`,
+/// remaining characters in `[a-zA-Z0-9_-]`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NftTableName(String);
+
+impl NftTableName {
+    /// Parses and validates an `nftables` table name against safe identifier characters.
+    ///
+    /// # Errors
+    /// Returns an error if `name` is empty, longer than 63 bytes, or contains disallowed characters.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return Err(format!(
+                "invalid nftables table name '{name}': length must be in 1..=63"
+            ));
+        }
+        if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+            return Err(format!(
+                "invalid nftables table name '{name}': must start with ASCII letter or '_'"
+            ));
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+        {
+            return Err(format!(
+                "invalid nftables table name '{name}': allowed characters are [a-zA-Z0-9_-]"
+            ));
+        }
+        Ok(Self(name.to_owned()))
+    }
+
+    /// Returns the validated table name slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-/// Advances the allow-mark generation within `1..=0x00FF_FFFF`, skipping `0`.
-#[inline]
-pub const fn next_allow_gen(current: u32) -> u32 {
-    let next = (current & ALLOW_GEN_MASK).wrapping_add(1) & ALLOW_GEN_MASK;
-    if next == 0 { 1 } else { next }
+impl fmt::Display for NftTableName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated Linux network interface name (`1..=15`, characters in `[a-zA-Z0-9_.:-]`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct IfaceName(String);
+
+impl IfaceName {
+    /// Parses and validates a Linux network interface name before interpolating into `nft` scripts
+    /// or syscall paths.
+    ///
+    /// # Errors
+    /// Returns an error if `iface` is empty, exceeds `IFNAMSIZ - 1`, or contains unsafe characters.
+    pub fn parse(iface: &str) -> Result<Self, String> {
+        let bytes = iface.as_bytes();
+        if bytes.is_empty() || bytes.len() > 15 {
+            return Err(format!(
+                "invalid interface name '{iface}': length must be in 1..=15"
+            ));
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b':' | b'-'))
+        {
+            return Err(format!(
+                "invalid interface name '{iface}': allowed characters are [a-zA-Z0-9_.:-]"
+            ));
+        }
+        Ok(Self(iface.to_owned()))
+    }
+
+    /// Returns the validated interface name slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for IfaceName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated Linux network interface name guaranteed not to be loopback (`"lo"`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NonLoopbackIface(IfaceName);
+
+impl NonLoopbackIface {
+    /// Parses and validates a non-loopback network interface name for `NFQUEUE` modes.
+    ///
+    /// # Errors
+    /// Returns an error if `iface` fails [`IfaceName::parse`] or equals `"lo"`.
+    pub fn parse(iface: &str) -> Result<Self, String> {
+        let parsed = IfaceName::parse(iface)?;
+        if parsed.as_str() == "lo" {
+            return Err(
+                "--iface cannot be loopback 'lo' (host mode already bypasses 'lo' unconditionally; omit --iface to inspect all non-loopback interfaces)"
+                    .to_owned(),
+            );
+        }
+        Ok(Self(parsed))
+    }
+
+    /// Returns the inner validated [`IfaceName`].
+    #[inline]
+    pub fn as_iface(&self) -> &IfaceName {
+        &self.0
+    }
+
+    /// Returns the validated interface name slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for NonLoopbackIface {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// Validated worker/queue count in `1..=MAX_QUEUES_PER_PORT`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct QueueCount(NonZeroU32);
+
+impl QueueCount {
+    /// Single queue (`1`).
+    pub const ONE: Self = Self(NonZeroU32::MIN);
+
+    /// Validates that `queues` lies within `1..=MAX_QUEUES_PER_PORT`.
+    ///
+    /// # Errors
+    /// Returns an error if `queues` is `0` or exceeds [`MAX_QUEUES_PER_PORT`].
+    pub fn new(queues: u32) -> Result<Self, String> {
+        let Some(nz) = NonZeroU32::new(queues) else {
+            return Err(format!("--queues must be in 1..={MAX_QUEUES_PER_PORT}"));
+        };
+        if queues > MAX_QUEUES_PER_PORT {
+            return Err(format!("--queues must be in 1..={MAX_QUEUES_PER_PORT}"));
+        }
+        Ok(Self(nz))
+    }
+
+    /// Returns the validated queue count.
+    #[inline]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    /// Returns the inner [`NonZeroU32`].
+    #[inline]
+    pub const fn as_non_zero(self) -> NonZeroU32 {
+        self.0
+    }
+}
+
+impl Default for QueueCount {
+    fn default() -> Self {
+        Self::ONE
+    }
+}
+
+impl fmt::Display for QueueCount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Validated contiguous `NFQUEUE` range `[base, base + queues)` fitting in `0..=65535`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NfqueueRange {
+    base: u16,
+    queues: QueueCount,
+}
+
+impl NfqueueRange {
+    /// Constructs a validated `NFQUEUE` range ensuring `base + queues <= 65_536`.
+    ///
+    /// # Errors
+    /// Returns an error if the range exceeds maximum queue ID `65535`.
+    pub fn new(base: u16, queues: QueueCount) -> Result<Self, String> {
+        let end = u32::from(base) + queues.get();
+        if end > 65_536 {
+            return Err(format!(
+                "NFQUEUE range {base}..{end} exceeds maximum queue id 65535"
+            ));
+        }
+        Ok(Self { base, queues })
+    }
+
+    /// Returns the starting queue ID.
+    #[inline]
+    pub const fn base(self) -> u16 {
+        self.base
+    }
+
+    /// Returns the number of queues in this range.
+    #[inline]
+    pub const fn queues(self) -> QueueCount {
+        self.queues
+    }
+
+    /// Returns the queue number for zero-based worker `offset`, or `None` if out of range.
+    #[inline]
+    pub fn queue_num(self, offset: u32) -> Option<u16> {
+        if offset < self.queues.get() {
+            u16::try_from(u32::from(self.base) + offset).ok()
+        } else {
+            None
+        }
+    }
+}
+
+/// Non-zero 24-bit allow-mark policy generation in `1..=0x00FF_FFFF`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AllowGen(NonZeroU32);
+
+impl AllowGen {
+    /// Initial generation (`1`).
+    pub const INITIAL: Self = Self(NonZeroU32::MIN);
+
+    /// Wraps `raw` if it lies within `1..=0x00FF_FFFF`.
+    #[inline]
+    pub const fn new(raw: u32) -> Option<Self> {
+        if raw > ALLOW_GEN_MASK {
+            return None;
+        }
+        let Some(nz) = NonZeroU32::new(raw) else {
+            return None;
+        };
+        Some(Self(nz))
+    }
+
+    /// Advances to the next generation within `1..=0x00FF_FFFF`, wrapping past `0x00FF_FFFF` to `1`.
+    #[inline]
+    #[must_use]
+    pub const fn next(self) -> Self {
+        let next = (self.0.get() + 1) & ALLOW_GEN_MASK;
+        match NonZeroU32::new(next) {
+            Some(nz) => Self(nz),
+            None => Self::INITIAL,
+        }
+    }
+
+    /// Returns the raw generation value (`1..=0x00FF_FFFF`).
+    #[inline]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    /// Returns the full `ct mark` / `meta mark` encoding this generation.
+    #[inline]
+    pub const fn mark(self) -> u32 {
+        NFQ_MARK_ALLOW_BASE | self.0.get()
+    }
+}
+
+impl Default for AllowGen {
+    fn default() -> Self {
+        Self::INITIAL
+    }
+}
+
+impl fmt::Display for AllowGen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Lock-free atomic cell holding a validated [`AllowGen`].
+#[derive(Debug)]
+pub struct AtomicAllowGen(AtomicU32);
+
+impl AtomicAllowGen {
+    /// Creates an atomic generation counter initialized to `initial`.
+    #[inline]
+    pub const fn new(initial: AllowGen) -> Self {
+        Self(AtomicU32::new(initial.get()))
+    }
+
+    /// Loads the current generation with relaxed ordering.
+    #[inline]
+    pub fn load(&self) -> AllowGen {
+        AllowGen::new(self.0.load(Ordering::Relaxed)).unwrap_or(AllowGen::INITIAL)
+    }
+
+    /// Atomically advances the generation and returns the newly stored value.
+    pub fn advance(&self) -> AllowGen {
+        let mut current = self.0.load(Ordering::Relaxed);
+        loop {
+            let next = AllowGen::new(current).unwrap_or(AllowGen::INITIAL).next();
+            match self.0.compare_exchange_weak(
+                current,
+                next.get(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => current = actual,
+            }
+        }
+    }
 }
 
 /// Deployment topology rendered into the `inet` `nftables` table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NftMode {
     Host {
-        iface: Option<String>,
-        mgmt_tcp_ports: Vec<u16>,
+        iface: Option<NonLoopbackIface>,
+        mgmt_tcp_ports: Vec<NonZeroU16>,
     },
     SideRouter {
-        iface: String,
+        iface: NonLoopbackIface,
         snat_ipv4: bool,
     },
 }
 
-/// Parameters for [`render_nft_ruleset`].
+/// Pre-validated parameters for [`render_nft_ruleset`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NftRenderConfig {
-    pub table_name: String,
+    pub table_name: NftTableName,
     pub mode: NftMode,
-    pub nfq_base: u16,
-    pub queues: u32,
+    pub queue_range: NfqueueRange,
     pub fail_mode: FailMode,
-    pub allow_gen: u32,
+    pub allow_gen: AllowGen,
 }
 
-/// Validates an `nftables` table name against safe identifier characters (`1..=63`).
-///
-/// # Errors
-/// Returns an error if `name` is empty, too long, or contains disallowed characters.
-pub fn validate_nft_table_name(name: &str) -> Result<(), String> {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 63 {
-        return Err(format!(
-            "invalid nftables table name '{name}': length must be in 1..=63"
-        ));
-    }
-    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
-        return Err(format!(
-            "invalid nftables table name '{name}': must start with ASCII letter or '_'"
-        ));
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
-    {
-        return Err(format!(
-            "invalid nftables table name '{name}': allowed characters are [a-zA-Z0-9_-]"
-        ));
-    }
-    Ok(())
-}
-
-/// Validates a Linux network interface name (`1..=15`) before interpolating into `nft` scripts.
-///
-/// # Errors
-/// Returns an error if `iface` is empty, exceeds `IFNAMSIZ - 1`, or contains unsafe characters.
-pub fn validate_iface_name(iface: &str) -> Result<(), String> {
-    let bytes = iface.as_bytes();
-    if bytes.is_empty() || bytes.len() > 15 {
-        return Err(format!(
-            "invalid interface name '{iface}': length must be in 1..=15"
-        ));
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b':' | b'-'))
-    {
-        return Err(format!(
-            "invalid interface name '{iface}': allowed characters are [a-zA-Z0-9_.:-]"
-        ));
-    }
-    Ok(())
-}
-
-/// Validates a Linux network interface name for single-interface `NFQUEUE` modes.
-///
-/// Rejects the loopback interface `'lo'` because `host` mode unconditionally bypasses `'lo'` and
-/// `side-router` mode cannot forward across loopback.
-///
-/// # Errors
-/// Returns an error if `iface` fails [`validate_iface_name`] or equals `"lo"`.
-pub fn validate_nfqueue_iface(iface: &str) -> Result<(), String> {
-    validate_iface_name(iface)?;
-    if iface == "lo" {
-        return Err(
-            "--iface cannot be loopback 'lo' (host mode already bypasses 'lo' unconditionally; omit --iface to inspect all non-loopback interfaces)"
-                .to_owned(),
-        );
-    }
-    Ok(())
-}
-
-fn format_queue_stmt(nfq_base: u16, queues: u32, fail_mode: FailMode) -> Result<String, String> {
-    if queues == 0 {
-        return Err("NFQUEUE queue count must be >= 1".to_owned());
-    }
-    let end = u32::from(nfq_base)
-        .checked_add(queues)
-        .ok_or_else(|| "NFQUEUE queue range overflow".to_owned())?;
-    if end > 65_536 {
-        return Err(format!(
-            "NFQUEUE range {nfq_base}..{end} exceeds maximum queue id 65535"
-        ));
-    }
+fn format_queue_stmt(queue_range: NfqueueRange, fail_mode: FailMode) -> String {
     let bypass = match fail_mode {
         FailMode::Open => "flags bypass ",
         FailMode::Closed => "",
     };
+    let base = queue_range.base();
+    let queues = queue_range.queues().get();
     if queues == 1 {
-        Ok(format!("queue {bypass}to {nfq_base}"))
+        format!("queue {bypass}to {base}")
     } else {
-        Ok(format!(
-            "queue {bypass}to symhash mod {queues} offset {nfq_base}"
-        ))
+        format!("queue {bypass}to symhash mod {queues} offset {base}")
     }
 }
 
@@ -176,12 +396,12 @@ fn write_commit_chain(out: &mut String, chain_name: &str, hook: &str, a_mark: u3
 
 fn write_host_chains(
     out: &mut String,
-    iface: Option<&str>,
-    mgmt_tcp_ports: &[u16],
+    iface: Option<&NonLoopbackIface>,
+    mgmt_tcp_ports: &[NonZeroU16],
     a_mark: u32,
     queue_stmt: &str,
 ) {
-    let mut ports = mgmt_tcp_ports.to_vec();
+    let mut ports: Vec<u16> = mgmt_tcp_ports.iter().map(|p| p.get()).collect();
     ports.sort_unstable();
     ports.dedup();
 
@@ -221,7 +441,7 @@ fn write_host_chains(
 
 fn write_side_router_chains(
     out: &mut String,
-    iface: &str,
+    iface: &NonLoopbackIface,
     snat_ipv4: bool,
     a_mark: u32,
     queue_stmt: &str,
@@ -256,13 +476,9 @@ fn write_side_router_chains(
 }
 
 /// Renders an idempotent atomic `nft -f -` script implementing two-chain `ct mark` offload.
-///
-/// # Errors
-/// Returns an error if table/interface names or the NFQUEUE queue range are invalid.
-pub fn render_nft_ruleset(cfg: &NftRenderConfig) -> Result<String, String> {
-    validate_nft_table_name(&cfg.table_name)?;
-    let queue_stmt = format_queue_stmt(cfg.nfq_base, cfg.queues, cfg.fail_mode)?;
-    let a_mark = allow_mark(cfg.allow_gen);
+pub fn render_nft_ruleset(cfg: &NftRenderConfig) -> String {
+    let queue_stmt = format_queue_stmt(cfg.queue_range, cfg.fail_mode);
+    let a_mark = cfg.allow_gen.mark();
 
     let mut out = String::new();
     let _ = writeln!(out, "add table inet {}", cfg.table_name);
@@ -274,25 +490,21 @@ pub fn render_nft_ruleset(cfg: &NftRenderConfig) -> Result<String, String> {
             iface,
             mgmt_tcp_ports,
         } => {
-            if let Some(ifname) = iface {
-                validate_nfqueue_iface(ifname)?;
-            }
             write_host_chains(
                 &mut out,
-                iface.as_deref(),
+                iface.as_ref(),
                 mgmt_tcp_ports,
                 a_mark,
                 &queue_stmt,
             );
         }
         NftMode::SideRouter { iface, snat_ipv4 } => {
-            validate_nfqueue_iface(iface)?;
             write_side_router_chains(&mut out, iface, *snat_ipv4, a_mark, &queue_stmt);
         }
     }
 
     let _ = writeln!(out, "}}");
-    Ok(out)
+    out
 }
 
 const NFT_BIN_CANDIDATES: &[&str] = &["nft", "/usr/sbin/nft", "/sbin/nft"];
@@ -352,10 +564,9 @@ pub fn apply_nft_ruleset(script: &str) -> Result<(), String> {
 /// Falls back to `/usr/sbin/nft` and `/sbin/nft` when `nft` is missing from `PATH`.
 ///
 /// # Errors
-/// Returns an error if `table_name` is invalid, `nft` fails to spawn, or deletion fails.
-pub fn delete_nft_table(table_name: &str) -> Result<(), String> {
-    validate_nft_table_name(table_name)?;
-    let child = spawn_nft_cmd(&["delete", "table", "inet", table_name], false)?;
+/// Returns an error if `nft` fails to spawn or deletion fails.
+pub fn delete_nft_table(table_name: &NftTableName) -> Result<(), String> {
+    let child = spawn_nft_cmd(&["delete", "table", "inet", table_name.as_str()], false)?;
     let output = child
         .wait_with_output()
         .map_err(|e| format!("wait for nft delete table: {e}"))?;
@@ -383,14 +594,12 @@ fn read_sysctl_u32(path: &Path) -> Result<u32, String> {
 /// Returns non-fatal warnings (such as strict `rp_filter=1`) when hard prerequisites pass.
 ///
 /// # Errors
-/// Returns an error if `iface` is invalid, a required sysctl cannot be read,
-/// `ipv4/ip_forward != 1`, or `send_redirects != 0` on `all` or `<iface>`.
+/// Returns an error if a required sysctl cannot be read, `ipv4/ip_forward != 1`, or
+/// `send_redirects != 0` on `all` or `<iface>`.
 pub fn check_side_router_sysctls_in(
     proc_sys_net: &Path,
-    iface: &str,
+    iface: &NonLoopbackIface,
 ) -> Result<Vec<String>, String> {
-    validate_iface_name(iface)?;
-
     let ip_forward = read_sysctl_u32(&proc_sys_net.join("ipv4/ip_forward"))?;
     if ip_forward != 1 {
         return Err(format!(
@@ -398,7 +607,7 @@ pub fn check_side_router_sysctls_in(
         ));
     }
 
-    for scope in ["all", iface] {
+    for scope in ["all", iface.as_str()] {
         let path = proc_sys_net.join(format!("ipv4/conf/{scope}/send_redirects"));
         let val = read_sysctl_u32(&path)?;
         if val != 0 {
@@ -409,7 +618,7 @@ pub fn check_side_router_sysctls_in(
     }
 
     let mut warnings = Vec::new();
-    for scope in ["all", iface] {
+    for scope in ["all", iface.as_str()] {
         let path = proc_sys_net.join(format!("ipv4/conf/{scope}/rp_filter"));
         if let Ok(val) = read_sysctl_u32(&path)
             && val == 1
@@ -426,7 +635,7 @@ pub fn check_side_router_sysctls_in(
 ///
 /// # Errors
 /// Returns an error if any required sysctl is missing or violates `side-router` invariants.
-pub fn check_side_router_sysctls(iface: &str) -> Result<Vec<String>, String> {
+pub fn check_side_router_sysctls(iface: &NonLoopbackIface) -> Result<Vec<String>, String> {
     check_side_router_sysctls_in(Path::new("/proc/sys/net"), iface)
 }
 
@@ -436,28 +645,40 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn allow_mark_helpers_skip_zero_and_wrap_at_24_bits() {
-        assert_eq!(allow_mark(0), 0xA000_0001);
-        assert_eq!(allow_mark(7), 0xA000_0007);
-        assert_eq!(allow_mark(0xFF00_0000), 0xA000_0001);
-        assert_eq!(next_allow_gen(1), 2);
-        assert_eq!(next_allow_gen(0x00FF_FFFF), 1);
+    fn allow_gen_and_atomic_wrap_at_24_bits_and_skip_zero() {
+        assert_eq!(AllowGen::new(0), None);
+        assert_eq!(AllowGen::new(0x0100_0000), None);
+        assert_eq!(AllowGen::INITIAL.get(), 1);
+        assert_eq!(AllowGen::INITIAL.mark(), 0xA000_0001);
+        assert_eq!(AllowGen::new(7).unwrap().mark(), 0xA000_0007);
+        assert_eq!(AllowGen::INITIAL.next().get(), 2);
+        let max = AllowGen::new(0x00FF_FFFF).unwrap();
+        assert_eq!(max.next(), AllowGen::INITIAL);
+
+        let atom = AtomicAllowGen::new(max);
+        assert_eq!(atom.load(), max);
+        assert_eq!(atom.advance(), AllowGen::INITIAL);
+        assert_eq!(atom.load(), AllowGen::INITIAL);
+        assert_eq!(atom.advance().get(), 2);
     }
 
     #[test]
     fn render_host_ruleset_includes_safety_bypasses_ct_mark_and_queue_variants() {
         let cfg = NftRenderConfig {
-            table_name: "thunderwall".to_owned(),
+            table_name: NftTableName::parse("thunderwall").unwrap(),
             mode: NftMode::Host {
-                iface: Some("eth0".to_owned()),
-                mgmt_tcp_ports: vec![2222, 22, 22],
+                iface: Some(NonLoopbackIface::parse("eth0").unwrap()),
+                mgmt_tcp_ports: vec![
+                    NonZeroU16::new(2222).unwrap(),
+                    NonZeroU16::new(22).unwrap(),
+                    NonZeroU16::new(22).unwrap(),
+                ],
             },
-            nfq_base: 10,
-            queues: 2,
+            queue_range: NfqueueRange::new(10, QueueCount::new(2).unwrap()).unwrap(),
             fail_mode: FailMode::Open,
-            allow_gen: 3,
+            allow_gen: AllowGen::new(3).unwrap(),
         };
-        let script = render_nft_ruleset(&cfg).unwrap();
+        let script = render_nft_ruleset(&cfg);
         assert!(script.contains("add table inet thunderwall\nflush table inet thunderwall\n"));
         assert!(script.contains("iifname \"lo\" accept"));
         assert!(script.contains("iifname != \"eth0\" accept"));
@@ -475,33 +696,33 @@ mod tests {
 
         let closed = NftRenderConfig {
             fail_mode: FailMode::Closed,
-            queues: 1,
+            queue_range: NfqueueRange::new(10, QueueCount::ONE).unwrap(),
             mode: NftMode::Host {
                 iface: None,
                 mgmt_tcp_ports: Vec::new(),
             },
             ..cfg
         };
-        let closed_script = render_nft_ruleset(&closed).unwrap();
+        let closed_script = render_nft_ruleset(&closed);
         assert!(closed_script.contains("queue to 10\n"));
         assert!(!closed_script.contains("flags bypass"));
         assert!(!closed_script.contains("iifname != "));
     }
 
     #[test]
-    fn render_side_router_and_validation_reject_injection() {
+    fn render_side_router_and_domain_types_reject_invalid_inputs() {
+        let eth0 = NonLoopbackIface::parse("eth0").unwrap();
         let with_nat = NftRenderConfig {
-            table_name: "tw_sr".to_owned(),
+            table_name: NftTableName::parse("tw_sr").unwrap(),
             mode: NftMode::SideRouter {
-                iface: "eth0".to_owned(),
+                iface: eth0.clone(),
                 snat_ipv4: true,
             },
-            nfq_base: 0,
-            queues: 1,
+            queue_range: NfqueueRange::new(0, QueueCount::ONE).unwrap(),
             fail_mode: FailMode::Open,
-            allow_gen: 1,
+            allow_gen: AllowGen::INITIAL,
         };
-        let nat_script = render_nft_ruleset(&with_nat).unwrap();
+        let nat_script = render_nft_ruleset(&with_nat);
         assert!(nat_script.contains("chain forward_inspect {"));
         assert!(nat_script.contains("iifname != \"eth0\" oifname != \"eth0\" accept"));
         assert!(nat_script.contains("chain forward_commit {"));
@@ -510,51 +731,26 @@ mod tests {
 
         let no_nat = NftRenderConfig {
             mode: NftMode::SideRouter {
-                iface: "eth0".to_owned(),
+                iface: eth0,
                 snat_ipv4: false,
             },
-            ..with_nat.clone()
-        };
-        assert!(
-            !render_nft_ruleset(&no_nat)
-                .unwrap()
-                .contains("postrouting_nat")
-        );
-
-        // Injection / invalid identifiers / overflow rejected.
-        assert!(validate_nft_table_name("tw; drop").is_err());
-        assert!(validate_nft_table_name("1bad").is_err());
-        assert!(validate_nft_table_name("").is_err());
-        assert!(validate_iface_name("eth0\"; drop").is_err());
-        assert!(validate_iface_name("this_iface_name_is_too_long").is_err());
-        let overflow = NftRenderConfig {
-            nfq_base: 65_535,
-            queues: 2,
             ..with_nat
         };
-        assert!(render_nft_ruleset(&overflow).is_err());
+        assert!(!render_nft_ruleset(&no_nat).contains("postrouting_nat"));
 
-        let host_lo = NftRenderConfig {
-            table_name: "tw_lo".to_owned(),
-            mode: NftMode::Host {
-                iface: Some("lo".to_owned()),
-                mgmt_tcp_ports: vec![22],
-            },
-            nfq_base: 0,
-            queues: 1,
-            fail_mode: FailMode::Open,
-            allow_gen: 1,
-        };
-        assert!(render_nft_ruleset(&host_lo).unwrap_err().contains("'lo'"));
-
-        let sr_lo = NftRenderConfig {
-            mode: NftMode::SideRouter {
-                iface: "lo".to_owned(),
-                snat_ipv4: true,
-            },
-            ..host_lo
-        };
-        assert!(render_nft_ruleset(&sr_lo).unwrap_err().contains("'lo'"));
+        // Injection / invalid identifiers / loopback / queue bounds rejected at construction.
+        assert!(NftTableName::parse("tw; drop").is_err());
+        assert!(NftTableName::parse("1bad").is_err());
+        assert!(NftTableName::parse("").is_err());
+        assert!(IfaceName::parse("eth0\"; drop").is_err());
+        assert!(IfaceName::parse("this_iface_name_is_too_long").is_err());
+        assert!(NonLoopbackIface::parse("lo").unwrap_err().contains("'lo'"));
+        assert!(QueueCount::new(0).is_err());
+        assert!(QueueCount::new(MAX_QUEUES_PER_PORT + 1).is_err());
+        assert!(NfqueueRange::new(65_535, QueueCount::new(2).unwrap()).is_err());
+        let max_single = NfqueueRange::new(65_535, QueueCount::ONE).unwrap();
+        assert_eq!(max_single.queue_num(0), Some(65_535));
+        assert_eq!(max_single.queue_num(1), None);
     }
 
     #[test]
@@ -569,12 +765,13 @@ mod tests {
         std::fs::create_dir_all(&conf_all).unwrap();
         std::fs::create_dir_all(&conf_if).unwrap();
 
+        let iface = NonLoopbackIface::parse("eth0").unwrap();
         let write = |p: &Path, v: &str| std::fs::write(p, format!("{v}\n")).unwrap();
         write(&root.join("ipv4/ip_forward"), "0");
         write(&conf_all.join("send_redirects"), "0");
         write(&conf_if.join("send_redirects"), "0");
         assert!(
-            check_side_router_sysctls_in(&root, "eth0")
+            check_side_router_sysctls_in(&root, &iface)
                 .unwrap_err()
                 .contains("ip_forward=1")
         );
@@ -582,7 +779,7 @@ mod tests {
         write(&root.join("ipv4/ip_forward"), "1");
         write(&conf_all.join("send_redirects"), "1");
         assert!(
-            check_side_router_sysctls_in(&root, "eth0")
+            check_side_router_sysctls_in(&root, &iface)
                 .unwrap_err()
                 .contains("all.send_redirects=0")
         );
@@ -590,7 +787,7 @@ mod tests {
         write(&conf_all.join("send_redirects"), "0");
         write(&conf_if.join("send_redirects"), "1");
         assert!(
-            check_side_router_sysctls_in(&root, "eth0")
+            check_side_router_sysctls_in(&root, &iface)
                 .unwrap_err()
                 .contains("eth0.send_redirects=0")
         );
@@ -598,13 +795,13 @@ mod tests {
         write(&conf_if.join("send_redirects"), "0");
         write(&conf_all.join("rp_filter"), "1");
         write(&conf_if.join("rp_filter"), "2");
-        let warnings = check_side_router_sysctls_in(&root, "eth0").unwrap();
+        let warnings = check_side_router_sysctls_in(&root, &iface).unwrap();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("all.rp_filter=1"));
 
         write(&conf_all.join("rp_filter"), "0");
         assert_eq!(
-            check_side_router_sysctls_in(&root, "eth0").unwrap(),
+            check_side_router_sysctls_in(&root, &iface).unwrap(),
             Vec::<String>::new()
         );
 

@@ -37,9 +37,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use thunderwall_common::IpCidr;
 use thunderwall_common::hash::{extract_etld1, fnv1a_64_ascii_lower, is_two_part_suffix};
 
-use crate::cidr::Cidr;
 use crate::compiler::PolicySnapshot;
 use crate::dataset::LiveDataSetStore;
 use crate::index::PacketMeta;
@@ -151,7 +151,7 @@ pub struct EvictionIndex {
     nodes: Vec<EvictNode>,
     u64_pool: Vec<u64>,
     hash_pool: Vec<u64>,
-    cidr_pool: Vec<Cidr>,
+    cidr_pool: Vec<IpCidr>,
     str_pool: String,
     eligible_drop_count: usize,
     eligible_allow_count: usize,
@@ -664,7 +664,7 @@ impl EvictionIndex {
                 from_bool(
                     self.cidr_pool[range.clone()]
                         .iter()
-                        .any(|cidr| cidr.matches(ip, fp.ip_version)),
+                        .any(|cidr| cidr.matches_bytes(ip, fp.ip_version)),
                 )
             }
             EvictNode::HashCmp { kind, eq, hash } => {

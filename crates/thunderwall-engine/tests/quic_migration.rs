@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use thunderwall_common::CanonicalFlowKey;
+use thunderwall_common::{CanonicalFlowKey, PortRange};
 use thunderwall_dpi::hash::{extract_etld1, fnv1a_64_ascii_lower};
 use thunderwall_dpi::{
     Aes128, QUIC_VERSION_1, QUIC_VERSION_2, QuicCid, QuicInitialKeys, QuicVersion,
@@ -281,7 +281,7 @@ fn rule(id: &str, cel: &str, action: RuleAction) -> RuleSpec {
         src_cidrs: Vec::new(),
         dst_cidrs: Vec::new(),
         ip_protos: vec![17],
-        dst_ports: vec![(443, 443)],
+        dst_ports: vec![PortRange::single(443)],
         cel_expr: cel.to_owned(),
         action,
         mode: RuleMode::Enforce,

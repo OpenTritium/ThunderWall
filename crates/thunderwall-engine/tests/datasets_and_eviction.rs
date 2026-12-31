@@ -1,10 +1,13 @@
 //! Wave 13 tests: eager TLS fingerprint extraction on empty policy and live `DOMAIN`/`JA4`
 //! dataset enforcement + CEL `.inDataSet(...)` hot-swaps.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use thunderwall_common::hash::fnv1a_64_ascii_lower;
-use thunderwall_common::{AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FLOW_STATE_ALLOW};
+use thunderwall_common::{
+    AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FLOW_STATE_ALLOW, PortRange,
+};
 use thunderwall_engine::{
     AllowEntry, EvictMapOps, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport,
     run_eviction_scan,
@@ -209,7 +212,7 @@ fn eager_tls_fingerprints_enable_retroactive_sni_eviction_on_empty_policy() {
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![6],
-            dst_ports: vec![(443, 443)],
+            dst_ports: vec![PortRange::single(443)],
             cel_expr: "tls.sni == \"retro.example\"".to_owned(),
             action: RuleAction::Drop,
             mode: RuleMode::Enforce,
@@ -233,7 +236,13 @@ fn eager_tls_fingerprints_enable_retroactive_sni_eviction_on_empty_policy() {
         }],
         evicted: Vec::new(),
     };
-    let ev = run_eviction_scan(&block_policy, &mut ops, 16, 10, 60);
+    let ev = run_eviction_scan(
+        &block_policy,
+        &mut ops,
+        NonZeroUsize::new(16).unwrap(),
+        10,
+        60,
+    );
     assert_eq!(ev.evicted, 1);
     assert_eq!(ops.evicted, vec![off.flow_key]);
 }
@@ -354,7 +363,7 @@ fn live_domain_and_ja4_datasets_enforce_and_hot_swap_without_recompiling_rules()
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![6],
-            dst_ports: vec![(443, 443)],
+            dst_ports: vec![PortRange::single(443)],
             cel_expr: "tls.sni.inDataSet(\"custom_dom\")".to_owned(),
             action: RuleAction::Drop,
             mode: RuleMode::Enforce,

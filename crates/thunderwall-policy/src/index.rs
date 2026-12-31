@@ -4,8 +4,9 @@ use std::collections::HashMap;
 
 use foldhash::fast::RandomState;
 
+use thunderwall_common::{IpCidr, Ipv4Cidr, Ipv6Cidr, PortRange};
+
 use crate::CandidateMask2048;
-use crate::cidr::{Cidr, mask_ipv4, mask_ipv6};
 
 /// Compact L3/L4 packet metadata passed to the bit-vector index and evaluator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,17 +84,18 @@ struct CidrIndex {
 }
 
 impl CidrIndex {
-    fn insert(&mut self, rule_idx: usize, cidrs: &[Cidr]) {
+    fn insert(&mut self, rule_idx: usize, cidrs: &[IpCidr]) {
         if cidrs.is_empty() {
             self.any.set(rule_idx);
             return;
         }
         for cidr in cidrs {
-            match (cidr.ip_version, cidr.prefix_len) {
-                (4, 0) => self.v4_any.set(rule_idx),
-                (6, 0) => self.v6_any.set(rule_idx),
-                (4, prefix_len) => {
-                    let key = [cidr.addr[0], cidr.addr[1], cidr.addr[2], cidr.addr[3]];
+            match *cidr {
+                IpCidr::V4(v4) if v4.prefix_len() == 0 => self.v4_any.set(rule_idx),
+                IpCidr::V6(v6) if v6.prefix_len() == 0 => self.v6_any.set(rule_idx),
+                IpCidr::V4(v4) => {
+                    let prefix_len = v4.prefix_len();
+                    let key = v4.octets();
                     let map = if let Some((_, map)) = self
                         .v4_groups
                         .iter_mut()
@@ -107,7 +109,9 @@ impl CidrIndex {
                     };
                     map.entry(key).or_default().set(rule_idx);
                 }
-                (6, prefix_len) => {
+                IpCidr::V6(v6) => {
+                    let prefix_len = v6.prefix_len();
+                    let key = v6.octets();
                     let map = if let Some((_, map)) = self
                         .v6_groups
                         .iter_mut()
@@ -119,9 +123,8 @@ impl CidrIndex {
                             .push((prefix_len, HashMap::with_hasher(RandomState::default())));
                         &mut self.v6_groups.last_mut().expect("just pushed").1
                     };
-                    map.entry(cidr.addr).or_default().set(rule_idx);
+                    map.entry(key).or_default().set(rule_idx);
                 }
-                _ => {}
             }
         }
     }
@@ -139,8 +142,9 @@ impl CidrIndex {
                 mask.or_with(&self.v4_any);
                 let ip4 = [ip[0], ip[1], ip[2], ip[3]];
                 for (prefix_len, map) in &self.v4_groups {
-                    let key = mask_ipv4(ip4, *prefix_len);
-                    if let Some(bucket) = map.get(&key) {
+                    if let Ok(key) = Ipv4Cidr::new(ip4, *prefix_len)
+                        && let Some(bucket) = map.get(&key.octets())
+                    {
                         mask.or_with(bucket);
                     }
                 }
@@ -148,8 +152,9 @@ impl CidrIndex {
             6 => {
                 mask.or_with(&self.v6_any);
                 for (prefix_len, map) in &self.v6_groups {
-                    let key = mask_ipv6(*ip, *prefix_len);
-                    if let Some(bucket) = map.get(&key) {
+                    if let Ok(key) = Ipv6Cidr::new(*ip, *prefix_len)
+                        && let Some(bucket) = map.get(&key.octets())
+                    {
                         mask.or_with(bucket);
                     }
                 }
@@ -168,8 +173,8 @@ pub struct BitVectorIndex {
     proto_masks: Vec<CandidateMask2048>,
     port_any: CandidateMask2048,
     port_exact: HashMap<u16, CandidateMask2048>,
-    port_ranges: Vec<(u16, u16, CandidateMask2048)>,
-    port_range_lookup: HashMap<(u16, u16), usize>,
+    port_ranges: Vec<(PortRange, CandidateMask2048)>,
+    port_range_lookup: HashMap<PortRange, usize>,
     port_ranges_sorted: bool,
     src_cidrs: CidrIndex,
     dst_cidrs: CidrIndex,
@@ -205,10 +210,10 @@ impl BitVectorIndex {
     pub fn insert(
         &mut self,
         rule_idx: usize,
-        src_cidrs: &[Cidr],
-        dst_cidrs: &[Cidr],
+        src_cidrs: &[IpCidr],
+        dst_cidrs: &[IpCidr],
         ip_protos: &[u8],
-        dst_ports: &[(u16, u16)],
+        dst_ports: &[PortRange],
     ) {
         if ip_protos.is_empty() {
             self.proto_any.set(rule_idx);
@@ -230,19 +235,22 @@ impl BitVectorIndex {
         if dst_ports.is_empty() {
             self.port_any.set(rule_idx);
         } else {
-            for &(start, end) in dst_ports {
-                if start == 0 && end == u16::MAX {
+            for &range in dst_ports {
+                if range.is_any() {
                     self.port_any.set(rule_idx);
-                } else if start == end {
-                    self.port_exact.entry(start).or_default().set(rule_idx);
-                } else if let Some(&idx) = self.port_range_lookup.get(&(start, end)) {
-                    self.port_ranges[idx].2.set(rule_idx);
+                } else if range.start() == range.end() {
+                    self.port_exact
+                        .entry(range.start())
+                        .or_default()
+                        .set(rule_idx);
+                } else if let Some(&idx) = self.port_range_lookup.get(&range) {
+                    self.port_ranges[idx].1.set(rule_idx);
                 } else {
                     let idx = self.port_ranges.len();
                     let mut mask = CandidateMask2048::all_clear();
                     mask.set(rule_idx);
-                    self.port_ranges.push((start, end, mask));
-                    self.port_range_lookup.insert((start, end), idx);
+                    self.port_ranges.push((range, mask));
+                    self.port_range_lookup.insert(range, idx);
                     self.port_ranges_sorted = false;
                 }
             }
@@ -254,11 +262,10 @@ impl BitVectorIndex {
 
     /// Finalizes internal layout for cache-friendly lookup ordering.
     pub fn finalize(&mut self) {
-        self.port_ranges
-            .sort_unstable_by_key(|&(start, end, _)| (start, end));
+        self.port_ranges.sort_unstable_by_key(|&(range, _)| range);
         self.port_range_lookup.clear();
-        for (idx, &(start, end, _)) in self.port_ranges.iter().enumerate() {
-            self.port_range_lookup.insert((start, end), idx);
+        for (idx, &(range, _)) in self.port_ranges.iter().enumerate() {
+            self.port_range_lookup.insert(range, idx);
         }
         self.port_ranges_sorted = true;
         self.src_cidrs.finalize();
@@ -282,11 +289,11 @@ impl BitVectorIndex {
         if let Some(exact) = self.port_exact.get(&meta.dst_port) {
             port_mask.or_with(exact);
         }
-        for &(start, end, ref range_mask) in &self.port_ranges {
-            if self.port_ranges_sorted && start > meta.dst_port {
+        for &(range, ref range_mask) in &self.port_ranges {
+            if self.port_ranges_sorted && range.start() > meta.dst_port {
                 break;
             }
-            if meta.dst_port >= start && meta.dst_port <= end {
+            if range.contains(meta.dst_port) {
                 port_mask.or_with(range_mask);
             }
         }

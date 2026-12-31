@@ -4,7 +4,7 @@
 //! `InspectionPipeline` with zero cross-worker locks on the packet hot path, and commits offload
 //! verdicts via `NFQA_MARK` for `nftables` `ct mark` fast-path bypass.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Instant;
@@ -20,7 +20,7 @@ use thunderwall_io::nfqueue_abi::{
 use thunderwall_io::nfqueue_linux::NfqueueSocket;
 use thunderwall_io::parse::IP_PROTO_TCP;
 
-use crate::nft::{NFQ_MARK_BLOCK, NFQ_MARK_BLOCK_RST, allow_mark};
+use crate::nft::{AllowGen, AtomicAllowGen, NFQ_MARK_BLOCK, NFQ_MARK_BLOCK_RST};
 use crate::worker::{CommonWorkerConfig, WorkerControlMsg, WorkerCounters, WorkerHandle};
 use crate::worker_common::{
     drain_worker_control, emit_allow_verdict_if_enabled, emit_verdict_if_enabled,
@@ -36,7 +36,7 @@ pub struct NfqWorkerParams {
     pub common: CommonWorkerConfig,
     pub queue_num: u16,
     pub fail_mode: FailMode,
-    pub allow_gen: Arc<AtomicU32>,
+    pub allow_gen: Arc<AtomicAllowGen>,
 }
 
 impl std::fmt::Debug for NfqWorkerParams {
@@ -82,7 +82,7 @@ pub fn spawn_nfq_worker(params: NfqWorkerParams) -> Result<WorkerHandle, String>
 fn resolve_nfq_verdict(
     outcome: &PacketOutcome,
     send_rst: bool,
-    allow_gen: u32,
+    allow_gen: AllowGen,
 ) -> (bool, Option<u32>) {
     match (outcome.verdict, outcome.offload.as_ref()) {
         (
@@ -103,7 +103,7 @@ fn resolve_nfq_verdict(
             (true, Some(mark))
         }
         (PacketVerdict::Drop | PacketVerdict::Hold, _) => (false, None),
-        (PacketVerdict::Forward, Some(_)) => (true, Some(allow_mark(allow_gen))),
+        (PacketVerdict::Forward, Some(_)) => (true, Some(allow_gen.mark())),
         (PacketVerdict::Forward, None) => (true, None),
     }
 }
@@ -150,11 +150,8 @@ fn handle_nfq_packet(
         );
     }
 
-    let (accept, mark) = resolve_nfq_verdict(
-        &outcome,
-        params.common.send_rst,
-        params.allow_gen.load(Ordering::Relaxed),
-    );
+    let (accept, mark) =
+        resolve_nfq_verdict(&outcome, params.common.send_rst, params.allow_gen.load());
     record_nfq_counters(counters, outcome.verdict, mark);
     (accept, mark)
 }
@@ -268,6 +265,7 @@ mod tests {
 
     #[test]
     fn resolve_nfq_verdict_maps_all_outcomes() {
+        let gen5 = AllowGen::new(5).unwrap();
         assert_eq!(
             resolve_nfq_verdict(
                 &PacketOutcome {
@@ -276,7 +274,7 @@ mod tests {
                     decision: None,
                 },
                 true,
-                5
+                gen5
             ),
             (true, None)
         );
@@ -288,7 +286,7 @@ mod tests {
                     decision: None,
                 },
                 true,
-                5
+                gen5
             ),
             (false, None)
         );
@@ -300,7 +298,7 @@ mod tests {
                     decision: None,
                 },
                 true,
-                5
+                gen5
             ),
             (false, None)
         );
@@ -310,7 +308,7 @@ mod tests {
             decision: None,
         };
         assert_eq!(
-            resolve_nfq_verdict(&allow_out, true, 5),
+            resolve_nfq_verdict(&allow_out, true, gen5),
             (true, Some(0xA000_0005))
         );
         let block_out = PacketOutcome {
@@ -319,11 +317,11 @@ mod tests {
             decision: None,
         };
         assert_eq!(
-            resolve_nfq_verdict(&block_out, false, 5),
+            resolve_nfq_verdict(&block_out, false, gen5),
             (true, Some(NFQ_MARK_BLOCK))
         );
         assert_eq!(
-            resolve_nfq_verdict(&block_out, true, 5),
+            resolve_nfq_verdict(&block_out, true, gen5),
             (true, Some(NFQ_MARK_BLOCK_RST))
         );
 
@@ -334,20 +332,21 @@ mod tests {
             decision: None,
         };
         assert_eq!(
-            resolve_nfq_verdict(&udp_block_out, true, 5),
+            resolve_nfq_verdict(&udp_block_out, true, gen5),
             (true, Some(NFQ_MARK_BLOCK))
         );
     }
 
     #[test]
     fn resolve_nfq_verdict_trusts_offload_flow_key_without_parsing_payload() {
+        let gen5 = AllowGen::new(5).unwrap();
         let tcp_block = PacketOutcome {
             verdict: PacketVerdict::Drop,
             offload: Some(dummy_offload(RuleAction::Drop, IP_PROTO_TCP)),
             decision: None,
         };
         assert_eq!(
-            resolve_nfq_verdict(&tcp_block, true, 5),
+            resolve_nfq_verdict(&tcp_block, true, gen5),
             (true, Some(NFQ_MARK_BLOCK_RST))
         );
 
@@ -357,7 +356,7 @@ mod tests {
             decision: None,
         };
         assert_eq!(
-            resolve_nfq_verdict(&udp_block, true, 5),
+            resolve_nfq_verdict(&udp_block, true, gen5),
             (true, Some(NFQ_MARK_BLOCK))
         );
     }

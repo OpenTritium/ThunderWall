@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use thunderwall_common::PortRange;
 use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{
     LiveDataSetKind, LiveDataSetStore, PolicyCompiler, PolicySnapshot, RuleAction, RuleMode,
@@ -248,7 +249,7 @@ fn rule(
         src_cidrs: Vec::new(),
         dst_cidrs: Vec::new(),
         ip_protos: vec![proto],
-        dst_ports: port.map_or_else(Vec::new, |p| vec![(p, p)]),
+        dst_ports: port.map_or_else(Vec::new, |p| vec![PortRange::single(p)]),
         cel_expr: cel.to_owned(),
         action,
         mode: RuleMode::Enforce,

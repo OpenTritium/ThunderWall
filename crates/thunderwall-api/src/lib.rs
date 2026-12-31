@@ -8,7 +8,10 @@ mod file_watch;
 mod telemetry;
 
 pub use auth::{AuthError, ControlMethod, Scope, TokenAuthorizer, TokenEntry, constant_time_eq};
-pub use control::{Action, ControlError, MAX_OVERRIDE_TTL_SEC, parse_cidr};
+pub use control::{
+    Action, ControlError, MAX_OVERRIDE_TTL_SEC, OverrideOp, OverrideTarget, OverrideTtl,
+    ValidatedOverride,
+};
 pub use file_watch::{DirSnapshot, FileChangeSet, FileStamp, FileWatchConfig};
 pub use telemetry::{
     CloseReason, DualTelemetryRing, FlowEventBatch, FlowEventKind, FlowEventRecord,

@@ -3,7 +3,7 @@
 
 use std::io::Cursor;
 
-use thunderwall_common::{FACT_DNS, FACT_FET, FACT_TLS};
+use thunderwall_common::{FACT_DNS, FACT_FET, FACT_TLS, PortRange};
 use thunderwall_engine::{InspectionPipeline, PipelineConfig};
 use thunderwall_io::{PcapIo, write_pcap};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
@@ -228,7 +228,7 @@ fn pseudo_random(len: usize) -> Vec<u8> {
 fn rule(
     priority: u32,
     id: &str,
-    dst_ports: Vec<(u16, u16)>,
+    dst_ports: Vec<PortRange>,
     ip_protos: Vec<u8>,
     cel: &str,
     action: RuleAction,
@@ -281,7 +281,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
         rule(
             30,
             "drop-port53-non-dns",
-            vec![(53, 53)],
+            vec![PortRange::single(53)],
             vec![17],
             "!dns.valid_proto || fet.yes",
             RuleAction::Drop,
@@ -289,7 +289,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
         rule(
             40,
             "drop-evil-sni",
-            vec![(443, 443)],
+            vec![PortRange::single(443)],
             vec![6],
             "tls.sni.endsWith('.evil.com')",
             RuleAction::Drop,
@@ -297,7 +297,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
         rule(
             50,
             "drop-dns-mismatch",
-            vec![(443, 443)],
+            vec![PortRange::single(443)],
             vec![6],
             "dns.mismatch && tls.has_sni",
             RuleAction::Drop,
@@ -305,7 +305,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
         rule(
             60,
             "drop-blocked-http",
-            vec![(80, 80)],
+            vec![PortRange::single(80)],
             vec![6],
             "http.host == 'blocked.local'",
             RuleAction::Drop,
@@ -313,7 +313,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
         rule(
             70,
             "drop-admin-port",
-            vec![(2222, 2222)],
+            vec![PortRange::single(2222)],
             vec![6],
             "",
             RuleAction::Drop,
@@ -541,7 +541,7 @@ fn invalid_policy_triggers_compile_nack() {
     let bad = vec![rule(
         1,
         "bad",
-        vec![(443, 443)],
+        vec![PortRange::single(443)],
         vec![6],
         "tls.sni > 123",
         RuleAction::Drop,

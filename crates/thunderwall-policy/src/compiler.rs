@@ -3,7 +3,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::cidr::Cidr;
+use thunderwall_common::{IpCidr, PortRange};
+
 use crate::evict::{EvictionIndex, build_eviction_index};
 use crate::index::BitVectorIndex;
 use crate::ir::{CompiledRule, ExprArena, new_compiled_rule};
@@ -18,7 +19,7 @@ pub struct RuleSpec {
     pub src_cidrs: Vec<String>,
     pub dst_cidrs: Vec<String>,
     pub ip_protos: Vec<u8>,
-    pub dst_ports: Vec<(u16, u16)>,
+    pub dst_ports: Vec<PortRange>,
     pub cel_expr: String,
     pub action: RuleAction,
     pub mode: RuleMode,
@@ -148,7 +149,7 @@ impl PolicyCompiler {
     ///
     /// # Errors
     /// Returns [`CompileError`] if the rule count exceeds `CandidateMask2048::MAX_RULES` (2,048),
-    /// any CIDR or port range is invalid, or any CEL expression fails parsing or type checking.
+    /// any CIDR is invalid, or any CEL expression fails parsing or type checking.
     pub fn compile(
         rules: &[RuleSpec],
         default_action: RuleAction,
@@ -179,17 +180,6 @@ impl PolicyCompiler {
 
             let src_cidrs = parse_cidrs(&spec.src_cidrs, spec, orig_idx, "src_cidrs")?;
             let dst_cidrs = parse_cidrs(&spec.dst_cidrs, spec, orig_idx, "dst_cidrs")?;
-
-            for &(start, end) in &spec.dst_ports {
-                if start > end {
-                    return Err(CompileError {
-                        rule_id: spec.id.clone(),
-                        rule_index: orig_idx,
-                        code: CompileErrorCode::InvalidPortRange,
-                        detail: format!("dst_ports range start {start} > end {end}"),
-                    });
-                }
-            }
 
             let (root_expr, needed_facts) = if spec.cel_expr.trim().is_empty() {
                 (None, 0)
@@ -243,10 +233,10 @@ fn parse_cidrs(
     spec: &RuleSpec,
     orig_idx: usize,
     field_name: &str,
-) -> Result<Vec<Cidr>, CompileError> {
+) -> Result<Vec<IpCidr>, CompileError> {
     let mut parsed = Vec::with_capacity(raw.len());
     for entry in raw {
-        let cidr = Cidr::parse(entry).map_err(|err| CompileError {
+        let cidr = IpCidr::parse(entry).map_err(|err| CompileError {
             rule_id: spec.id.clone(),
             rule_index: orig_idx,
             code: CompileErrorCode::InvalidCidr,

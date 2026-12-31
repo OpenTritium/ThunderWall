@@ -4,9 +4,9 @@ use thunderwall_common::{
     FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL, FACT_WIREGUARD,
 };
 use thunderwall_policy::{
-    CandidateMask2048, Cidr, CompileErrorCode, EstablishedFingerprint, ExprArena, FactView,
-    FieldId, FieldType, MAX_EXPR_DEPTH, PacketMeta, ParseErrorKind, PolicyCompiler, RuleAction,
-    RuleMode, RuleSpec, parse_expr, parser::parse_into_arena,
+    CandidateMask2048, CompileErrorCode, EstablishedFingerprint, ExprArena, FactView, FieldId,
+    FieldType, IpCidr, MAX_EXPR_DEPTH, PacketMeta, ParseErrorKind, PolicyCompiler, PortRange,
+    RuleAction, RuleMode, RuleSpec, parse_expr, parser::parse_into_arena,
 };
 
 #[allow(clippy::struct_excessive_bools)]
@@ -521,36 +521,36 @@ fn field_ids_map_cleanly_to_types_and_fact_bits() {
 
 #[test]
 fn cidr_parsing_and_matching_ipv4_and_ipv6() {
-    let v4 = Cidr::parse("10.20.30.99/24").expect("valid v4 cidr");
-    assert_eq!(v4.addr[..4], [10, 20, 30, 0]);
-    assert!(v4.matches(&[10, 20, 30, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
-    assert!(!v4.matches(&[10, 20, 31, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+    let v4 = IpCidr::parse("10.20.30.99/24").expect("valid v4 cidr");
+    assert_eq!(v4.network_bytes_16()[..4], [10, 20, 30, 0]);
+    assert!(v4.matches_bytes(&[10, 20, 30, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+    assert!(!v4.matches_bytes(&[10, 20, 31, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
     // Version mismatch must never match even for /0.
-    let v4_any = Cidr::parse("0.0.0.0/0").expect("valid v4 /0");
-    assert!(!v4_any.matches(&[0; 16], 6));
-    assert!(v4_any.matches(&[1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+    let v4_any = IpCidr::parse("0.0.0.0/0").expect("valid v4 /0");
+    assert!(!v4_any.matches_bytes(&[0; 16], 6));
+    assert!(v4_any.matches_bytes(&[1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
 
     let v4_dirty_tail = [10, 20, 30, 4, 0xff, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    assert!(v4.matches(&v4_dirty_tail, 4));
+    assert!(v4.matches_bytes(&v4_dirty_tail, 4));
 
-    let v4_host = Cidr::parse("192.0.2.5/32").expect("valid v4 /32");
-    assert!(v4_host.matches(&[192, 0, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
-    assert!(!v4_host.matches(&[192, 0, 2, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+    let v4_host = IpCidr::parse("192.0.2.5/32").expect("valid v4 /32");
+    assert!(v4_host.matches_bytes(&[192, 0, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+    assert!(!v4_host.matches_bytes(&[192, 0, 2, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
 
-    let v6 = Cidr::parse("2001:db8:abcd::1234/48").expect("valid v6 /48");
+    let v6 = IpCidr::parse("2001:db8:abcd::1234/48").expect("valid v6 /48");
     let v6_hit = [
         0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9,
     ];
     let v6_miss = [
         0x20, 0x01, 0x0d, 0xb8, 0xab, 0xce, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9,
     ];
-    assert!(v6.matches(&v6_hit, 6));
-    assert!(!v6.matches(&v6_miss, 6));
-    assert!(!v6.matches(&v6_hit, 4));
+    assert!(v6.matches_bytes(&v6_hit, 6));
+    assert!(!v6.matches_bytes(&v6_miss, 6));
+    assert!(!v6.matches_bytes(&v6_hit, 4));
 
-    let v6_any = Cidr::parse("::/0").expect("valid v6 /0");
-    assert!(v6_any.matches(&v6_miss, 6));
-    assert!(!v6_any.matches(&[10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+    let v6_any = IpCidr::parse("::/0").expect("valid v6 /0");
+    assert!(v6_any.matches_bytes(&v6_miss, 6));
+    assert!(!v6_any.matches_bytes(&[10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
 
     // Reject malformed prefixes and IPs.
     for bad in [
@@ -566,7 +566,7 @@ fn cidr_parsing_and_matching_ipv4_and_ipv6() {
         "",
         "10.0.0.1/24/1",
     ] {
-        assert!(Cidr::parse(bad).is_err(), "expected error for {bad:?}");
+        assert!(IpCidr::parse(bad).is_err(), "expected error for {bad:?}");
     }
 }
 
@@ -698,12 +698,8 @@ fn parser_and_compiler_reject_invalid_inputs_deterministically() {
     assert_eq!(err.rule_id, "r_cidr");
     assert_eq!(err.rule_index, 0);
 
-    // Reversed port range.
-    let mut bad_port = rule("r_port", 10, "", RuleAction::Drop);
-    bad_port.dst_ports.push((443, 80));
-    let err = PolicyCompiler::compile(&[bad_port], RuleAction::Allow).expect_err("reversed port");
-    assert_eq!(err.code, CompileErrorCode::InvalidPortRange);
-    assert_eq!(err.rule_id, "r_port");
+    // Reversed port range is unrepresentable by PortRange.
+    assert!(PortRange::new(443, 80).is_none());
 
     // >2,048 rules rejected.
     let too_many: Vec<RuleSpec> = (0..=CandidateMask2048::MAX_RULES)
@@ -816,7 +812,7 @@ fn lazy_dpi_skips_callback_on_l3_l4_hit_and_requests_exact_missing_bits() {
     let mut fast_drop = rule("fast_drop", 10, "", RuleAction::Drop);
     fast_drop.src_cidrs = vec!["198.51.100.0/24".to_string()];
     fast_drop.ip_protos = vec![6];
-    fast_drop.dst_ports = vec![(443, 443)];
+    fast_drop.dst_ports = vec![PortRange::single(443)];
 
     let mut tls_rule = rule(
         "tls_block",
@@ -826,7 +822,7 @@ fn lazy_dpi_skips_callback_on_l3_l4_hit_and_requests_exact_missing_bits() {
     );
     tls_rule.mode = RuleMode::Shadow;
     tls_rule.ip_protos = vec![6];
-    tls_rule.dst_ports = vec![(443, 443)];
+    tls_rule.dst_ports = vec![PortRange::single(443)];
 
     let dns_rule = rule(
         "dns_rule",
@@ -920,14 +916,14 @@ fn synthesize_overlapping_rules(rng: &mut XorShift64, protos: [u8; 4]) -> Vec<Ru
         "fd00::/8",
         "::/0",
     ];
-    let port_choices: [(u16, u16); 7] = [
-        (53, 53),
-        (80, 80),
-        (443, 443),
-        (8000, 8100),
-        (1024, 65535),
-        (0, 1023),
-        (0, 65535),
+    let port_choices: [PortRange; 7] = [
+        PortRange::single(53),
+        PortRange::single(80),
+        PortRange::single(443),
+        PortRange::new(8000, 8100).expect("valid range"),
+        PortRange::new(1024, 65535).expect("valid range"),
+        PortRange::new(0, 1023).expect("valid range"),
+        PortRange::ANY,
     ];
     let exprs = [
         "",
@@ -1090,7 +1086,7 @@ fn scale_sanity_50_vs_2000_rules_keeps_candidates_checked_single_digit() {
                 src_cidrs: vec![format!("10.{octet2}.{octet3}.0/24")],
                 dst_cidrs: vec![format!("172.16.{octet3}.0/24")],
                 ip_protos: vec![proto],
-                dst_ports: vec![(dst_port, dst_port)],
+                dst_ports: vec![PortRange::single(dst_port)],
                 cel_expr: if i % 4 == 0 {
                     "tls.sni.endsWith('.example.com')".to_string()
                 } else {
@@ -1187,7 +1183,11 @@ fn edge_cases_flipped_literals_ip_equality_empty_in_rollback_and_long_chains() {
         {
             let mut r = rule("v4_any_only", 4, "", RuleAction::Allow);
             r.src_cidrs = vec!["0.0.0.0/0".to_string()];
-            r.dst_ports = vec![(10, 50_000), (100, 200), (500, 600)];
+            r.dst_ports = vec![
+                PortRange::new(10, 50_000).expect("valid range"),
+                PortRange::new(100, 200).expect("valid range"),
+                PortRange::new(500, 600).expect("valid range"),
+            ];
             r
         },
         rule("wildcard_any_ver", 5, "", RuleAction::Drop),
@@ -1225,7 +1225,7 @@ fn edge_cases_flipped_literals_ip_equality_empty_in_rollback_and_long_chains() {
     let max_rules: Vec<RuleSpec> = (0..CandidateMask2048::MAX_RULES)
         .map(|i| {
             let mut r = rule(&format!("m{i}"), i as u32, "", RuleAction::Allow);
-            r.dst_ports = vec![(10_000 + i as u16, 10_000 + i as u16)];
+            r.dst_ports = vec![PortRange::single(10_000 + i as u16)];
             r
         })
         .collect();

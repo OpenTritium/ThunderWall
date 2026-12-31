@@ -1,6 +1,6 @@
 //! Live-path contract of `InspectionPipeline::inspect_frame`: per-frame verdict + L0 offload hint.
 
-use thunderwall_common::CanonicalFlowKey;
+use thunderwall_common::{CanonicalFlowKey, PortRange};
 use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
@@ -129,7 +129,7 @@ fn spec(id: &str, dst_port: u16, proto: u8, cel: &str, mode: RuleMode) -> RuleSp
         src_cidrs: Vec::new(),
         dst_cidrs: Vec::new(),
         ip_protos: vec![proto],
-        dst_ports: vec![(dst_port, dst_port)],
+        dst_ports: vec![PortRange::single(dst_port)],
         cel_expr: cel.to_string(),
         action: RuleAction::Drop,
         mode,
@@ -1255,7 +1255,7 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![6],
-            dst_ports: vec![(443, 443)],
+            dst_ports: vec![PortRange::single(443)],
             cel_expr: "tls.sni == 'vip.test'".to_string(),
             action: RuleAction::Allow,
             mode: RuleMode::Enforce,
@@ -1268,7 +1268,7 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![6],
-            dst_ports: vec![(443, 443)],
+            dst_ports: vec![PortRange::single(443)],
             cel_expr: format!("tcp.ja4t == '{linux_fp}'"),
             action: RuleAction::Drop,
             mode: RuleMode::Enforce,
@@ -1335,7 +1335,7 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![6],
-            dst_ports: vec![(443, 443)],
+            dst_ports: vec![PortRange::single(443)],
             cel_expr: "tcp.ja4t != '65535_2-1-3-1-1-8-4_1460_6'".to_string(),
             action: RuleAction::Drop,
             mode: RuleMode::Enforce,
@@ -1348,7 +1348,7 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![6],
-            dst_ports: vec![(443, 443)],
+            dst_ports: vec![PortRange::single(443)],
             cel_expr: "tls.sni == 'evil.test'".to_string(),
             action: RuleAction::Drop,
             mode: RuleMode::Enforce,
@@ -1862,7 +1862,7 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
         src_cidrs: Vec::new(),
         dst_cidrs: Vec::new(),
         ip_protos: vec![6],
-        dst_ports: vec![(443, 443)],
+        dst_ports: vec![PortRange::single(443)],
         cel_expr: "tls.sni == 'good.example'".to_string(),
         action: RuleAction::Allow,
         mode: RuleMode::Enforce,
@@ -1875,7 +1875,7 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
         src_cidrs: Vec::new(),
         dst_cidrs: Vec::new(),
         ip_protos: vec![6],
-        dst_ports: vec![(80, 80)],
+        dst_ports: vec![PortRange::single(80)],
         cel_expr: "src.ip == '10.0.0.10'".to_string(),
         action: RuleAction::Allow,
         mode: RuleMode::Enforce,
@@ -1888,7 +1888,7 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
         src_cidrs: Vec::new(),
         dst_cidrs: Vec::new(),
         ip_protos: vec![17],
-        dst_ports: vec![(53, 53)],
+        dst_ports: vec![PortRange::single(53)],
         cel_expr: "dns.valid_proto == true".to_string(),
         action: RuleAction::Allow,
         mode: RuleMode::Enforce,

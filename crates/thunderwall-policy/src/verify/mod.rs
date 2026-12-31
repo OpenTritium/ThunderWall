@@ -17,7 +17,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::cidr::Cidr;
+use thunderwall_common::{IpCidr, PortRange};
+
 use crate::compiler::PolicySnapshot;
 
 use expr_eq::{expr_covers, is_const_false};
@@ -70,10 +71,10 @@ pub enum InvariantExpectation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyInvariant {
     pub name: String,
-    pub src_cidrs: Vec<Cidr>,
-    pub dst_cidrs: Vec<Cidr>,
+    pub src_cidrs: Vec<IpCidr>,
+    pub dst_cidrs: Vec<IpCidr>,
     pub ip_protos: Vec<u8>,
-    pub dst_ports: Vec<(u16, u16)>,
+    pub dst_ports: Vec<PortRange>,
     pub expectation: InvariantExpectation,
 }
 

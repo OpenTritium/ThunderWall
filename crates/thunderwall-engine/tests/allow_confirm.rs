@@ -2,7 +2,7 @@
 //! - P0.1: bidirectional peer confirmation before offloading TCP `ALLOW` to L0
 //! - P0.2: never offload plaintext `http.*` flows to L0 `ALLOW_FLOW_MAP` (keep-alive inspection)
 
-use thunderwall_common::CanonicalFlowKey;
+use thunderwall_common::{CanonicalFlowKey, PortRange};
 use thunderwall_dpi::{
     Aes128, QUIC_VERSION_1, QUIC_VERSION_2, QuicCid, QuicInitialKeys, QuicVersion,
 };
@@ -312,7 +312,7 @@ fn rule(id: &str, dst_port: u16, proto: u8, cel: &str) -> RuleSpec {
         src_cidrs: Vec::new(),
         dst_cidrs: Vec::new(),
         ip_protos: vec![proto],
-        dst_ports: vec![(dst_port, dst_port)],
+        dst_ports: vec![PortRange::single(dst_port)],
         cel_expr: cel.to_string(),
         action: RuleAction::Drop,
         mode: RuleMode::Enforce,

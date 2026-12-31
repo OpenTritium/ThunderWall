@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use buffa::EnumValue;
-use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
+use thunderwall_api::{OverrideTarget, Scope, TokenAuthorizer, TokenEntry, ValidatedOverride};
 use thunderwall_l2::heuristics::{HeuristicConfig, HeuristicEngine, HeuristicKind, Hll64};
 use thunderwall_l2::{
     AutoEscalator, ConnectRpcClient, EscalatorConfig, IpAllowlist, RpcClientConfig, RpcEndpoint,
@@ -13,21 +13,19 @@ use thunderwall_l2::{
 };
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
-use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
     Action, ControlPlaneHook, DataSetDelta, EngineState, FlowEvent, FlowEventBatch, FlowKey,
-    FlowOverrideRequest, FlowVerdict, HookError, ThunderwallRpcService, build_router_for_service,
-    serve_uds,
+    FlowVerdict, HookError, ThunderwallRpcService, build_router_for_service, serve_uds,
 };
 use tokio::sync::{oneshot, watch};
 
 #[derive(Debug, Default)]
 struct RecordingHook {
-    overrides: Mutex<Vec<FlowOverrideRequest>>,
+    overrides: Mutex<Vec<ValidatedOverride>>,
 }
 
 impl RecordingHook {
-    fn captured(&self) -> Vec<FlowOverrideRequest> {
+    fn captured(&self) -> Vec<ValidatedOverride> {
         self.overrides.lock().expect("lock").clone()
     }
 }
@@ -46,7 +44,7 @@ impl ControlPlaneHook for RecordingHook {
     fn on_upsert_override(
         &self,
         _override_id: u64,
-        req: &FlowOverrideRequest,
+        req: &ValidatedOverride,
     ) -> Result<(), HookError> {
         self.overrides.lock().expect("lock").push(req.clone());
         Ok(())
@@ -498,9 +496,9 @@ async fn end_to_end_heuristics_subscribe_allow_verdicts_and_respect_shadow_mode(
     assert_eq!(captured.len(), 1);
     assert_eq!(
         captured[0].target,
-        Some(OverrideTarget::Ip("10.1.0.50".to_owned()))
+        OverrideTarget::Ip("10.1.0.50".parse().unwrap())
     );
-    assert_eq!(captured[0].ttl_sec, 90);
+    assert_eq!(captured[0].op.ttl_sec(), 90);
     assert!(captured[0].reason.starts_with("tw-l2:heuristic:stratum:"));
 
     let _ = en_tx.send(true);

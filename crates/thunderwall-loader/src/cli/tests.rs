@@ -12,9 +12,11 @@ fn parse_xdp_mode_accepts_drv_and_skb_and_rejects_unknown() {
 
 #[test]
 fn parse_cpu_assignment_validates_conflicts_and_queue_count() {
-    assert!(parse_cpu_assignment(Some(1), Some(vec![1, 2]), 1).is_err());
-    assert!(parse_cpu_assignment(None, Some(vec![1]), 2).is_err());
-    assert_eq!(parse_cpu_assignment(Some(1), None, 1), Ok(Some(vec![1])));
+    let q1 = QueueCount::ONE;
+    let q2 = QueueCount::new(2).unwrap();
+    assert!(parse_cpu_assignment(Some(1), Some(vec![1, 2]), q1).is_err());
+    assert!(parse_cpu_assignment(None, Some(vec![1]), q2).is_err());
+    assert_eq!(parse_cpu_assignment(Some(1), None, q1), Ok(Some(vec![1])));
 }
 
 #[test]
@@ -126,11 +128,25 @@ fn parse_nfqueue_modes_validate_flags_and_safety_guards() {
         .map(str::to_owned),
     )
     .unwrap();
-    assert_eq!(host.mode, DeployMode::Host);
-    assert!(host.manage_nft);
-    assert_eq!(host.allow_mgmt_ports, vec![22]);
-    assert_eq!(host.nfq_base, 10);
-    assert_eq!(host.queues, 2);
+    let ModeConfig::Nfqueue(nfq) = host.mode else {
+        panic!("expected nfqueue mode config");
+    };
+    assert!(nfq.manage_nft);
+    match &nfq.topology {
+        NfqTopology::Host {
+            iface,
+            mgmt_tcp_ports,
+            allow_host_default_drop,
+        } => {
+            assert!(iface.is_none());
+            assert_eq!(mgmt_tcp_ports, &vec![NonZeroU16::new(22).unwrap()]);
+            assert!(!allow_host_default_drop);
+        }
+        NfqTopology::SideRouter { .. } => panic!("expected host topology"),
+    }
+    assert_eq!(nfq.queue_range.base(), 10);
+    assert_eq!(nfq.queue_range.queues().get(), 2);
+    assert_eq!(host.queues.get(), 2);
 
     // Host default-drop requires explicit confirmation.
     assert!(
@@ -171,9 +187,17 @@ fn parse_nfqueue_modes_validate_flags_and_safety_guards() {
         .map(str::to_owned),
     )
     .unwrap();
-    assert_eq!(sr.mode, DeployMode::SideRouter);
-    assert!(sr.no_snat);
-    assert_eq!(sr.nft_table, "tw_sr");
+    let ModeConfig::Nfqueue(nfq) = sr.mode else {
+        panic!("expected nfqueue mode config");
+    };
+    assert!(matches!(
+        nfq.topology,
+        NfqTopology::SideRouter {
+            snat_ipv4: false,
+            ..
+        }
+    ));
+    assert_eq!(nfq.nft_table.as_str(), "tw_sr");
 }
 
 #[test]
@@ -326,7 +350,10 @@ fn span_alias_repeatable_flags_and_feature_flags_parse_correctly() {
             .map(str::to_owned),
     )
     .unwrap();
-    assert_eq!(span_cfg.mode, DeployMode::Span);
+    assert!(matches!(
+        span_cfg.mode,
+        ModeConfig::Xdp(ref x) if x.deploy_mode == XdpDeployMode::PassiveSpan
+    ));
     assert!(!span_cfg.eager_tls_fingerprints);
     assert_eq!(span_cfg.fail_mode, FailMode::Closed);
     assert_eq!(span_cfg.deny_snis, vec!["a.example", "b.example"]);
@@ -339,16 +366,17 @@ fn span_alias_repeatable_flags_and_feature_flags_parse_correctly() {
         )
         .is_err()
     );
-    assert_eq!(
-        parse_args_from(
-            base.into_iter()
-                .chain(["--mode", "span", "--span"])
-                .map(str::to_owned),
-        )
-        .unwrap()
-        .mode,
-        DeployMode::Span
-    );
+    let ModeConfig::Xdp(span_xdp) = parse_args_from(
+        base.into_iter()
+            .chain(["--mode", "span", "--span"])
+            .map(str::to_owned),
+    )
+    .unwrap()
+    .mode
+    else {
+        panic!("expected xdp mode config");
+    };
+    assert_eq!(span_xdp.deploy_mode, XdpDeployMode::PassiveSpan);
     assert!(
         parse_args_from(
             ["--mode", "host", "--allow-mgmt-port", "0"]
@@ -466,4 +494,54 @@ fn nfqueue_modes_reject_loopback_iface() {
     )
     .unwrap_err();
     assert!(sr_err.contains("'lo'"), "unexpected error: {sr_err}");
+}
+
+#[test]
+fn deny_cidr_parses_masked_ip_cidrs_and_rejects_invalid_inputs() {
+    let cfg = parse_args_from(
+        [
+            "--mode",
+            "host",
+            "--deny-cidr",
+            "192.0.2.55/24",
+            "--deny-cidr",
+            "2001:db8:abcd::ffff/48",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.deny_cidrs,
+        vec![
+            IpCidr::parse("192.0.2.0/24").unwrap(),
+            IpCidr::parse("2001:db8:abcd::/48").unwrap(),
+        ]
+    );
+    for bad in ["192.0.2.1", "192.0.2.0/33", "2001:db8::/129", "not-a-cidr"] {
+        assert!(
+            parse_args_from(
+                ["--mode", "host", "--deny-cidr", bad]
+                    .into_iter()
+                    .map(str::to_owned),
+            )
+            .is_err(),
+            "expected --deny-cidr to reject {bad:?}"
+        );
+    }
+    assert!(
+        parse_args_from(
+            [
+                "--bpf-obj",
+                "/tmp/x.o",
+                "--iface-a",
+                "eth0\"; drop",
+                "--iface-b",
+                "eth1",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .is_err()
+    );
 }

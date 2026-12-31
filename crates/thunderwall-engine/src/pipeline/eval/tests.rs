@@ -1,5 +1,5 @@
 use thunderwall_common::{
-    CanonicalFlowKey, DomainHash, Etld1Hash, FACT_TLS, Ja4Hash, MonotonicSec,
+    CanonicalFlowKey, DomainHash, Etld1Hash, FACT_TLS, Ja4Hash, MonotonicSec, PortRange,
 };
 use thunderwall_dpi::Stage2Idx;
 use thunderwall_io::parse::TCP_SYN;
@@ -20,7 +20,7 @@ fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![6],
-            dst_ports: vec![(443, 443)],
+            dst_ports: vec![PortRange::single(443)],
             cel_expr: "tls.sni == 'blocked.example'".to_string(),
             action: RuleAction::Drop,
             mode: RuleMode::Enforce,
@@ -290,7 +290,7 @@ fn tcp_and_dns_policy() -> PolicySnapshot {
                 src_cidrs: Vec::new(),
                 dst_cidrs: Vec::new(),
                 ip_protos: vec![6],
-                dst_ports: vec![(443, 443)],
+                dst_ports: vec![PortRange::single(443)],
                 cel_expr: "tls.sni == 'blocked.example'".to_string(),
                 action: RuleAction::Drop,
                 mode: RuleMode::Enforce,
@@ -303,7 +303,7 @@ fn tcp_and_dns_policy() -> PolicySnapshot {
                 src_cidrs: Vec::new(),
                 dst_cidrs: Vec::new(),
                 ip_protos: vec![17],
-                dst_ports: vec![(53, 53)],
+                dst_ports: vec![PortRange::single(53)],
                 cel_expr: "dns.qname == 'bad.example'".to_string(),
                 action: RuleAction::Drop,
                 mode: RuleMode::Enforce,
@@ -369,7 +369,7 @@ fn default_deny_syn_and_stage2_exhaustion_return_committed_decisions_only() {
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![6],
-            dst_ports: vec![(443, 443)],
+            dst_ports: vec![PortRange::single(443)],
             cel_expr: "true".to_string(),
             action: RuleAction::Allow,
             mode: RuleMode::Enforce,
@@ -406,7 +406,7 @@ fn default_deny_syn_and_stage2_exhaustion_return_committed_decisions_only() {
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![6],
-            dst_ports: vec![(443, 443)],
+            dst_ports: vec![PortRange::single(443)],
             cel_expr: "dpi.truncated".to_string(),
             action: RuleAction::Drop,
             mode: RuleMode::Enforce,

@@ -16,12 +16,11 @@ use aya::Pod;
 use aya::maps::{Array, HashMap, Map, MapData};
 #[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
+use thunderwall_api::OverrideTarget;
 use thunderwall_common::WorkerState;
 use thunderwall_io::afxdp_linux::AfXdpSocket;
 use thunderwall_io::umem::FramePool;
 use thunderwall_policy::{LiveDataSetStore, PolicySnapshot};
-
-use crate::control_bridge::OverrideTargetSpec;
 
 mod frag;
 mod l1;
@@ -43,7 +42,7 @@ pub enum WorkerControlMsg {
     },
     #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
     InjectRst {
-        target: OverrideTargetSpec,
+        target: OverrideTarget,
         ack: mpsc::SyncSender<usize>,
     },
 }
@@ -168,7 +167,7 @@ pub fn broadcast_datasets(
 #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
 pub fn broadcast_inject_rst(
     workers: &[WorkerHandle],
-    target: OverrideTargetSpec,
+    target: OverrideTarget,
     timeout: Duration,
 ) -> usize {
     let mut total = 0usize;

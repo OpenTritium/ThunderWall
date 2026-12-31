@@ -1,19 +1,20 @@
 //! Owned Stage 0, override, and per-CPU flow stats eBPF map handles.
 
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use aya::Ebpf;
 use aya::maps::lpm_trie::Key as LpmKey;
 use aya::maps::{Array, HashMap, LpmTrie, MapData, MapError, PerCpuHashMap};
+use thunderwall_api::OverrideTarget;
 #[cfg(feature = "rpc")]
 use thunderwall_api::{DualTelemetryRing, StatsDeltaTracker};
-use thunderwall_common::BlockFlowVal;
+use thunderwall_common::{BlockFlowVal, IpCidr, Ipv4Cidr, Ipv6Cidr};
 
 #[cfg(feature = "rpc")]
 use crate::control_bridge::poll_flow_stats_batch;
 use crate::control_bridge::{
-    CanonicalOverrideKey, DataSetMapOps, OverrideOps, OverrideTargetSpec, OverrideTracker,
-    PodBlock, PodFlowStats, PodGlobalCfg, PodKey,
+    DataSetMapOps, OverrideOps, OverrideTracker, PodBlock, PodFlowStats, PodGlobalCfg, PodKey,
 };
 
 #[cfg(feature = "rpc")]
@@ -171,43 +172,41 @@ impl LiveControlMaps {
         let mut count = 0usize;
         for item in &self.override_flow {
             let (key, val) = item.map_err(|e| map_err_string("iter OVERRIDE_FLOW_MAP", &e))?;
-            tracker.seed_existing(OverrideTargetSpec::Flow(key.0), val.0.expire_sec);
+            tracker.seed_existing(OverrideTarget::Flow(key.0), val.0.expire_sec);
             count += 1;
         }
         for item in &self.override_ipv4 {
             let (ip, val) = item.map_err(|e| map_err_string("iter OVERRIDE_IPV4_MAP", &e))?;
-            tracker.seed_existing(OverrideTargetSpec::Ipv4(ip), val.0.expire_sec);
+            tracker.seed_existing(
+                OverrideTarget::Ip(IpAddr::V4(Ipv4Addr::from(ip))),
+                val.0.expire_sec,
+            );
             count += 1;
         }
         for item in &self.override_ipv6 {
             let (ip, val) = item.map_err(|e| map_err_string("iter OVERRIDE_IPV6_MAP", &e))?;
-            tracker.seed_existing(OverrideTargetSpec::Ipv6(ip), val.0.expire_sec);
+            tracker.seed_existing(
+                OverrideTarget::Ip(IpAddr::V6(Ipv6Addr::from(ip))),
+                val.0.expire_sec,
+            );
             count += 1;
         }
         for item in &self.override_cidr_v4 {
             let (key, val) = item.map_err(|e| map_err_string("iter OVERRIDE_CIDR_V4", &e))?;
             let prefix_len = u8::try_from(key.prefix_len())
                 .map_err(|_| format!("invalid OVERRIDE_CIDR_V4 prefix_len {}", key.prefix_len()))?;
-            tracker.seed_existing(
-                OverrideTargetSpec::CidrV4 {
-                    prefix_len,
-                    addr: key.data(),
-                },
-                val.0.expire_sec,
-            );
+            let cidr = Ipv4Cidr::new(key.data(), prefix_len)
+                .map_err(|err| format!("invalid OVERRIDE_CIDR_V4 key: {err}"))?;
+            tracker.seed_existing(OverrideTarget::Cidr(IpCidr::V4(cidr)), val.0.expire_sec);
             count += 1;
         }
         for item in &self.override_cidr_v6 {
             let (key, val) = item.map_err(|e| map_err_string("iter OVERRIDE_CIDR_V6", &e))?;
             let prefix_len = u8::try_from(key.prefix_len())
                 .map_err(|_| format!("invalid OVERRIDE_CIDR_V6 prefix_len {}", key.prefix_len()))?;
-            tracker.seed_existing(
-                OverrideTargetSpec::CidrV6 {
-                    prefix_len,
-                    addr: key.data(),
-                },
-                val.0.expire_sec,
-            );
+            let cidr = Ipv6Cidr::new(key.data(), prefix_len)
+                .map_err(|err| format!("invalid OVERRIDE_CIDR_V6 key: {err}"))?;
+            tracker.seed_existing(OverrideTarget::Cidr(IpCidr::V6(cidr)), val.0.expire_sec);
             count += 1;
         }
         Ok(count)
@@ -273,56 +272,62 @@ fn remove_lpm_tracked<K: aya::Pod + Copy + Eq + std::hash::Hash, V: aya::Pod>(
 }
 
 impl OverrideOps for LiveControlMaps {
-    fn put_override(
-        &mut self,
-        key: &CanonicalOverrideKey,
-        val: &BlockFlowVal,
-    ) -> Result<(), String> {
+    fn put_override(&mut self, key: &OverrideTarget, val: &BlockFlowVal) -> Result<(), String> {
         let pod_val = PodBlock(*val);
         match *key {
-            CanonicalOverrideKey::Flow(k) => self
+            OverrideTarget::Flow(k) => self
                 .override_flow
                 .insert(&PodKey(k), &pod_val, 0)
                 .map_err(|e| map_err_string("insert OVERRIDE_FLOW_MAP", &e)),
-            CanonicalOverrideKey::Ipv4(ip) => self
+            OverrideTarget::Ip(IpAddr::V4(ip)) => self
                 .override_ipv4
-                .insert(&ip, &pod_val, 0)
+                .insert(&ip.octets(), &pod_val, 0)
                 .map_err(|e| map_err_string("insert OVERRIDE_IPV4_MAP", &e)),
-            CanonicalOverrideKey::Ipv6(ip) => self
+            OverrideTarget::Ip(IpAddr::V6(ip)) => self
                 .override_ipv6
-                .insert(&ip, &pod_val, 0)
+                .insert(&ip.octets(), &pod_val, 0)
                 .map_err(|e| map_err_string("insert OVERRIDE_IPV6_MAP", &e)),
-            CanonicalOverrideKey::CidrV4 { prefix_len, addr } => self
+            OverrideTarget::Cidr(IpCidr::V4(cidr)) => self
                 .override_cidr_v4
-                .insert(&LpmKey::new(u32::from(prefix_len), addr), &pod_val, 0)
+                .insert(
+                    &LpmKey::new(u32::from(cidr.prefix_len()), cidr.octets()),
+                    &pod_val,
+                    0,
+                )
                 .map_err(|e| map_err_string("insert OVERRIDE_CIDR_V4", &e)),
-            CanonicalOverrideKey::CidrV6 { prefix_len, addr } => self
+            OverrideTarget::Cidr(IpCidr::V6(cidr)) => self
                 .override_cidr_v6
-                .insert(&LpmKey::new(u32::from(prefix_len), addr), &pod_val, 0)
+                .insert(
+                    &LpmKey::new(u32::from(cidr.prefix_len()), cidr.octets()),
+                    &pod_val,
+                    0,
+                )
                 .map_err(|e| map_err_string("insert OVERRIDE_CIDR_V6", &e)),
         }
     }
 
-    fn delete_override(&mut self, key: &CanonicalOverrideKey) -> Result<bool, String> {
+    fn delete_override(&mut self, key: &OverrideTarget) -> Result<bool, String> {
         match *key {
-            CanonicalOverrideKey::Flow(k) => remove_or_enoent(
+            OverrideTarget::Flow(k) => remove_or_enoent(
                 self.override_flow.remove(&PodKey(k)),
                 "remove OVERRIDE_FLOW_MAP",
             ),
-            CanonicalOverrideKey::Ipv4(ip) => {
-                remove_or_enoent(self.override_ipv4.remove(&ip), "remove OVERRIDE_IPV4_MAP")
-            }
-            CanonicalOverrideKey::Ipv6(ip) => {
-                remove_or_enoent(self.override_ipv6.remove(&ip), "remove OVERRIDE_IPV6_MAP")
-            }
-            CanonicalOverrideKey::CidrV4 { prefix_len, addr } => remove_or_enoent(
+            OverrideTarget::Ip(IpAddr::V4(ip)) => remove_or_enoent(
+                self.override_ipv4.remove(&ip.octets()),
+                "remove OVERRIDE_IPV4_MAP",
+            ),
+            OverrideTarget::Ip(IpAddr::V6(ip)) => remove_or_enoent(
+                self.override_ipv6.remove(&ip.octets()),
+                "remove OVERRIDE_IPV6_MAP",
+            ),
+            OverrideTarget::Cidr(IpCidr::V4(cidr)) => remove_or_enoent(
                 self.override_cidr_v4
-                    .remove(&LpmKey::new(u32::from(prefix_len), addr)),
+                    .remove(&LpmKey::new(u32::from(cidr.prefix_len()), cidr.octets())),
                 "remove OVERRIDE_CIDR_V4",
             ),
-            CanonicalOverrideKey::CidrV6 { prefix_len, addr } => remove_or_enoent(
+            OverrideTarget::Cidr(IpCidr::V6(cidr)) => remove_or_enoent(
                 self.override_cidr_v6
-                    .remove(&LpmKey::new(u32::from(prefix_len), addr)),
+                    .remove(&LpmKey::new(u32::from(cidr.prefix_len()), cidr.octets())),
                 "remove OVERRIDE_CIDR_V6",
             ),
         }

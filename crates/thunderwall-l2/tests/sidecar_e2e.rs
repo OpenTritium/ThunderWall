@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use buffa::EnumValue;
-use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
+use thunderwall_api::{
+    OverrideOp, OverrideTarget, OverrideTtl, Scope, TokenAuthorizer, TokenEntry, ValidatedOverride,
+};
+use thunderwall_common::IpCidr;
 use thunderwall_l2::webhook::serve_webhook_listener;
 use thunderwall_l2::{
     AutoEscalator, ConnectRpcClient, ControlClient, EscalatorConfig, IpAllowlist, RpcClientConfig,
@@ -13,11 +16,9 @@ use thunderwall_l2::{
 };
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
-use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
     Action, ControlPlaneHook, DataSetDelta, EngineState, FlowEvent, FlowEventBatch, FlowKey,
-    FlowOverrideRequest, FlowVerdict, HookError, ThunderwallRpcService, build_router_for_service,
-    serve_uds,
+    FlowVerdict, HookError, ThunderwallRpcService, build_router_for_service, serve_uds,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -25,11 +26,11 @@ use tokio::sync::{oneshot, watch};
 
 #[derive(Debug, Default)]
 struct RecordingHook {
-    overrides: Mutex<Vec<FlowOverrideRequest>>,
+    overrides: Mutex<Vec<ValidatedOverride>>,
 }
 
 impl RecordingHook {
-    fn captured(&self) -> Vec<FlowOverrideRequest> {
+    fn captured(&self) -> Vec<ValidatedOverride> {
         self.overrides.lock().expect("lock").clone()
     }
 }
@@ -48,7 +49,7 @@ impl ControlPlaneHook for RecordingHook {
     fn on_upsert_override(
         &self,
         _override_id: u64,
-        req: &FlowOverrideRequest,
+        req: &ValidatedOverride,
     ) -> Result<(), HookError> {
         self.overrides.lock().expect("lock").push(req.clone());
         Ok(())
@@ -80,12 +81,16 @@ fn allowlist_protects_cidrs_bare_ips_unspecified_and_multicast() {
     assert!(!al.is_protected_ip("2001:db9::1".parse().unwrap()));
 
     // CIDR overlap checks (supernet, subnet, exact, /0, multicast, disjoint)
-    assert!(al.is_protected_cidr("10.1.0.0/16").unwrap());
-    assert!(al.is_protected_cidr("10.1.0.128/25").unwrap());
-    assert!(al.is_protected_cidr("0.0.0.0/0").unwrap());
-    assert!(al.is_protected_cidr("224.0.0.0/8").unwrap());
-    assert!(!al.is_protected_cidr("198.51.100.0/24").unwrap());
-    assert!(al.is_protected_cidr("not-a-cidr").is_err());
+    assert!(al.is_protected_cidr(IpCidr::parse("10.1.0.0/16").unwrap()));
+    assert!(al.is_protected_cidr(IpCidr::parse("10.1.0.128/25").unwrap()));
+    assert!(al.is_protected_cidr(IpCidr::parse("0.0.0.0/0").unwrap()));
+    assert!(al.is_protected_cidr(IpCidr::parse("224.0.0.0/8").unwrap()));
+    assert!(al.is_protected_cidr(IpCidr::parse("192.0.0.0/2").unwrap()));
+    assert!(al.is_protected_cidr(IpCidr::parse("fe00::/7").unwrap()));
+    assert!(al.is_protected_cidr(IpCidr::parse("0.0.0.1/24").unwrap()));
+    assert!(al.is_protected_cidr(IpCidr::parse("::/0").unwrap()));
+    assert!(!al.is_protected_cidr(IpCidr::parse("198.51.100.0/24").unwrap()));
+    assert!(IpCidr::parse("not-a-cidr").is_err());
 }
 
 #[test]
@@ -368,10 +373,15 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
     assert_eq!(captured.len(), 1);
     assert_eq!(
         captured[0].target,
-        Some(OverrideTarget::Ip("198.51.100.20".to_owned()))
+        OverrideTarget::Ip("198.51.100.20".parse().unwrap())
     );
-    assert_eq!(captured[0].action, EnumValue::Known(Action::ACTION_DROP));
-    assert_eq!(captured[0].ttl_sec, 120);
+    assert_eq!(
+        captured[0].op,
+        OverrideOp::Drop {
+            ttl: OverrideTtl::new(120).unwrap(),
+            send_rst: false,
+        }
+    );
 
     // 2. Start HTTP/1.1 webhook bridge on ephemeral loopback port.
     let wh_listener = TcpListener::bind("127.0.0.1:0")
@@ -477,15 +487,15 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
     assert_eq!(all.len(), 3);
     assert_eq!(
         all[1].target,
-        Some(OverrideTarget::Ip("198.51.100.21".to_owned()))
+        OverrideTarget::Ip("198.51.100.21".parse().unwrap())
     );
-    assert_eq!(all[1].ttl_sec, 600);
+    assert_eq!(all[1].op.ttl_sec(), 600);
     assert_eq!(all[1].reason, "tw-l2:webhook:safeline:sqli");
     assert_eq!(
         all[2].target,
-        Some(OverrideTarget::Ip("2001:db8::99".to_owned()))
+        OverrideTarget::Ip("2001:db8::99".parse().unwrap())
     );
-    assert_eq!(all[2].ttl_sec, 120);
+    assert_eq!(all[2].op.ttl_sec(), 120);
 
     let _ = l2_sd_tx.send(true);
     let _ = tel_task.await;

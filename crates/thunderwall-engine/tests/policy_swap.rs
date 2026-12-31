@@ -1,7 +1,7 @@
 //! Wave 9 Slice A tests: atomic policy swap on `InspectionPipeline` and invalidation of
 //! in-flight pre-ACK `pending_allows` decisions.
 
-use thunderwall_common::CanonicalFlowKey;
+use thunderwall_common::{CanonicalFlowKey, PortRange};
 use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_io::parse::{TCP_ACK, TCP_PSH};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
@@ -117,7 +117,7 @@ fn tls_rule(priority: u32, id: &str, cel: &str, action: RuleAction) -> RuleSpec 
         src_cidrs: Vec::new(),
         dst_cidrs: Vec::new(),
         ip_protos: vec![6],
-        dst_ports: vec![(443, 443)],
+        dst_ports: vec![PortRange::single(443)],
         cel_expr: cel.to_string(),
         action,
         mode: RuleMode::Enforce,

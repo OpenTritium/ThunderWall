@@ -2,7 +2,6 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -13,7 +12,11 @@ use connectrpc::http::header::AUTHORIZATION;
 use connectrpc::{
     ConnectError, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream,
 };
-use thunderwall_api::{AuthError, ControlMethod, TokenAuthorizer};
+use thunderwall_api::{
+    Action as ApiAction, AuthError, ControlError, ControlMethod, OverrideOp, OverrideTarget,
+    TokenAuthorizer, ValidatedOverride,
+};
+use thunderwall_common::PortRange;
 use thunderwall_policy::{RuleAction, RuleMode as PolicyRuleMode, RuleSpec};
 use tokio::sync::broadcast;
 use tokio_stream::Stream;
@@ -21,63 +24,59 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
 use crate::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
-use crate::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
+use crate::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as ProtoOverrideTarget;
 use crate::state::{
     EngineState, apply_rule_set, engine_status, patch_data_set, subscribe_events,
     upsert_flow_override,
 };
 use crate::{
     Action, ApplyReceipt, DataSetDelta, EngineStatus, FirewallControl, FirewallTelemetry,
-    FlowEvent, FlowEventBatch, FlowKey, FlowOverrideRequest, OverrideReceipt, PatchReceipt, Rule,
-    RuleMode, RuleSetSnapshot, StatusRequest, TelemetrySubscribe,
+    FlowEvent, FlowEventBatch, FlowOverrideRequest, OverrideReceipt, PatchReceipt, Rule, RuleMode,
+    RuleSetSnapshot, StatusRequest, TelemetrySubscribe,
 };
 
-pub fn canonical_override_target_key(target: Option<&OverrideTarget>) -> String {
-    match target {
-        None => String::new(),
-        Some(OverrideTarget::Ip(raw)) => match raw.parse::<IpAddr>() {
-            Ok(ip) => format!("ip:{ip}"),
-            Err(_) => format!("ip:{raw}"),
-        },
-        Some(OverrideTarget::Cidr(raw)) => {
-            if let Some((addr_part, prefix_part)) = raw.split_once('/')
-                && let (Ok(ip), Ok(prefix)) =
-                    (addr_part.parse::<IpAddr>(), prefix_part.parse::<u8>())
-            {
-                let masked = match ip {
-                    IpAddr::V4(v4) if prefix <= 32 => {
-                        let mask = if prefix == 0 {
-                            0
-                        } else {
-                            u32::MAX << (32 - prefix)
-                        };
-                        IpAddr::V4(std::net::Ipv4Addr::from(u32::from(v4) & mask))
-                    }
-                    IpAddr::V6(v6) if prefix <= 128 => {
-                        let mask = if prefix == 0 {
-                            0
-                        } else {
-                            u128::MAX << (128 - prefix)
-                        };
-                        IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & mask))
-                    }
-                    _ => ip,
-                };
-                format!("cidr:{masked}/{prefix}")
-            } else {
-                format!("cidr:{raw}")
-            }
-        }
-        Some(OverrideTarget::Flow(flow)) => {
-            let a = (&flow.src_ip, flow.src_port);
-            let b = (&flow.dst_ip, flow.dst_port);
-            let (ep0, ep1) = if a <= b { (a, b) } else { (b, a) };
-            format!(
-                "flow:{:x?}:{}:{:x?}:{}:{}:{}",
-                ep0.0, ep0.1, ep1.0, ep1.1, flow.ip_proto, flow.vlan_id
-            )
-        }
+fn control_error_detail(err: ControlError) -> String {
+    match err {
+        ControlError::InvalidRequest { detail, .. } => detail,
     }
+}
+
+pub fn parse_override_request(req: &FlowOverrideRequest) -> Result<ValidatedOverride, String> {
+    let api_action = match req.action {
+        EnumValue::Known(Action::ACTION_ALLOW) => ApiAction::Allow,
+        EnumValue::Known(Action::ACTION_DROP) => ApiAction::Drop,
+        EnumValue::Known(Action::ACTION_SHADOW_LOG) => ApiAction::ShadowLog,
+        EnumValue::Known(Action::ACTION_UNSPECIFIED) | EnumValue::Unknown(_) => {
+            ApiAction::Unspecified
+        }
+    };
+    let op = OverrideOp::from_parts(api_action, req.ttl_sec, req.send_rst)
+        .map_err(control_error_detail)?;
+    let target = match req.target.as_ref() {
+        None => return Err("target must be specified".to_owned()),
+        Some(ProtoOverrideTarget::Ip(ip)) => {
+            OverrideTarget::parse_ip(ip).map_err(control_error_detail)?
+        }
+        Some(ProtoOverrideTarget::Cidr(cidr)) => {
+            OverrideTarget::parse_cidr(cidr).map_err(control_error_detail)?
+        }
+        Some(ProtoOverrideTarget::Flow(flow)) => OverrideTarget::from_flow_bytes(
+            &flow.src_ip,
+            &flow.dst_ip,
+            flow.src_port,
+            flow.dst_port,
+            flow.ip_proto,
+            flow.vlan_id,
+        )
+        .map_err(control_error_detail)?,
+    };
+    Ok(ValidatedOverride {
+        target,
+        op,
+        priority: req.priority,
+        reason: req.reason.clone(),
+        source_id: String::new(),
+    })
 }
 
 pub fn convert_rules(rules: &[Rule]) -> Result<Vec<RuleSpec>, String> {
@@ -151,13 +150,13 @@ pub fn convert_rules(rules: &[Rule]) -> Result<Vec<RuleSpec>, String> {
                     u16::MAX
                 )
             })?;
-            if start > end {
-                return Err(format!(
+            let port_range = PortRange::new(start, end).ok_or_else(|| {
+                format!(
                     "rule {rule_idx} ({:?}) has inverted port range {start}..={end}",
                     rule.id
-                ));
-            }
-            dst_ports.push((start, end));
+                )
+            })?;
+            dst_ports.push(port_range);
         }
 
         specs.push(RuleSpec {
@@ -175,55 +174,6 @@ pub fn convert_rules(rules: &[Rule]) -> Result<Vec<RuleSpec>, String> {
         });
     }
     Ok(specs)
-}
-
-pub fn validate_override_target(target: Option<&OverrideTarget>) -> Result<(), String> {
-    match target {
-        None => Err("target must be specified".to_owned()),
-        Some(OverrideTarget::Ip(ip)) => ip
-            .parse::<IpAddr>()
-            .map(|_| ())
-            .map_err(|err| format!("invalid IP address {ip:?}: {err}")),
-        Some(OverrideTarget::Cidr(cidr)) => thunderwall_api::parse_cidr(cidr)
-            .map(|_| ())
-            .map_err(|err| err.to_string()),
-        Some(OverrideTarget::Flow(flow)) => validate_flow_key(flow),
-    }
-}
-
-pub fn validate_flow_key(flow: &FlowKey) -> Result<(), String> {
-    if flow.src_ip.len() != 4 && flow.src_ip.len() != 16 {
-        return Err(format!(
-            "flow.src_ip must be 4 or 16 bytes, got {}",
-            flow.src_ip.len()
-        ));
-    }
-    if flow.dst_ip.len() != 4 && flow.dst_ip.len() != 16 {
-        return Err(format!(
-            "flow.dst_ip must be 4 or 16 bytes, got {}",
-            flow.dst_ip.len()
-        ));
-    }
-    let max_port = u32::from(u16::MAX);
-    if flow.src_port > max_port || flow.dst_port > max_port {
-        return Err(format!(
-            "flow ports must be in 0..={max_port}, got {}:{}",
-            flow.src_port, flow.dst_port
-        ));
-    }
-    if flow.ip_proto > u32::from(u8::MAX) {
-        return Err(format!(
-            "flow.ip_proto must be in 0..=255, got {}",
-            flow.ip_proto
-        ));
-    }
-    if flow.vlan_id > 4095 {
-        return Err(format!(
-            "flow.vlan_id must be in 0..=4095, got {}",
-            flow.vlan_id
-        ));
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]

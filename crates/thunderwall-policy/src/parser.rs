@@ -3,7 +3,8 @@
 use std::fmt;
 use std::net::IpAddr;
 
-use crate::cidr::Cidr;
+use thunderwall_common::IpCidr;
+
 use crate::ir::{self, CmpOp, ExprArena, ExprNode, FieldId, FieldType, StrOp};
 
 /// Maximum permitted nesting depth for parentheses and unary `!`.
@@ -602,21 +603,8 @@ impl Parser<'_> {
 
     fn parse_in_cidr_list(&mut self, field: FieldId) -> Result<u32, ParseError> {
         let values = self.parse_bracketed_list(|this| match this.next() {
-            Some(Token::Str(s)) => {
-                if s.contains('/') {
-                    Cidr::parse(s).map_err(|err| {
-                        ParseError::new(ParseErrorKind::InvalidCidr, err.to_string())
-                    })
-                } else {
-                    let ip = s.parse::<IpAddr>().map_err(|_| {
-                        ParseError::new(
-                            ParseErrorKind::InvalidCidr,
-                            format!("invalid IP or CIDR literal {s:?}"),
-                        )
-                    })?;
-                    Ok(Cidr::from_ip(ip))
-                }
-            }
+            Some(Token::Str(s)) => IpCidr::parse_ip_or_cidr(s)
+                .map_err(|err| ParseError::new(ParseErrorKind::InvalidCidr, err.to_string())),
             Some(tok) => Err(ParseError::new(
                 ParseErrorKind::TypeMismatch,
                 format!(

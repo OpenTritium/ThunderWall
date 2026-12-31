@@ -2,95 +2,17 @@
 
 use std::net::IpAddr;
 
-use thunderwall_api::parse_cidr;
+use thunderwall_common::{IpCidr, Ipv4Cidr, Ipv6Cidr};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CidrNet {
-    V4 { net: u32, prefix: u8 },
-    V6 { net: u128, prefix: u8 },
-}
+const IPV4_MULTICAST: Ipv4Cidr = match Ipv4Cidr::new([224, 0, 0, 0], 4) {
+    Ok(cidr) => cidr,
+    Err(_) => panic!("valid IPv4 multicast CIDR"),
+};
 
-impl CidrNet {
-    fn from_ip_prefix(ip: IpAddr, prefix: u8) -> Self {
-        match ip {
-            IpAddr::V4(v4) => {
-                let raw = u32::from(v4);
-                let mask = mask_v4(prefix);
-                Self::V4 {
-                    net: raw & mask,
-                    prefix,
-                }
-            }
-            IpAddr::V6(v6) => {
-                let raw = u128::from(v6);
-                let mask = mask_v6(prefix);
-                Self::V6 {
-                    net: raw & mask,
-                    prefix,
-                }
-            }
-        }
-    }
-
-    fn contains_ip(self, ip: IpAddr) -> bool {
-        match (self, ip) {
-            (Self::V4 { net, prefix }, IpAddr::V4(v4)) => (u32::from(v4) & mask_v4(prefix)) == net,
-            (Self::V6 { net, prefix }, IpAddr::V6(v6)) => (u128::from(v6) & mask_v6(prefix)) == net,
-            _ => false,
-        }
-    }
-
-    fn overlaps(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::V4 { net: a, prefix: pa }, Self::V4 { net: b, prefix: pb }) => {
-                let mask = mask_v4(pa.min(pb));
-                (a & mask) == (b & mask)
-            }
-            (Self::V6 { net: a, prefix: pa }, Self::V6 { net: b, prefix: pb }) => {
-                let mask = mask_v6(pa.min(pb));
-                (a & mask) == (b & mask)
-            }
-            _ => false,
-        }
-    }
-}
-
-const fn mask_v4(prefix: u8) -> u32 {
-    if prefix == 0 {
-        0
-    } else {
-        u32::MAX << (32 - prefix)
-    }
-}
-
-const fn mask_v6(prefix: u8) -> u128 {
-    if prefix == 0 {
-        0
-    } else {
-        u128::MAX << (128 - prefix)
-    }
-}
-
-fn parse_ip_or_cidr(raw: &str) -> Result<CidrNet, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("allowlist entry must not be empty".to_owned());
-    }
-    if trimmed.contains('/') {
-        let (ip, prefix) =
-            parse_cidr(trimmed).map_err(|err| format!("invalid CIDR '{trimmed}': {err}"))?;
-        Ok(CidrNet::from_ip_prefix(ip, prefix))
-    } else {
-        let ip = trimmed
-            .parse::<IpAddr>()
-            .map_err(|err| format!("invalid IP '{trimmed}': {err}"))?;
-        let prefix = match ip {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        };
-        Ok(CidrNet::from_ip_prefix(ip, prefix))
-    }
-}
+const IPV6_MULTICAST: Ipv6Cidr = match Ipv6Cidr::new((0xff00_u128 << 112).to_be_bytes(), 8) {
+    Ok(cidr) => cidr,
+    Err(_) => panic!("valid IPv6 multicast CIDR"),
+};
 
 /// Protected IP/CIDR allowlist that blocks automatic or webhook bans targeting safe ranges.
 ///
@@ -98,7 +20,7 @@ fn parse_ip_or_cidr(raw: &str) -> Result<CidrNet, String> {
 /// explicit allowlist entries are configured.
 #[derive(Clone, Debug, Default)]
 pub struct IpAllowlist {
-    entries: Vec<CidrNet>,
+    entries: Vec<IpCidr>,
 }
 
 impl IpAllowlist {
@@ -113,7 +35,13 @@ impl IpAllowlist {
     {
         let mut entries = Vec::new();
         for item in items {
-            entries.push(parse_ip_or_cidr(item.as_ref())?);
+            let trimmed = item.as_ref().trim();
+            if trimmed.is_empty() {
+                return Err("allowlist entry must not be empty".to_owned());
+            }
+            let entry = IpCidr::parse_ip_or_cidr(trimmed)
+                .map_err(|err| format!("invalid allowlist entry '{trimmed}': {err}"))?;
+            entries.push(entry);
         }
         Ok(Self { entries })
     }
@@ -133,37 +61,23 @@ impl IpAllowlist {
         if ip.is_unspecified() || ip.is_multicast() {
             return true;
         }
-        self.entries.iter().any(|entry| entry.contains_ip(ip))
+        self.entries.iter().any(|entry| entry.contains(ip))
     }
 
     /// Returns `true` if `cidr` covers `/0`, unspecified, or multicast ranges, or overlaps any
     /// allowlist prefix.
-    ///
-    /// # Errors
-    /// Returns an error if `cidr` is not a valid CIDR string.
-    pub fn is_protected_cidr(&self, cidr: &str) -> Result<bool, String> {
-        let (ip, prefix) =
-            parse_cidr(cidr.trim()).map_err(|err| format!("invalid CIDR '{cidr}': {err}"))?;
-        let candidate = CidrNet::from_ip_prefix(ip, prefix);
-        if prefix == 0 || ip.is_unspecified() || ip.is_multicast() {
-            return Ok(true);
+    pub fn is_protected_cidr(&self, cidr: IpCidr) -> bool {
+        let ip = cidr.ip();
+        if cidr.prefix_len() == 0 || ip.is_unspecified() || ip.is_multicast() {
+            return true;
         }
-        if matches!(candidate, CidrNet::V4 { .. })
-            && candidate.overlaps(CidrNet::V4 {
-                net: u32::from_be_bytes([224, 0, 0, 0]),
-                prefix: 4,
-            })
-        {
-            return Ok(true);
+        let overlaps_multicast = match cidr {
+            IpCidr::V4(v4) => v4.overlaps(IPV4_MULTICAST),
+            IpCidr::V6(v6) => v6.overlaps(IPV6_MULTICAST),
+        };
+        if overlaps_multicast {
+            return true;
         }
-        if matches!(candidate, CidrNet::V6 { .. })
-            && candidate.overlaps(CidrNet::V6 {
-                net: 0xff00_u128 << 112,
-                prefix: 8,
-            })
-        {
-            return Ok(true);
-        }
-        Ok(self.entries.iter().any(|entry| entry.overlaps(candidate)))
+        self.entries.iter().any(|entry| entry.overlaps(cidr))
     }
 }

@@ -1,6 +1,7 @@
 //! Tests for Wave 18 L1 -> Core 0 telemetry enrichment (`app_proto_id`, DNS hashes/qtype/rcode,
 //! `is_flow_allow_pending`, and opt-in `eager_fet_telemetry`).
 
+use thunderwall_common::PortRange;
 use thunderwall_dpi::hash::fnv1a_64_ascii_lower;
 use thunderwall_engine::{InspectionPipeline, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
@@ -255,7 +256,7 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![17],
-            dst_ports: vec![(20_002, 20_002)],
+            dst_ports: vec![PortRange::single(20_002)],
             cel_expr: "true".to_owned(),
             action: RuleAction::Drop,
             mode: RuleMode::Shadow,

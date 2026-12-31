@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use buffa::EnumValue;
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use connectrpc::http::Uri;
+use thunderwall_api::OverrideTtl;
+use thunderwall_common::IpCidr;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
     Action, FirewallControlClient, FirewallTelemetryClient, FlowEventBatch, FlowOverrideRequest,
@@ -27,10 +29,10 @@ const DISPATCH_QUEUE_CAP: usize = 256;
 const DISPATCH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Target accepted by [`ControlClient::upsert_override`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OverrideTargetKind {
     Ip(IpAddr),
-    Cidr(String),
+    Cidr(IpCidr),
 }
 
 /// Receipt returned by [`ControlClient::upsert_override`].
@@ -51,7 +53,7 @@ pub trait ControlClient: Send + Sync + std::fmt::Debug {
     fn upsert_override(
         &self,
         target: OverrideTargetKind,
-        ttl_sec: u32,
+        ttl: OverrideTtl,
         send_rst: bool,
         reason: String,
     ) -> BoxFuture<'_, Result<OverrideResult, String>>;
@@ -170,18 +172,18 @@ impl ConnectRpcClient {
     async fn send_override(
         &self,
         target: OverrideTargetKind,
-        ttl_sec: u32,
+        ttl: OverrideTtl,
         send_rst: bool,
         reason: String,
     ) -> Result<OverrideResult, String> {
         let rpc_target = match target {
             OverrideTargetKind::Ip(ip) => OverrideTarget::Ip(ip.to_string()),
-            OverrideTargetKind::Cidr(cidr) => OverrideTarget::Cidr(cidr),
+            OverrideTargetKind::Cidr(cidr) => OverrideTarget::Cidr(cidr.to_string()),
         };
         let req = FlowOverrideRequest {
             target: Some(rpc_target),
             action: EnumValue::Known(Action::ACTION_DROP),
-            ttl_sec,
+            ttl_sec: ttl.get(),
             send_rst,
             reason,
             ..FlowOverrideRequest::default()
@@ -231,11 +233,11 @@ impl ControlClient for ConnectRpcClient {
     fn upsert_override(
         &self,
         target: OverrideTargetKind,
-        ttl_sec: u32,
+        ttl: OverrideTtl,
         send_rst: bool,
         reason: String,
     ) -> BoxFuture<'_, Result<OverrideResult, String>> {
-        Box::pin(self.send_override(target, ttl_sec, send_rst, reason))
+        Box::pin(self.send_override(target, ttl, send_rst, reason))
     }
 }
 
@@ -277,6 +279,19 @@ fn spawn_override_dispatcher(
     (tx, handle)
 }
 
+async fn send_validated_override(
+    client: &dyn ControlClient,
+    ip: IpAddr,
+    ttl_sec: u32,
+    send_rst: bool,
+    reason: String,
+) -> Result<OverrideResult, String> {
+    let ttl = OverrideTtl::new(ttl_sec).map_err(|err| err.to_string())?;
+    client
+        .upsert_override(OverrideTargetKind::Ip(ip), ttl, send_rst, reason)
+        .await
+}
+
 async fn dispatch_job(client: &dyn ControlClient, job: DispatchJob) {
     match job {
         DispatchJob::Escalate {
@@ -287,10 +302,7 @@ async fn dispatch_job(client: &dyn ControlClient, job: DispatchJob) {
             reason,
         } => {
             let reason_text = format!("tw-l2:auto:{reason}");
-            match client
-                .upsert_override(OverrideTargetKind::Ip(ip), ttl_sec, send_rst, reason_text)
-                .await
-            {
+            match send_validated_override(client, ip, ttl_sec, send_rst, reason_text).await {
                 Ok(receipt) => {
                     tracing::info!(
                         target: "thunderwall_l2::client",
@@ -321,10 +333,7 @@ async fn dispatch_job(client: &dyn ControlClient, job: DispatchJob) {
             reason,
         } => {
             let reason_text = format!("tw-l2:heuristic:{}:{reason}", kind.as_str());
-            match client
-                .upsert_override(OverrideTargetKind::Ip(ip), ttl_sec, send_rst, reason_text)
-                .await
-            {
+            match send_validated_override(client, ip, ttl_sec, send_rst, reason_text).await {
                 Ok(receipt) => {
                     tracing::info!(
                         target: "thunderwall_l2::client",
@@ -593,7 +602,7 @@ mod tests {
         first_release: Mutex<Option<oneshot::Receiver<()>>>,
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
-        seen: Mutex<Vec<(OverrideTargetKind, u32, bool, String)>>,
+        seen: Mutex<Vec<(OverrideTargetKind, OverrideTtl, bool, String)>>,
     }
 
     impl BlockingControlClient {
@@ -618,7 +627,7 @@ mod tests {
         fn upsert_override(
             &self,
             target: OverrideTargetKind,
-            ttl_sec: u32,
+            ttl: OverrideTtl,
             send_rst: bool,
             reason: String,
         ) -> BoxFuture<'_, Result<OverrideResult, String>> {
@@ -647,7 +656,7 @@ mod tests {
                 self.seen
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push((target, ttl_sec, send_rst, reason));
+                    .push((target, ttl, send_rst, reason));
                 self.in_flight.fetch_sub(1, Ordering::SeqCst);
 
                 Ok(OverrideResult {

@@ -5,10 +5,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use thunderwall_api::ValidatedOverride;
 use thunderwall_policy::PolicySnapshot;
 
+use crate::DataSetDelta;
 use crate::tls;
-use crate::{DataSetDelta, FlowOverrideRequest};
 
 #[cfg(doc)]
 use crate::EngineState;
@@ -145,14 +146,14 @@ pub trait ControlPlaneHook: Send + Sync + fmt::Debug {
         evict_existing: bool,
     ) -> Result<u64, HookError>;
 
-    /// Propagates an emergency flow override to the backing data plane.
+    /// Propagates a validated emergency flow override to the backing data plane.
     ///
     /// # Errors
     /// Returns [`HookError`] to reject the override without modifying stored overrides.
     fn on_upsert_override(
         &self,
         override_id: u64,
-        req: &FlowOverrideRequest,
+        req: &ValidatedOverride,
     ) -> Result<(), HookError>;
 
     /// Propagates a dataset delta to the backing data plane.

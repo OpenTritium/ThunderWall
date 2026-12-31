@@ -5,12 +5,11 @@ use std::ops::Range;
 use thunderwall_common::{
     FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP,
     FACT_JA4T, FACT_L3_L4, FACT_NDP, FACT_OPENVPN, FACT_PLUGIN, FACT_QUIC, FACT_SSH,
-    FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL, FACT_WIREGUARD,
+    FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL, FACT_WIREGUARD, IpCidr, PortRange,
 };
 
 use crate::RuleAction;
 use crate::RuleMode;
-use crate::cidr::Cidr;
 use crate::compiler::RuleSpec;
 use crate::index::PacketMeta;
 
@@ -277,7 +276,7 @@ pub struct ExprArena {
     pub u64_pool: Vec<u64>,
     pub str_pool: String,
     pub str_items: Vec<Range<usize>>,
-    pub cidr_pool: Vec<Cidr>,
+    pub cidr_pool: Vec<IpCidr>,
 }
 
 pub fn push_node(arena: &mut ExprArena, node: ExprNode) -> u32 {
@@ -308,7 +307,7 @@ pub fn push_u64_list(arena: &mut ExprArena, values: &[u64]) -> Range<usize> {
     start..arena.u64_pool.len()
 }
 
-pub fn push_cidr_list(arena: &mut ExprArena, values: &[Cidr]) -> Range<usize> {
+pub fn push_cidr_list(arena: &mut ExprArena, values: &[IpCidr]) -> Range<usize> {
     let start = arena.cidr_pool.len();
     arena.cidr_pool.extend_from_slice(values);
     start..arena.cidr_pool.len()
@@ -353,10 +352,10 @@ pub struct CompiledRule {
     pub root_expr: Option<u32>,
     pub max_packets: u32,
     pub max_bytes: u32,
-    src_cidrs: Vec<Cidr>,
-    dst_cidrs: Vec<Cidr>,
+    src_cidrs: Vec<IpCidr>,
+    dst_cidrs: Vec<IpCidr>,
     ip_protos: Vec<u8>,
-    dst_ports: Vec<(u16, u16)>,
+    dst_ports: Vec<PortRange>,
 }
 
 pub fn new_compiled_rule(
@@ -364,8 +363,8 @@ pub fn new_compiled_rule(
     spec: &RuleSpec,
     needed_facts: u32,
     root_expr: Option<u32>,
-    src_cidrs: Vec<Cidr>,
-    dst_cidrs: Vec<Cidr>,
+    src_cidrs: Vec<IpCidr>,
+    dst_cidrs: Vec<IpCidr>,
 ) -> CompiledRule {
     CompiledRule {
         index,
@@ -384,11 +383,11 @@ pub fn new_compiled_rule(
     }
 }
 
-pub fn rule_src_cidrs(rule: &CompiledRule) -> &[Cidr] {
+pub fn rule_src_cidrs(rule: &CompiledRule) -> &[IpCidr] {
     &rule.src_cidrs
 }
 
-pub fn rule_dst_cidrs(rule: &CompiledRule) -> &[Cidr] {
+pub fn rule_dst_cidrs(rule: &CompiledRule) -> &[IpCidr] {
     &rule.dst_cidrs
 }
 
@@ -396,7 +395,7 @@ pub fn rule_ip_protos(rule: &CompiledRule) -> &[u8] {
     &rule.ip_protos
 }
 
-pub fn rule_dst_ports(rule: &CompiledRule) -> &[(u16, u16)] {
+pub fn rule_dst_ports(rule: &CompiledRule) -> &[PortRange] {
     &rule.dst_ports
 }
 
@@ -410,7 +409,7 @@ pub fn rule_matches_l3_l4(rule: &CompiledRule, meta: &PacketMeta) -> bool {
         || rule
             .dst_ports
             .iter()
-            .any(|&(start, end)| meta.dst_port >= start && meta.dst_port <= end);
+            .any(|range| range.contains(meta.dst_port));
     if !port_ok {
         return false;
     }
@@ -418,7 +417,7 @@ pub fn rule_matches_l3_l4(rule: &CompiledRule, meta: &PacketMeta) -> bool {
         || rule
             .src_cidrs
             .iter()
-            .any(|cidr| cidr.matches(&meta.src_ip, meta.ip_version));
+            .any(|cidr| cidr.matches_bytes(&meta.src_ip, meta.ip_version));
     if !src_ok {
         return false;
     }
@@ -426,5 +425,5 @@ pub fn rule_matches_l3_l4(rule: &CompiledRule, meta: &PacketMeta) -> bool {
         || rule
             .dst_cidrs
             .iter()
-            .any(|cidr| cidr.matches(&meta.dst_ip, meta.ip_version))
+            .any(|cidr| cidr.matches_bytes(&meta.dst_ip, meta.ip_version))
 }

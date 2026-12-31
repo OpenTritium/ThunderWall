@@ -19,7 +19,7 @@ use thunderwall_loader::file_reload::DirReloader;
 use thunderwall_loader::live_control::LiveControlMaps;
 use thunderwall_loader::live_control::{self, Core0ControlCtx};
 use thunderwall_loader::map_pin;
-use thunderwall_loader::nft::delete_nft_table;
+use thunderwall_loader::nft::{NftTableName, delete_nft_table};
 #[cfg(feature = "rpc")]
 use thunderwall_loader::rpc_runtime::{
     ChannelControlHook, ControlCmd, DEFAULT_CMD_QUEUE_CAPACITY, DEFAULT_CMD_TIMEOUT,
@@ -30,8 +30,8 @@ use thunderwall_loader::wasm_bridge::WasmPluginBundle;
 #[cfg(feature = "rpc")]
 use thunderwall_loader::worker::WorkerHandle;
 use thunderwall_policy::{
-    LiveDataSetStore, PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec,
-    load_datasets_lkg_file, load_lkg_file,
+    IpCidr, LiveDataSetStore, PolicyCompiler, PolicySnapshot, PortRange, RuleAction, RuleMode,
+    RuleSpec, load_datasets_lkg_file, load_lkg_file,
 };
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::{BindMode, EngineState, WorkerStatus};
@@ -81,7 +81,7 @@ fn deny_rule(
     priority: u32,
     id: String,
     ip_protos: Vec<u8>,
-    dst_ports: Vec<(u16, u16)>,
+    dst_ports: Vec<PortRange>,
     cel_expr: String,
 ) -> RuleSpec {
     RuleSpec {
@@ -101,7 +101,7 @@ fn deny_rule(
 
 fn compile_policy(
     deny_snis: &[String],
-    deny_cidrs: &[String],
+    deny_cidrs: &[IpCidr],
     deny_tag_ips: &[std::net::Ipv4Addr],
     deny_ssh: bool,
     default_action: RuleAction,
@@ -109,10 +109,11 @@ fn compile_policy(
     let mut rules =
         Vec::with_capacity(deny_snis.len() + deny_cidrs.len() * 2 + deny_tag_ips.len() * 2 + 1);
     for (idx, cidr) in deny_cidrs.iter().enumerate() {
+        let cidr_str = cidr.to_string();
         rules.push(RuleSpec {
             priority: 1,
             id: format!("deny-cidr-src-{idx}"),
-            src_cidrs: vec![cidr.clone()],
+            src_cidrs: vec![cidr_str.clone()],
             dst_cidrs: Vec::new(),
             ip_protos: Vec::new(),
             dst_ports: Vec::new(),
@@ -126,7 +127,7 @@ fn compile_policy(
             priority: 1,
             id: format!("deny-cidr-dst-{idx}"),
             src_cidrs: Vec::new(),
-            dst_cidrs: vec![cidr.clone()],
+            dst_cidrs: vec![cidr_str],
             ip_protos: Vec::new(),
             dst_ports: Vec::new(),
             cel_expr: String::new(),
@@ -170,7 +171,7 @@ fn compile_policy(
             (idx as u32) + 10,
             format!("deny-sni-{idx}"),
             vec![IP_PROTO_TCP, IP_PROTO_UDP],
-            vec![(443, 443)],
+            vec![PortRange::single(443)],
             format!("tls.sni == '{sni}'"),
         ));
     }
@@ -398,7 +399,7 @@ pub fn load_cold_start_lkg(cfg: &Config) -> Result<InitialState, Box<dyn std::er
     let policy = if let Some(snap) = lkg_policy {
         snap
     } else {
-        let cidrs: &[String] = if include_stage0_rules {
+        let cidrs: &[IpCidr] = if include_stage0_rules {
             &cfg.deny_cidrs
         } else {
             &[]
@@ -425,12 +426,12 @@ pub fn load_cold_start_lkg(cfg: &Config) -> Result<InitialState, Box<dyn std::er
 }
 
 pub struct NftTableGuard {
-    table: String,
+    table: NftTableName,
     armed: bool,
 }
 
 impl NftTableGuard {
-    pub fn new(table: String, armed: bool) -> Self {
+    pub fn new(table: NftTableName, armed: bool) -> Self {
         Self { table, armed }
     }
 
@@ -528,7 +529,8 @@ mod tests {
 
     #[test]
     fn nft_table_guard_disarms_cleanly() {
-        let mut guard = NftTableGuard::new("thunderwall_test_guard".to_owned(), true);
+        let mut guard =
+            NftTableGuard::new(NftTableName::parse("thunderwall_test_guard").unwrap(), true);
         assert!(guard.armed);
         guard.disarm();
         assert!(!guard.armed);

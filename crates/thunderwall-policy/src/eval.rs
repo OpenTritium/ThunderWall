@@ -229,7 +229,7 @@ impl PolicySnapshot {
                 let (ip, actual_ver) = read_ip(*field, meta, view);
                 self.arena().cidr_pool[range.clone()]
                     .iter()
-                    .any(|cidr| cidr.matches(&ip, actual_ver))
+                    .any(|cidr| cidr.matches_bytes(&ip, actual_ver))
             }
             ExprNode::Not(_) | ExprNode::And(_, _) | ExprNode::Or(_, _) => unreachable!(),
         }

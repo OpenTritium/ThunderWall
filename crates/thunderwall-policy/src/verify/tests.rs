@@ -5,7 +5,7 @@ fn make_rule(
     priority: u32,
     id: &str,
     ips: (&[&str], &[&str]),
-    l4: (&[u8], &[(u16, u16)]),
+    l4: (&[u8], &[PortRange]),
     cel: &str,
     action: RuleAction,
     mode: RuleMode,
@@ -27,8 +27,10 @@ fn make_rule(
     }
 }
 
-fn cidrs(raw: &[&str]) -> Vec<Cidr> {
-    raw.iter().map(|s| Cidr::parse(s).expect("cidr")).collect()
+fn cidrs(raw: &[&str]) -> Vec<IpCidr> {
+    raw.iter()
+        .map(|s| IpCidr::parse(s).expect("cidr"))
+        .collect()
 }
 
 #[test]
@@ -39,7 +41,7 @@ fn single_rule_l3_l4_shadowing_detected() {
                 10,
                 "broad",
                 (&["10.0.0.0/8"], &[]),
-                (&[6], &[(443, 443)]),
+                (&[6], &[PortRange::single(443)]),
                 "",
                 RuleAction::Drop,
                 RuleMode::Enforce,
@@ -48,7 +50,7 @@ fn single_rule_l3_l4_shadowing_detected() {
                 20,
                 "narrow",
                 (&["10.1.0.0/16"], &[]),
-                (&[6], &[(443, 443)]),
+                (&[6], &[PortRange::single(443)]),
                 "",
                 RuleAction::Allow,
                 RuleMode::Enforce,
@@ -147,7 +149,7 @@ fn cel_structural_equivalence_and_non_shadowing() {
                 10,
                 "cel-a",
                 (&[], &[]),
-                (&[6], &[(443, 443)]),
+                (&[6], &[PortRange::single(443)]),
                 r#"(tls.sni == "a.test")"#,
                 RuleAction::Drop,
                 RuleMode::Enforce,
@@ -156,7 +158,7 @@ fn cel_structural_equivalence_and_non_shadowing() {
                 20,
                 "cel-b",
                 (&[], &[]),
-                (&[6], &[(443, 443)]),
+                (&[6], &[PortRange::single(443)]),
                 r#"tls.sni == "b.test""#,
                 RuleAction::Drop,
                 RuleMode::Enforce,
@@ -165,7 +167,7 @@ fn cel_structural_equivalence_and_non_shadowing() {
                 30,
                 "cel-a-dup",
                 (&[], &[]),
-                (&[6], &[(443, 443)]),
+                (&[6], &[PortRange::single(443)]),
                 "tls.sni == 'a.test'",
                 RuleAction::Allow,
                 RuleMode::Enforce,
@@ -174,7 +176,7 @@ fn cel_structural_equivalence_and_non_shadowing() {
                 40,
                 "uncond",
                 (&[], &[]),
-                (&[6], &[(443, 443)]),
+                (&[6], &[PortRange::single(443)]),
                 "",
                 RuleAction::Allow,
                 RuleMode::Enforce,
@@ -200,7 +202,7 @@ fn cel_string_shadowing_respects_ignore_case() {
                 10,
                 "sni-upper",
                 (&[], &[]),
-                (&[6], &[(443, 443)]),
+                (&[6], &[PortRange::single(443)]),
                 r#"tls.sni == "A.Example""#,
                 RuleAction::Drop,
                 RuleMode::Enforce,
@@ -209,7 +211,7 @@ fn cel_string_shadowing_respects_ignore_case() {
                 20,
                 "sni-lower",
                 (&[], &[]),
-                (&[6], &[(443, 443)]),
+                (&[6], &[PortRange::single(443)]),
                 r#"tls.sni == "a.example""#,
                 RuleAction::Allow,
                 RuleMode::Enforce,
@@ -218,7 +220,7 @@ fn cel_string_shadowing_respects_ignore_case() {
                 30,
                 "uri-upper",
                 (&[], &[]),
-                (&[6], &[(80, 80)]),
+                (&[6], &[PortRange::single(80)]),
                 r#"http.uri == "/Admin""#,
                 RuleAction::Drop,
                 RuleMode::Enforce,
@@ -227,7 +229,7 @@ fn cel_string_shadowing_respects_ignore_case() {
                 40,
                 "uri-lower",
                 (&[], &[]),
-                (&[6], &[(80, 80)]),
+                (&[6], &[PortRange::single(80)]),
                 r#"http.uri == "/admin""#,
                 RuleAction::Allow,
                 RuleMode::Enforce,
@@ -253,7 +255,7 @@ fn unconditional_shadow_rule_shadows_later_enforce_rule() {
                 10,
                 "shadow-drop",
                 (&[], &[]),
-                (&[6], &[(80, 80)]),
+                (&[6], &[PortRange::single(80)]),
                 "",
                 RuleAction::Drop,
                 RuleMode::Shadow,
@@ -262,7 +264,7 @@ fn unconditional_shadow_rule_shadows_later_enforce_rule() {
                 20,
                 "enforce-drop",
                 (&[], &[]),
-                (&[6], &[(80, 80)]),
+                (&[6], &[PortRange::single(80)]),
                 "",
                 RuleAction::Drop,
                 RuleMode::Enforce,
@@ -349,7 +351,7 @@ fn ipv6_collective_shadowing_and_max_boundary_cidrs() {
                 40,
                 "v4-max",
                 (&["255.255.255.255/32"], &[]),
-                (&[17], &[(65535, 65535)]),
+                (&[17], &[PortRange::single(65535)]),
                 "",
                 RuleAction::Drop,
                 RuleMode::Enforce,
@@ -358,7 +360,7 @@ fn ipv6_collective_shadowing_and_max_boundary_cidrs() {
                 50,
                 "v4-max-dup",
                 (&["255.255.255.255/32"], &[]),
-                (&[17], &[(65535, 65535)]),
+                (&[17], &[PortRange::single(65535)]),
                 "",
                 RuleAction::Allow,
                 RuleMode::Enforce,
@@ -397,7 +399,7 @@ fn invariant_must_drop_proves_and_catches_ipv6_hole() {
         src_cidrs: Vec::new(),
         dst_cidrs: Vec::new(),
         ip_protos: vec![6],
-        dst_ports: vec![(5432, 5432)],
+        dst_ports: vec![PortRange::single(5432)],
         expectation: InvariantExpectation::MustDrop,
     };
 
@@ -407,7 +409,7 @@ fn invariant_must_drop_proves_and_catches_ipv6_hole() {
             10,
             "drop-v4-db",
             (&["0.0.0.0/0"], &["0.0.0.0/0"]),
-            (&[6], &[(5432, 5432)]),
+            (&[6], &[PortRange::single(5432)]),
             "",
             RuleAction::Drop,
             RuleMode::Enforce,
@@ -432,7 +434,7 @@ fn invariant_must_drop_proves_and_catches_ipv6_hole() {
             10,
             "drop-db",
             (&[], &[]),
-            (&[6], &[(5432, 5432)]),
+            (&[6], &[PortRange::single(5432)]),
             "",
             RuleAction::Drop,
             RuleMode::Enforce,
@@ -454,7 +456,7 @@ fn invariant_is_sound_under_conditional_l7_rules() {
         src_cidrs: cidrs(&["10.0.0.0/8"]),
         dst_cidrs: cidrs(&["10.2.0.0/16"]),
         ip_protos: vec![6],
-        dst_ports: vec![(5432, 5432)],
+        dst_ports: vec![PortRange::single(5432)],
         expectation: InvariantExpectation::MustDrop,
     };
 
@@ -464,7 +466,7 @@ fn invariant_is_sound_under_conditional_l7_rules() {
             10,
             "cond-drop",
             (&[], &[]),
-            (&[6], &[(5432, 5432)]),
+            (&[6], &[PortRange::single(5432)]),
             r#"tls.sni == "bad.test""#,
             RuleAction::Drop,
             RuleMode::Enforce,
@@ -488,7 +490,7 @@ fn invariant_is_sound_under_conditional_l7_rules() {
                 10,
                 "cond-allow",
                 (&[], &[]),
-                (&[6], &[(5432, 5432)]),
+                (&[6], &[PortRange::single(5432)]),
                 r#"tls.sni == "ops.test""#,
                 RuleAction::Allow,
                 RuleMode::Enforce,
@@ -497,7 +499,7 @@ fn invariant_is_sound_under_conditional_l7_rules() {
                 20,
                 "drop-all",
                 (&[], &[]),
-                (&[6], &[(5432, 5432)]),
+                (&[6], &[PortRange::single(5432)]),
                 "",
                 RuleAction::Drop,
                 RuleMode::Enforce,
@@ -522,7 +524,7 @@ fn invariant_must_allow_protects_admin_ssh_and_catches_accidental_drop() {
         src_cidrs: cidrs(&["192.0.2.0/24"]),
         dst_cidrs: cidrs(&["198.51.100.10/32"]),
         ip_protos: vec![6],
-        dst_ports: vec![(22, 22)],
+        dst_ports: vec![PortRange::single(22)],
         expectation: InvariantExpectation::MustAllow,
     };
 
@@ -531,7 +533,7 @@ fn invariant_must_allow_protects_admin_ssh_and_catches_accidental_drop() {
             5,
             "allow-admin",
             (&["192.0.2.0/24"], &["198.51.100.10/32"]),
-            (&[6], &[(22, 22)]),
+            (&[6], &[PortRange::single(22)]),
             "",
             RuleAction::Allow,
             RuleMode::Enforce,
@@ -547,7 +549,7 @@ fn invariant_must_allow_protects_admin_ssh_and_catches_accidental_drop() {
                 1,
                 "oops-drop",
                 (&[], &["198.51.100.0/24"]),
-                (&[6], &[(22, 22)]),
+                (&[6], &[PortRange::single(22)]),
                 "",
                 RuleAction::Drop,
                 RuleMode::Enforce,
@@ -556,7 +558,7 @@ fn invariant_must_allow_protects_admin_ssh_and_catches_accidental_drop() {
                 5,
                 "allow-admin",
                 (&["192.0.2.0/24"], &["198.51.100.10/32"]),
-                (&[6], &[(22, 22)]),
+                (&[6], &[PortRange::single(22)]),
                 "",
                 RuleAction::Allow,
                 RuleMode::Enforce,
@@ -573,5 +575,84 @@ fn invariant_must_allow_protects_admin_ssh_and_catches_accidental_drop() {
             assert!(ce.to_string().contains("v4 "));
         }
         other => panic!("expected violation, got {other:?}"),
+    }
+}
+
+#[test]
+fn ports_to_ranges_merges_validated_port_ranges_and_rejects_inverted_construction() {
+    assert!(PortRange::new(443, 80).is_none());
+    assert_eq!(ports_to_ranges(&[]), vec![(0, u16::MAX)]);
+    assert_eq!(
+        ports_to_ranges(&[
+            PortRange::new(443, 445).expect("valid"),
+            PortRange::single(446),
+            PortRange::new(80, 90).expect("valid"),
+            PortRange::new(85, 100).expect("valid"),
+        ]),
+        vec![(80, 100), (443, 446)]
+    );
+
+    let inv = PolicyInvariant {
+        name: "drop-app-band".to_owned(),
+        src_cidrs: Vec::new(),
+        dst_cidrs: Vec::new(),
+        ip_protos: vec![6],
+        dst_ports: vec![PortRange::new(8000, 8010).expect("valid")],
+        expectation: InvariantExpectation::MustDrop,
+    };
+
+    let covered = PolicyCompiler::compile(
+        &[
+            make_rule(
+                10,
+                "drop-low",
+                (&[], &[]),
+                (&[6], &[PortRange::new(8000, 8005).expect("valid")]),
+                "",
+                RuleAction::Drop,
+                RuleMode::Enforce,
+            ),
+            make_rule(
+                20,
+                "drop-high",
+                (&[], &[]),
+                (&[6], &[PortRange::new(8006, 8010).expect("valid")]),
+                "",
+                RuleAction::Drop,
+                RuleMode::Enforce,
+            ),
+        ],
+        RuleAction::Allow,
+    )
+    .expect("compile");
+    assert_eq!(covered.verify_invariant(&inv), InvariantResult::Proven);
+
+    let gapped = PolicyCompiler::compile(
+        &[
+            make_rule(
+                10,
+                "drop-low",
+                (&[], &[]),
+                (&[6], &[PortRange::new(8000, 8004).expect("valid")]),
+                "",
+                RuleAction::Drop,
+                RuleMode::Enforce,
+            ),
+            make_rule(
+                20,
+                "drop-high",
+                (&[], &[]),
+                (&[6], &[PortRange::new(8006, 8010).expect("valid")]),
+                "",
+                RuleAction::Drop,
+                RuleMode::Enforce,
+            ),
+        ],
+        RuleAction::Allow,
+    )
+    .expect("compile");
+    match gapped.verify_invariant(&inv) {
+        InvariantResult::Violated(ce) => assert_eq!(ce.dst_port, 8005),
+        other => panic!("expected gap counterexample at port 8005, got {other:?}"),
     }
 }

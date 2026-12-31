@@ -3,6 +3,9 @@
 //! Used both for immediate inline/SPAN policy disruption (`--send-rst`) and for control-plane
 //! emergency `UpsertFlowOverride(send_rst = true)` tear-downs.
 
+use std::net::IpAddr;
+
+use thunderwall_api::OverrideTarget;
 use thunderwall_common::CanonicalFlowKey;
 use thunderwall_common::checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_checksum};
 use thunderwall_dpi::FixedLruMap;
@@ -12,8 +15,6 @@ use thunderwall_io::parse::{
 };
 #[cfg(test)]
 use thunderwall_io::parse::{ParsedFrame, parse_frame};
-
-use crate::control_bridge::OverrideTargetSpec;
 
 const ETH_HDR_LEN: usize = 14;
 const VLAN_HDR_LEN: usize = 4;
@@ -169,11 +170,7 @@ impl RstMetaCache {
     }
 
     /// Returns up to `max_matches` cached TCP flows matching `target`.
-    pub fn matching_target(
-        &self,
-        target: &OverrideTargetSpec,
-        max_matches: usize,
-    ) -> Vec<RstFlowMeta> {
+    pub fn matching_target(&self, target: &OverrideTarget, max_matches: usize) -> Vec<RstFlowMeta> {
         let Some(map) = self.entries.as_ref() else {
             return Vec::new();
         };
@@ -198,50 +195,22 @@ impl RstMetaCache {
     }
 }
 
-fn matches_target(key: &CanonicalFlowKey, meta: &RstFlowMeta, target: &OverrideTargetSpec) -> bool {
+fn matches_target(key: &CanonicalFlowKey, meta: &RstFlowMeta, target: &OverrideTarget) -> bool {
     match *target {
-        OverrideTargetSpec::Flow(ref tkey) => key == tkey,
-        OverrideTargetSpec::Ipv4(ip) => {
-            meta.ip_version == 4 && (meta.ep_a_ip[..4] == ip || meta.ep_b_ip[..4] == ip)
+        OverrideTarget::Flow(ref tkey) => key == tkey,
+        OverrideTarget::Ip(IpAddr::V4(ip)) => {
+            let octets = ip.octets();
+            meta.ip_version == 4 && (meta.ep_a_ip[..4] == octets || meta.ep_b_ip[..4] == octets)
         }
-        OverrideTargetSpec::Ipv6(ip) => {
-            meta.ip_version == 6 && (meta.ep_a_ip == ip || meta.ep_b_ip == ip)
+        OverrideTarget::Ip(IpAddr::V6(ip)) => {
+            let octets = ip.octets();
+            meta.ip_version == 6 && (meta.ep_a_ip == octets || meta.ep_b_ip == octets)
         }
-        OverrideTargetSpec::CidrV4 { prefix_len, addr } => {
-            meta.ip_version == 4
-                && (cidr_v4_matches(&meta.ep_a_ip[..4], prefix_len, addr)
-                    || cidr_v4_matches(&meta.ep_b_ip[..4], prefix_len, addr))
-        }
-        OverrideTargetSpec::CidrV6 { prefix_len, addr } => {
-            meta.ip_version == 6
-                && (cidr_v6_matches(&meta.ep_a_ip, prefix_len, &addr)
-                    || cidr_v6_matches(&meta.ep_b_ip, prefix_len, &addr))
+        OverrideTarget::Cidr(cidr) => {
+            cidr.matches_bytes(&meta.ep_a_ip, meta.ip_version)
+                || cidr.matches_bytes(&meta.ep_b_ip, meta.ip_version)
         }
     }
-}
-
-fn cidr_v4_matches(ip: &[u8], prefix_len: u8, network: [u8; 4]) -> bool {
-    if prefix_len == 0 {
-        return true;
-    }
-    if prefix_len > 32 || ip.len() < 4 {
-        return false;
-    }
-    let mask = u32::MAX << (32 - prefix_len);
-    let ip_u32 = u32::from_be_bytes([ip[0], ip[1], ip[2], ip[3]]);
-    let net_u32 = u32::from_be_bytes(network);
-    (ip_u32 & mask) == (net_u32 & mask)
-}
-
-fn cidr_v6_matches(ip: &[u8; 16], prefix_len: u8, network: &[u8; 16]) -> bool {
-    if prefix_len == 0 {
-        return true;
-    }
-    if prefix_len > 128 {
-        return false;
-    }
-    let mask = u128::MAX << (128 - prefix_len);
-    (u128::from_be_bytes(*ip) & mask) == (u128::from_be_bytes(*network) & mask)
 }
 
 struct RstFrameSpec<'a> {
@@ -572,44 +541,27 @@ mod tests {
         assert!(cache.get(&k2).is_some());
         assert!(cache.get(&k3).is_some());
 
+        assert_eq!(cache.matching_target(&OverrideTarget::Flow(k2), 8).len(), 1);
         assert_eq!(
             cache
-                .matching_target(&OverrideTargetSpec::Flow(k2), 8)
+                .matching_target(&OverrideTarget::Ip(IpAddr::V4([10, 3, 0, 3].into())), 8)
                 .len(),
             1
         );
         assert_eq!(
             cache
-                .matching_target(&OverrideTargetSpec::Ipv4([10, 3, 0, 3]), 8)
+                .matching_target(&OverrideTarget::parse_cidr("10.2.0.0/16").unwrap(), 8)
                 .len(),
             1
         );
         assert_eq!(
             cache
-                .matching_target(
-                    &OverrideTargetSpec::CidrV4 {
-                        prefix_len: 16,
-                        addr: [10, 2, 0, 0],
-                    },
-                    8
-                )
+                .matching_target(&OverrideTarget::parse_cidr("10.0.0.0/8").unwrap(), 1)
                 .len(),
             1
         );
         assert_eq!(
-            cache
-                .matching_target(
-                    &OverrideTargetSpec::CidrV4 {
-                        prefix_len: 8,
-                        addr: [10, 0, 0, 0],
-                    },
-                    1
-                )
-                .len(),
-            1
-        );
-        assert_eq!(
-            cache.matching_target(&OverrideTargetSpec::Ipv6([0; 16]), 8),
+            cache.matching_target(&OverrideTarget::Ip(IpAddr::V6([0; 16].into())), 8),
             [] as [RstFlowMeta; 0]
         );
     }

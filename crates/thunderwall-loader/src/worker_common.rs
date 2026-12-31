@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
+use thunderwall_api::OverrideTarget;
 use thunderwall_engine::{
     FlowDecision, FlowOffload, InspectionPipeline, PacketOutcome, PipelineConfig,
 };
@@ -13,7 +14,6 @@ use thunderwall_io::afxdp_linux::pin_current_thread;
 #[cfg(feature = "rpc")]
 use thunderwall_policy::{RuleAction, RuleMode};
 
-use crate::control_bridge::OverrideTargetSpec;
 #[cfg(feature = "rpc")]
 use crate::live_control;
 use crate::worker::{CommonWorkerConfig, WorkerControlMsg};
@@ -64,7 +64,7 @@ pub fn drain_worker_control<F>(
     ctrl_rx: &mpsc::Receiver<WorkerControlMsg>,
     mut on_inject_rst: F,
 ) where
-    F: FnMut(OverrideTargetSpec) -> usize,
+    F: FnMut(OverrideTarget) -> usize,
 {
     while let Ok(msg) = ctrl_rx.try_recv() {
         match msg {

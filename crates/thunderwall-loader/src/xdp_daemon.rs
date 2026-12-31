@@ -15,21 +15,23 @@ use aya::programs::{Xdp, XdpMode};
 #[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
 use thunderwall_common::{
-    FRAG_SLOT_INGRESS, GlobalCfg, L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B, L2_FLAG_ALLOW_STP_A,
-    L2_FLAG_ALLOW_STP_B, WorkerState,
+    FRAG_SLOT_INGRESS, GlobalCfg, IpCidr, L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B,
+    L2_FLAG_ALLOW_STP_A, L2_FLAG_ALLOW_STP_B, WorkerState, XdpDeployMode,
 };
 use thunderwall_io::afxdp_abi::{AfXdpConfig, MAX_MTU, XdpBindMode};
 use thunderwall_io::afxdp_linux::{
     AfXdpSocket, PromiscGuard, UmemRegion, clock_monotonic_ns, if_nametoindex, iface_mtu,
 };
 use thunderwall_io::umem::FramePool;
-use thunderwall_loader::cli::{Config, MAX_QUEUES_PER_PORT};
+use thunderwall_loader::cli::{Config, MAX_QUEUES_PER_PORT, XdpConfig};
 use thunderwall_loader::control_bridge::{
-    OverrideTracker, ParsedCidr, PodAllow, PodBlock, PodGlobalCfg, PodKey, parse_cidr,
+    OverrideTracker, PodAllow, PodBlock, PodGlobalCfg, PodKey,
 };
 use thunderwall_loader::file_reload::DirReloader;
 use thunderwall_loader::live_control::{Core0ControlCtx, LiveControlMaps};
 use thunderwall_loader::map_pin::{self, required_map, required_map_mut, take_required_map};
+#[cfg(feature = "rpc")]
+use thunderwall_loader::rpc_runtime::RpcRuntimeConfig;
 use thunderwall_loader::syscall_evict::SyscallEvictProg;
 use thunderwall_loader::worker::{
     self, CommonWorkerConfig, FragWorkerParams, L1WorkerParams, PodWorkerState, WorkerHandle,
@@ -45,6 +47,13 @@ use crate::daemon_common::{
 };
 #[cfg(feature = "rpc")]
 use crate::daemon_common::{RpcSession, maybe_start_rpc_session, update_rpc_metrics};
+
+const fn xdp_deploy_mode_str(mode: XdpDeployMode) -> &'static str {
+    match mode {
+        XdpDeployMode::Inline => "inline",
+        XdpDeployMode::PassiveSpan => "span",
+    }
+}
 
 fn enable_promisc_guard(iface: &str, no_promisc: bool) -> std::io::Result<Option<PromiscGuard>> {
     if no_promisc {
@@ -120,7 +129,7 @@ fn prepopulate_stage0_maps(
     devmap.set(1, ifindex_b, None, 0)?;
 
     let mut q2w: Array<_, u32> = Array::try_from(required_map_mut(bpf, "QUEUE_TO_WORKER_MAP")?)?;
-    for q in 0..cfg.queues {
+    for q in 0..cfg.queues.get() {
         q2w.set(q, &q, 0)?;
         q2w.set(MAX_QUEUES_PER_PORT + q, &q, 0)?;
     }
@@ -128,10 +137,10 @@ fn prepopulate_stage0_maps(
     if !cfg.deny_cidrs.is_empty() {
         let mut deny_v4 = Vec::new();
         let mut deny_v6 = Vec::new();
-        for cidr in &cfg.deny_cidrs {
-            match parse_cidr(cidr)? {
-                ParsedCidr::V4(plen, octets) => deny_v4.push((u32::from(plen), octets)),
-                ParsedCidr::V6(plen, octets) => deny_v6.push((u32::from(plen), octets)),
+        for &cidr in &cfg.deny_cidrs {
+            match cidr {
+                IpCidr::V4(c) => deny_v4.push((u32::from(c.prefix_len()), c.octets())),
+                IpCidr::V6(c) => deny_v6.push((u32::from(c.prefix_len()), c.octets())),
             }
         }
         if !deny_v4.is_empty() {
@@ -165,6 +174,7 @@ type QueuePair = (AfXdpSocket, AfXdpSocket, FramePool);
 fn bind_queue_pairs(
     bpf: &mut Ebpf,
     cfg: &Config,
+    xdp: &XdpConfig,
     mtu: u16,
 ) -> Result<Vec<QueuePair>, Box<dyn std::error::Error>> {
     let xdp_cfg = AfXdpConfig {
@@ -176,14 +186,15 @@ fn bind_queue_pairs(
         umem_frames: UMEM_FRAMES,
         bind_mode: XdpBindMode::Copy,
     };
-    let mut queue_pairs = Vec::with_capacity(cfg.queues as usize);
+    let queues = cfg.queues.get();
+    let mut queue_pairs = Vec::with_capacity(queues as usize);
     let mut xskmap: XskMap<_> = XskMap::try_from(required_map_mut(bpf, "XSKMAP")?)?;
-    for q in 0..cfg.queues {
+    for q in 0..queues {
         let umem = UmemRegion::allocate(&xdp_cfg)?;
         let pool = FramePool::new(UMEM_FRAMES as usize, u64::from(xdp_cfg.chunk_size))?;
-        let sock_a = AfXdpSocket::bind(&cfg.iface_a, q, &xdp_cfg, Arc::clone(&umem), None)?;
+        let sock_a = AfXdpSocket::bind(xdp.iface_a.as_str(), q, &xdp_cfg, Arc::clone(&umem), None)?;
         let sock_b = AfXdpSocket::bind(
-            &cfg.iface_b,
+            xdp.iface_b.as_str(),
             q,
             &xdp_cfg,
             Arc::clone(&umem),
@@ -196,12 +207,17 @@ fn bind_queue_pairs(
     Ok(queue_pairs)
 }
 
-fn build_cli_global_cfg(cfg: &Config, ifindex_a: u32, ifindex_b: u32) -> PodGlobalCfg {
+fn build_cli_global_cfg(
+    cfg: &Config,
+    xdp: &XdpConfig,
+    ifindex_a: u32,
+    ifindex_b: u32,
+) -> PodGlobalCfg {
     let mut l2_flags = 0u32;
-    if cfg.allow_stp {
+    if xdp.allow_stp {
         l2_flags |= L2_FLAG_ALLOW_STP_A | L2_FLAG_ALLOW_STP_B;
     }
-    if cfg.allow_lldp {
+    if xdp.allow_lldp {
         l2_flags |= L2_FLAG_ALLOW_LLDP_A | L2_FLAG_ALLOW_LLDP_B;
     }
     PodGlobalCfg(GlobalCfg {
@@ -209,7 +225,7 @@ fn build_cli_global_cfg(cfg: &Config, ifindex_a: u32, ifindex_b: u32) -> PodGlob
         default_fail_mode: cfg.fail_mode as u32,
         ifindex_a,
         ifindex_b,
-        deploy_mode: cfg.mode.as_ebpf_u32(),
+        deploy_mode: xdp.deploy_mode as u32,
         l2_flags,
         frag_xsk_slot: FRAG_SLOT_INGRESS,
         reserved: 0,
@@ -226,6 +242,7 @@ struct SharedWorkerCtx<'a> {
 
 fn spawn_all_workers(
     cfg: &Config,
+    xdp: &XdpConfig,
     queue_pairs: Vec<QueuePair>,
     shared: &SharedWorkerCtx<'_>,
     #[cfg(feature = "rpc")] telemetry_ring_shared: Option<&Arc<DualTelemetryRing>>,
@@ -235,9 +252,10 @@ fn spawn_all_workers(
     let policy_arc = shared.policy_arc;
     let datasets_arc = shared.datasets_arc;
     let shutdown = shared.shutdown;
-    let deploy_mode = cfg.mode.as_ebpf_u32();
-    let total_workers = cfg.queues + u32::from(cfg.frag_worker);
-    let (frag_sender, frag_receiver, inject_sender, inject_receiver) = if cfg.frag_worker {
+    let deploy_mode = xdp.deploy_mode as u32;
+    let queues = cfg.queues.get();
+    let total_workers = queues + u32::from(xdp.frag_worker);
+    let (frag_sender, frag_receiver, inject_sender, inject_receiver) = if xdp.frag_worker {
         let (ftx, frx) = mpsc::sync_channel(FRAG_JOB_CAPACITY);
         let (ttx, trx) = mpsc::sync_channel(TX_INJECT_CAPACITY);
         (Some(ftx), Some(frx), Some(ttx), Some(trx))
@@ -279,7 +297,7 @@ fn spawn_all_workers(
     drop(frag_sender);
 
     if let (Some(frag_rx), Some(tx_inject_tx)) = (frag_receiver, inject_sender) {
-        let frag_worker_id = cfg.queues;
+        let frag_worker_id = queues;
         let cpu_id = cfg
             .cpus
             .as_ref()
@@ -332,6 +350,7 @@ struct LiveMaps {
 fn prepare_live_maps(
     bpf: &mut Ebpf,
     cfg: &Config,
+    xdp: &XdpConfig,
     existing_global_cfg: Option<PodGlobalCfg>,
     has_bypass_flow: bool,
     ifindex_a: u32,
@@ -354,7 +373,7 @@ fn prepare_live_maps(
     }
     let merged_cfg = map_pin::merge_global_cfg(
         existing_global_cfg,
-        build_cli_global_cfg(cfg, ifindex_a, ifindex_b),
+        build_cli_global_cfg(cfg, xdp, ifindex_a, ifindex_b),
         override_tracker.active_mask(),
         control_maps.has_ip_tag_v4(),
         control_maps.has_bypass_cidrs(),
@@ -364,7 +383,7 @@ fn prepare_live_maps(
 
     let mut ws_map: Array<_, PodWorkerState> =
         Array::try_from(required_map_mut(bpf, "WORKER_STATE_MAP")?)?;
-    let total_workers = cfg.queues + u32::from(cfg.frag_worker);
+    let total_workers = cfg.queues.get() + u32::from(xdp.frag_worker);
     for w in 0..total_workers {
         ws_map.set(
             w,
@@ -404,6 +423,7 @@ fn load_xdp_program(bpf: &mut Ebpf) -> Result<(), Box<dyn std::error::Error>> {
 fn attach_xdp_program(
     bpf: &mut Ebpf,
     cfg: &Config,
+    xdp: &XdpConfig,
     promisc_a: &mut Option<PromiscGuard>,
     promisc_b: &mut Option<PromiscGuard>,
 ) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
@@ -411,9 +431,9 @@ fn attach_xdp_program(
         .program_mut("thunderwall_xdp")
         .ok_or("missing required eBPF program 'thunderwall_xdp'")?
         .try_into()?;
-    let pin_a = attach_and_pin(prog, &cfg.iface_a, cfg.xdp_mode, &cfg.pin_dir)?;
-    let pin_b = attach_and_pin(prog, &cfg.iface_b, cfg.xdp_mode, &cfg.pin_dir)?;
-    if !cfg.unpin_on_exit {
+    let pin_a = attach_and_pin(prog, xdp.iface_a.as_str(), xdp.xdp_mode, &cfg.pin_dir)?;
+    let pin_b = attach_and_pin(prog, xdp.iface_b.as_str(), xdp.xdp_mode, &cfg.pin_dir)?;
+    if !xdp.unpin_on_exit {
         if let Some(guard) = promisc_b.as_mut() {
             guard.disarm();
         }
@@ -607,8 +627,12 @@ struct LoadedBpf {
     has_bypass_flow: bool,
 }
 
-fn load_pinned_bpf(cfg: &Config, maps_dir: &Path) -> Result<LoadedBpf, Box<dyn std::error::Error>> {
-    let obj_bytes = std::fs::read(&cfg.bpf_obj)?;
+fn load_pinned_bpf(
+    cfg: &Config,
+    xdp: &XdpConfig,
+    maps_dir: &Path,
+) -> Result<LoadedBpf, Box<dyn std::error::Error>> {
+    let obj_bytes = std::fs::read(&xdp.bpf_obj)?;
     let (bpf, pin_stats) = map_pin::load_ebpf_with_pinned_maps(&obj_bytes, &cfg.pin_dir)?;
     println!(
         "BPF_MAPS dir={} pinned={} reused={} created={}",
@@ -651,16 +675,23 @@ fn load_syscall_evict(maps_dir: &Path) -> Option<SyscallEvictProg> {
     }
 }
 
-fn print_ready(cfg: &Config, ifindex_a: u32, ifindex_b: u32, pin_a: &Path, pin_b: &Path) {
-    let mode = cfg.mode.as_str();
+fn print_ready(
+    cfg: &Config,
+    xdp: &XdpConfig,
+    ifindex_a: u32,
+    ifindex_b: u32,
+    pin_a: &Path,
+    pin_b: &Path,
+) {
+    let mode = xdp_deploy_mode_str(xdp.deploy_mode);
     println!(
         "READY iface_a={}({ifindex_a}) iface_b={}({ifindex_b}) mode={mode} fail_mode={:?} default_action={:?} queues={} frag_worker={} pin_a={} pin_b={}",
-        cfg.iface_a,
-        cfg.iface_b,
+        xdp.iface_a,
+        xdp.iface_b,
         cfg.fail_mode,
         cfg.default_action,
         cfg.queues,
-        cfg.frag_worker,
+        xdp.frag_worker,
         pin_a.display(),
         pin_b.display()
     );
@@ -684,11 +715,12 @@ fn check_iface_mtu_parity(iface_a: &str, iface_b: &str) -> Result<u16, String> {
 }
 
 pub fn run_xdp_daemon(
-    #[cfg(feature = "rpc")] mut cfg: Config,
-    #[cfg(not(feature = "rpc"))] cfg: Config,
+    cfg: &Config,
+    xdp: &XdpConfig,
+    #[cfg(feature = "rpc")] rpc: Option<RpcRuntimeConfig>,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let init = load_cold_start_lkg(&cfg)?;
+    let init = load_cold_start_lkg(cfg)?;
     #[cfg(feature = "rpc")]
     let lkg_version = init.lkg_version;
     let initial_policy = init.policy;
@@ -698,20 +730,21 @@ pub fn run_xdp_daemon(
     let datasets_store = initial_datasets.clone();
     let datasets_arc = Arc::new(initial_datasets);
 
-    let ifindex_a = if_nametoindex(&cfg.iface_a)?;
-    let ifindex_b = if_nametoindex(&cfg.iface_b)?;
-    let mtu = check_iface_mtu_parity(&cfg.iface_a, &cfg.iface_b)?;
+    let ifindex_a = if_nametoindex(xdp.iface_a.as_str())?;
+    let ifindex_b = if_nametoindex(xdp.iface_b.as_str())?;
+    let mtu = check_iface_mtu_parity(xdp.iface_a.as_str(), xdp.iface_b.as_str())?;
     let maps_dir = map_pin::maps_pin_dir(&cfg.pin_dir);
-    let mut loaded = load_pinned_bpf(&cfg, &maps_dir)?;
+    let mut loaded = load_pinned_bpf(cfg, xdp, &maps_dir)?;
     load_xdp_program(&mut loaded.bpf)?;
 
-    prepopulate_stage0_maps(&mut loaded.bpf, &cfg, ifindex_a, ifindex_b)?;
-    let mut promisc_a = enable_promisc_guard(&cfg.iface_a, cfg.no_promisc)?;
-    let mut promisc_b = enable_promisc_guard(&cfg.iface_b, cfg.no_promisc)?;
-    let queue_pairs = bind_queue_pairs(&mut loaded.bpf, &cfg, mtu)?;
+    prepopulate_stage0_maps(&mut loaded.bpf, cfg, ifindex_a, ifindex_b)?;
+    let mut promisc_a = enable_promisc_guard(xdp.iface_a.as_str(), xdp.no_promisc)?;
+    let mut promisc_b = enable_promisc_guard(xdp.iface_b.as_str(), xdp.no_promisc)?;
+    let queue_pairs = bind_queue_pairs(&mut loaded.bpf, cfg, xdp, mtu)?;
     let (live, override_tracker) = prepare_live_maps(
         &mut loaded.bpf,
-        &cfg,
+        cfg,
+        xdp,
         loaded.existing_global_cfg,
         loaded.has_bypass_flow,
         ifindex_a,
@@ -719,17 +752,17 @@ pub fn run_xdp_daemon(
     )?;
 
     let syscall_evict = load_syscall_evict(&maps_dir);
-    let (pin_a, pin_b) = attach_xdp_program(&mut loaded.bpf, &cfg, &mut promisc_a, &mut promisc_b)?;
+    let (pin_a, pin_b) =
+        attach_xdp_program(&mut loaded.bpf, cfg, xdp, &mut promisc_a, &mut promisc_b)?;
     let mut bpf_unpin_guard = BpfUnpinGuard {
         pin_dir: &cfg.pin_dir,
         pin_a: &pin_a,
         pin_b: &pin_b,
-        armed: cfg.unpin_on_exit,
+        armed: xdp.unpin_on_exit,
     };
 
     #[cfg(feature = "rpc")]
-    let rpc_session =
-        maybe_start_rpc_session(cfg.rpc.take(), cfg.default_action, lkg_version.as_deref())?;
+    let rpc_session = maybe_start_rpc_session(rpc, cfg.default_action, lkg_version.as_deref())?;
     let shared = SharedWorkerCtx {
         maps_dir: &maps_dir,
         egress_l3_mtu: usize::from(mtu),
@@ -738,7 +771,8 @@ pub fn run_xdp_daemon(
         shutdown,
     };
     let workers = spawn_all_workers(
-        &cfg,
+        cfg,
+        xdp,
         queue_pairs,
         &shared,
         #[cfg(feature = "rpc")]
@@ -748,7 +782,7 @@ pub fn run_xdp_daemon(
         shutdown: Arc::clone(shutdown),
     };
 
-    print_ready(&cfg, ifindex_a, ifindex_b, &pin_a, &pin_b);
+    print_ready(cfg, xdp, ifindex_a, ifindex_b, &pin_a, &pin_b);
 
     let watch_dir_owns_policy = cfg.watch_dir.is_some();
     let lkg_dir = cfg.lkg_dir.clone();
@@ -766,7 +800,7 @@ pub fn run_xdp_daemon(
         #[cfg(feature = "rpc")]
         rpc_session,
     };
-    attach_dir_reloader(cfg.watch_dir, &mut ctx)?;
+    attach_dir_reloader(cfg.watch_dir.clone(), &mut ctx)?;
     let (stop_reason, arp_total) = run_coordinator_loop(&mut ctx, shutdown)?;
     bpf_unpin_guard.disarm();
     shutdown_and_cleanup(
@@ -778,11 +812,11 @@ pub fn run_xdp_daemon(
             pin_dir: &cfg.pin_dir,
             pin_a: &pin_a,
             pin_b: &pin_b,
-            iface_a: &cfg.iface_a,
-            iface_b: &cfg.iface_b,
+            iface_a: xdp.iface_a.as_str(),
+            iface_b: xdp.iface_b.as_str(),
             promisc_a,
             promisc_b,
-            unpin_on_exit: cfg.unpin_on_exit,
+            unpin_on_exit: xdp.unpin_on_exit,
         },
     );
     Ok(())
