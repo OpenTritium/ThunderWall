@@ -3,6 +3,9 @@
 > [!IMPORTANT]
 本项目负责报文接入、流量识别、策略执行和遥测输出。外部控制端通过 Protobuf 和 ConnectRPC 发布规则与数据集。本文保留设计路线和部署目标，具体发布顺序、故障语义和 API 迁移见[检测快照与发布回执](snapshot-publication.md)。
 
+用户态程序只支持 Linux。[公共 crate 入口](../crates/thunderwall-common/src/lib.rs) 统一限制编译目标，
+XDP 程序单独使用 `bpfel-unknown-none`。Linux x86-64 的 [v2 构建基线和运行时 AVX2 选择](constants.md#校验和的-cpu-选择) 适用于同一份二进制。
+
 ---
 
 ## 1. 设计原则
@@ -394,7 +397,7 @@ service FirewallTelemetry {
 thunderwall/
 ├── proto/                    # 唯一契约真源: thunderwall/v1/engine.proto
 ├── crates/                   # 根 workspace（10 个宿主 crate，default-members: 6 个核心 crate，共享 Cargo.lock）
-│   ├── thunderwall-common/   # #![no_std] #[repr(C)] 零外部依赖 L0/L1 ABI 类型 + 统一 FNV-1a/eTLD+1 (hash.rs) & checksum.rs
+│   ├── thunderwall-common/   # #![no_std] #[repr(C)] 零外部依赖 L0/L1 ABI 类型 + 统一 FNV-1a/eTLD+1 (hash.rs) & checksum/mod.rs
 │   ├── thunderwall-io/       # PacketIo / PcapIo / parse/{mod,ip,l4,tests}.rs / afxdp_linux/{mod,umem,socket,netdev,cpu,tests}.rs / nfqueue
 │   ├── thunderwall-dpi/      # FlowSlab/Stage2Slab/ReasmSlab/IpFragReasm、DnsCache、FET、tls/、quic/、QuicCidTable (foldhash/httparse)
 │   ├── thunderwall-policy/   # CEL 子集编译器、BoolLogic (logic.rs)、Bit-Vector、Typed IR、verify/、dataset/ (LiveDataSetStore)、LKG (foldhash)

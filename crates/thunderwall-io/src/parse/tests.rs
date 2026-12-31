@@ -1552,7 +1552,7 @@ fn parse_ip_packet_with_l4_csum_true_accepts_bad_csum_but_rejects_bad_udp_len() 
     );
 }
 
-#[cfg(all(target_os = "linux", any(feature = "afxdp", feature = "nfqueue")))]
+#[cfg(any(feature = "afxdp", feature = "nfqueue"))]
 #[test]
 fn portable_protocol_numbers_match_linux_bindings() {
     for (value, linux) in [

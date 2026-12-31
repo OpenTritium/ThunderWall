@@ -2,13 +2,26 @@
 //!
 //! A `u64` accumulator defers carries for an entire IP packet, including a 32-bit `IPv6` payload length.
 //! Partial sums can be added directly only when each preceding part ends on a 16-bit boundary.
+//! On x86-64 hosts, long slices use AVX2 when available at runtime.
 
 use crate::IpProto;
 use core::net::{Ipv4Addr, Ipv6Addr};
 
+#[cfg(target_arch = "x86_64")]
+mod x86_64;
+
 /// Sums network-order words in an IP packet, padding an odd final byte on the right with zero.
 #[inline]
 pub fn sum(bytes: &[u8]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(total) = x86_64::try_sum(bytes) {
+        return total;
+    }
+    sum_portable(bytes)
+}
+
+#[inline]
+fn sum_portable(bytes: &[u8]) -> u64 {
     let mut total = 0u64;
     let (words, tail) = bytes.as_chunks::<2>();
     for word in words {

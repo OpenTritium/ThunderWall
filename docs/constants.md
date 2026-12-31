@@ -11,7 +11,7 @@
 | 以太网、VLAN、IP 协议和 TCP 标志 | [common/types.rs](../crates/thunderwall-common/src/types.rs) 中的 `EtherType`、`VlanId`、`IpProto`、`TcpFlags`、`NormFlags` | 开启 Linux I/O 后，测试将协议编号与 `libc` 逐项对照 |
 | 以太网 MAC 地址 | [common/mac.rs](../crates/thunderwall-common/src/mac.rs) 中的 `MacAddr` 和 `FormattedMac` | 编译期检查地址大小和对齐。文本测试覆盖每个位置的所有 ASCII 字符。迁移说明见[以太网地址](ip-addresses.md#以太网地址) |
 | 链路层、IP 和传输层报头长度、分片偏移和解析上限 | [common/wire.rs](../crates/thunderwall-common/src/wire.rs) | XDP 和用户态共用上限。普通解析、重组和再次分片共用 [IPv6 扩展头遍历](../crates/thunderwall-io/src/parse/ipv6.rs) |
-| Internet 校验和与 IP 伪首部 | [common/checksum.rs](../crates/thunderwall-common/src/checksum.rs) | [RFC 1071 §3](https://www.rfc-editor.org/rfc/rfc1071.html#section-3) 提供测试向量。[IPv6 路由规则](ip-addresses.md#上层校验和与-ipv6-路由) 决定最终目的地址 |
+| Internet 校验和与 IP 伪首部 | [common/checksum/mod.rs](../crates/thunderwall-common/src/checksum/mod.rs) | [RFC 1071 §3](https://www.rfc-editor.org/rfc/rfc1071.html#section-3) 提供测试向量。[IPv6 路由规则](ip-addresses.md#上层校验和与-ipv6-路由) 决定最终目的地址 |
 | ARP | [common/arp.rs](../crates/thunderwall-common/src/arp.rs) 定义 `ArpOp` 并解码以太网 IPv4 ARP 报头 | Linux I/O 测试对照 `libc::ARPOP_*`。其他操作码保留原始的 16 位值，完整列表见 [IANA](https://www.iana.org/assignments/arp-parameters/) |
 | NDP | [common/ndp.rs](../crates/thunderwall-common/src/ndp.rs) 定义 NDP 消息类型、固定头长度和字段 | [DPI](../crates/thunderwall-dpi/src/parsers/ndp.rs) 处理选项、校验和与 MAC 一致性。[策略解析器](../crates/thunderwall-policy/src/parser.rs) 将符号名映射到同一组 `NdpType` |
 | 事实请求、遥测信号、配置和覆盖表 | [common/masks.rs](../crates/thunderwall-common/src/masks.rs) | `FactMask`、`EvasionSignals`、`ConfigFlags`、`OverrideMask` 是独立类型。位位置由测试固定 |
@@ -23,7 +23,18 @@
 | Wasm 字段容量、燃料和内存 | [AppPluginFacts](../crates/thunderwall-dpi/src/plugin.rs)、[Wasm 参数](../crates/thunderwall-wasm/src/filter.rs)、[Wasm ABI](../crates/thunderwall-wasm/src/abi.rs) | loader 与打包工具共用参数解析。输出字段偏移和总长度有编译期断言 |
 | 控制面超时和重试 | [OverrideTtl](../crates/thunderwall-api/src/control.rs)、[连接策略](../crates/thunderwall-rpc/src/connection.rs)、[RPC 监听](../crates/thunderwall-rpc/src/transport.rs) | L2 和反向隧道共用退避策略，TLS 与 UDS 共用并发限制。HTTP 指标与 webhook 保留各自的连接预算 |
 
-`thunderwall-common` 保持 `no_std` 和零外部依赖。涉及不同业务含义的相同数字可以独立调整，例如 TCP 重组窗口与 HTTP 头上限。测试中独立写出的协议字节、边界期望和旧版文件头用于检测兼容性回归。
+`thunderwall-common` 保持零外部依赖，只有 x86-64 用户态校验和模块引入 `std` 做 CPU 检测。eBPF 保持 `no_std`。涉及不同业务含义的相同数字可以独立调整，例如 TCP 重组窗口与 HTTP 头上限。测试中独立写出的协议字节、边界期望和旧版文件头用于检测兼容性回归。
+
+## 校验和的 CPU 选择
+
+[工作区配置](../.cargo/config.toml) 将 Linux x86-64 用户态的编译基线设为 `x86-64-v2`。发布通用二进制时应保留该配置，
+避免用全局 `target-cpu=native` 或 `+avx2` 提高最低要求。显式设置的 `RUSTFLAGS` 会覆盖 [Cargo 的目标配置](https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags)。
+
+x86-64-v2 和 v3 共用同一份二进制，部署时无需选择 Cargo feature。
+[校验和实现](../crates/thunderwall-common/src/checksum/x86_64.rs) 对足够长的输入使用
+[`is_x86_feature_detected!("avx2")`](https://doc.rust-lang.org/std/macro.is_x86_feature_detected.html) 选择 AVX2 路径。
+只有处理完整 32 字节块的函数启用 AVX2。尾部、短报文和缺少 AVX2 的环境使用相同的通用算法。
+当前阈值暂取 4 个向量块（128 字节），尚未通过实测调优。eBPF 和 ARM64 保留通用实现。
 
 ## 迁移已有调用方
 

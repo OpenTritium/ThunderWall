@@ -1,8 +1,13 @@
 #![no_std]
-//! Shared `no_std` packet types and wire encodings for XDP and user space.
+//! Shared packet types and wire encodings for Linux XDP and user space.
+//! Only the x86-64 checksum backend imports `std` for CPU detection.
 //!
 //! Only the explicit ABI records cross kernel boundaries. Their sizes and alignments
 //! are checked at compile time independently of the Rust domain types.
+
+// The Linux kernel runs the XDP program, but its Rust target is bpfel-unknown-none.
+#[cfg(not(any(target_os = "linux", target_arch = "bpf")))]
+compile_error!("ThunderWall requires a Linux user-space target or a BPF target for XDP.");
 
 mod arp;
 pub mod checksum;

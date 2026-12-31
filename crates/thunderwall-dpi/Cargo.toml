@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 foldhash.workspace = true
 httparse.workspace = true
-thunderwall-common = { path = "../thunderwall-common" }
+thunderwall-common.workspace = true
 
 [lints]
 workspace = true

@@ -12,6 +12,7 @@ use std::{
     fmt::Write as _,
     fs,
     io::Write as _,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -87,13 +88,9 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
         NamedTempFile::new_in(parent).map_err(|err| format!("create temp file in {}: {err}", parent.display()))?;
     tmp.write_all(bytes).map_err(|err| format!("write temp file for {}: {err}", dest.display()))?;
     tmp.flush().map_err(|err| format!("flush temp file for {}: {err}", dest.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o644))
-            .map_err(|err| format!("set permissions on temp file for {}: {err}", dest.display()))?;
-    }
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))
+        .map_err(|err| format!("set permissions on temp file for {}: {err}", dest.display()))?;
     tmp.persist(dest)
         .map_err(|err| format!("persist {} -> {}: {}", err.file.path().display(), dest.display(), err.error))?;
     Ok(())
@@ -358,21 +355,13 @@ mod tests {
 
         write_atomic(&target, b"first payload").expect("initial atomic write");
         assert_eq!(fs::read(&target).expect("read first"), b"first payload");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&target).expect("stat first").permissions().mode();
-            assert_eq!(mode & 0o777, 0o644, "expected 0o644 permissions after initial write, got {mode:#o}");
-        }
+        let mode = fs::metadata(&target).expect("stat first").permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "expected 0o644 permissions after initial write, got {mode:#o}");
 
         write_atomic(&target, b"second payload").expect("replace atomic write");
         assert_eq!(fs::read(&target).expect("read second"), b"second payload");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&target).expect("stat second").permissions().mode();
-            assert_eq!(mode & 0o777, 0o644, "expected 0o644 permissions after replace write, got {mode:#o}");
-        }
+        let mode = fs::metadata(&target).expect("stat second").permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "expected 0o644 permissions after replace write, got {mode:#o}");
 
         let entries: Vec<_> =
             fs::read_dir(dir.path()).expect("read tempdir").map(|e| e.expect("entry").file_name()).collect();

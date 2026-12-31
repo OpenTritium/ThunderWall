@@ -6,6 +6,7 @@ use hyper_util::rt::TokioIo;
 use std::{
     future::Future,
     io,
+    os::unix::fs::PermissionsExt,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -33,7 +34,7 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
 
 /// Serves `router` over a Unix domain socket until `shutdown` resolves.
 ///
-/// Sets mode `0o600` on the socket on Unix platforms and removes the socket file on exit.
+/// Sets mode `0o600` on the socket and removes the socket file on exit.
 ///
 /// # Errors
 /// Returns an error if binding the Unix socket or updating permissions fails.
@@ -42,11 +43,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let listener = UnixListener::bind(socket_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
 
     let server = Server::new(router);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

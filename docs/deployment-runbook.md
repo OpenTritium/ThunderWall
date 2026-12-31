@@ -1,6 +1,6 @@
 # ThunderWall 部署与运维手册
 
-本文档说明 ThunderWall 的推荐部署形态、PVE 独立 VM / Docker Compose 部署步骤、运行参数、关键日志标记，以及 Debian 13 KVM 验证注意事项。架构设计与能力边界见 [architecture.md](architecture.md)。
+ThunderWall 仅支持 Linux。本文档说明 PVE 独立 VM 和 Docker Compose 部署步骤、运行参数、关键日志标记，以及 Debian 13 KVM 验证注意事项。架构设计与能力边界见 [architecture.md](architecture.md)。
 
 ---
 
@@ -18,7 +18,7 @@
 | **PVE 独立 Debian 13 VM**（PCIe 直通 / 独立无 IP `vmbr`） | 生产边界网关、SMB / 园区出口透明串接（Tier 1B） | **首选推荐** | 故障域隔离、拓扑干净、支持快照与确定性 vCPU 绑核 |
 | **独立轻量网关主机 + Docker / Compose** | 边缘工控机（如 N100/`i226-V`）快速交付或 CI 打包 | **次选可用** | 宿主机须专用且挂载 `bpffs`；使用最小 capabilities，禁止 `privileged: true` |
 | **与业务容器混部的通用 Docker 宿主机** | 不建议生产使用 | **不推荐** | 共享宿主机内核与网络命名空间，`XDP_DRV` / `IFF_PROMISC` 可能影响业务流量 |
-| **Docker Desktop（macOS / Windows）** | 仅可做非数据面源码编译 | **不支持** | 无法接管宿主机物理网卡执行内联 XDP 转发与过滤 |
+| **Docker Desktop（macOS / Windows）** | 可在 Linux 构建容器中生成 Linux 产物 | **不支持部署** | 无法接管宿主机物理网卡执行内联 XDP 转发与过滤 |
 
 ---
 
@@ -28,6 +28,8 @@
 
 - **操作系统**：Debian 13（`trixie`，Linux 6.12 LTS 内核，自带完整 BTF 与 `AF_XDP` 支持）。
 - **机型与 CPU**：`Machine = q35`，`CPU = host`，至少 **2 vCPU**（Core 0 承载控制面/RPC，Core 1 绑定 L1 worker；按硬件队列扩展）。
+- **x86 指令集**要求虚拟机至少暴露 `x86-64-v2`。同一份用户态二进制会根据来宾系统实际可用的 AVX2 能力选择校验和实现。
+  仅支持 v2 的虚拟机走通用路径。跨主机迁移时应保持来宾可见的 CPU 特性一致。
 - **网卡分配（至少 3 口）**：
   - `eth0`：独立 OOB 管理口（SSH 与管理流量，不加入数据面端口对）。
   - `eth1` / `eth2`：Tier 1B 透明端口对，**首选 PCIe 直通（VFIO）**；否则接入两个**独立、无 IP、关闭 STP（`stp_state 0`）**的 `vmbr` 透传桥。

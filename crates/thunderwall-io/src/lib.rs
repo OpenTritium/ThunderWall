@@ -4,10 +4,10 @@
 use std::{fmt, io};
 
 pub mod afxdp_abi;
-#[cfg(all(target_os = "linux", feature = "afxdp"))]
+#[cfg(feature = "afxdp")]
 pub mod afxdp_linux;
 pub mod nfqueue_abi;
-#[cfg(all(target_os = "linux", feature = "nfqueue"))]
+#[cfg(feature = "nfqueue")]
 pub mod nfqueue_linux;
 pub mod parse;
 mod pcap;

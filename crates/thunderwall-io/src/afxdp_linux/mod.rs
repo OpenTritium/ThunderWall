@@ -1,7 +1,6 @@
 //! Linux `AF_XDP` live socket backend (`XDP_COPY` + `XDP_SHARED_UMEM` + `poll(2)`).
 //!
-//! Gated behind `#[cfg(all(target_os = "linux", feature = "afxdp"))]` so default
-//! host builds stay zero-dependency and 100% safe Rust.
+//! The `afxdp` feature enables live socket access and its `libc` dependency.
 
 mod cpu;
 mod netdev;

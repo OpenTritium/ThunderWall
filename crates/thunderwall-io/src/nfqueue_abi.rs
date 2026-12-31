@@ -12,7 +12,7 @@ use std::{fmt, num::NonZeroU32};
 macro_rules! netlink_fields {
     ($($name:ident: $ty:ty = $value:expr;)+) => {$(
         const $name: $ty = $value;
-        #[cfg(all(target_os = "linux", feature = "nfqueue"))]
+        #[cfg(feature = "nfqueue")]
         const _: () = assert!(libc::$name == $value);
     )+};
 }
@@ -51,7 +51,7 @@ const NLMSG_HDRLEN: usize = 16;
 const NFGENMSG_LEN: usize = 4;
 const NLA_HDRLEN: usize = 4;
 const NLA_TYPE_MASK: u16 = 0x3FFF;
-#[cfg(all(target_os = "linux", feature = "nfqueue"))]
+#[cfg(feature = "nfqueue")]
 const _: () = {
     assert!(NLMSG_HDRLEN == size_of::<libc::nlmsghdr>());
     assert!(NLA_HDRLEN == size_of::<libc::nlattr>());

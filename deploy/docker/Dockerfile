@@ -76,6 +76,7 @@ WORKDIR /src
 # Note: all 10 host crates share the root workspace and `Cargo.lock`; only
 # `thunderwall-ebpf` (`bpfel-unknown-none`) is excluded.
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo/config.toml ./.cargo/config.toml
 COPY proto ./proto
 COPY crates ./crates
 

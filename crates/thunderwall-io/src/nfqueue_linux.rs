@@ -1,7 +1,6 @@
 //! Pure-Rust Linux `NETLINK_NETFILTER` / `NFQUEUE` socket backend (zero C FFI).
 //!
-//! Gated behind `#[cfg(all(target_os = "linux", feature = "nfqueue"))]` so default
-//! host builds stay zero-dependency and 100% safe Rust.
+//! The `nfqueue` feature enables live socket access and its `libc` dependency.
 
 use crate::nfqueue_abi::{
     CMD_MSG_LEN, CONFIG_MSG_LEN, MARKED_VERDICT_MSG_LEN, NetlinkEvent, NfqueueConfig, encode_bind_msg,

@@ -26,6 +26,7 @@ use thunderwall_rpc::{
 };
 use tokio::{
     net::TcpListener,
+    signal::unix::{SignalKind, signal},
     sync::{Notify, watch},
 };
 
@@ -405,31 +406,21 @@ fn run_rpc_thread(
 
         let has_tls = matches!(cfg.bind_mode, Some(BindMode::TcpTls { .. }))
             || cfg.reverse.as_ref().is_some_and(|r| r.tls.is_some());
-        let sighup_task = if has_tls {
-            #[cfg(unix)]
-            {
-                let notify = Arc::clone(&tls_reload_notify);
-                let mut sd = shutdown_rx.clone();
-                Some(tokio::spawn(async move {
-                    use tokio::signal::unix::{SignalKind, signal};
-                    let Ok(mut hup) = signal(SignalKind::hangup()) else {
-                        return;
-                    };
-                    loop {
-                        tokio::select! {
-                            _ = sd.changed() => break,
-                            _ = hup.recv() => notify.notify_waiters(),
-                        }
+        let sighup_task = has_tls.then(|| {
+            let notify = Arc::clone(&tls_reload_notify);
+            let mut sd = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let Ok(mut hup) = signal(SignalKind::hangup()) else {
+                    return;
+                };
+                loop {
+                    tokio::select! {
+                        _ = sd.changed() => break,
+                        _ = hup.recv() => notify.notify_waiters(),
                     }
-                }))
-            }
-            #[cfg(not(unix))]
-            {
-                None
-            }
-        } else {
-            None
-        };
+                }
+            })
+        });
 
         let metrics_task = metrics_listener.map(|(listener, _bind)| {
             let m_state = Arc::clone(&state);

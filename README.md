@@ -1,6 +1,6 @@
 # ThunderWall
 
-Low-cost, pure-Rust (zero-FFI data plane), split-path network boundary firewall engine.
+ThunderWall is a low-cost, Linux-only network boundary firewall with a split-path data plane written in pure Rust.
 
 ThunderWall focuses strictly on **packet I/O, deep traffic identification, split-path policy enforcement, and structured telemetry**. Rule authoring, UI, RBAC, threat-intel ingestion, asset sync, SIEM storage, and cross-flow aggregation live outside the data-plane kernel and integrate via Protobuf + ConnectRPC, local atomic file watch, or the optional `thunderwall-l2` sidecar.
 
@@ -20,7 +20,7 @@ thunderwall/
 ├── proto/                      # thunderwall.engine.v1 contract source of truth
 ├── crates/                     # 6 core default-member crates (shared root Cargo.lock)
 │   ├── thunderwall-common/     # #![no_std] #[repr(C)] zero-dep L0/L1 ABI types, FNV-1a/eTLD+1 & checksums
-│   ├── thunderwall-io/         # PacketIo, PcapIo, parse/{mod,ip,l4,tests}.rs, optional AfXdpIo (afxdp_linux/) & NfqueueSocket
+│   ├── thunderwall-io/         # PacketIo, PcapIo, parse/{mod,ip,ipv6,l4,tests}.rs, optional AfXdpIo (afxdp_linux/) & NfqueueSocket
 │   ├── thunderwall-dpi/        # 128B FlowEntry, Stage2Slab/ReasmSlab/IpFragReasm, DnsCache, FET, tls/, quic/, QuicCidTable
 │   ├── thunderwall-policy/     # Bit-Vector pre-index, CEL subset compiler, BoolLogic stack VM, Typed IR, verify/, dataset/, LKG
 │   ├── thunderwall-api/        # Transport/auth guards (subtle), Stage0Patch, TelemetryHub, stats deltas, FileWatch
@@ -41,7 +41,7 @@ The root workspace unifies all **10 host crates** (with `default-members` set to
 
 ### Dependency Boundary Policy
 
-- `thunderwall-common` is strictly **zero external dependencies** (`#![no_std]`) so `thunderwall-ebpf` can share its ABI types directly.
+- `thunderwall-common` has **zero external dependencies**. Only the x86-64 host checksum backend imports `std` for CPU detection. The eBPF target stays `no_std`.
 - The **6 core crates** (default features) allow only audited zero-transitive-dep `#![no_std]` crates: `{foldhash, httparse, subtle}` (plus opt-in `libc` under `thunderwall-io --features afxdp` / `nfqueue`).
 - Default `thunderwall-loader` (using `clap`, `signal-hook`, `thiserror`, `tracing`, `aya`, `libc`, and core crates) stays free of `tokio`/`connectrpc`/`buffa`/`thunderwall-rpc`/`wasmtime`/`thunderwall-wasm`/`rustls`/`aws-lc`/`openssl`.
 - `thunderwall-rpc` gates server, policy, and TLS dependencies behind `default = ["server"]`; production `thunderwall-l2` depends on `thunderwall-rpc` with `default-features = false` (zero `thunderwall-policy`/`rustls`/`tokio-rustls`).
@@ -64,7 +64,15 @@ The root workspace unifies all **10 host crates** (with `default-members` set to
 
 ## Build & Verify
 
+All user-space crates require a **Linux** compilation target. The XDP program builds separately for `bpfel-unknown-none`.
+
+[Cargo configuration](.cargo/config.toml) sets **x86-64-v2** as the minimum CPU level for Linux x86-64 builds,
+including the Docker builder. One binary covers both v2 and v3 hosts. It automatically selects the
+[AVX2 checksum implementation](crates/thunderwall-common/src/checksum/x86_64.rs) for long packets when available.
+Linux ARM64 uses the portable checksum implementation.
+
 [rustfmt.toml](rustfmt.toml) uses Rust 2024 style, compact layouts, and a 120-column target.
+Use `module/mod.rs` for modules with child files and `module.rs` for leaf modules.
 Keep at most one blank line between items. Use nightly rustfmt to merge imports by crate
 and sort adjacent imports in one group. Stable rustfmt ignores the two nightly import options.
 
