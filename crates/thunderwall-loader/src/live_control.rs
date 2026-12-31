@@ -18,7 +18,6 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aya::Ebpf;
-#[cfg(feature = "rpc")]
 use aya::maps::PerCpuHashMap;
 use aya::maps::lpm_trie::Key as LpmKey;
 use aya::maps::{Array, HashMap, LpmTrie, MapData, MapError};
@@ -45,13 +44,13 @@ use thunderwall_rpc::HookError;
 
 use crate::control_bridge::{
     CanonicalOverrideKey, DataSetMapOps, EbpfEvictOps, OverrideOps, OverrideTargetSpec,
-    OverrideTracker, PodAllow, PodBlock, PodGlobalCfg, PodKey, apply_ip_tag_v4_delta,
+    OverrideTracker, PodAllow, PodBlock, PodFlowStats, PodGlobalCfg, PodKey, apply_ip_tag_v4_delta,
     apply_stage0_deny_cidr_delta,
 };
 #[cfg(feature = "rpc")]
 use crate::control_bridge::{
-    PodFlowStats, apply_ip_tag_v4_replace, apply_stage0_bypass_cidr_delta,
-    apply_stage0_bypass_cidr_replace, apply_stage0_deny_cidr_replace, poll_flow_stats_batch,
+    apply_ip_tag_v4_replace, apply_stage0_bypass_cidr_delta, apply_stage0_bypass_cidr_replace,
+    apply_stage0_deny_cidr_replace, poll_flow_stats_batch,
 };
 use crate::file_reload::FileReloadEvent;
 #[cfg(feature = "rpc")]
@@ -191,7 +190,6 @@ pub struct LiveControlMaps {
     deny_v6: LpmTrie<MapData, [u8; 16], u32>,
     bypass_v4: LpmTrie<MapData, [u8; 4], u32>,
     bypass_v6: LpmTrie<MapData, [u8; 16], u32>,
-    #[cfg(feature = "rpc")]
     flow_stats: PerCpuHashMap<MapData, PodKey, PodFlowStats>,
     ip_tag_v4_keys: HashSet<[u8; 4]>,
     deny_v4_keys: HashSet<(u8, [u8; 4])>,
@@ -283,7 +281,6 @@ impl LiveControlMaps {
             deny_v6,
             bypass_v4,
             bypass_v6,
-            #[cfg(feature = "rpc")]
             flow_stats: PerCpuHashMap::try_from(crate::map_pin::take_required_map(
                 bpf,
                 "FLOW_STATS_MAP",
@@ -659,7 +656,8 @@ impl Core0ControlCtx<'_> {
         worker::broadcast_policy(self.workers, snapshot, WORKER_ACK_TIMEOUT);
         if evict_existing {
             let mut evict_ops =
-                EbpfEvictOps::new(self.allow_map, self.block_map, self.syscall_prog);
+                EbpfEvictOps::new(self.allow_map, self.block_map, self.syscall_prog)
+                    .with_flow_stats(&mut self.maps.flow_stats);
             run_eviction_scan(
                 self.evict_policy,
                 &mut evict_ops,

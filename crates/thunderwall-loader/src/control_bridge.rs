@@ -834,6 +834,7 @@ pub struct EbpfEvictOps<'a> {
     allow_map: &'a mut HashMap<MapData, PodKey, PodAllow>,
     block_map: &'a mut HashMap<MapData, PodKey, PodBlock>,
     syscall_prog: Option<&'a crate::syscall_evict::SyscallEvictProg>,
+    flow_stats: Option<&'a mut PerCpuHashMap<MapData, PodKey, PodFlowStats>>,
     snapshot: Vec<AllowEntry>,
 }
 
@@ -857,8 +858,19 @@ impl<'a> EbpfEvictOps<'a> {
             allow_map,
             block_map,
             syscall_prog,
+            flow_stats: None,
             snapshot: Vec::new(),
         }
+    }
+
+    /// Attaches `FLOW_STATS_MAP` for best-effort cleanup after each successful eviction.
+    #[must_use]
+    pub fn with_flow_stats(
+        mut self,
+        flow_stats: &'a mut PerCpuHashMap<MapData, PodKey, PodFlowStats>,
+    ) -> Self {
+        self.flow_stats = Some(flow_stats);
+        self
     }
 }
 
@@ -894,7 +906,11 @@ impl EvictMapOps for EbpfEvictOps<'_> {
         block: &BlockFlowVal,
     ) -> bool {
         if let Some(prog) = self.syscall_prog {
-            return prog.evict_if_gen_matches(key, expected_flow_gen, block);
+            let evicted = prog.evict_if_gen_matches(key, expected_flow_gen, block);
+            if evicted && let Some(stats) = self.flow_stats.as_mut() {
+                let _ = stats.remove(&PodKey(*key));
+            }
+            return evicted;
         }
         let pod_key = PodKey(*key);
         let Ok(current) = self.allow_map.get(&pod_key, 0) else {
@@ -912,7 +928,11 @@ impl EvictMapOps for EbpfEvictOps<'_> {
         }
         // If removal fails after block insertion (e.g. concurrent delete), `BLOCK_FLOW_MAP`
         // still takes precedence in L0 while the caller records an ABA skip.
-        self.allow_map.remove(&pod_key).is_ok()
+        let removed = self.allow_map.remove(&pod_key).is_ok();
+        if removed && let Some(stats) = self.flow_stats.as_mut() {
+            let _ = stats.remove(&pod_key);
+        }
+        removed
     }
 }
 

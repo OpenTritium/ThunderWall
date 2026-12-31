@@ -22,7 +22,7 @@ All maps are pinned under `/sys/fs/bpf/thunderwall/maps/<MAP_NAME>` and XDP link
 - `BLOCK_FLOW_MAP` (`LruHashMap`, max 65,536, 24B value; checked before allow table, never kicked back to L1 on `SYN`)
 - `ALLOW_FLOW_MAP` (`LruHashMap`, max 131,072, 40B key / 64B `align(64)` value)
 - `CTRL_NOTIFY_MAP` (`LruHashMap`, max 65,536; per-direction 1/5s rate limit for `SYN`/`SYN-ACK`/`FIN`/`FIN-ACK`/`RST`)
-- `FLOW_STATS_MAP` (`PerCpuHashMap`, max 131,072, 16B `FlowStats`)
+- `FLOW_STATS_MAP` (`LruPerCpuHashMap`, max 196,608, 16B `FlowStats`)
 - `STAGE0_DENY_V4`, `STAGE0_DENY_V6` (`LpmTrie`, max 65,536, `BPF_F_NO_PREALLOC`)
 - `IP_TAG_V4_MAP` (`HashMap`, max 65,536, gated by `CFG_FLAG_IP_TAG_ACTIVE`)
 - `STAGE0_BYPASS_FLOW` (`HashMap`, max 16,384) and `STAGE0_BYPASS_V4`, `STAGE0_BYPASS_V6` (`LpmTrie`, max 16,384, `BPF_F_NO_PREALLOC`, gated by `CFG_FLAG_STAGE0_BYPASS_ACTIVE`)

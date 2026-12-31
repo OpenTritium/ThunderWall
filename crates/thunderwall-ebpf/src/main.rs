@@ -8,7 +8,7 @@ use aya_ebpf::{
     helpers::bpf_ktime_get_ns,
     macros::{map, xdp},
     maps::{
-        Array, DevMap, HashMap, LpmTrie, LruHashMap, PerCpuHashMap, RingBuf, XskMap,
+        Array, DevMap, HashMap, LpmTrie, LruHashMap, LruPerCpuHashMap, RingBuf, XskMap,
         lpm_trie::Key as LpmKey,
     },
     programs::XdpContext,
@@ -101,10 +101,11 @@ static ALLOW_FLOW_MAP: LruHashMap<CanonicalFlowKey, AllowFlowVal> =
 #[map]
 static CTRL_NOTIFY_MAP: LruHashMap<CtrlNotifyKey, u64> = LruHashMap::with_max_entries(65_536, 0);
 
-/// Per-CPU counters split from `ALLOW_FLOW_MAP` to avoid cross-CPU cache-line bouncing.
+/// Per-CPU LRU counters split from `ALLOW_FLOW_MAP` to avoid cross-CPU cache-line bouncing
+/// and prevent `-E2BIG` orphan counter leaks when `ALLOW_FLOW_MAP` LRU-evicts old flows.
 #[map]
-static FLOW_STATS_MAP: PerCpuHashMap<CanonicalFlowKey, FlowStats> =
-    PerCpuHashMap::with_max_entries(131_072, 0);
+static FLOW_STATS_MAP: LruPerCpuHashMap<CanonicalFlowKey, FlowStats> =
+    LruPerCpuHashMap::with_max_entries(196_608, 0);
 
 /// Stage 0 highest-priority IPv4 CIDR denylist (`BPF_F_NO_PREALLOC = 1`).
 #[map]
