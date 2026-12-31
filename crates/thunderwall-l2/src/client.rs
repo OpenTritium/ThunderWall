@@ -15,14 +15,16 @@ use thunderwall_rpc::{
     Action, FirewallControlClient, FirewallTelemetryClient, FlowEventBatch, FlowOverrideRequest,
     TelemetrySubscribe,
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::escalator::{AutoEscalator, extract_verdict_signal};
-use crate::heuristics::HeuristicEngine;
+use crate::heuristics::{HeuristicEngine, HeuristicKind};
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const TELEMETRY_BATCH_SIZE: u32 = 64;
+const DISPATCH_QUEUE_CAP: usize = 256;
+const DISPATCH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Target accepted by [`ControlClient::upsert_override`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -244,6 +246,198 @@ fn now_unix_sec() -> u64 {
         .as_secs()
 }
 
+#[derive(Debug)]
+enum DispatchJob {
+    Escalate {
+        ip: IpAddr,
+        ttl_sec: u32,
+        send_rst: bool,
+        score: u32,
+        reason: String,
+    },
+    Heuristic {
+        kind: HeuristicKind,
+        ip: IpAddr,
+        ttl_sec: u32,
+        send_rst: bool,
+        reason: String,
+    },
+}
+
+fn spawn_override_dispatcher(
+    client: Arc<dyn ControlClient>,
+    capacity: usize,
+) -> (mpsc::Sender<DispatchJob>, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::channel::<DispatchJob>(capacity);
+    let handle = tokio::spawn(async move {
+        while let Some(job) = rx.recv().await {
+            dispatch_job(client.as_ref(), job).await;
+        }
+    });
+    (tx, handle)
+}
+
+async fn dispatch_job(client: &dyn ControlClient, job: DispatchJob) {
+    match job {
+        DispatchJob::Escalate {
+            ip,
+            ttl_sec,
+            send_rst,
+            score,
+            reason,
+        } => {
+            let reason_text = format!("tw-l2:auto:{reason}");
+            match client
+                .upsert_override(OverrideTargetKind::Ip(ip), ttl_sec, send_rst, reason_text)
+                .await
+            {
+                Ok(receipt) => {
+                    tracing::info!(
+                        target: "thunderwall_l2::client",
+                        ip = %ip,
+                        ttl = ttl_sec,
+                        score = score,
+                        reason = %reason,
+                        accepted = receipt.accepted,
+                        override_id = receipt.override_id,
+                        "L2_ESCALATE"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "thunderwall_l2::client",
+                        ip = %ip,
+                        error = %err,
+                        "L2_ESCALATE failed"
+                    );
+                }
+            }
+        }
+        DispatchJob::Heuristic {
+            kind,
+            ip,
+            ttl_sec,
+            send_rst,
+            reason,
+        } => {
+            let reason_text = format!("tw-l2:heuristic:{}:{reason}", kind.as_str());
+            match client
+                .upsert_override(OverrideTargetKind::Ip(ip), ttl_sec, send_rst, reason_text)
+                .await
+            {
+                Ok(receipt) => {
+                    tracing::info!(
+                        target: "thunderwall_l2::client",
+                        kind = kind.as_str(),
+                        ip = %ip,
+                        ttl = ttl_sec,
+                        action = "escalate",
+                        reason = %reason,
+                        accepted = receipt.accepted,
+                        override_id = receipt.override_id,
+                        "L2_HEURISTIC_ESCALATE"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "thunderwall_l2::client",
+                        kind = kind.as_str(),
+                        ip = %ip,
+                        error = %err,
+                        "L2_HEURISTIC_ESCALATE failed"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn enqueue_dispatch_job(tx: &mpsc::Sender<DispatchJob>, job: DispatchJob) {
+    match tx.try_send(job) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(dropped_job)) => match dropped_job {
+            DispatchJob::Escalate {
+                ip,
+                ttl_sec,
+                score,
+                reason,
+                ..
+            } => {
+                tracing::warn!(
+                    target: "thunderwall_l2::client",
+                    kind = "escalate",
+                    ip = %ip,
+                    ttl = ttl_sec,
+                    score = score,
+                    reason = %reason,
+                    "L2_DISPATCH_DROPPED"
+                );
+            }
+            DispatchJob::Heuristic {
+                kind,
+                ip,
+                ttl_sec,
+                reason,
+                ..
+            } => {
+                tracing::warn!(
+                    target: "thunderwall_l2::client",
+                    kind = kind.as_str(),
+                    ip = %ip,
+                    ttl = ttl_sec,
+                    reason = %reason,
+                    "L2_DISPATCH_DROPPED"
+                );
+            }
+        },
+        Err(mpsc::error::TrySendError::Closed(dropped_job)) => match dropped_job {
+            DispatchJob::Escalate { ip, reason, .. } => {
+                tracing::warn!(
+                    target: "thunderwall_l2::client",
+                    kind = "escalate",
+                    ip = %ip,
+                    reason = %reason,
+                    "L2_DISPATCH_CLOSED"
+                );
+            }
+            DispatchJob::Heuristic {
+                kind, ip, reason, ..
+            } => {
+                tracing::warn!(
+                    target: "thunderwall_l2::client",
+                    kind = kind.as_str(),
+                    ip = %ip,
+                    reason = %reason,
+                    "L2_DISPATCH_CLOSED"
+                );
+            }
+        },
+    }
+}
+
+async fn shutdown_dispatcher(tx: mpsc::Sender<DispatchJob>, handle: tokio::task::JoinHandle<()>) {
+    drop(tx);
+    let abort_handle = handle.abort_handle();
+    match tokio::time::timeout(DISPATCH_SHUTDOWN_TIMEOUT, handle).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                target: "thunderwall_l2::client",
+                error = %err,
+                "L2_DISPATCH task terminated abnormally during shutdown"
+            );
+        }
+        Err(_) => {
+            abort_handle.abort();
+            tracing::warn!(
+                target: "thunderwall_l2::client",
+                timeout_ms = DISPATCH_SHUTDOWN_TIMEOUT.as_millis(),
+                "L2_DISPATCH shutdown timed out; aborting dispatcher"
+            );
+        }
+    }
+}
+
 /// Continuously consumes `StreamFlowEvents`, escalates qualifying offenders to L0 overrides,
 /// and optionally runs Tier C cross-flow heuristics (subscribing with `include_allow_verdicts`
 /// when `heuristics` is enabled).
@@ -257,11 +451,18 @@ pub async fn run_telemetry_loop(
     mut heuristics: Option<HeuristicEngine>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    if *shutdown.borrow() {
+        return;
+    }
+    let dispatch_client: Arc<ConnectRpcClient> = Arc::clone(&client);
+    let (dispatch_tx, dispatch_handle) =
+        spawn_override_dispatcher(dispatch_client, DISPATCH_QUEUE_CAP);
+
     let include_allow_verdicts = heuristics.as_ref().is_some_and(HeuristicEngine::is_enabled);
     let mut backoff = INITIAL_BACKOFF;
-    loop {
+    'outer: loop {
         if *shutdown.borrow() {
-            return;
+            break 'outer;
         }
         let stream_res = tokio::select! {
             res = async {
@@ -276,7 +477,7 @@ pub async fn run_telemetry_loop(
                 .await
                 .map_err(|err| format!("StreamFlowEvents subscribe failed: {err}"))
             } => res,
-            _ = shutdown.changed() => return,
+            _ = shutdown.changed() => break 'outer,
         };
         let mut stream = match stream_res {
             Ok(s) => {
@@ -292,7 +493,7 @@ pub async fn run_telemetry_loop(
                 );
                 tokio::select! {
                     () = tokio::time::sleep(backoff) => {}
-                    _ = shutdown.changed() => return,
+                    _ = shutdown.changed() => break 'outer,
                 }
                 backoff = (backoff * 2).min(MAX_BACKOFF);
                 continue;
@@ -302,7 +503,7 @@ pub async fn run_telemetry_loop(
         loop {
             let next_msg = tokio::select! {
                 msg = stream.message::<FlowEventBatch>() => msg,
-                _ = shutdown.changed() => return,
+                _ = shutdown.changed() => break 'outer,
             };
             let maybe_batch = match next_msg {
                 Ok(Some(msg)) => msg.to_owned_message(),
@@ -328,37 +529,16 @@ pub async fn run_telemetry_loop(
                 if let Some(signal) = extract_verdict_signal(event)
                     && let Some(action) = escalator.observe(signal, now_sec)
                 {
-                    let reason_text = format!("tw-l2:auto:{}", action.reason);
-                    match client
-                        .upsert_override(
-                            OverrideTargetKind::Ip(action.ip),
-                            action.ttl_sec,
-                            action.send_rst,
-                            reason_text,
-                        )
-                        .await
-                    {
-                        Ok(receipt) => {
-                            tracing::info!(
-                                target: "thunderwall_l2::client",
-                                ip = %action.ip,
-                                ttl = action.ttl_sec,
-                                score = action.score,
-                                reason = %action.reason,
-                                accepted = receipt.accepted,
-                                override_id = receipt.override_id,
-                                "L2_ESCALATE"
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                target: "thunderwall_l2::client",
-                                ip = %action.ip,
-                                error = %err,
-                                "L2_ESCALATE failed"
-                            );
-                        }
-                    }
+                    enqueue_dispatch_job(
+                        &dispatch_tx,
+                        DispatchJob::Escalate {
+                            ip: action.ip,
+                            ttl_sec: action.ttl_sec,
+                            send_rst: action.send_rst,
+                            score: action.score,
+                            reason: action.reason,
+                        },
+                    );
                 }
                 if let Some(engine) = heuristics.as_mut() {
                     for action in engine.observe_event(event, now_sec) {
@@ -373,40 +553,16 @@ pub async fn run_telemetry_loop(
                             );
                             continue;
                         }
-                        let reason_text =
-                            format!("tw-l2:heuristic:{}:{}", action.kind.as_str(), action.reason);
-                        match client
-                            .upsert_override(
-                                OverrideTargetKind::Ip(action.ip),
-                                action.ttl_sec,
-                                action.send_rst,
-                                reason_text,
-                            )
-                            .await
-                        {
-                            Ok(receipt) => {
-                                tracing::info!(
-                                    target: "thunderwall_l2::client",
-                                    kind = action.kind.as_str(),
-                                    ip = %action.ip,
-                                    ttl = action.ttl_sec,
-                                    action = "escalate",
-                                    reason = %action.reason,
-                                    accepted = receipt.accepted,
-                                    override_id = receipt.override_id,
-                                    "L2_HEURISTIC_ESCALATE"
-                                );
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    target: "thunderwall_l2::client",
-                                    kind = action.kind.as_str(),
-                                    ip = %action.ip,
-                                    error = %err,
-                                    "L2_HEURISTIC_ESCALATE failed"
-                                );
-                            }
-                        }
+                        enqueue_dispatch_job(
+                            &dispatch_tx,
+                            DispatchJob::Heuristic {
+                                kind: action.kind,
+                                ip: action.ip,
+                                ttl_sec: action.ttl_sec,
+                                send_rst: action.send_rst,
+                                reason: action.reason,
+                            },
+                        );
                     }
                 }
             }
@@ -414,8 +570,196 @@ pub async fn run_telemetry_loop(
 
         tokio::select! {
             () = tokio::time::sleep(backoff) => {}
-            _ = shutdown.changed() => return,
+            _ = shutdown.changed() => break 'outer,
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+
+    shutdown_dispatcher(dispatch_tx, dispatch_handle).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct BlockingControlClient {
+        first_started: Mutex<Option<oneshot::Sender<()>>>,
+        first_release: Mutex<Option<oneshot::Receiver<()>>>,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        seen: Mutex<Vec<(OverrideTargetKind, u32, bool, String)>>,
+    }
+
+    impl BlockingControlClient {
+        fn new() -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (started_tx, started_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            (
+                Self {
+                    first_started: Mutex::new(Some(started_tx)),
+                    first_release: Mutex::new(Some(release_rx)),
+                    in_flight: AtomicUsize::new(0),
+                    max_in_flight: AtomicUsize::new(0),
+                    seen: Mutex::new(Vec::new()),
+                },
+                started_rx,
+                release_tx,
+            )
+        }
+    }
+
+    impl ControlClient for BlockingControlClient {
+        fn upsert_override(
+            &self,
+            target: OverrideTargetKind,
+            ttl_sec: u32,
+            send_rst: bool,
+            reason: String,
+        ) -> BoxFuture<'_, Result<OverrideResult, String>> {
+            let started_tx = self
+                .first_started
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            let release_rx = self
+                .first_release
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+
+            Box::pin(async move {
+                let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+
+                if let Some(tx) = started_tx {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx {
+                    let _ = rx.await;
+                }
+
+                self.seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((target, ttl_sec, send_rst, reason));
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                Ok(OverrideResult {
+                    accepted: true,
+                    override_id: 7,
+                    expire_unix_sec: 123,
+                    error_detail: String::new(),
+                })
+            })
+        }
+    }
+
+    fn sample_escalate(octet: u8) -> DispatchJob {
+        DispatchJob::Escalate {
+            ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, octet)),
+            ttl_sec: 120,
+            send_rst: true,
+            score: 10,
+            reason: format!("burst-{octet}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatcher_queues_up_to_capacity_and_drops_overflow_when_blocked() {
+        let cap = 4;
+        let (mock, started_rx, release_tx) = BlockingControlClient::new();
+        let mock = Arc::new(mock);
+        let mock_clone = Arc::clone(&mock);
+        let (tx, handle) = spawn_override_dispatcher(mock_clone, cap);
+
+        // Send job 0 and wait until the dispatcher is blocked inside upsert_override.
+        tx.try_send(sample_escalate(1)).expect("send job 0");
+        tokio::time::timeout(Duration::from_secs(1), started_rx)
+            .await
+            .expect("dispatcher did not start job 0")
+            .expect("started sender dropped");
+
+        // While job 0 is blocked, exactly `cap` more jobs must enqueue without stalling.
+        for i in 0..cap {
+            let job = if i == 0 {
+                DispatchJob::Heuristic {
+                    kind: HeuristicKind::DnsTunnel,
+                    ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+                    ttl_sec: 300,
+                    send_rst: false,
+                    reason: "hll-spike".to_owned(),
+                }
+            } else {
+                sample_escalate(u8::try_from(i + 2).expect("small index"))
+            };
+            tx.try_send(job)
+                .expect("try_send should succeed while queue has capacity");
+        }
+
+        // Once the queue is full, overflow must fail immediately with TrySendError::Full.
+        let overflow = tx.try_send(sample_escalate(99));
+        assert!(
+            matches!(
+                overflow,
+                Err(mpsc::error::TrySendError::Full(DispatchJob::Escalate {
+                    score: 10,
+                    ..
+                }))
+            ),
+            "expected TrySendError::Full on overflow, got {overflow:?}"
+        );
+        // Helper path must also drop cleanly without blocking or panicking.
+        enqueue_dispatch_job(&tx, sample_escalate(100));
+
+        // Release job 0 and verify all queued jobs drain sequentially in order.
+        let _ = release_tx.send(());
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("dispatcher did not drain after release")
+            .expect("dispatcher task panicked");
+
+        assert_eq!(mock.max_in_flight.load(Ordering::SeqCst), 1);
+        let seen = mock.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(seen.len(), 1 + cap);
+        assert_eq!(seen[0].3, "tw-l2:auto:burst-1");
+        assert_eq!(seen[1].3, "tw-l2:heuristic:dns_tunnel:hll-spike");
+        assert_eq!(
+            seen[1].0,
+            OverrideTargetKind::Ip("203.0.113.9".parse().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatcher_handles_closed_channel_and_bounds_shutdown_timeout() {
+        let (closed_tx, closed_rx) = mpsc::channel::<DispatchJob>(1);
+        drop(closed_rx);
+        enqueue_dispatch_job(&closed_tx, sample_escalate(5));
+
+        let (mock, started_rx, _held_release_tx) = BlockingControlClient::new();
+        let client: Arc<dyn ControlClient> = Arc::new(mock);
+        let (tx, handle) = spawn_override_dispatcher(client, 4);
+        tx.try_send(sample_escalate(1)).expect("send blocked job");
+        tokio::time::timeout(Duration::from_secs(1), started_rx)
+            .await
+            .expect("dispatcher did not enter blocked call")
+            .expect("started sender dropped");
+
+        let start = tokio::time::Instant::now();
+        tokio::time::timeout(
+            DISPATCH_SHUTDOWN_TIMEOUT + Duration::from_secs(2),
+            shutdown_dispatcher(tx, handle),
+        )
+        .await
+        .expect("shutdown_dispatcher hung instead of timing out");
+        assert!(
+            start.elapsed() >= DISPATCH_SHUTDOWN_TIMEOUT.saturating_sub(Duration::from_millis(50))
+        );
     }
 }

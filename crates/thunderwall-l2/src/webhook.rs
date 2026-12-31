@@ -230,6 +230,9 @@ async fn handle_request(
             json_response(StatusCode::OK, &serde_json::json!({ "status": "ok" }))
         }
         (&Method::POST, "/v1/ban") => {
+            if has_oversized_content_length(&parts.headers) {
+                return payload_too_large_response();
+            }
             let collected = match tokio::time::timeout(
                 READ_TIMEOUT,
                 Limited::new(body, MAX_BODY_BYTES).collect(),
@@ -239,12 +242,7 @@ async fn handle_request(
                 Ok(Ok(collected)) => collected.to_bytes(),
                 Ok(Err(err)) => {
                     if err.is::<LengthLimitError>() {
-                        return json_response(
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            &ErrorResponse {
-                                error: "body exceeds 16 KiB limit",
-                            },
-                        );
+                        return payload_too_large_response();
                     }
                     return json_response(
                         StatusCode::BAD_REQUEST,
@@ -266,6 +264,24 @@ async fn handle_request(
         }
         _ => json_response(StatusCode::NOT_FOUND, &ErrorResponse { error: "not found" }),
     }
+}
+
+fn has_oversized_content_length(headers: &HeaderMap) -> bool {
+    headers.get_all(header::CONTENT_LENGTH).iter().any(|val| {
+        val.to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .is_some_and(|len| len > MAX_BODY_BYTES)
+    })
+}
+
+fn payload_too_large_response() -> Response<Full<Bytes>> {
+    json_response(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        &ErrorResponse {
+            error: "body exceeds 16 KiB limit",
+        },
+    )
 }
 
 #[expect(clippy::too_many_lines)]
@@ -597,6 +613,29 @@ mod tests {
             "unexpected oversized resp: {oversized_resp}"
         );
         assert!(oversized_resp.contains("body exceeds 16 KiB limit"));
+
+        let _ = sd_tx.send(());
+        srv_task.await.expect("join").expect("ok");
+    }
+
+    #[tokio::test]
+    async fn eagerly_rejects_oversized_content_length_without_body() {
+        let (addr, sd_tx, srv_task) = spawn_test_server().await;
+
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(b"POST /v1/ban HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999\r\n\r\n")
+            .await
+            .expect("write headers");
+
+        let resp = tokio::time::timeout(Duration::from_secs(1), read_response(stream))
+            .await
+            .expect("expected immediate 413 without waiting for body");
+        assert!(
+            resp.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "unexpected resp: {resp}"
+        );
+        assert!(resp.contains("body exceeds 16 KiB limit"));
 
         let _ = sd_tx.send(());
         srv_task.await.expect("join").expect("ok");
