@@ -24,11 +24,12 @@ pub(super) fn parse_l4<'a>(
     proto: u8,
     payload: &'a [u8],
     addrs: &IpAddrPair,
-    skip_l4_csum: bool,
+    is_fragment: bool,
+    verify_l4_csum: bool,
 ) -> Result<L4Info<'a>, ParseError> {
     match proto {
-        IP_PROTO_TCP => parse_tcp(payload, addrs, skip_l4_csum),
-        IP_PROTO_UDP => parse_udp(payload, addrs, skip_l4_csum),
+        IP_PROTO_TCP => parse_tcp(payload, addrs, verify_l4_csum),
+        IP_PROTO_UDP => parse_udp(payload, addrs, is_fragment, verify_l4_csum),
         _ => Ok(L4Info {
             src_port: 0,
             dst_port: 0,
@@ -48,7 +49,7 @@ pub(super) fn parse_l4<'a>(
 fn parse_tcp<'a>(
     payload: &'a [u8],
     addrs: &IpAddrPair,
-    skip_l4_csum: bool,
+    verify_l4_csum: bool,
 ) -> Result<L4Info<'a>, ParseError> {
     if payload.len() < 20 {
         return Err(ParseError::TruncatedTcp);
@@ -73,11 +74,11 @@ fn parse_tcp<'a>(
     let syn_with_payload = (tcp_flags & TCP_SYN) != 0 && !l4_payload.is_empty();
     let norm_flags = validate_tcp_norm(payload[12], tcp_flags, tcp_options);
 
-    let csum_valid = if skip_l4_csum {
-        true
-    } else {
+    let csum_valid = if verify_l4_csum {
         let pseudo = addrs.pseudo_sum(IP_PROTO_TCP, payload.len() as u32);
         ones_complement_valid(pseudo, payload)
+    } else {
+        true
     };
 
     Ok(L4Info {
@@ -143,7 +144,8 @@ fn validate_tcp_norm(data_offset_byte: u8, tcp_flags: u8, tcp_options: &[u8]) ->
 fn parse_udp<'a>(
     payload: &'a [u8],
     addrs: &IpAddrPair,
-    skip_l4_csum: bool,
+    is_fragment: bool,
+    verify_l4_csum: bool,
 ) -> Result<L4Info<'a>, ParseError> {
     if payload.len() < 8 {
         return Err(ParseError::TruncatedUdp);
@@ -152,7 +154,7 @@ fn parse_udp<'a>(
     let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
     let udp_len = u16::from_be_bytes([payload[4], payload[5]]);
     let udp_len_usize = usize::from(udp_len);
-    if udp_len < 8 || (!skip_l4_csum && udp_len_usize > payload.len()) {
+    if udp_len < 8 || (!is_fragment && udp_len_usize > payload.len()) {
         return Err(ParseError::InvalidUdpLen {
             udp_len,
             available: payload.len(),
@@ -161,7 +163,7 @@ fn parse_udp<'a>(
 
     let udp_pkt = &payload[..udp_len_usize.min(payload.len())];
     let udp_csum = u16::from_be_bytes([udp_pkt[6], udp_pkt[7]]);
-    let csum_valid = if skip_l4_csum {
+    let csum_valid = if !verify_l4_csum {
         true
     } else if udp_csum == 0 {
         addrs.is_ipv4()
@@ -185,19 +187,19 @@ fn parse_udp<'a>(
     })
 }
 
-pub(super) fn sum_bytes(bytes: &[u8]) -> u32 {
-    let mut sum = 0u32;
+pub(super) fn sum_bytes(bytes: &[u8]) -> u64 {
+    let mut sum = 0u64;
     let (chunks, rem) = bytes.as_chunks::<2>();
     for chunk in chunks {
-        sum += u32::from(u16::from_be_bytes(*chunk));
+        sum += u64::from(u16::from_be_bytes(*chunk));
     }
     if let Some(&last) = rem.first() {
-        sum += u32::from(last) << 8;
+        sum += u64::from(last) << 8;
     }
     sum
 }
 
-pub(super) fn ones_complement_valid(pseudo_sum: u32, data: &[u8]) -> bool {
+pub(super) fn ones_complement_valid(pseudo_sum: u64, data: &[u8]) -> bool {
     let mut sum = pseudo_sum + sum_bytes(data);
     while (sum >> 16) != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);

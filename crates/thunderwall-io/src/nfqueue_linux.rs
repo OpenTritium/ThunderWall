@@ -6,6 +6,7 @@
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::time::{Duration, Instant};
 
 use crate::nfqueue_abi::{
     NETLINK_NETFILTER, NETLINK_NO_ENOBUFS, NetlinkEvent, NfqueueConfig, SOL_NETLINK,
@@ -13,8 +14,31 @@ use crate::nfqueue_abi::{
     parse_netlink_messages,
 };
 
-const ACK_TIMEOUT_MS: i32 = 1_000;
-const ACK_MAX_ATTEMPTS: usize = 32;
+const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn remaining_timeout_ms(deadline: Instant, now: Instant) -> Option<i32> {
+    if now >= deadline {
+        return None;
+    }
+    let rem = deadline.duration_since(now);
+    Some(i32::try_from(rem.as_millis().max(1)).unwrap_or(i32::MAX))
+}
+
+fn process_ack_datagram(
+    data: &[u8],
+    target_seq: u32,
+    mut accept_packet: impl FnMut(u32),
+) -> Option<i32> {
+    let mut result = None;
+    parse_netlink_messages(data, |ev| match ev {
+        NetlinkEvent::Error { seq, errno } if seq == target_seq => {
+            result = Some(errno);
+        }
+        NetlinkEvent::Packet(pkt) => accept_packet(pkt.packet_id),
+        _ => {}
+    });
+    result
+}
 
 /// Non-blocking `AF_NETLINK` (`NETLINK_NETFILTER`) socket bound to one `NFQUEUE` queue number.
 #[derive(Debug)]
@@ -224,22 +248,18 @@ impl NfqueueSocket {
         Ok(())
     }
 
-    fn wait_for_ack(&self, target_seq: u32) -> io::Result<()> {
+    fn wait_for_ack(&mut self, target_seq: u32) -> io::Result<()> {
         let mut buf = [0u8; 4096];
-        for _ in 0..ACK_MAX_ATTEMPTS {
-            if !self.poll_readable(ACK_TIMEOUT_MS)? {
+        let deadline = Instant::now() + ACK_TIMEOUT;
+        while let Some(remaining_ms) = remaining_timeout_ms(deadline, Instant::now()) {
+            if !self.poll_readable(remaining_ms)? {
                 continue;
             }
             let Some(data) = self.recv_raw(&mut buf)? else {
                 continue;
             };
-            let mut result = None;
-            parse_netlink_messages(data, |ev| {
-                if let NetlinkEvent::Error { seq, errno } = ev
-                    && seq == target_seq
-                {
-                    result = Some(errno);
-                }
+            let result = process_ack_datagram(data, target_seq, |packet_id| {
+                let _ = self.send_verdict(packet_id, true, None);
             });
             if let Some(errno) = result {
                 return if errno == 0 {
@@ -266,5 +286,92 @@ impl Drop for NfqueueSocket {
         if let Ok(len) = encode_unbind_msg(&mut msg, self.queue_num, seq) {
             let _ = self.send_kernel(&msg[..len]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nfqueue_abi::{
+        NFGENMSG_LEN, NFNL_SUBSYS_QUEUE, NFQA_PACKET_HDR, NFQA_PAYLOAD, NFQNL_MSG_PACKET,
+        NLA_HDRLEN, NLMSG_ERROR, NLMSG_HDRLEN,
+    };
+
+    fn append_error_msg(out: &mut Vec<u8>, seq: u32, errno: i32) {
+        let len = (NLMSG_HDRLEN + 4) as u32;
+        out.extend_from_slice(&len.to_ne_bytes());
+        out.extend_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        out.extend_from_slice(&0u16.to_ne_bytes());
+        out.extend_from_slice(&seq.to_ne_bytes());
+        out.extend_from_slice(&0u32.to_ne_bytes());
+        out.extend_from_slice(&errno.to_ne_bytes());
+    }
+
+    fn append_packet_msg(out: &mut Vec<u8>, queue: u16, packet_id: u32, payload: &[u8]) {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(&queue.to_be_bytes());
+        // NFQA_PACKET_HDR (7 bytes, padded to 8)
+        let hdr_nla_len = (NLA_HDRLEN + 7) as u16;
+        body.extend_from_slice(&hdr_nla_len.to_ne_bytes());
+        body.extend_from_slice(&NFQA_PACKET_HDR.to_ne_bytes());
+        body.extend_from_slice(&packet_id.to_be_bytes());
+        body.extend_from_slice(&0x0800u16.to_be_bytes());
+        body.push(0);
+        body.push(0); // pad to 4 bytes
+        // NFQA_PAYLOAD
+        let pay_nla_len = (NLA_HDRLEN + payload.len()) as u16;
+        body.extend_from_slice(&pay_nla_len.to_ne_bytes());
+        body.extend_from_slice(&NFQA_PAYLOAD.to_ne_bytes());
+        body.extend_from_slice(payload);
+        while !body.len().is_multiple_of(4) {
+            body.push(0);
+        }
+        assert!(body.len() >= NFGENMSG_LEN);
+
+        let nlmsg_len = (NLMSG_HDRLEN + body.len()) as u32;
+        out.extend_from_slice(&nlmsg_len.to_ne_bytes());
+        let msg_type = (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET;
+        out.extend_from_slice(&msg_type.to_ne_bytes());
+        out.extend_from_slice(&0u16.to_ne_bytes());
+        out.extend_from_slice(&0u32.to_ne_bytes());
+        out.extend_from_slice(&0u32.to_ne_bytes());
+        out.extend_from_slice(&body);
+    }
+
+    #[test]
+    fn remaining_timeout_ms_bounds_deadline() {
+        let now = Instant::now();
+        assert_eq!(remaining_timeout_ms(now, now), None);
+        assert_eq!(
+            remaining_timeout_ms(now, now + Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(
+            remaining_timeout_ms(now + Duration::from_micros(250), now),
+            Some(1)
+        );
+        assert_eq!(remaining_timeout_ms(now + ACK_TIMEOUT, now), Some(5_000));
+    }
+
+    #[test]
+    fn process_ack_datagram_accepts_stranded_packets_and_matches_target_seq() {
+        let mut buf = Vec::new();
+        append_packet_msg(&mut buf, 7, 101, &[1, 2, 3, 4]);
+        append_error_msg(&mut buf, 99, -libc::EPERM);
+        append_error_msg(&mut buf, 2, 0);
+        append_packet_msg(&mut buf, 7, 202, &[5, 6, 7, 8]);
+
+        let mut accepted = Vec::new();
+        let errno = process_ack_datagram(&buf, 2, |id| accepted.push(id));
+        assert_eq!(errno, Some(0));
+        assert_eq!(accepted, vec![101, 202]);
+
+        let mut accepted_miss = Vec::new();
+        assert_eq!(
+            process_ack_datagram(&buf, 3, |id| accepted_miss.push(id)),
+            None
+        );
+        assert_eq!(accepted_miss, vec![101, 202]);
     }
 }

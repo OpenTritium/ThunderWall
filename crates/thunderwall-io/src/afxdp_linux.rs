@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::io;
-use std::mem::{size_of, zeroed};
+use std::mem::{ManuallyDrop, size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
@@ -110,29 +110,20 @@ impl UmemRegion {
     /// Reads an immutable packet slice at UMEM offset `addr` with length `len`.
     ///
     /// Returns `None` if `[addr, addr + len)` lies outside the UMEM mapping.
-    #[inline]
-    pub fn slice(&self, addr: u64, len: u32) -> Option<&[u8]> {
-        let start = usize::try_from(addr).ok()?;
-        let end = start.checked_add(len as usize)?;
-        if end > self.len {
-            return None;
-        }
-        // SAFETY: Bounds checked against `self.len`, and caller owns the descriptor via RX/TX ring.
-        Some(unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(start), len as usize) })
-    }
-
-    /// Reads a mutable packet slice at UMEM offset `addr` with length `len`.
     ///
-    /// Returns `None` if `[addr, addr + len)` lies outside the UMEM mapping.
+    /// # Safety
+    /// Caller guarantees exclusive read access to `[addr, addr + len)` for the lifetime
+    /// of the returned slice, with no concurrent kernel DMA or calls to [`Self::write_chunk`]
+    /// overlapping that range.
     #[inline]
-    pub fn slice_mut(&mut self, addr: u64, len: u32) -> Option<&mut [u8]> {
+    pub unsafe fn slice(&self, addr: u64, len: u32) -> Option<&[u8]> {
         let start = usize::try_from(addr).ok()?;
         let end = start.checked_add(len as usize)?;
         if end > self.len {
             return None;
         }
-        // SAFETY: Bounds checked against `self.len`, and `&mut self` grants exclusive access.
-        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(start), len as usize) })
+        // SAFETY: Bounds checked against `self.len`, and caller guarantees exclusive read access.
+        Some(unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(start), len as usize) })
     }
 
     /// Maximum frame byte length that fits after `headroom` inside a single chunk.
@@ -152,8 +143,7 @@ impl UmemRegion {
     /// # Safety
     /// Caller must hold exclusive access to `[base_addr, base_addr + chunk_size)` for
     /// the duration of this call (the chunk must not currently be owned by any kernel
-    /// Fill/RX/TX/CQ ring or aliased by any live reference obtained from
-    /// [`Self::slice`] or [`Self::slice_mut`]).
+    /// Fill/RX/TX/CQ ring or aliased by any live reference obtained from [`Self::slice`]).
     pub unsafe fn write_chunk(&self, base_addr: u64, frame: &[u8]) -> Option<XdpDesc> {
         let chunk_size = u64::from(self.chunk_size);
         if chunk_size == 0 || !base_addr.is_multiple_of(chunk_size) || frame.is_empty() {
@@ -197,6 +187,73 @@ impl Drop for UmemRegion {
     }
 }
 
+struct MmapGuard {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+impl MmapGuard {
+    fn into_raw(self) -> NonNull<u8> {
+        let me = ManuallyDrop::new(self);
+        me.ptr
+    }
+}
+
+impl Drop for MmapGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` come from a successful `mmap(2)` call.
+        unsafe {
+            let _ = libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.len);
+        }
+    }
+}
+
+fn validate_ring_offsets(
+    size: u32,
+    map_len: usize,
+    offsets: XdpRingOffset,
+    t_align: usize,
+) -> io::Result<(usize, usize, usize, usize)> {
+    if size == 0 || !size.is_power_of_two() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ring size must be a non-zero power of two",
+        ));
+    }
+    let prod_off = usize::try_from(offsets.producer)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ring producer offset overflow"))?;
+    let cons_off = usize::try_from(offsets.consumer)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ring consumer offset overflow"))?;
+    let flags_off = usize::try_from(offsets.flags)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ring flags offset overflow"))?;
+    let desc_off = usize::try_from(offsets.desc)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ring desc offset overflow"))?;
+    let u32_align = std::mem::align_of::<AtomicU32>();
+    let u32_size = size_of::<AtomicU32>();
+    if !prod_off.is_multiple_of(u32_align)
+        || !cons_off.is_multiple_of(u32_align)
+        || !flags_off.is_multiple_of(u32_align)
+        || !desc_off.is_multiple_of(t_align)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel ring mmap offsets are misaligned",
+        ));
+    }
+    let word_in_bounds = |off: usize| off.checked_add(u32_size).is_some_and(|end| end <= map_len);
+    if !word_in_bounds(prod_off)
+        || !word_in_bounds(cons_off)
+        || !word_in_bounds(flags_off)
+        || desc_off > map_len
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel ring mmap offsets exceed mapped length",
+        ));
+    }
+    Ok((prod_off, cons_off, flags_off, desc_off))
+}
+
 struct MmapRing<T: Copy> {
     map_ptr: NonNull<u8>,
     map_len: usize,
@@ -236,6 +293,8 @@ impl<T: Copy> MmapRing<T> {
                 io::Error::new(io::ErrorKind::InvalidData, "ring length overflow")
             })?)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ring map_len overflow"))?;
+        let (prod_off, cons_off, flags_off, desc_off) =
+            validate_ring_offsets(size, map_len, offsets, std::mem::align_of::<T>())?;
 
         // SAFETY: `fd` is a valid `AF_XDP` socket with the corresponding ring already configured
         // via `setsockopt`, and `pgoff`/`map_len` match Linux `net/xdp/xsk.c`.
@@ -252,31 +311,12 @@ impl<T: Copy> MmapRing<T> {
         if raw == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let map_ptr = NonNull::new(raw.cast::<u8>())
-            .ok_or_else(|| io::Error::other("ring mmap returned null pointer"))?;
-        let base = map_ptr.as_ptr();
-
-        let prod_off = usize::try_from(offsets.producer).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "ring producer offset overflow")
-        })?;
-        let cons_off = usize::try_from(offsets.consumer).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "ring consumer offset overflow")
-        })?;
-        let flags_off = usize::try_from(offsets.flags).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "ring flags offset overflow")
-        })?;
-        let u32_align = std::mem::align_of::<AtomicU32>();
-        let t_align = std::mem::align_of::<T>();
-        if !prod_off.is_multiple_of(u32_align)
-            || !cons_off.is_multiple_of(u32_align)
-            || !flags_off.is_multiple_of(u32_align)
-            || !desc_off.is_multiple_of(t_align)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "kernel ring mmap offsets are misaligned",
-            ));
-        }
+        let guard = MmapGuard {
+            ptr: NonNull::new(raw.cast::<u8>())
+                .ok_or_else(|| io::Error::other("ring mmap returned null pointer"))?,
+            len: map_len,
+        };
+        let base = guard.ptr.as_ptr();
 
         // SAFETY: `base` is page-aligned from `mmap(2)`, and all offsets returned by the kernel
         // via `getsockopt(XDP_MMAP_OFFSETS)` were validated for alignment and lie within `[0, map_len)`.
@@ -289,7 +329,7 @@ impl<T: Copy> MmapRing<T> {
         let desc = unsafe { base.add(desc_off) }.cast::<T>();
 
         Ok(Self {
-            map_ptr,
+            map_ptr: guard.into_raw(),
             map_len,
             mask: size - 1,
             size,
@@ -813,7 +853,6 @@ pub fn is_promisc(iface: &str) -> io::Result<bool> {
 #[derive(Debug)]
 pub struct PromiscGuard {
     iface: CString,
-    orig_flags: libc::c_short,
     changed: bool,
     disarmed: bool,
 }
@@ -834,7 +873,6 @@ impl PromiscGuard {
         }
         Ok(Self {
             iface: c_iface,
-            orig_flags,
             changed,
             disarmed: false,
         })
@@ -848,11 +886,6 @@ impl PromiscGuard {
     /// Returns `true` if [`Self::enable`] turned on `IFF_PROMISC`.
     pub const fn changed(&self) -> bool {
         self.changed
-    }
-
-    /// Returns the original `ifru_flags` observed when [`Self::enable`] ran.
-    pub const fn orig_flags(&self) -> libc::c_short {
-        self.orig_flags
     }
 
     /// Prevents [`Self::restore`] and [`Drop`] from clearing `IFF_PROMISC`.
@@ -873,13 +906,13 @@ impl PromiscGuard {
         if !self.changed || self.disarmed {
             return Ok(());
         }
-        self.disarmed = true;
         let fd = open_ioctl_socket()?;
         let cur_flags = get_iface_flags(fd.as_raw_fd(), &self.iface)?;
         let (new_flags, need_write) = promisc_transition(cur_flags, false);
         if need_write {
             set_iface_flags(fd.as_raw_fd(), &self.iface, new_flags)?;
         }
+        self.disarmed = true;
         Ok(())
     }
 }
@@ -895,14 +928,28 @@ impl Drop for PromiscGuard {
 /// # Errors
 /// Returns [`io::Error`] if `poll(2)` fails with an error other than `EINTR`.
 pub fn poll_fds(fds: &[(RawFd, i16)], timeout_ms: i32) -> io::Result<usize> {
-    let mut pfds: Vec<libc::pollfd> = fds
-        .iter()
-        .map(|&(fd, events)| libc::pollfd {
+    const STACK_CAP: usize = 8;
+    let mut stack = [libc::pollfd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    }; STACK_CAP];
+    let mut heap = Vec::new();
+    let pfds: &mut [libc::pollfd] = if fds.len() <= STACK_CAP {
+        for (dst, &(fd, events)) in stack.iter_mut().zip(fds) {
+            dst.fd = fd;
+            dst.events = events;
+        }
+        &mut stack[..fds.len()]
+    } else {
+        heap.reserve(fds.len());
+        heap.extend(fds.iter().map(|&(fd, events)| libc::pollfd {
             fd,
             events,
             revents: 0,
-        })
-        .collect();
+        }));
+        heap.as_mut_slice()
+    };
     // SAFETY: `pfds` is a valid contiguous buffer of `pollfd` entries matching `pfds.len()`.
     let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
     if rc < 0 {
@@ -1085,6 +1132,15 @@ fn getsockopt_mmap_offsets(fd: RawFd) -> io::Result<XdpMmapOffsets> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
+    if usize::try_from(len).ok() != Some(size_of::<XdpMmapOffsets>()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unexpected XDP_MMAP_OFFSETS length: got {len}, expected {}",
+                size_of::<XdpMmapOffsets>()
+            ),
+        ));
+    }
     Ok(offsets)
 }
 
@@ -1120,11 +1176,14 @@ mod tests {
         assert_eq!(desc.addr, base + u64::from(headroom));
         assert_eq!(desc.len, 96);
         assert_eq!(desc.options, 0);
-        assert_eq!(umem.slice(desc.addr, desc.len), Some(frame.as_slice()));
-        assert_eq!(
-            umem.slice(base, headroom),
-            Some(vec![0u8; headroom as usize].as_slice())
-        );
+        // SAFETY: `umem` is uniquely owned by this test with no kernel rings or concurrent writers.
+        unsafe {
+            assert_eq!(umem.slice(desc.addr, desc.len), Some(frame.as_slice()));
+            assert_eq!(
+                umem.slice(base, headroom),
+                Some(vec![0u8; headroom as usize].as_slice())
+            );
+        }
 
         let base2 = pool.alloc().expect("second chunk");
         let max_frame = vec![0x5Au8; umem.max_frame_len()];
@@ -1133,8 +1192,9 @@ mod tests {
         assert_eq!(desc2.addr, base2 + u64::from(headroom));
         assert_eq!(desc2.len, cfg.chunk_size - headroom);
         assert_eq!(desc2.options, 0);
+        // SAFETY: `umem` is uniquely owned by this test with no kernel rings or concurrent writers.
         assert_eq!(
-            umem.slice(desc2.addr, desc2.len),
+            unsafe { umem.slice(desc2.addr, desc2.len) },
             Some(max_frame.as_slice())
         );
 
@@ -1153,7 +1213,11 @@ mod tests {
 
         // SAFETY: `umem` is uniquely owned by this test with no kernel rings attached.
         let seed = unsafe { umem.write_chunk(0, &sentinel) }.expect("seed chunk 0");
-        assert_eq!(umem.slice(seed.addr, seed.len), Some(sentinel.as_slice()));
+        // SAFETY: `umem` is uniquely owned by this test with no kernel rings or concurrent writers.
+        assert_eq!(
+            unsafe { umem.slice(seed.addr, seed.len) },
+            Some(sentinel.as_slice())
+        );
 
         let oversize = vec![0xCCu8; umem.max_frame_len() + 1];
         let valid = [0x11u8; 64];
@@ -1168,11 +1232,14 @@ mod tests {
         }
 
         // Rejected calls must leave existing data and headroom untouched.
-        assert_eq!(umem.slice(seed.addr, seed.len), Some(sentinel.as_slice()));
-        assert_eq!(
-            umem.slice(0, headroom),
-            Some(vec![0u8; headroom as usize].as_slice())
-        );
+        // SAFETY: `umem` is uniquely owned by this test with no kernel rings or concurrent writers.
+        unsafe {
+            assert_eq!(umem.slice(seed.addr, seed.len), Some(sentinel.as_slice()));
+            assert_eq!(
+                umem.slice(0, headroom),
+                Some(vec![0u8; headroom as usize].as_slice())
+            );
+        }
     }
 
     #[test]
@@ -1341,5 +1408,138 @@ mod tests {
         assert!(lo_mtu >= 1500, "unexpected lo MTU {lo_mtu}");
         assert!(iface_mtu("").is_err());
         assert!(iface_mtu("no_such_tw_if0").is_err());
+    }
+
+    #[test]
+    fn validate_ring_offsets_accepts_valid_and_rejects_invalid() {
+        let valid = XdpRingOffset {
+            producer: 0,
+            consumer: 4,
+            flags: 8,
+            desc: 16,
+        };
+        assert_eq!(
+            validate_ring_offsets(64, 16 + 64 * 16, valid, std::mem::align_of::<XdpDesc>())
+                .unwrap(),
+            (0, 4, 8, 16)
+        );
+        // Exact boundary for metadata words and desc_off == map_len.
+        let boundary = XdpRingOffset {
+            producer: 12,
+            consumer: 12,
+            flags: 12,
+            desc: 16,
+        };
+        assert_eq!(
+            validate_ring_offsets(1, 16, boundary, std::mem::align_of::<u64>()).unwrap(),
+            (12, 12, 12, 16)
+        );
+
+        // Zero and non-power-of-two ring sizes.
+        for bad_size in [0, 3, 63, 96] {
+            assert_eq!(
+                validate_ring_offsets(bad_size, 4096, valid, 8)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData,
+                "size={bad_size}"
+            );
+        }
+
+        // OOB producer, consumer, flags, and desc offsets (including overflow).
+        let oob_cases = [
+            XdpRingOffset {
+                producer: 13,
+                ..valid
+            },
+            XdpRingOffset {
+                producer: 16,
+                ..valid
+            },
+            XdpRingOffset {
+                producer: u64::MAX,
+                ..valid
+            },
+            XdpRingOffset {
+                consumer: 16,
+                ..valid
+            },
+            XdpRingOffset {
+                consumer: u64::MAX,
+                ..valid
+            },
+            XdpRingOffset { flags: 16, ..valid },
+            XdpRingOffset {
+                flags: u64::MAX,
+                ..valid
+            },
+            XdpRingOffset { desc: 24, ..valid },
+            XdpRingOffset {
+                desc: u64::MAX,
+                ..valid
+            },
+        ];
+        for bad in oob_cases {
+            assert_eq!(
+                validate_ring_offsets(64, 16, bad, 8).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "bad={bad:?}"
+            );
+        }
+
+        // Misaligned offsets.
+        let misaligned_cases = [
+            XdpRingOffset {
+                producer: 2,
+                ..valid
+            },
+            XdpRingOffset {
+                consumer: 1,
+                ..valid
+            },
+            XdpRingOffset { flags: 6, ..valid },
+            XdpRingOffset { desc: 12, ..valid },
+        ];
+        for bad in misaligned_cases {
+            assert_eq!(
+                validate_ring_offsets(64, 4096, bad, 8).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "misaligned={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn poll_fds_handles_stack_and_heap_paths() {
+        let mut sv = [0 as libc::c_int; 2];
+        // SAFETY: `sv` is a valid 2-element output array for `socketpair`.
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) };
+        assert_eq!(rc, 0, "socketpair failed: {}", io::Error::last_os_error());
+        // SAFETY: Both descriptors returned by `socketpair` are freshly owned.
+        let r_fd = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let w_fd = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+
+        assert_eq!(poll_fds(&[], 0).unwrap(), 0);
+        assert_eq!(poll_fds(&[(r_fd.as_raw_fd(), POLLIN_BIT)], 0).unwrap(), 0);
+
+        let byte = [0x42u8; 1];
+        // SAFETY: `w_fd` is valid and `byte` holds 1 readable byte.
+        let written = unsafe { libc::write(w_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
+        assert_eq!(written, 1);
+
+        // Stack path (<= 8 fds).
+        assert_eq!(poll_fds(&[(r_fd.as_raw_fd(), POLLIN_BIT)], 100).unwrap(), 1);
+
+        // Heap fallback path (> 8 fds).
+        let many: Vec<(RawFd, i16)> = (0..9)
+            .map(|i| {
+                if i == 8 {
+                    (r_fd.as_raw_fd(), POLLIN_BIT)
+                } else {
+                    (w_fd.as_raw_fd(), POLLIN_BIT)
+                }
+            })
+            .collect();
+        assert_eq!(poll_fds(&many, 100).unwrap(), 1);
     }
 }

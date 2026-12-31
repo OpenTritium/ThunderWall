@@ -1,7 +1,7 @@
 use super::l4::sum_bytes;
 use super::*;
 
-fn ones_complement_checksum(pseudo_sum: u32, data: &[u8]) -> u16 {
+fn ones_complement_checksum(pseudo_sum: u64, data: &[u8]) -> u16 {
     let mut sum = pseudo_sum + sum_bytes(data);
     while (sum >> 16) != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
@@ -9,12 +9,16 @@ fn ones_complement_checksum(pseudo_sum: u32, data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn ipv4_pseudo_sum(src: [u8; 4], dst: [u8; 4], proto: u8, len: u16) -> u32 {
-    sum_bytes(&src) + sum_bytes(&dst) + u32::from(proto) + u32::from(len)
+fn ipv4_pseudo_sum(src: [u8; 4], dst: [u8; 4], proto: u8, len: u16) -> u64 {
+    sum_bytes(&src) + sum_bytes(&dst) + u64::from(proto) + u64::from(len)
 }
 
-fn ipv6_pseudo_sum(src: [u8; 16], dst: [u8; 16], proto: u8, len: u32) -> u32 {
-    sum_bytes(&src) + sum_bytes(&dst) + (len >> 16) + (len & 0xFFFF) + u32::from(proto)
+fn ipv6_pseudo_sum(src: [u8; 16], dst: [u8; 16], proto: u8, len: u32) -> u64 {
+    sum_bytes(&src)
+        + sum_bytes(&dst)
+        + u64::from(len >> 16)
+        + u64::from(len & 0xFFFF)
+        + u64::from(proto)
 }
 
 fn build_eth_header(vlans: &[(u16, u16)], ethertype: u16) -> Vec<u8> {
@@ -58,7 +62,7 @@ fn build_ipv4_header(
 }
 
 fn build_tcp_segment(
-    pseudo_sum: u32,
+    pseudo_sum: u64,
     src_port: u16,
     dst_port: u16,
     seq_ack: (u32, u32),
@@ -87,7 +91,7 @@ fn build_tcp_segment(
 }
 
 fn build_udp_datagram(
-    pseudo_sum: u32,
+    pseudo_sum: u64,
     src_port: u16,
     dst_port: u16,
     payload: &[u8],
@@ -1596,4 +1600,48 @@ fn normalization_propagates_outer_tunnel_ipv4_lsrr() {
     };
     assert_eq!(p.tunnel.depth, 1);
     assert_ne!(p.norm_flags & NORM_IPV4_SOURCE_ROUTE, 0);
+}
+
+#[test]
+fn parse_ip_packet_with_l4_csum_true_accepts_bad_csum_but_rejects_bad_udp_len() {
+    let src = [192, 0, 2, 1];
+    let dst = [198, 51, 100, 2];
+    let payload = b"abcd";
+    let udp_len = (8 + payload.len()) as u16;
+    let pseudo = ipv4_pseudo_sum(src, dst, IP_PROTO_UDP, udp_len);
+    let mut udp = build_udp_datagram(pseudo, 40000, 53, payload, false);
+    // Corrupt UDP checksum while keeping length valid.
+    udp[6] ^= 0xFF;
+    let pkt = build_ipv4_pkt(src, dst, IP_PROTO_UDP, &udp);
+
+    assert!(
+        !parse_ip_packet_with_l4_csum(&pkt, false)
+            .unwrap()
+            .csum_valid
+    );
+    let trusted = parse_ip_packet_with_l4_csum(&pkt, true).unwrap();
+    assert!(trusted.csum_valid);
+    assert_eq!(trusted.src_port, 40000);
+    assert_eq!(trusted.dst_port, 53);
+    assert_eq!(trusted.l4_payload, payload);
+
+    // Non-fragmented UDP with udp_len > available MUST still be rejected when trust_l4_csum == true.
+    let mut bad_len_udp = udp;
+    bad_len_udp[4..6].copy_from_slice(&(udp_len + 1).to_be_bytes());
+    let bad_len_pkt = build_ipv4_pkt(src, dst, IP_PROTO_UDP, &bad_len_udp);
+    assert_eq!(
+        parse_ip_packet_with_l4_csum(&bad_len_pkt, true).unwrap_err(),
+        ParseError::InvalidUdpLen {
+            udp_len: udp_len + 1,
+            available: usize::from(udp_len),
+        }
+    );
+}
+
+#[test]
+fn sum_bytes_and_ones_complement_handle_140kib_all_ff_without_overflow() {
+    let buf = vec![0xFFu8; 140 * 1024];
+    let expected = 71_680u64 * 0xFFFFu64;
+    assert_eq!(sum_bytes(&buf), expected);
+    assert!(super::l4::ones_complement_valid(0, &buf));
 }

@@ -254,7 +254,7 @@ fn apply_override(ctx: &XdpContext, cfg: &GlobalCfg, flags: u16) -> u32 {
 #[inline(always)]
 fn parse_l4_ports(ctx: &XdpContext, offset: usize, ip_proto: u8) -> Result<(u16, u16, bool), ()> {
     if ip_proto == IPPROTO_TCP {
-        let hdr = ptr_at::<[u8; 14]>(ctx, offset)?;
+        let hdr = ptr_at::<[u8; 20]>(ctx, offset)?;
         let b = unsafe { *hdr };
         let src_port = u16::from_be_bytes([b[0], b[1]]);
         let dst_port = u16::from_be_bytes([b[2], b[3]]);
@@ -264,7 +264,7 @@ fn parse_l4_ports(ctx: &XdpContext, offset: usize, ip_proto: u8) -> Result<(u16,
         let is_ctrl = (flags & (TCP_SYN | TCP_FIN | TCP_RST)) != 0;
         Ok((src_port, dst_port, is_ctrl))
     } else if ip_proto == IPPROTO_UDP {
-        let hdr = ptr_at::<[u8; 4]>(ctx, offset)?;
+        let hdr = ptr_at::<[u8; 8]>(ctx, offset)?;
         let b = unsafe { *hdr };
         Ok((
             u16::from_be_bytes([b[0], b[1]]),
@@ -277,10 +277,9 @@ fn parse_l4_ports(ctx: &XdpContext, offset: usize, ip_proto: u8) -> Result<(u16,
 }
 
 #[inline(always)]
-fn send_to_l1_slot(ctx: &XdpContext, cfg: &GlobalCfg, slot: u32) -> u32 {
+fn send_to_l1_slot(ctx: &XdpContext, cfg: &GlobalCfg, slot: u32, now_ns: u64) -> u32 {
     let worker_id = QUEUE_TO_WORKER_MAP.get(slot).copied().unwrap_or(0);
     if let Some(ws) = WORKER_STATE_MAP.get(worker_id) {
-        let now_ns = unsafe { bpf_ktime_get_ns() };
         if ws.heartbeat_ns == 0
             || ws.overloaded != 0
             || now_ns.saturating_sub(ws.heartbeat_ns) > HEARTBEAT_TIMEOUT_NS
@@ -298,19 +297,19 @@ fn send_to_l1_slot(ctx: &XdpContext, cfg: &GlobalCfg, slot: u32) -> u32 {
 }
 
 #[inline(always)]
-fn send_to_l1(ctx: &XdpContext, cfg: &GlobalCfg) -> u32 {
+fn send_to_l1(ctx: &XdpContext, cfg: &GlobalCfg, now_ns: u64) -> u32 {
     let rxq = unsafe { (*ctx.ctx).rx_queue_index };
     let pid = port_id(ctx, cfg);
     let slot = pid.saturating_mul(MAX_QUEUES_PER_PORT).saturating_add(rxq);
-    send_to_l1_slot(ctx, cfg, slot)
+    send_to_l1_slot(ctx, cfg, slot, now_ns)
 }
 
 #[inline(always)]
-fn send_frag_to_l1(ctx: &XdpContext, cfg: &GlobalCfg) -> u32 {
+fn send_frag_to_l1(ctx: &XdpContext, cfg: &GlobalCfg, now_ns: u64) -> u32 {
     if cfg.frag_xsk_slot != FRAG_SLOT_INGRESS {
-        send_to_l1_slot(ctx, cfg, cfg.frag_xsk_slot)
+        send_to_l1_slot(ctx, cfg, cfg.frag_xsk_slot, now_ns)
     } else {
-        send_to_l1(ctx, cfg)
+        send_to_l1(ctx, cfg, now_ns)
     }
 }
 
@@ -486,14 +485,18 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
         if !(5..=15).contains(&ihl) {
             return Ok(xdp_action::XDP_DROP);
         }
+        let l4_off = offset.checked_add(ihl * 4).ok_or(())?;
+        if ctx.data().checked_add(l4_off).ok_or(())? > ctx.data_end() {
+            return Ok(xdp_action::XDP_DROP);
+        }
         let frag = u16::from_be_bytes([ip[6], ip[7]]);
         if (frag & 0x3fff) != 0 {
-            return Ok(send_frag_to_l1(ctx, &cfg));
+            return Ok(send_frag_to_l1(ctx, &cfg, now_ns));
         }
         let ip_proto = ip[9];
         let src = [ip[12], ip[13], ip[14], ip[15]];
         let dst = [ip[16], ip[17], ip[18], ip[19]];
-        let (src_port, dst_port, ctrl) = parse_l4_ports(ctx, offset + ihl * 4, ip_proto)?;
+        let (src_port, dst_port, ctrl) = parse_l4_ports(ctx, l4_off, ip_proto)?;
         let (key, fwd) =
             CanonicalFlowKey::from_ipv4(src, dst, src_port, dst_port, ip_proto, vlan_id);
         (key, fwd, ctrl, Some(src), Some(dst), None, None)
@@ -514,16 +517,26 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
             match next_hdr {
                 IPPROTO_HOPOPT | IPPROTO_ROUTING | IPPROTO_DSTOPT => {
                     let ext = unsafe { *ptr_at::<[u8; 2]>(ctx, l4_off)? };
+                    let ext_len = (ext[1] as usize + 1) * 8;
+                    let next_off = l4_off.checked_add(ext_len).ok_or(())?;
+                    if ctx.data().checked_add(next_off).ok_or(())? > ctx.data_end() {
+                        return Ok(xdp_action::XDP_DROP);
+                    }
                     next_hdr = ext[0];
-                    l4_off += (ext[1] as usize + 1) * 8;
+                    l4_off = next_off;
                 }
                 IPPROTO_AH => {
                     let ext = unsafe { *ptr_at::<[u8; 2]>(ctx, l4_off)? };
+                    let ext_len = (ext[1] as usize + 2) * 4;
+                    let next_off = l4_off.checked_add(ext_len).ok_or(())?;
+                    if ctx.data().checked_add(next_off).ok_or(())? > ctx.data_end() {
+                        return Ok(xdp_action::XDP_DROP);
+                    }
                     next_hdr = ext[0];
-                    l4_off += (ext[1] as usize + 2) * 4;
+                    l4_off = next_off;
                 }
                 IPPROTO_FRAGMENT => {
-                    return Ok(send_frag_to_l1(ctx, &cfg));
+                    return Ok(send_frag_to_l1(ctx, &cfg, now_ns));
                 }
                 _ => break,
             }
@@ -637,7 +650,7 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
                 };
                 if should_notify {
                     let _ = CTRL_NOTIFY_MAP.insert(&ctrl_key, &now_ns, 0);
-                    return Ok(send_to_l1(ctx, &cfg));
+                    return Ok(send_to_l1(ctx, &cfg, now_ns));
                 }
             }
             record_allow_stats(&flow_key, pkt_len);
@@ -726,7 +739,7 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
     }
 
     // Step 5: L1 worker health/backpressure check -> AF_XDP redirect.
-    Ok(send_to_l1(ctx, &cfg))
+    Ok(send_to_l1(ctx, &cfg, now_ns))
 }
 
 #[xdp]

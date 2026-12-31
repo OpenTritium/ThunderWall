@@ -132,6 +132,7 @@ pub(super) fn parse_ip_bounded(
                 layer.payload,
                 &layer.addrs,
                 layer.is_fragment,
+                !layer.is_fragment && !trust_l4_csum,
             )?
         };
 
@@ -246,11 +247,17 @@ impl IpAddrPair {
         }
     }
 
-    pub(super) fn pseudo_sum(&self, proto: u8, len: u32) -> u32 {
+    pub(super) fn pseudo_sum(&self, proto: u8, len: u32) -> u64 {
         match *self {
-            Self::V4(src, dst) => sum_bytes(&src) + sum_bytes(&dst) + u32::from(proto) + len,
+            Self::V4(src, dst) => {
+                sum_bytes(&src) + sum_bytes(&dst) + u64::from(proto) + u64::from(len)
+            }
             Self::V6(src, dst) => {
-                sum_bytes(&src) + sum_bytes(&dst) + (len >> 16) + (len & 0xFFFF) + u32::from(proto)
+                sum_bytes(&src)
+                    + sum_bytes(&dst)
+                    + u64::from(len >> 16)
+                    + u64::from(len & 0xFFFF)
+                    + u64::from(proto)
             }
         }
     }
