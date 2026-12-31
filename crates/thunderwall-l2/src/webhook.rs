@@ -19,6 +19,7 @@ use crate::client::{ControlClient, OverrideTargetKind};
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const SATURATED_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_CONCURRENT_CONNS: usize = 64;
 
 /// Listener, authentication, and TTL bounds for the external WAF webhook bridge.
@@ -134,13 +135,20 @@ where
                 let (stream, _peer) = accepted?;
                 let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                     let mut stream = stream;
-                    let _ = write_json_response(
-                        &mut stream,
-                        503,
-                        "Service Unavailable",
-                        &ErrorResponse { error: "too many concurrent connections" },
-                    )
-                    .await;
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            SATURATED_WRITE_TIMEOUT,
+                            write_json_response(
+                                &mut stream,
+                                503,
+                                "Service Unavailable",
+                                &ErrorResponse {
+                                    error: "too many concurrent connections",
+                                },
+                            ),
+                        )
+                        .await;
+                    });
                     continue;
                 };
                 let cfg = Arc::clone(&cfg);
@@ -516,4 +524,110 @@ async fn write_json_response<T: Serialize>(
     stream.write_all(header.as_bytes()).await?;
     stream.write_all(&encoded).await?;
     stream.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{BoxFuture, OverrideResult};
+    use tokio::sync::oneshot;
+
+    #[derive(Debug)]
+    struct DummyClient;
+
+    impl ControlClient for DummyClient {
+        fn upsert_override(
+            &self,
+            _target: OverrideTargetKind,
+            _ttl_sec: u32,
+            _send_rst: bool,
+            _reason: String,
+        ) -> BoxFuture<'_, Result<OverrideResult, String>> {
+            Box::pin(async {
+                Ok(OverrideResult {
+                    accepted: true,
+                    override_id: 1,
+                    expire_unix_sec: 100,
+                    error_detail: String::new(),
+                })
+            })
+        }
+    }
+
+    async fn read_response(mut stream: TcpStream) -> String {
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read response");
+        String::from_utf8(buf).expect("utf8 response")
+    }
+
+    #[tokio::test]
+    async fn saturated_webhook_returns_503_and_recovers_on_release() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let cfg = WebhookConfig {
+            bind: addr,
+            unsafe_allow_non_loopback: false,
+            token: None,
+            default_ttl_sec: 60,
+            max_ttl_sec: 300,
+        };
+        let allowlist = Arc::new(IpAllowlist::from_strings(Vec::<&str>::new()).expect("allowlist"));
+        let client: Arc<dyn ControlClient> = Arc::new(DummyClient);
+        let (sd_tx, sd_rx) = oneshot::channel::<()>();
+        let srv_task = tokio::spawn(async move {
+            serve_webhook_listener(listener, cfg, allowlist, client, async move {
+                let _ = sd_rx.await;
+            })
+            .await
+        });
+
+        let mut held = Vec::with_capacity(MAX_CONCURRENT_CONNS);
+        for _ in 0..MAX_CONCURRENT_CONNS {
+            held.push(TcpStream::connect(addr).await.expect("connect held"));
+        }
+        // Yield briefly so the server accepts all 64 connections and acquires all permits.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let overflow1 = TcpStream::connect(addr).await.expect("connect overflow 1");
+        let overflow2 = TcpStream::connect(addr).await.expect("connect overflow 2");
+        let (resp1, resp2) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), read_response(overflow1)),
+            tokio::time::timeout(Duration::from_secs(2), read_response(overflow2)),
+        );
+        let resp1 = resp1.expect("timeout 1");
+        let resp2 = resp2.expect("timeout 2");
+        assert!(
+            resp1.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "unexpected resp1: {resp1}"
+        );
+        assert!(resp1.contains("too many concurrent connections"));
+        assert!(
+            resp2.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "unexpected resp2: {resp2}"
+        );
+
+        // Release one slot and verify the listener still serves requests.
+        drop(held.pop());
+        let mut recovered = None;
+        for _ in 0..20 {
+            let mut s = TcpStream::connect(addr).await.expect("connect healthz");
+            s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .expect("write healthz");
+            let resp = read_response(s).await;
+            if resp.starts_with("HTTP/1.1 200 OK") {
+                recovered = Some(resp);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            recovered.is_some(),
+            "webhook did not recover after slot release"
+        );
+
+        drop(held);
+        let _ = sd_tx.send(());
+        srv_task.await.expect("join").expect("ok");
+    }
 }

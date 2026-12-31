@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use buffa::EnumValue;
 use connectrpc::http::HeaderMap;
@@ -27,7 +27,7 @@ use thunderwall_policy::{
     WILDCARD_RULE_WARN_THRESHOLD,
 };
 use tokio::net::UnixListener;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
@@ -66,6 +66,11 @@ pub const MAX_OVERRIDE_TTL_SEC: u32 = 86_400;
 
 /// Default bounded capacity of the telemetry broadcast channel.
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
+
+const OVERRIDE_PRUNE_THRESHOLD: usize = 256;
+const MAX_TRACKED_OVERRIDES: usize = 65_536;
+const MAX_CONCURRENT_CONNS: usize = 128;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Selectable RPC listener mode.
 ///
@@ -752,6 +757,16 @@ impl EngineState {
                 "send_rst cannot be set when revoking an override (ttl_sec == 0)".to_owned(),
             );
         }
+        if req.ttl_sec > 0
+            && !matches!(
+                req.action,
+                EnumValue::Known(Action::ACTION_ALLOW | Action::ACTION_DROP)
+            )
+        {
+            return Self::override_nack(
+                "action must be ACTION_ALLOW or ACTION_DROP when ttl_sec > 0".to_owned(),
+            );
+        }
         if let Err(detail) = validate_override_target(req.target.as_ref()) {
             return Self::override_nack(detail);
         }
@@ -807,6 +822,9 @@ impl EngineState {
         now: u64,
     ) -> Result<(u64, u64), OverrideReceipt> {
         let mut state = self.lock();
+        if state.overrides.len() >= OVERRIDE_PRUNE_THRESHOLD {
+            state.overrides.retain(|_, v| v.expire_unix_sec > now);
+        }
         if let Some(existing) = state.overrides.get(target_key) {
             if existing.expire_unix_sec <= now {
                 state.overrides.remove(target_key);
@@ -819,6 +837,13 @@ impl EngineState {
         }
         if req.ttl_sec == 0 {
             return Ok((0, state.next_override_id));
+        }
+        if !state.overrides.contains_key(target_key)
+            && state.overrides.len() >= MAX_TRACKED_OVERRIDES
+        {
+            return Err(Self::override_nack(format!(
+                "too many active overrides (limit {MAX_TRACKED_OVERRIDES})"
+            )));
         }
         let override_id = state.next_override_id;
         let next_id = override_id
@@ -1065,6 +1090,12 @@ fn validate_flow_key(flow: &FlowKey) -> Result<(), String> {
         return Err(format!(
             "flow.ip_proto must be in 0..=255, got {}",
             flow.ip_proto
+        ));
+    }
+    if flow.vlan_id > 4095 {
+        return Err(format!(
+            "flow.vlan_id must be in 0..=4095, got {}",
+            flow.vlan_id
         ));
     }
     Ok(())
@@ -1388,6 +1419,7 @@ where
         let _ = shutdown_tx.send(true);
     });
 
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     let mut accept_shutdown = shutdown_rx.clone();
     let result = loop {
         tokio::select! {
@@ -1399,6 +1431,12 @@ where
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
+                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                            eprintln!(
+                                "WARN RPC_UDS max concurrent connections ({MAX_CONCURRENT_CONNS}) reached; dropping connection"
+                            );
+                            continue;
+                        };
                         let mut conn_shutdown = shutdown_rx.clone();
                         let fut = server.serve_connection(
                             stream,
@@ -1409,9 +1447,25 @@ where
                                 }
                             },
                         );
-                        tokio::spawn(fut);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = fut.await;
+                        });
                     }
-                    Err(err) => break Err(err),
+                    Err(err) => {
+                        eprintln!(
+                            "WARN RPC_UDS accept err={err}; retrying in {}ms",
+                            ACCEPT_ERROR_BACKOFF.as_millis()
+                        );
+                        tokio::select! {
+                            res = accept_shutdown.changed() => {
+                                if res.is_err() || *accept_shutdown.borrow() {
+                                    break Ok(());
+                                }
+                            }
+                            () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                        }
+                    }
                 }
             }
         }
@@ -1420,4 +1474,157 @@ where
     shutdown_task.abort();
     let _ = std::fs::remove_file(socket_path);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip_override_req(ip: &str, action: EnumValue<Action>, ttl_sec: u32) -> FlowOverrideRequest {
+        FlowOverrideRequest {
+            target: Some(OverrideTarget::Ip(ip.to_owned())),
+            action,
+            ttl_sec,
+            ..FlowOverrideRequest::default()
+        }
+    }
+
+    #[test]
+    fn expired_overrides_are_pruned_and_cap_enforced() {
+        let state = EngineState::default();
+        let now = now_unix_sec();
+        {
+            let mut inner = state.lock();
+            for i in 0..300u32 {
+                inner.overrides.insert(
+                    format!("ip:198.51.100.{i}"),
+                    StoredOverride {
+                        priority: 0,
+                        expire_unix_sec: now.saturating_sub(1),
+                    },
+                );
+            }
+        }
+        assert_eq!(state.lock().overrides.len(), 300);
+
+        let inserted = state.upsert_flow_override(&ip_override_req(
+            "203.0.113.1",
+            EnumValue::Known(Action::ACTION_DROP),
+            60,
+        ));
+        assert!(inserted.accepted, "{}", inserted.error_detail);
+        assert_eq!(
+            state.lock().overrides.len(),
+            1,
+            "expired overrides must be pruned when map reaches 256 entries"
+        );
+
+        let cap = 65_536usize;
+        {
+            let mut inner = state.lock();
+            for i in 1..cap {
+                inner.overrides.insert(
+                    format!("ip:cap:{i}"),
+                    StoredOverride {
+                        priority: 0,
+                        expire_unix_sec: now.saturating_add(3600),
+                    },
+                );
+            }
+        }
+        assert_eq!(state.lock().overrides.len(), cap);
+
+        let rejected = state.upsert_flow_override(&ip_override_req(
+            "203.0.113.2",
+            EnumValue::Known(Action::ACTION_DROP),
+            60,
+        ));
+        assert!(
+            !rejected.accepted,
+            "new override must be rejected once active override cap is reached"
+        );
+
+        let updated = state.upsert_flow_override(&ip_override_req(
+            "203.0.113.1",
+            EnumValue::Known(Action::ACTION_ALLOW),
+            120,
+        ));
+        assert!(
+            updated.accepted,
+            "updating an existing override must still succeed at cap: {}",
+            updated.error_detail
+        );
+
+        let revoked = state.upsert_flow_override(&ip_override_req(
+            "203.0.113.1",
+            EnumValue::Known(Action::ACTION_UNSPECIFIED),
+            0,
+        ));
+        assert!(
+            revoked.accepted,
+            "revoking an existing override with ACTION_UNSPECIFIED must succeed: {}",
+            revoked.error_detail
+        );
+
+        let room_freed = state.upsert_flow_override(&ip_override_req(
+            "203.0.113.2",
+            EnumValue::Known(Action::ACTION_DROP),
+            60,
+        ));
+        assert!(
+            room_freed.accepted,
+            "new override must succeed after freeing one slot: {}",
+            room_freed.error_detail
+        );
+    }
+
+    #[test]
+    fn flow_override_rejects_invalid_action_when_ttl_positive() {
+        let state = EngineState::default();
+        for action in [
+            EnumValue::Known(Action::ACTION_UNSPECIFIED),
+            EnumValue::Known(Action::ACTION_SHADOW_LOG),
+            EnumValue::Unknown(99),
+        ] {
+            let nack = state.upsert_flow_override(&ip_override_req("192.0.2.5", action, 60));
+            assert!(!nack.accepted, "expected NACK for action={action:?}");
+            assert_eq!(
+                nack.error_detail,
+                "action must be ACTION_ALLOW or ACTION_DROP when ttl_sec > 0"
+            );
+        }
+
+        for action in [
+            EnumValue::Known(Action::ACTION_ALLOW),
+            EnumValue::Known(Action::ACTION_DROP),
+        ] {
+            let ack = state.upsert_flow_override(&ip_override_req("192.0.2.5", action, 60));
+            assert!(
+                ack.accepted,
+                "expected ACK for action={action:?}: {}",
+                ack.error_detail
+            );
+        }
+    }
+
+    #[test]
+    fn validate_flow_key_rejects_vlan_above_4095() {
+        let base = FlowKey {
+            src_ip: vec![192, 0, 2, 1],
+            dst_ip: vec![198, 51, 100, 1],
+            src_port: 1234,
+            dst_port: 443,
+            ip_proto: 6,
+            vlan_id: 4096,
+            ..FlowKey::default()
+        };
+        let err = validate_flow_key(&base).expect_err("vlan_id 4096 must be rejected");
+        assert!(err.contains("4095"), "unexpected error: {err}");
+
+        let ok = FlowKey {
+            vlan_id: 4095,
+            ..base
+        };
+        assert!(validate_flow_key(&ok).is_ok());
+    }
 }

@@ -14,7 +14,7 @@ use connectrpc::client::{Http2Connection, SharedHttp2Connection};
 use connectrpc::http::Uri;
 use connectrpc::{ConnectionInfo, Router, Server};
 use rustls_pki_types::{CertificateDer, ServerName};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, watch};
 use tokio_rustls::TlsConnector;
@@ -27,6 +27,7 @@ use crate::tls::{
 const PREAMBLE_PREFIX: &str = "TW-REV-1 ";
 const PREAMBLE_OK: &[u8] = b"TW-REV-OK\n";
 const MAX_PREAMBLE_BYTES: usize = 128;
+const PREAMBLE_BUF_CAPACITY: usize = 256;
 const MAX_AGENT_ID_LEN: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -97,32 +98,40 @@ fn is_loopback_host(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-async fn read_line_bounded<S>(stream: &mut S) -> Result<String, String>
+async fn read_line_bounded<S>(stream: &mut BufReader<S>) -> Result<String, String>
 where
     S: AsyncRead + Unpin,
 {
     let mut buf = Vec::with_capacity(64);
-    let mut byte = [0u8; 1];
     loop {
-        let n = stream
-            .read(&mut byte)
+        let available = stream
+            .fill_buf()
             .await
             .map_err(|err| format!("preamble read error: {err}"))?;
-        if n == 0 {
+        if available.is_empty() {
             return Err("preamble EOF".to_owned());
         }
-        if byte[0] == b'\n' {
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(nl_pos) > MAX_PREAMBLE_BYTES {
+                stream.consume(nl_pos + 1);
+                return Err("preamble exceeds maximum length".to_owned());
+            }
+            buf.extend_from_slice(&available[..nl_pos]);
+            stream.consume(nl_pos + 1);
             break;
         }
-        if buf.len() >= MAX_PREAMBLE_BYTES {
+        let take = available.len();
+        if buf.len().saturating_add(take) > MAX_PREAMBLE_BYTES {
+            stream.consume(take);
             return Err("preamble exceeds maximum length".to_owned());
         }
-        buf.push(byte[0]);
+        buf.extend_from_slice(available);
+        stream.consume(take);
     }
     String::from_utf8(buf).map_err(|_| "preamble is not valid UTF-8".to_owned())
 }
 
-async fn client_preamble<S>(stream: &mut S, agent_id: &str) -> Result<(), String>
+async fn client_preamble<S>(stream: &mut BufReader<S>, agent_id: &str) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -167,7 +176,7 @@ impl std::fmt::Debug for ReverseAcceptedAgent {
 /// # Errors
 /// Returns an error if the preamble times out, is invalid, or the HTTP/2 handshake fails.
 pub async fn accept_reverse_stream<S>(
-    mut stream: S,
+    stream: S,
     authority: Uri,
     keepalive_interval: Duration,
     keepalive_timeout: Duration,
@@ -175,6 +184,7 @@ pub async fn accept_reverse_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let mut stream = BufReader::with_capacity(PREAMBLE_BUF_CAPACITY, stream);
     let agent_id = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let line = read_line_bounded(&mut stream).await?;
         let Some(id) = line.strip_prefix(PREAMBLE_PREFIX) else {
@@ -307,17 +317,18 @@ pub async fn run_reverse_agent(
                     let sni_str = tls_cfg.server_name.clone().unwrap_or(host);
                     let sni = ServerName::try_from(sni_str.clone())
                         .map_err(|err| format!("invalid SNI {sni_str:?}: {err}"))?;
-                    let mut tls_stream = tokio::time::timeout(
+                    let tls_stream = tokio::time::timeout(
                         TLS_HANDSHAKE_TIMEOUT,
                         TlsConnector::from(hot_tls.current()).connect(sni, tcp),
                     )
                     .await
                     .map_err(|_| "reverse TLS connect timed out".to_owned())?
                     .map_err(|err| format!("reverse TLS connect: {err}"))?;
+                    let mut tls_stream = BufReader::with_capacity(PREAMBLE_BUF_CAPACITY, tls_stream);
                     client_preamble(&mut tls_stream, &cfg.agent_id).await?;
                     Ok(MaybeTls::Tls(Box::new(tls_stream)))
                 } else {
-                    let mut tcp = tcp;
+                    let mut tcp = BufReader::with_capacity(PREAMBLE_BUF_CAPACITY, tcp);
                     client_preamble(&mut tcp, &cfg.agent_id).await?;
                     Ok(MaybeTls::Plain(tcp))
                 }
@@ -351,7 +362,7 @@ pub async fn run_reverse_agent(
                     }
                     MaybeTls::Tls(tls_stream) => {
                         let mut info = ConnectionInfo::new();
-                        if let Some(certs) = tls_stream.get_ref().1.peer_certificates() {
+                        if let Some(certs) = tls_stream.get_ref().get_ref().1.peer_certificates() {
                             let chain: Arc<[CertificateDer<'static>]> = certs.to_vec().into();
                             info.extensions_mut().insert(MtlsPeerCerts(chain));
                         }
@@ -390,6 +401,91 @@ pub async fn run_reverse_agent(
 }
 
 enum MaybeTls {
-    Plain(TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Plain(BufReader<TcpStream>),
+    Tls(Box<BufReader<tokio_rustls::client::TlsStream<TcpStream>>>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn read_line_bounded_preserves_pipelined_bytes_and_enforces_bounds() {
+        let (mut client, server) = tokio::io::duplex(256);
+        let h2_preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        let mut wire = Vec::from(b"TW-REV-1 edge-1\n".as_slice());
+        wire.extend_from_slice(h2_preface);
+        client.write_all(&wire).await.expect("write pipelined");
+
+        let mut reader = BufReader::with_capacity(PREAMBLE_BUF_CAPACITY, server);
+        let line = read_line_bounded(&mut reader).await.expect("read preamble");
+        assert_eq!(line, "TW-REV-1 edge-1");
+
+        let mut tail = vec![0u8; h2_preface.len()];
+        reader.read_exact(&mut tail).await.expect("read h2 preface");
+        assert_eq!(tail, h2_preface);
+
+        // Exactly MAX_PREAMBLE_BYTES before '\n' succeeds and preserves following bytes.
+        let (mut client, server) = tokio::io::duplex(256);
+        let mut exact = vec![b'a'; MAX_PREAMBLE_BYTES];
+        exact.push(b'\n');
+        exact.extend_from_slice(b"tail");
+        client.write_all(&exact).await.expect("write exact");
+        drop(client);
+        let mut reader = BufReader::with_capacity(PREAMBLE_BUF_CAPACITY, server);
+        let line = read_line_bounded(&mut reader).await.expect("exact 128");
+        assert_eq!(line.len(), MAX_PREAMBLE_BYTES);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.expect("read tail");
+        assert_eq!(rest, b"tail");
+
+        // Line exceeding MAX_PREAMBLE_BYTES is rejected.
+        let (mut client, server) = tokio::io::duplex(256);
+        let mut too_long = vec![b'b'; MAX_PREAMBLE_BYTES + 1];
+        too_long.push(b'\n');
+        client.write_all(&too_long).await.expect("write too long");
+        let mut reader = BufReader::with_capacity(PREAMBLE_BUF_CAPACITY, server);
+        let err = read_line_bounded(&mut reader).await.expect_err("too long");
+        assert!(err.contains("exceeds maximum length"), "err={err}");
+
+        // EOF before newline is rejected.
+        let (mut client, server) = tokio::io::duplex(64);
+        client.write_all(b"TW-REV-1 half").await.expect("write eof");
+        drop(client);
+        let mut reader = BufReader::with_capacity(PREAMBLE_BUF_CAPACITY, server);
+        assert_eq!(
+            read_line_bounded(&mut reader).await.expect_err("eof"),
+            "preamble EOF"
+        );
+
+        // Invalid UTF-8 is rejected.
+        let (mut client, server) = tokio::io::duplex(64);
+        client
+            .write_all(&[0xff, 0xfe, b'\n'])
+            .await
+            .expect("write bad utf8");
+        let mut reader = BufReader::with_capacity(PREAMBLE_BUF_CAPACITY, server);
+        assert_eq!(
+            read_line_bounded(&mut reader).await.expect_err("bad utf8"),
+            "preamble is not valid UTF-8"
+        );
+
+        // Split line across writes succeeds and preserves trailing bytes.
+        let (mut client, server) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            client.write_all(b"TW-REV-1 ").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            client.write_all(b"split\nXYZ").await.unwrap();
+        });
+        let mut reader = BufReader::with_capacity(PREAMBLE_BUF_CAPACITY, server);
+        assert_eq!(
+            read_line_bounded(&mut reader).await.unwrap(),
+            "TW-REV-1 split"
+        );
+        let mut tail = [0u8; 3];
+        reader.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"XYZ");
+        writer.await.unwrap();
+    }
 }

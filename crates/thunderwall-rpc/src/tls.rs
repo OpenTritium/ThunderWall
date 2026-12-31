@@ -20,13 +20,15 @@ use rustls::server::WebPkiClientVerifier;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::EngineState;
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const MAX_CONCURRENT_CONNS: usize = 128;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Server-side TLS / optional mTLS configuration with hot-reload polling interval.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,21 +86,17 @@ fn parse_private_key(bytes: &[u8], path: &Path) -> Result<PrivateKeyDer<'static>
         .map_err(|err| format!("parse private key {}: {err}", path.display()))
 }
 
-fn build_server_acceptor(
+fn build_server_acceptor_from_bytes(
     cfg: &TlsServerConfig,
+    cert_bytes: &[u8],
+    key_bytes: &[u8],
+    ca_bytes: Option<&[u8]>,
 ) -> Result<(Arc<TlsAcceptor>, ServerFingerprints), String> {
-    let cert_bytes = read_bytes(&cfg.cert_path, "server cert")?;
-    let key_bytes = read_bytes(&cfg.key_path, "server key")?;
-    let ca_bytes = match &cfg.client_ca_path {
-        Some(ca_path) => Some(read_bytes(ca_path, "client CA")?),
-        None => None,
-    };
-
-    let certs = parse_certs(&cert_bytes, &cfg.cert_path)?;
-    let key = parse_private_key(&key_bytes, &cfg.key_path)?;
+    let certs = parse_certs(cert_bytes, &cfg.cert_path)?;
+    let key = parse_private_key(key_bytes, &cfg.key_path)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
-    let mut server_cfg = if let Some(ca_raw) = &ca_bytes {
+    let mut server_cfg = if let Some(ca_raw) = ca_bytes {
         let ca_path = cfg.client_ca_path.as_deref().unwrap_or(&cfg.cert_path);
         let ca_certs = parse_certs(ca_raw, ca_path)?;
         let mut roots = RootCertStore::empty();
@@ -128,11 +126,23 @@ fn build_server_acceptor(
     server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     let fps = ServerFingerprints {
-        cert: fingerprint_bytes(&cert_bytes),
-        key: fingerprint_bytes(&key_bytes),
-        client_ca: ca_bytes.as_deref().map(fingerprint_bytes),
+        cert: fingerprint_bytes(cert_bytes),
+        key: fingerprint_bytes(key_bytes),
+        client_ca: ca_bytes.map(fingerprint_bytes),
     };
     Ok((Arc::new(TlsAcceptor::from(Arc::new(server_cfg))), fps))
+}
+
+fn build_server_acceptor(
+    cfg: &TlsServerConfig,
+) -> Result<(Arc<TlsAcceptor>, ServerFingerprints), String> {
+    let cert_bytes = read_bytes(&cfg.cert_path, "server cert")?;
+    let key_bytes = read_bytes(&cfg.key_path, "server key")?;
+    let ca_bytes = match &cfg.client_ca_path {
+        Some(ca_path) => Some(read_bytes(ca_path, "client CA")?),
+        None => None,
+    };
+    build_server_acceptor_from_bytes(cfg, &cert_bytes, &key_bytes, ca_bytes.as_deref())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,8 +240,16 @@ impl HotReloadServerTls {
                 return Ok(None);
             }
         }
-        let (acceptor, verified_fp) = build_server_acceptor(&self.cfg)?;
+        let (acceptor, verified_fp) = build_server_acceptor_from_bytes(
+            &self.cfg,
+            &cert_bytes,
+            &key_bytes,
+            ca_bytes.as_deref(),
+        )?;
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        if guard.fingerprints == verified_fp {
+            return Ok(None);
+        }
         guard.acceptor = acceptor;
         guard.fingerprints = verified_fp;
         guard.generation = guard.generation.saturating_add(1);
@@ -246,11 +264,12 @@ struct ClientFingerprints {
     key: Option<FileFingerprint>,
 }
 
-fn build_client_config(
+fn build_client_config_from_bytes(
     cfg: &TlsClientConfig,
+    ca_bytes: &[u8],
+    client_creds: Option<(&Path, &[u8], &Path, &[u8])>,
 ) -> Result<(Arc<rustls::ClientConfig>, ClientFingerprints), String> {
-    let ca_bytes = read_bytes(&cfg.ca_path, "CA cert")?;
-    let ca_certs = parse_certs(&ca_bytes, &cfg.ca_path)?;
+    let ca_certs = parse_certs(ca_bytes, &cfg.ca_path)?;
     let mut roots = RootCertStore::empty();
     for cert in ca_certs {
         roots
@@ -263,35 +282,57 @@ fn build_client_config(
         .map_err(|err| format!("configure client TLS versions: {err}"))?
         .with_root_certificates(roots);
 
-    let (mut client_cfg, cert_fp, key_fp) = match (&cfg.client_cert_path, &cfg.client_key_path) {
-        (Some(cert_path), Some(key_path)) => {
-            let cert_bytes = read_bytes(cert_path, "client cert")?;
-            let key_bytes = read_bytes(key_path, "client key")?;
-            let certs = parse_certs(&cert_bytes, cert_path)?;
-            let key = parse_private_key(&key_bytes, key_path)?;
+    let (mut client_cfg, cert_fp, key_fp) = match client_creds {
+        Some((cert_path, cert_bytes, key_path, key_bytes)) => {
+            let certs = parse_certs(cert_bytes, cert_path)?;
+            let key = parse_private_key(key_bytes, key_path)?;
             let built = builder
                 .with_client_auth_cert(certs, key)
                 .map_err(|err| format!("invalid client cert/key pair: {err}"))?;
             (
                 built,
-                Some(fingerprint_bytes(&cert_bytes)),
-                Some(fingerprint_bytes(&key_bytes)),
+                Some(fingerprint_bytes(cert_bytes)),
+                Some(fingerprint_bytes(key_bytes)),
             )
         }
-        (None, None) => (builder.with_no_client_auth(), None, None),
-        _ => {
-            return Err(
-                "client cert path and client key path must be configured together".to_owned(),
-            );
-        }
+        None => (builder.with_no_client_auth(), None, None),
     };
     client_cfg.alpn_protocols = vec![b"h2".to_vec()];
     let fps = ClientFingerprints {
-        ca: fingerprint_bytes(&ca_bytes),
+        ca: fingerprint_bytes(ca_bytes),
         cert: cert_fp,
         key: key_fp,
     };
     Ok((Arc::new(client_cfg), fps))
+}
+
+type ClientPemPair = (Vec<u8>, Vec<u8>);
+
+fn read_client_credentials(cfg: &TlsClientConfig) -> Result<Option<ClientPemPair>, String> {
+    match (&cfg.client_cert_path, &cfg.client_key_path) {
+        (Some(cert_path), Some(key_path)) => Ok(Some((
+            read_bytes(cert_path, "client cert")?,
+            read_bytes(key_path, "client key")?,
+        ))),
+        (None, None) => Ok(None),
+        _ => Err("client cert path and client key path must be configured together".to_owned()),
+    }
+}
+
+fn build_client_config(
+    cfg: &TlsClientConfig,
+) -> Result<(Arc<rustls::ClientConfig>, ClientFingerprints), String> {
+    let ca_bytes = read_bytes(&cfg.ca_path, "CA cert")?;
+    let client_bytes = read_client_credentials(cfg)?;
+    let client_creds = match (
+        cfg.client_cert_path.as_deref(),
+        cfg.client_key_path.as_deref(),
+        client_bytes.as_ref(),
+    ) {
+        (Some(cp), Some(kp), Some((cb, kb))) => Some((cp, cb.as_slice(), kp, kb.as_slice())),
+        _ => None,
+    };
+    build_client_config_from_bytes(cfg, &ca_bytes, client_creds)
 }
 
 #[derive(Debug)]
@@ -335,18 +376,11 @@ impl HotReloadClientTls {
     /// Returns an error if the updated PEM bundle cannot be loaded or validated.
     pub fn reload_if_changed(&self) -> Result<bool, String> {
         let ca_bytes = read_bytes(&self.cfg.ca_path, "CA cert")?;
-        let cert_fp = match &self.cfg.client_cert_path {
-            Some(p) => Some(fingerprint_bytes(&read_bytes(p, "client cert")?)),
-            None => None,
-        };
-        let key_fp = match &self.cfg.client_key_path {
-            Some(p) => Some(fingerprint_bytes(&read_bytes(p, "client key")?)),
-            None => None,
-        };
+        let client_bytes = read_client_credentials(&self.cfg)?;
         let next_fp = ClientFingerprints {
             ca: fingerprint_bytes(&ca_bytes),
-            cert: cert_fp,
-            key: key_fp,
+            cert: client_bytes.as_ref().map(|(c, _)| fingerprint_bytes(c)),
+            key: client_bytes.as_ref().map(|(_, k)| fingerprint_bytes(k)),
         };
         {
             let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
@@ -354,12 +388,65 @@ impl HotReloadClientTls {
                 return Ok(false);
             }
         }
-        let (config, verified_fp) = build_client_config(&self.cfg)?;
+        let client_creds = match (
+            self.cfg.client_cert_path.as_deref(),
+            self.cfg.client_key_path.as_deref(),
+            client_bytes.as_ref(),
+        ) {
+            (Some(cp), Some(kp), Some((cb, kb))) => Some((cp, cb.as_slice(), kp, kb.as_slice())),
+            _ => None,
+        };
+        let (config, verified_fp) =
+            build_client_config_from_bytes(&self.cfg, &ca_bytes, client_creds)?;
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        if guard.fingerprints == verified_fp {
+            return Ok(false);
+        }
         guard.config = config;
         guard.fingerprints = verified_fp;
         Ok(true)
     }
+}
+
+fn spawn_tls_reload_watcher(
+    watcher_tls: Arc<HotReloadServerTls>,
+    watcher_state: Option<Arc<EngineState>>,
+    reload_notify: Arc<Notify>,
+    mut watcher_sd: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let poll_interval = watcher_tls
+        .reload_interval()
+        .max(Duration::from_millis(100));
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = watcher_sd.changed() => break,
+                () = reload_notify.notified() => {}
+                () = tokio::time::sleep(poll_interval) => {}
+            }
+            let tls_for_reload = Arc::clone(&watcher_tls);
+            let reload_res =
+                tokio::task::spawn_blocking(move || tls_for_reload.reload_if_changed())
+                    .await
+                    .unwrap_or_else(|err| Err(format!("TLS reload task panicked: {err}")));
+            match reload_res {
+                Ok(Some(generation)) => {
+                    if let Some(st) = watcher_state.as_ref() {
+                        st.record_tls_cert_loaded(generation, true);
+                    }
+                    println!(
+                        "TLS_RELOAD generation={generation} mtls={}",
+                        watcher_tls.is_mtls()
+                    );
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("WARN TLS_RELOAD err={err} keeping LKG");
+                }
+            }
+        }
+    })
 }
 
 /// Serves `router` over TLS / mTLS on `listener` with hot credential rotation.
@@ -386,36 +473,10 @@ where
         let _ = sd_tx.send(true);
     });
 
-    let watcher_tls = Arc::clone(&tls);
-    let watcher_state = state.clone();
-    let mut watcher_sd = sd_rx.clone();
-    let poll_interval = tls.reload_interval().max(Duration::from_millis(100));
-    let watcher_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = watcher_sd.changed() => break,
-                () = reload_notify.notified() => {}
-                () = tokio::time::sleep(poll_interval) => {}
-            }
-            match watcher_tls.reload_if_changed() {
-                Ok(Some(generation)) => {
-                    if let Some(st) = watcher_state.as_ref() {
-                        st.record_tls_cert_loaded(generation, true);
-                    }
-                    println!(
-                        "TLS_RELOAD generation={generation} mtls={}",
-                        watcher_tls.is_mtls()
-                    );
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    eprintln!("WARN TLS_RELOAD err={err} keeping LKG");
-                }
-            }
-        }
-    });
+    let watcher_task =
+        spawn_tls_reload_watcher(Arc::clone(&tls), state, reload_notify, sd_rx.clone());
 
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     let mut accept_sd = sd_rx.clone();
     let res = loop {
         tokio::select! {
@@ -427,10 +488,17 @@ where
             accepted = listener.accept() => {
                 match accepted {
                     Ok((tcp, peer_addr)) => {
+                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                            eprintln!(
+                                "WARN RPC_TLS max concurrent connections ({MAX_CONCURRENT_CONNS}) reached; dropping peer={peer_addr}"
+                            );
+                            continue;
+                        };
                         let acceptor = tls.current();
                         let srv = Arc::clone(&server);
                         let mut conn_sd = sd_rx.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let Ok(Ok(tls_stream)) =
                                 tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
                             else {
@@ -450,7 +518,20 @@ where
                                 .await;
                         });
                     }
-                    Err(err) => break Err(err),
+                    Err(err) => {
+                        eprintln!(
+                            "WARN RPC_TLS accept err={err}; retrying in {}ms",
+                            ACCEPT_ERROR_BACKOFF.as_millis()
+                        );
+                        tokio::select! {
+                            changed = accept_sd.changed() => {
+                                if changed.is_err() || *accept_sd.borrow() {
+                                    break Ok(());
+                                }
+                            }
+                            () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                        }
+                    }
                 }
             }
         }

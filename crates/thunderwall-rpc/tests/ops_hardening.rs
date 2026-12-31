@@ -588,3 +588,144 @@ impl CapturedLen for Arc<RecordingHook> {
         self.overrides.lock().expect("lock").len()
     }
 }
+
+#[tokio::test]
+async fn rpc_override_rejects_unspecified_action_and_invalid_vlan() {
+    let dir = temp_dir("ov-validate");
+    let sock_path = dir.join("control.sock");
+    let state = Arc::new(EngineState::default());
+    let router = build_router_for_service(ThunderwallRpcService::new(Arc::clone(&state)));
+    let (sd_tx, sd_rx) = oneshot::channel::<()>();
+    let serve_sock = sock_path.clone();
+    let srv_task = tokio::spawn(async move {
+        thunderwall_rpc::serve_uds(&serve_sock, router, async move {
+            let _ = sd_rx.await;
+        })
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !sock_path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("uds bound");
+
+    let conn = connectrpc::client::Http2Connection::connect_with_connector(
+        tower::service_fn(move |_uri: Uri| {
+            let path = sock_path.clone();
+            async move {
+                let s = tokio::net::UnixStream::connect(path).await?;
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(s))
+            }
+        }),
+        "http://localhost".parse().unwrap(),
+    )
+    .await
+    .expect("connect uds")
+    .shared(16);
+    let ctrl =
+        FirewallControlClient::new(conn, ClientConfig::new("http://localhost".parse().unwrap()));
+
+    let unspec = ctrl
+        .upsert_flow_override(FlowOverrideRequest {
+            target: Some(
+                thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target::Ip(
+                    "198.51.100.10".to_owned(),
+                ),
+            ),
+            action: EnumValue::Known(Action::ACTION_UNSPECIFIED),
+            ttl_sec: 60,
+            ..FlowOverrideRequest::default()
+        })
+        .await
+        .expect("rpc ok")
+        .into_owned();
+    assert!(!unspec.accepted);
+    assert_eq!(
+        unspec.error_detail,
+        "action must be ACTION_ALLOW or ACTION_DROP when ttl_sec > 0"
+    );
+
+    let bad_vlan = ctrl
+        .upsert_flow_override(FlowOverrideRequest {
+            target: Some(
+                thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target::Flow(
+                    Box::new(thunderwall_rpc::FlowKey {
+                        src_ip: vec![192, 0, 2, 10],
+                        dst_ip: vec![198, 51, 100, 20],
+                        src_port: 12345,
+                        dst_port: 443,
+                        ip_proto: 6,
+                        vlan_id: 4096,
+                        ..thunderwall_rpc::FlowKey::default()
+                    }),
+                ),
+            ),
+            action: EnumValue::Known(Action::ACTION_DROP),
+            ttl_sec: 60,
+            ..FlowOverrideRequest::default()
+        })
+        .await
+        .expect("rpc ok")
+        .into_owned();
+    assert!(!bad_vlan.accepted);
+    assert!(bad_vlan.error_detail.contains("4095"));
+
+    let _ = sd_tx.send(());
+    srv_task.await.expect("join").expect("ok");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hot_reload_server_and_client_tls_reload_cleanly() {
+    let dir = temp_dir("tls-single-read");
+    let (ca1, srv1_c, srv1_k, cli1_c, cli1_k) = generate_ca_and_leaves("sr1");
+    let (ca2, srv2_c, srv2_k, cli2_c, cli2_k) = generate_ca_and_leaves("sr2");
+
+    let srv_cert = dir.join("srv.crt");
+    let srv_key = dir.join("srv.key");
+    let ca = dir.join("ca.crt");
+    let cli_cert = dir.join("cli.crt");
+    let cli_key = dir.join("cli.key");
+    std::fs::write(&srv_cert, &srv1_c).unwrap();
+    std::fs::write(&srv_key, &srv1_k).unwrap();
+    std::fs::write(&ca, &ca1).unwrap();
+    std::fs::write(&cli_cert, &cli1_c).unwrap();
+    std::fs::write(&cli_key, &cli1_k).unwrap();
+
+    let server_tls = HotReloadServerTls::load(&TlsServerConfig {
+        cert_path: srv_cert.clone(),
+        key_path: srv_key.clone(),
+        client_ca_path: Some(ca.clone()),
+        reload_interval: Duration::from_secs(60),
+    })
+    .expect("load server tls");
+    let client_tls = HotReloadClientTls::load(&TlsClientConfig {
+        ca_path: ca.clone(),
+        server_name: Some("localhost".to_owned()),
+        client_cert_path: Some(cli_cert.clone()),
+        client_key_path: Some(cli_key.clone()),
+    })
+    .expect("load client tls");
+
+    assert_eq!(server_tls.reload_if_changed().expect("unchanged"), None);
+    assert!(!client_tls.reload_if_changed().expect("unchanged"));
+
+    std::fs::write(&srv_cert, &srv2_c).unwrap();
+    std::fs::write(&srv_key, &srv2_k).unwrap();
+    std::fs::write(&ca, &ca2).unwrap();
+    std::fs::write(&cli_cert, &cli2_c).unwrap();
+    std::fs::write(&cli_key, &cli2_k).unwrap();
+
+    assert_eq!(server_tls.reload_if_changed().expect("reloaded"), Some(2));
+    assert_eq!(server_tls.generation(), 2);
+    assert!(client_tls.reload_if_changed().expect("reloaded"));
+
+    // Corrupt client cert keeps LKG.
+    std::fs::write(&cli_cert, b"invalid").unwrap();
+    assert!(client_tls.reload_if_changed().is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
