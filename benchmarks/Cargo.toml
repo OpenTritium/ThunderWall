@@ -1,0 +1,28 @@
+[package]
+name = "thunderwall-benchmarks"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+# Keep benchmark dependencies out of the host workspace and the separate BPF build.
+[workspace]
+
+[dev-dependencies]
+cpu-time = "1"
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support", "plotters"] }
+etherparse = "0.21"
+internet-checksum = "0.2"
+ip4sum = "0.1"
+pnet_packet = "0.35"
+thunderwall-common = { path = "../crates/thunderwall-common" }
+
+[[bench]]
+name = "checksum"
+path = "checksum.rs"
+harness = false
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

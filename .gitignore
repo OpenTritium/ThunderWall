@@ -1,4 +1,5 @@
 /target
+/benchmarks/target
 /crates/thunderwall-ebpf/target
 /crates/thunderwall-loader/target
 /crates/thunderwall-rpc/target
