@@ -23,9 +23,9 @@ use thunderwall_common::{
     FRAG_SLOT_INGRESS, L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B, L2_FLAG_ALLOW_STP_A,
     L2_FLAG_ALLOW_STP_B, WorkerState,
 };
-use thunderwall_io::afxdp_abi::{AfXdpConfig, XdpBindMode};
+use thunderwall_io::afxdp_abi::{AfXdpConfig, MAX_MTU, XdpBindMode};
 use thunderwall_io::afxdp_linux::{
-    AfXdpSocket, PromiscGuard, UmemRegion, clock_monotonic_ns, if_nametoindex,
+    AfXdpSocket, PromiscGuard, UmemRegion, clock_monotonic_ns, if_nametoindex, iface_mtu,
 };
 use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP};
 use thunderwall_io::umem::FramePool;
@@ -51,6 +51,7 @@ use thunderwall_loader::worker::{
 };
 use thunderwall_policy::{
     LiveDataSetStore, PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec,
+    WILDCARD_RULE_WARN_THRESHOLD, load_datasets_lkg_file, load_lkg_file,
 };
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::{BindMode, EngineState, WorkerStatus};
@@ -260,10 +261,11 @@ type QueuePair = (AfXdpSocket, AfXdpSocket, FramePool);
 fn bind_queue_pairs(
     bpf: &mut Ebpf,
     cfg: &Config,
+    mtu: u16,
 ) -> Result<Vec<QueuePair>, Box<dyn std::error::Error>> {
     let xdp_cfg = AfXdpConfig {
-        mtu_a: 1500,
-        mtu_b: 1500,
+        mtu_a: mtu,
+        mtu_b: mtu,
         chunk_size: 4096,
         ring_depth: RING_DEPTH,
         total_rx_rings: 2,
@@ -375,6 +377,7 @@ fn build_cli_global_cfg(cfg: &Config, ifindex_a: u32, ifindex_b: u32) -> PodGlob
 fn spawn_all_workers(
     cfg: &Config,
     maps_dir: &Path,
+    egress_l3_mtu: usize,
     queue_pairs: Vec<QueuePair>,
     policy_arc: &Arc<PolicySnapshot>,
     datasets_arc: &Arc<LiveDataSetStore>,
@@ -411,6 +414,7 @@ fn spawn_all_workers(
             deploy_mode: cfg.deploy_mode,
             send_rst: cfg.send_rst,
             eager_tls_fingerprints: cfg.eager_tls_fingerprints,
+            egress_l3_mtu,
             initial_policy: Arc::clone(policy_arc),
             initial_datasets: Arc::clone(datasets_arc),
             sock_a,
@@ -440,6 +444,7 @@ fn spawn_all_workers(
             deploy_mode: cfg.deploy_mode,
             send_rst: cfg.send_rst,
             eager_tls_fingerprints: cfg.eager_tls_fingerprints,
+            egress_l3_mtu,
             initial_policy: Arc::clone(policy_arc),
             initial_datasets: Arc::clone(datasets_arc),
             shutdown: Arc::clone(shutdown),
@@ -600,6 +605,8 @@ struct CoordinatorCtx {
     dir_reloader: Option<DirReloader>,
     syscall_evict: Option<SyscallEvictProg>,
     workers: Vec<WorkerHandle>,
+    watch_dir_owns_policy: bool,
+    lkg_dir: Option<PathBuf>,
     #[cfg(feature = "rpc")]
     datasets_store: LiveDataSetStore,
     #[cfg(feature = "rpc")]
@@ -643,6 +650,8 @@ fn run_coordinator_loop(
                 allow_map: &mut ctx.live.allow_map,
                 block_map: &mut ctx.live.block_map,
                 block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
+                watch_dir_owns_policy: ctx.watch_dir_owns_policy,
+                lkg_dir: ctx.lkg_dir.as_deref(),
             };
             let _ = ctrl.drain_control_cmds(
                 &session.cmd_rx,
@@ -665,6 +674,8 @@ fn run_coordinator_loop(
                         allow_map: &mut ctx.live.allow_map,
                         block_map: &mut ctx.live.block_map,
                         block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
+                        watch_dir_owns_policy: ctx.watch_dir_owns_policy,
+                        lkg_dir: ctx.lkg_dir.as_deref(),
                     };
                     ctrl.apply_file_reload_event(event, now_sec);
                 }
@@ -825,28 +836,103 @@ fn print_ready(cfg: &Config, ifindex_a: u32, ifindex_b: u32, pin_a: &Path, pin_b
     let _ = std::io::Write::flush(&mut std::io::stdout());
 }
 
+fn check_iface_mtu_parity(iface_a: &str, iface_b: &str) -> Result<u16, String> {
+    let mtu_a = iface_mtu(iface_a).map_err(|e| format!("read MTU for '{iface_a}': {e}"))?;
+    let mtu_b = iface_mtu(iface_b).map_err(|e| format!("read MTU for '{iface_b}': {e}"))?;
+    if mtu_a != mtu_b {
+        return Err(format!(
+            "interface MTU mismatch: '{iface_a}'={mtu_a} != '{iface_b}'={mtu_b}"
+        ));
+    }
+    if !(68..=u32::from(MAX_MTU)).contains(&mtu_a) {
+        return Err(format!(
+            "interface MTU {mtu_a} on '{iface_a}'/'{iface_b}' is outside supported range 68..={MAX_MTU}"
+        ));
+    }
+    Ok(mtu_a as u16)
+}
+
+fn load_cold_start_lkg(
+    cfg: &Config,
+) -> Result<(Option<PolicySnapshot>, LiveDataSetStore), Box<dyn std::error::Error>> {
+    let Some(dir) = &cfg.lkg_dir else {
+        return Ok((None, LiveDataSetStore::new()));
+    };
+    std::fs::create_dir_all(dir)?;
+    let mut loaded_policy = None;
+    if cfg.deny_snis.is_empty() && !cfg.deny_ssh && cfg.watch_dir.is_none() {
+        let policy_path = dir.join("policy.lkg");
+        match load_lkg_file(&policy_path) {
+            Ok(lkg) => match PolicyCompiler::compile(&lkg.rules, lkg.default_action) {
+                Ok(snap) => {
+                    println!(
+                        "LKG_LOADED kind=policy version={} rules={}",
+                        lkg.version,
+                        snap.rule_count()
+                    );
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    loaded_policy = Some(snap);
+                }
+                Err(err) => eprintln!("WARN LKG_LOAD kind=policy compile_err={err}"),
+            },
+            Err(thunderwall_policy::LkgError::Io(err))
+                if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => eprintln!("WARN LKG_LOAD kind=policy err={err}"),
+        }
+    }
+    let datasets_path = dir.join("datasets.lkg");
+    let loaded_datasets = match load_datasets_lkg_file(&datasets_path) {
+        Ok(ds) => {
+            println!("LKG_LOADED kind=datasets entries={}", ds.total_entries());
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            ds
+        }
+        Err(thunderwall_policy::LkgError::Io(err))
+            if err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            LiveDataSetStore::new()
+        }
+        Err(err) => {
+            eprintln!("WARN LKG_LOAD kind=datasets err={err}");
+            LiveDataSetStore::new()
+        }
+    };
+    Ok((loaded_policy, loaded_datasets))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "rpc")]
     let mut cfg = cli::parse_args()?;
     #[cfg(not(feature = "rpc"))]
     let cfg = cli::parse_args()?;
     install_shutdown_handlers()?;
-    let initial_policy = compile_policy(&cfg.deny_snis, cfg.deny_ssh, cfg.default_action)?;
+    let (lkg_policy, initial_datasets) = load_cold_start_lkg(&cfg)?;
+    let initial_policy = match lkg_policy {
+        Some(snap) => snap,
+        None => compile_policy(&cfg.deny_snis, cfg.deny_ssh, cfg.default_action)?,
+    };
+    let initial_wildcards = initial_policy.wildcard_l3_l4_rule_count();
+    if initial_wildcards > WILDCARD_RULE_WARN_THRESHOLD {
+        eprintln!(
+            "WARN POLICY_WILDCARD count={initial_wildcards} threshold={WILDCARD_RULE_WARN_THRESHOLD}"
+        );
+    }
     let mut evict_policy = initial_policy.clone();
     let policy_arc = Arc::new(initial_policy);
     #[cfg(feature = "rpc")]
-    let datasets_store = LiveDataSetStore::new();
-    let datasets_arc = Arc::new(LiveDataSetStore::new());
+    let datasets_store = initial_datasets.clone();
+    let datasets_arc = Arc::new(initial_datasets);
 
     let ifindex_a = if_nametoindex(&cfg.iface_a)?;
     let ifindex_b = if_nametoindex(&cfg.iface_b)?;
+    let mtu = check_iface_mtu_parity(&cfg.iface_a, &cfg.iface_b)?;
     let maps_dir = map_pin::maps_pin_dir(&cfg.pin_dir);
     let mut loaded = load_pinned_bpf(&cfg, &maps_dir)?;
 
     prepopulate_stage0_maps(&mut loaded.bpf, &cfg, ifindex_a, ifindex_b)?;
     let mut promisc_a = enable_promisc_guard(&cfg.iface_a, cfg.no_promisc)?;
     let mut promisc_b = enable_promisc_guard(&cfg.iface_b, cfg.no_promisc)?;
-    let queue_pairs = bind_queue_pairs(&mut loaded.bpf, &cfg)?;
+    let queue_pairs = bind_queue_pairs(&mut loaded.bpf, &cfg, mtu)?;
     let (mut live, override_tracker) = prepare_live_maps(
         &mut loaded.bpf,
         &cfg,
@@ -870,6 +956,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workers = spawn_all_workers(
         &cfg,
         &maps_dir,
+        usize::from(mtu),
         queue_pairs,
         &policy_arc,
         &datasets_arc,
@@ -880,6 +967,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     print_ready(&cfg, ifindex_a, ifindex_b, &pin_a, &pin_b);
 
+    let watch_dir_owns_policy = cfg.watch_dir.is_some();
+    let lkg_dir = cfg.lkg_dir.clone();
     let dir_reloader = {
         let mut ctrl = Core0ControlCtx {
             maps: &mut live.control_maps,
@@ -889,6 +978,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             allow_map: &mut live.allow_map,
             block_map: &mut live.block_map,
             block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
+            watch_dir_owns_policy,
+            lkg_dir: lkg_dir.as_deref(),
         };
         init_dir_reloader(cfg.watch_dir, &mut ctrl)?
     };
@@ -901,6 +992,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         dir_reloader,
         syscall_evict,
         workers,
+        watch_dir_owns_policy,
+        lkg_dir,
         #[cfg(feature = "rpc")]
         datasets_store,
         #[cfg(feature = "rpc")]

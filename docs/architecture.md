@@ -238,7 +238,7 @@ flowchart TD
 
 ### 5.3 AF_XDP 硬件现实与双网卡模式适配
 
-启动时通过 netlink/ethtool 对数据面端口对执行**强前置校验**（任一失败拒绝上线）：开启 `IFF_PROMISC`，关闭 `rx-vlan-offload`/`rx-vlan-stag-hw-parse`/`gro`/`lro`/`tso`，强校验 `NIC_A.mtu == NIC_B.mtu`（Phase 1/2 基线支持标准 MTU ≤ 1500B；9000B 巨帧单列为后续 `xdp_frags` 特性）。双口跨设备转发统一使用 `XDP_SHARED_UMEM` + 每 `(netdev, qid)` 独立 `FILL`/`COMPLETION` 环 + CQ 地址按 `chunk_size` 向下对齐归还公共帧池。
+启动时通过 netlink/ethtool 对数据面端口对执行**强前置校验**（任一失败拒绝上线）：开启 `IFF_PROMISC`，关闭 `rx-vlan-offload`/`rx-vlan-stag-hw-parse`/`rx-vlan-filter`/`gro`/`lro`/`tso`（并按需关闭 pause frame 防背压传染），通过 `SIOCGIFMTU` 强校验 `NIC_A.mtu == NIC_B.mtu`（Phase 1/2 基线支持标准 MTU 68..=1500B；9000B 巨帧单列为后续 `xdp_frags` 特性）。双口跨设备转发统一使用 `XDP_SHARED_UMEM` + 每 `(netdev, qid)` 独立 `FILL`/`COMPLETION` 环 + CQ 地址按 `chunk_size` 向下对齐归还公共帧池。
 
 1. **多核对称 TPC 模式（万兆 / 企业推荐）**：使用支持自定义对称 Toeplitz RSS Key 的网卡（如 Intel `i350` / `X710` / `E810` / Mellanox `ConnectX-4+`），双口配相同队列数 `N` 与对称 Key，Core `k` 同时绑 `NIC_A[q=k]` 与 `NIC_B[q=k]`。
 2. **入门网卡单 L1 核多队列模式（1G/2.5G，如 Intel N100 + `i226-V`）**：**保留网卡全部 4 个硬件 RX 队列**并把 IRQ 绑至多核，让 **L0 XDP 真正多核并发跑满 `DEVMAP` 大象流**；仅用 **1 个 L1 线程同时轮询双口全部 8 个 XSK**（共享 1 个 UMEM + 8 组独立 FQ/CQ），零跨核锁且彻底消除非对称 RSS 双向流归核问题。

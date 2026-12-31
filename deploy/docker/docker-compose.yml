@@ -7,8 +7,8 @@
 #
 # Host prerequisites (Linux kernel 6.6+, BTF enabled):
 #   sudo mount -t bpf bpffs /sys/fs/bpf
-#   sudo ethtool -K "${TW_IFACE_A:-eth1}" gro off lro off tso off gso off rxvlan off txvlan off
-#   sudo ethtool -K "${TW_IFACE_B:-eth2}" gro off lro off tso off gso off rxvlan off txvlan off
+#   sudo ethtool -K "${TW_IFACE_A:-eth1}" gro off lro off tso off gso off rxvlan off txvlan off rx-vlan-filter off
+#   sudo ethtool -K "${TW_IFACE_B:-eth2}" gro off lro off tso off gso off rxvlan off txvlan off rx-vlan-filter off
 #   sudo mkdir -p /etc/thunderwall /run/thunderwall
 #
 # Docker Desktop (macOS/Windows) is NOT supported for host physical NIC inline filtering.

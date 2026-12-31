@@ -773,6 +773,28 @@ fn set_iface_flags(fd: RawFd, c_iface: &CString, flags: libc::c_short) -> io::Re
     Ok(())
 }
 
+/// Reads the configured L3 MTU of network interface `iface` via `SIOCGIFMTU`.
+///
+/// # Errors
+/// Returns [`io::Error`] with [`io::ErrorKind::InvalidInput`] if `iface` is invalid, or the OS
+/// error if socket creation, `SIOCGIFMTU`, or the returned MTU value is invalid.
+pub fn iface_mtu(iface: &str) -> io::Result<u32> {
+    let c_iface = validate_iface_name(iface)?;
+    let fd = open_ioctl_socket()?;
+    let mut req = make_ifreq(&c_iface);
+    // SAFETY: `fd` is a valid socket descriptor and `req` carries a NUL-terminated interface name.
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFMTU, &raw mut req) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: A successful `SIOCGIFMTU` call initializes `req.ifr_ifru.ifru_mtu`.
+    let mtu = unsafe { req.ifr_ifru.ifru_mtu };
+    u32::try_from(mtu)
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| io::Error::other(format!("invalid MTU {mtu} reported for '{iface}'")))
+}
+
 /// Returns `true` if `IFF_PROMISC` is currently enabled on `iface`.
 ///
 /// # Errors
@@ -1311,5 +1333,13 @@ mod tests {
             current_thread_allowed_cpus().expect("read restored allowed CPUs"),
             allowed
         );
+    }
+
+    #[test]
+    fn iface_mtu_reads_loopback_and_rejects_invalid_names() {
+        let lo_mtu = iface_mtu("lo").expect("read lo MTU");
+        assert!(lo_mtu >= 1500, "unexpected lo MTU {lo_mtu}");
+        assert!(iface_mtu("").is_err());
+        assert!(iface_mtu("no_such_tw_if0").is_err());
     }
 }

@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 #[cfg(feature = "rpc")]
 use std::net::Ipv4Addr;
+use std::path::Path;
 use std::sync::Arc;
 #[cfg(feature = "rpc")]
 use std::sync::mpsc;
@@ -33,8 +34,12 @@ use thunderwall_engine::run_eviction_scan;
 #[cfg(feature = "rpc")]
 use thunderwall_engine::{FlowDecision, FlowOffload};
 #[cfg(feature = "rpc")]
-use thunderwall_policy::{LiveDataSetKind, LiveDataSetStore, RuleMode};
-use thunderwall_policy::{PolicySnapshot, RuleAction};
+use thunderwall_policy::{
+    LiveDataSetKind, LiveDataSetStore, RuleMode, save_datasets_lkg_atomic,
+};
+use thunderwall_policy::{
+    PolicySnapshot, RuleAction, WILDCARD_RULE_WARN_THRESHOLD, save_lkg_atomic,
+};
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::HookError;
 
@@ -622,6 +627,9 @@ pub struct Core0ControlCtx<'a> {
     pub allow_map: &'a mut HashMap<MapData, PodKey, PodAllow>,
     pub block_map: &'a mut HashMap<MapData, PodKey, PodBlock>,
     pub block_ttl_sec: u32,
+    #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
+    pub watch_dir_owns_policy: bool,
+    pub lkg_dir: Option<&'a Path>,
 }
 
 impl std::fmt::Debug for Core0ControlCtx<'_> {
@@ -641,6 +649,12 @@ impl Core0ControlCtx<'_> {
         evict_existing: bool,
         now_sec: u32,
     ) -> u64 {
+        let wildcards = snapshot.wildcard_l3_l4_rule_count();
+        if wildcards > WILDCARD_RULE_WARN_THRESHOLD {
+            eprintln!(
+                "WARN POLICY_WILDCARD count={wildcards} threshold={WILDCARD_RULE_WARN_THRESHOLD}"
+            );
+        }
         *self.evict_policy = (**snapshot).clone();
         worker::broadcast_policy(self.workers, snapshot, WORKER_ACK_TIMEOUT);
         if evict_existing {
@@ -678,6 +692,16 @@ impl Core0ControlCtx<'_> {
                 parsed.evict_existing
             );
             let _ = std::io::Write::flush(&mut std::io::stdout());
+            if let Some(dir) = self.lkg_dir
+                && let Err(err) = save_lkg_atomic(
+                    &dir.join("policy.lkg"),
+                    "watch-dir",
+                    self.evict_policy.default_action(),
+                    self.evict_policy.source_rules(),
+                )
+            {
+                eprintln!("WARN LKG_SAVE kind=policy err={err}");
+            }
         }
         if let Some((upserts, deletes)) = event.ip_tag_v4 {
             match apply_ip_tag_v4_delta(self.maps, &upserts, &deletes) {
@@ -731,7 +755,24 @@ impl Core0ControlCtx<'_> {
                     evict_existing,
                     reply,
                 } => {
+                    if self.watch_dir_owns_policy {
+                        let _ = reply.send(Err(HookError::new(
+                            "FAILED_PRECONDITION",
+                            "ApplyRuleSet is disabled while --watch-dir owns policy",
+                        )));
+                        continue;
+                    }
                     let evicted = self.swap_policy_and_evict(&snapshot, evict_existing, now_sec);
+                    if let Some(dir) = self.lkg_dir
+                        && let Err(err) = save_lkg_atomic(
+                            &dir.join("policy.lkg"),
+                            &version,
+                            snapshot.default_action(),
+                            snapshot.source_rules(),
+                        )
+                    {
+                        eprintln!("WARN LKG_SAVE kind=policy err={err}");
+                    }
                     println!(
                         "RPC_POLICY version={version} gen={generation} evict={evict_existing} evicted={evicted}"
                     );
@@ -780,7 +821,7 @@ impl Core0ControlCtx<'_> {
                     replace_all,
                     reply,
                 } => {
-                    let _ = reply.send(handle_patch_dataset(
+                    let res = handle_patch_dataset(
                         self.maps,
                         datasets,
                         self.workers,
@@ -788,7 +829,19 @@ impl Core0ControlCtx<'_> {
                         &upserts,
                         &deletes,
                         replace_all,
-                    ));
+                    );
+                    if res.is_ok()
+                        && matches!(
+                            kind,
+                            DataSetPatchKind::Domain { .. } | DataSetPatchKind::Ja4 { .. }
+                        )
+                        && let Some(dir) = self.lkg_dir
+                        && let Err(err) =
+                            save_datasets_lkg_atomic(&dir.join("datasets.lkg"), datasets)
+                    {
+                        eprintln!("WARN LKG_SAVE kind=datasets err={err}");
+                    }
+                    let _ = reply.send(res);
                 }
             }
         }

@@ -25,8 +25,9 @@ pub use evict::{EstablishedFingerprint, EvictionIndex};
 pub use index::{BitVectorIndex, PacketMeta};
 pub use ir::{CmpOp, CompiledRule, ExprArena, ExprNode, FactView, FieldId, FieldType, StrOp};
 pub use lkg::{
-    LKG_FORMAT_VERSION, LKG_MAGIC, LkgError, LkgRuleSet, decode_lkg, encode_lkg, load_lkg_file,
-    save_lkg_atomic,
+    LKG_DATASET_FORMAT_VERSION, LKG_DATASET_MAGIC, LKG_FORMAT_VERSION, LKG_MAGIC, LkgError,
+    LkgRuleSet, decode_datasets_lkg, decode_lkg, encode_datasets_lkg, encode_lkg,
+    load_datasets_lkg_file, load_lkg_file, save_datasets_lkg_atomic, save_lkg_atomic,
 };
 pub use parser::{
     MAX_EXPR_DEPTH, MAX_EXPR_NODES, ParseError, ParseErrorKind, ParsedExpr, parse_expr,

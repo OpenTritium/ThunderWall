@@ -39,9 +39,12 @@ uname -r
 ls -l /sys/kernel/btf/vmlinux
 grep -E 'CONFIG_(BPF_SYSCALL|DEBUG_INFO_BTF|XDP_SOCKETS)=' "/boot/config-$(uname -r)"
 
-# 关闭数据面 NIC 硬件卸载，且保证双口 MTU 一致且 <= 1500
-sudo ethtool -K eth1 gro off lro off tso off gso off rxvlan off txvlan off
-sudo ethtool -K eth2 gro off lro off tso off gso off rxvlan off txvlan off
+# 关闭数据面 NIC 硬件卸载（含 rx-vlan-filter），且保证双口 MTU 一致且 <= 1500
+sudo ethtool -K eth1 gro off lro off tso off gso off rxvlan off txvlan off rx-vlan-filter off
+sudo ethtool -K eth2 gro off lro off tso off gso off rxvlan off txvlan off rx-vlan-filter off
+# 可选：若不需要 802.3x pause frame，可关闭以防跨口背压传染
+# sudo ethtool -A eth1 rx off tx off
+# sudo ethtool -A eth2 rx off tx off
 ip link show eth1 | grep -i mtu
 ip link show eth2 | grep -i mtu
 
@@ -57,10 +60,14 @@ echo 'bpffs /sys/fs/bpf bpf defaults 0 0' | sudo tee -a /etc/fstab
 | `/usr/local/bin/thunderwall-loader` | 数据面加载器（推荐 `--features rpc,wasm-aot`，无 Cranelift/wat） |
 | `/usr/lib/thunderwall/thunderwall-ebpf` | `thunderwall-ebpf`（`bpfel-unknown-none`，`--features bpf`）ELF |
 | `/etc/thunderwall/` | `--watch-dir` 目录，包含 `rules.conf`、`ip_tag_v4.list`、`stage0_deny.list` |
+| `/var/lib/thunderwall/lkg/` | 可选 `--lkg-dir` 持久化目录，原子保存 `policy.lkg` 与 `datasets.lkg` 供冷启动恢复 |
 | `/run/thunderwall/` | 运行时目录，存放 `0o600` ConnectRPC Unix Domain Socket `control.sock` |
 | `/sys/fs/bpf/thunderwall/` | Pinned `bpf_link`s（`links/xdp_<ifname>`）与全部 23 张 eBPF Maps（`maps/<MAP_NAME>`） |
 
 文件格式（源自 `crates/thunderwall-loader/src/file_reload.rs`）：
+- **单一策略真源（SSOT）**：`--watch-dir` 与 `--reverse-connect` 在 CLI 启动时强制互斥；同时启用 `--watch-dir` 与本地 `--rpc-uds`/`--rpc-bind`（例如供 `thunderwall-l2` sidecar 消费 `StreamFlowEvents` 与下发应急 `UpsertFlowOverride`）是允许的，但此时 RPC `ApplyRuleSet` 会返回 `FAILED_PRECONDITION`，防止覆盖本地静态策略。
+- **冷启动 LKG 持久化**：传入 `--lkg-dir` 后，热更新后的 `PolicySnapshot`（`policy.lkg`）和 `LiveDataSetStore`（`datasets.lkg`）会以临时文件 + `fsync` + `rename` 原子落盘；未通过 CLI/`--watch-dir` 覆盖策略时自动加载恢复。
+- **MTU 一致性前置校验**：启动时通过 `SIOCGIFMTU` 强制校验 `NIC_A.mtu == NIC_B.mtu` 且在 `68..=1500` 范围内，并把实际 MTU 传入分片重组出口重分片逻辑。
 - `rules.conf`：支持注释 `#`、`@evict_existing true|false`、`@default_action allow|drop|shadow`（默认 `allow`；`drop` 为严格默认拒绝，`shadow` 仅记录告警且不下沉 L0 `ALLOW_FLOW_MAP`），规则行格式为 `<priority:u32> <id> <allow|drop|shadow> <enforce|shadow> <protos> <ports> [cel_expr...]`。开箱基线与严格白名单模板见 [examples/presets/](../examples/presets/)。
 - `ip_tag_v4.list`：每行 `<ipv4>`（默认 tag `1`）或 `<ipv4> <tag:u32>`（非零）。
 - `stage0_deny.list`：每行一个 IPv4/IPv6 CIDR（主机位自动掩码清零）。

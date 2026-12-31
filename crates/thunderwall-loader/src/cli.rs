@@ -56,6 +56,7 @@ pub struct Config {
     pub unpin_on_exit: bool,
     pub no_promisc: bool,
     pub watch_dir: Option<PathBuf>,
+    pub lkg_dir: Option<PathBuf>,
     #[cfg(feature = "rpc")]
     pub rpc: Option<RpcRuntimeConfig>,
     #[cfg(feature = "wasm-aot")]
@@ -450,6 +451,7 @@ struct RawCoreArgs {
     unpin_on_exit: bool,
     no_promisc: bool,
     watch_dir: Option<PathBuf>,
+    lkg_dir: Option<PathBuf>,
     #[cfg(feature = "wasm-aot")]
     wasm_plugin_raws: Vec<String>,
     #[cfg(feature = "wasm-aot")]
@@ -485,6 +487,7 @@ impl RawCoreArgs {
             unpin_on_exit: false,
             no_promisc: false,
             watch_dir: None,
+            lkg_dir: None,
             #[cfg(feature = "wasm-aot")]
             wasm_plugin_raws: Vec::new(),
             #[cfg(feature = "wasm-aot")]
@@ -556,6 +559,9 @@ impl RawCoreArgs {
             "--watch-dir" => {
                 self.watch_dir = Some(PathBuf::from(next_value(it, "--watch-dir")?));
             }
+            "--lkg-dir" => {
+                self.lkg_dir = Some(PathBuf::from(next_value(it, "--lkg-dir")?));
+            }
             #[cfg(feature = "wasm-aot")]
             "--wasm-plugin" => self.wasm_plugin_raws.push(next_value(it, "--wasm-plugin")?),
             #[cfg(feature = "wasm-aot")]
@@ -607,6 +613,13 @@ pub fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Config,
     let cpus = parse_cpu_assignment(core.single_cpu, core.cpus_list, core.queues)?;
     #[cfg(feature = "rpc")]
     let rpc = rpc_args.build()?;
+    #[cfg(feature = "rpc")]
+    if core.watch_dir.is_some() && rpc.as_ref().is_some_and(|r| r.reverse.is_some()) {
+        return Err(
+            "--watch-dir and --reverse-connect are mutually exclusive (single source of truth for policy)"
+                .to_owned(),
+        );
+    }
     #[cfg(feature = "wasm-aot")]
     let wasm_plugins = core
         .wasm_plugin_raws
@@ -638,6 +651,7 @@ pub fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Config,
         unpin_on_exit: core.unpin_on_exit,
         no_promisc: core.no_promisc,
         watch_dir: core.watch_dir,
+        lkg_dir: core.lkg_dir,
         #[cfg(feature = "rpc")]
         rpc,
         #[cfg(feature = "wasm-aot")]
@@ -701,5 +715,61 @@ mod tests {
                 .map(str::to_owned),
         );
         assert!(bad_cfg.is_err());
+    }
+
+    #[test]
+    fn parse_lkg_dir_and_ssot_rules() {
+        let base = [
+            "--bpf-obj",
+            "/tmp/x.o",
+            "--iface-a",
+            "eth1",
+            "--iface-b",
+            "eth2",
+        ];
+        let with_lkg = parse_args_from(
+            base.into_iter()
+                .chain(["--lkg-dir", "/var/lib/thunderwall/lkg"])
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(
+            with_lkg.lkg_dir,
+            Some(PathBuf::from("/var/lib/thunderwall/lkg"))
+        );
+
+        #[cfg(feature = "rpc")]
+        {
+            // Allowed: --watch-dir + --rpc-uds (thunderwall-l2 sidecar pattern).
+            assert!(
+                parse_args_from(
+                    base.into_iter()
+                        .chain([
+                            "--watch-dir",
+                            "/etc/thunderwall",
+                            "--rpc-uds",
+                            "/run/thunderwall/control.sock",
+                        ])
+                        .map(str::to_owned),
+                )
+                .is_ok()
+            );
+
+            // Forbidden: --watch-dir + --reverse-connect (split-brain policy management).
+            assert!(
+                parse_args_from(
+                    base.into_iter()
+                        .chain([
+                            "--watch-dir",
+                            "/etc/thunderwall",
+                            "--reverse-connect",
+                            "127.0.0.1:9443",
+                            "--unsafe-allow-plaintext-reverse",
+                        ])
+                        .map(str::to_owned),
+                )
+                .is_err()
+            );
+        }
     }
 }

@@ -35,8 +35,7 @@ use thunderwall_policy::{LiveDataSetStore, PolicySnapshot, RuleAction};
 
 use crate::control_bridge::{OverrideTargetSpec, PodAllow, PodBlock, PodKey};
 use crate::frag_bridge::{
-    DEFAULT_EGRESS_L3_MTU, FragBridge, FragBridgeResult, MAX_EGRESS_FRAGS, fragment_egress_frame,
-    is_ip_fragment,
+    FragBridge, FragBridgeResult, MAX_EGRESS_FRAGS, fragment_egress_frame, is_ip_fragment,
 };
 use crate::lifecycle::{LifecycleAction, LifecycleTracker, TCP_FIN, TCP_RST, TCP_SYN};
 #[cfg(feature = "rpc")]
@@ -211,6 +210,7 @@ pub struct L1WorkerParams {
     pub deploy_mode: u32,
     pub send_rst: bool,
     pub eager_tls_fingerprints: bool,
+    pub egress_l3_mtu: usize,
     pub initial_policy: Arc<PolicySnapshot>,
     pub initial_datasets: Arc<LiveDataSetStore>,
     pub sock_a: AfXdpSocket,
@@ -246,6 +246,7 @@ pub struct FragWorkerParams {
     pub deploy_mode: u32,
     pub send_rst: bool,
     pub eager_tls_fingerprints: bool,
+    pub egress_l3_mtu: usize,
     pub initial_policy: Arc<PolicySnapshot>,
     pub initial_datasets: Arc<LiveDataSetStore>,
     pub shutdown: Arc<AtomicBool>,
@@ -645,6 +646,7 @@ struct WorkerCoreInit<'a> {
     deploy_mode: u32,
     send_rst: bool,
     eager_tls_fingerprints: bool,
+    egress_l3_mtu: usize,
     initial_policy: &'a PolicySnapshot,
     initial_datasets: &'a Arc<LiveDataSetStore>,
     #[cfg(feature = "rpc")]
@@ -665,6 +667,7 @@ struct WorkerCore {
     worker_id: u32,
     deploy_mode: u32,
     send_rst: bool,
+    egress_l3_mtu: usize,
     flow_capacity: usize,
     ws_map: Array<MapData, PodWorkerState>,
     allow_map: HashMap<MapData, PodKey, PodAllow>,
@@ -723,6 +726,7 @@ impl WorkerCore {
             worker_id: init.worker_id,
             deploy_mode: init.deploy_mode,
             send_rst: init.send_rst,
+            egress_l3_mtu: init.egress_l3_mtu,
             flow_capacity: pipe_cfg.flow_capacity,
             ws_map,
             allow_map,
@@ -971,7 +975,7 @@ fn forward_reassembled_l1(
         let mut write_failed = false;
         let reasm_frame = &core.frag_bridge.out_frame()[..len];
         let frag_res =
-            fragment_egress_frame(reasm_frame, DEFAULT_EGRESS_L3_MTU, ipv6_frag_id, |frag| {
+            fragment_egress_frame(reasm_frame, core.egress_l3_mtu, ipv6_frag_id, |frag| {
                 if write_failed || frag_count >= MAX_EGRESS_FRAGS {
                     write_failed = true;
                     return;
@@ -1158,6 +1162,7 @@ fn run_l1_worker(
             deploy_mode: params.deploy_mode,
             send_rst: params.send_rst,
             eager_tls_fingerprints: params.eager_tls_fingerprints,
+            egress_l3_mtu: params.egress_l3_mtu,
             initial_policy: &params.initial_policy,
             initial_datasets: &params.initial_datasets,
             #[cfg(feature = "rpc")]
@@ -1301,7 +1306,7 @@ fn process_frag_job(
                 let reasm_frame = &core.frag_bridge.out_frame()[..len];
                 let ok = fragment_egress_frame(
                     reasm_frame,
-                    DEFAULT_EGRESS_L3_MTU,
+                    core.egress_l3_mtu,
                     ipv6_frag_id,
                     |frag| frames.push(frag.to_vec()),
                 );
@@ -1359,6 +1364,7 @@ fn run_frag_worker(
             deploy_mode: params.deploy_mode,
             send_rst: params.send_rst,
             eager_tls_fingerprints: params.eager_tls_fingerprints,
+            egress_l3_mtu: params.egress_l3_mtu,
             initial_policy: &params.initial_policy,
             initial_datasets: &params.initial_datasets,
             #[cfg(feature = "rpc")]
