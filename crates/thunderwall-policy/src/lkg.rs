@@ -19,6 +19,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use thunderwall_common::hash::fnv1a_64;
 
@@ -332,30 +333,58 @@ pub fn save_lkg_atomic(
     write_atomic(path, &bytes)
 }
 
+const MAX_TEMP_ATTEMPTS: usize = 8;
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), LkgError> {
-    let tmp_path = temp_sibling_path(path)?;
-    let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
+    write_atomic_with_temp(path, bytes, temp_sibling_path)
+}
+
+fn write_atomic_with_temp<F>(path: &Path, bytes: &[u8], mut next_tmp: F) -> Result<(), LkgError>
+where
+    F: FnMut(&Path) -> Result<PathBuf, LkgError>,
+{
+    let mut last_err = None;
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let tmp_path = next_tmp(path)?;
+        let file = match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)?;
-        let parent = match path.parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => dir,
-            _ => Path::new("."),
+            .open(&tmp_path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(LkgError::Io(err)),
         };
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
 
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(LkgError::Io(err));
+        let write_res = (|| -> io::Result<()> {
+            let mut file = file;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            let parent = match path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                _ => Path::new("."),
+            };
+            File::open(parent)?.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(LkgError::Io(err));
+        }
+        return Ok(());
     }
-    Ok(())
+    Err(LkgError::Io(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted temporary file creation attempts",
+        )
+    })))
 }
 
 /// Reads an LKG snapshot from `path` (bounded by [`MAX_LKG_FILE_BYTES`]) and validates it via
@@ -604,7 +633,11 @@ fn temp_sibling_path(path: &Path) -> Result<PathBuf, LkgError> {
         .ok_or(LkgError::InvalidPath)?;
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let tmp_name = format!(".{file_name}.tmp.{pid}.{seq}");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let salt = nanos ^ u128::from(pid) ^ u128::from(seq);
+    let tmp_name = format!(".{file_name}.tmp.{pid}.{seq}.{salt:x}");
     let parent = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
@@ -859,6 +892,77 @@ mod tests {
         let path = dir.join("datasets.lkg");
         save_datasets_lkg_atomic(&path, &store).unwrap();
         assert_eq!(load_datasets_lkg_file(&path).unwrap(), store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_handles_sibling_temp_collision_without_deleting_existing_file() {
+        let dir = std::env::temp_dir().join(format!("tw_lkg_collision_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rules.lkg");
+
+        let seq = TEMP_COUNTER.load(Ordering::Relaxed);
+        let pid = std::process::id();
+        let mut decoys = Vec::new();
+        for offset in 0..4u64 {
+            let decoy = dir.join(format!(".rules.lkg.tmp.{pid}.{}", seq + offset));
+            fs::write(&decoy, b"keep-me").unwrap();
+            decoys.push(decoy);
+        }
+
+        write_atomic(&path, b"new-snapshot").expect("write_atomic must survive temp collision");
+        assert_eq!(fs::read(&path).unwrap(), b"new-snapshot");
+        for decoy in &decoys {
+            assert_eq!(
+                fs::read(decoy).unwrap(),
+                b"keep-me",
+                "colliding file must not be removed"
+            );
+        }
+
+        let mut remaining: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        let mut expected: Vec<String> = decoys
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        expected.push("rules.lkg".to_owned());
+        expected.sort();
+        assert_eq!(remaining, expected, "no leftover temp file allowed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_retries_on_already_exists_and_succeeds() {
+        let dir = std::env::temp_dir().join(format!("tw_lkg_retry_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rules.lkg");
+        let existing_tmp = dir.join(".rules.lkg.tmp.colliding");
+        let fresh_tmp = dir.join(".rules.lkg.tmp.fresh");
+        fs::write(&existing_tmp, b"other-writer").unwrap();
+
+        let mut attempt = 0usize;
+        write_atomic_with_temp(&path, b"payload", |_| {
+            attempt += 1;
+            if attempt == 1 {
+                Ok(existing_tmp.clone())
+            } else {
+                Ok(fresh_tmp.clone())
+            }
+        })
+        .expect("retry should succeed on second temp path");
+
+        assert_eq!(attempt, 2);
+        assert_eq!(fs::read(&path).unwrap(), b"payload");
+        assert_eq!(fs::read(&existing_tmp).unwrap(), b"other-writer");
+        assert!(!fresh_tmp.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

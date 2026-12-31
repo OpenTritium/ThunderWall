@@ -129,7 +129,7 @@ fn parse_ja4_key(raw: &str) -> Result<String, String> {
             "JA4 entry {raw:?} contains non-ASCII or whitespace"
         ));
     }
-    Ok(raw.to_owned())
+    Ok(raw.to_ascii_lowercase())
 }
 
 impl LiveDataSetStore {
@@ -242,12 +242,23 @@ impl LiveDataSetStore {
         exact_hashes.contains(&etld1_hash) || wildcard_etld1_hashes.contains(&etld1_hash)
     }
 
-    /// Matches `value` exactly against a `Ja4` dataset with zero heap allocation.
+    /// Matches `value` (ASCII case-insensitive) against a `Ja4` dataset with zero heap allocation.
     pub fn matches_ja4(&self, set_id: &str, value: &str) -> bool {
         let Some(LiveSet::Ja4 { entries, .. }) = self.sets.get(set_id) else {
             return false;
         };
-        entries.contains(value)
+        let bytes = value.as_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_DOMAIN_LEN {
+            return false;
+        }
+        let mut buf = [0u8; MAX_DOMAIN_LEN];
+        for (dst, &b) in buf[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = b.to_ascii_lowercase();
+        }
+        let Ok(norm) = core::str::from_utf8(&buf[..bytes.len()]) else {
+            return false;
+        };
+        entries.contains(norm)
     }
 
     /// Matches a pre-hashed `JA4` fingerprint against a `Ja4` dataset in O(1).
@@ -360,13 +371,17 @@ impl LiveDataSetStore {
         let mut keep_wild = HashSet::new();
         for (is_wild, dom) in parsed_upserts {
             if is_wild {
-                keep_wild.insert(dom.clone());
+                if replace_all {
+                    keep_wild.insert(dom.clone());
+                }
                 if is_registrable_etld1(&dom) {
                     wildcard_etld1_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
                 }
                 wildcards.insert(dom);
             } else {
-                keep_exact.insert(dom.clone());
+                if replace_all {
+                    keep_exact.insert(dom.clone());
+                }
                 exact_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
                 exact.insert(dom);
             }
@@ -466,7 +481,9 @@ impl LiveDataSetStore {
         let mut applied_upserts = 0u32;
         let mut keep = HashSet::new();
         for key in parsed_upserts {
-            keep.insert(key.clone());
+            if replace_all {
+                keep.insert(key.clone());
+            }
             next_hashes.insert(fnv1a_64_ascii_lower(key.as_bytes()));
             next.insert(key);
             applied_upserts = applied_upserts.saturating_add(1);
@@ -616,6 +633,45 @@ mod tests {
         );
         assert!(!store.matches_ja4("ja4_deny", &fp1));
         assert!(store.matches_ja4("ja4_deny", &fp2));
+    }
+
+    #[test]
+    fn ja4_dataset_matches_case_insensitively() {
+        let mut store = LiveDataSetStore::new();
+        let lower = "t13d1516h2_8daaf6152771_e5627efa2ab1".to_owned();
+        let upper = lower.to_ascii_uppercase();
+        assert_eq!(
+            store.apply_patch(
+                "ja4_deny",
+                LiveDataSetKind::Ja4,
+                std::slice::from_ref(&lower),
+                &[],
+                false,
+            ),
+            Ok((1, 0))
+        );
+        assert!(store.matches_ja4("ja4_deny", &upper));
+        assert!(store.matches_ja4("ja4_deny", &lower));
+
+        // Insert uppercase, query lowercase, delete uppercase.
+        let mixed = "T13D1715H2_5B57614C22B0_3CBFD9057E0D".to_owned();
+        assert_eq!(
+            store.apply_patch(
+                "ja4_deny",
+                LiveDataSetKind::Ja4,
+                std::slice::from_ref(&mixed),
+                &[],
+                false,
+            ),
+            Ok((1, 0))
+        );
+        assert!(store.matches_ja4("ja4_deny", &mixed.to_ascii_lowercase()));
+        assert_eq!(
+            store.apply_patch("ja4_deny", LiveDataSetKind::Ja4, &[], &[upper], false),
+            Ok((0, 1))
+        );
+        assert!(!store.matches_ja4("ja4_deny", &lower));
+        assert!(store.matches_ja4("ja4_deny", &mixed.to_ascii_lowercase()));
     }
 
     #[test]

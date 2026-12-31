@@ -696,12 +696,7 @@ fn leaf_eq(arena: &ExprArena, node_a: &ExprNode, node_b: &ExprNode) -> bool {
                 range: rb,
                 ignore_case: ib,
             },
-        ) => {
-            fa == fb
-                && oa == ob
-                && ia == ib
-                && arena.str_pool[ra.clone()] == arena.str_pool[rb.clone()]
-        }
+        ) => fa == fb && oa == ob && ia == ib && str_eq(arena, ra, rb, *ia),
         (
             ExprNode::InStrList {
                 field: fa,
@@ -752,6 +747,21 @@ fn leaf_eq(arena: &ExprArena, node_a: &ExprNode, node_b: &ExprNode) -> bool {
             },
         ) => fa == fb && arena.cidr_pool[ra.clone()] == arena.cidr_pool[rb.clone()],
         _ => false,
+    }
+}
+
+fn str_eq(
+    arena: &ExprArena,
+    ra: &std::ops::Range<usize>,
+    rb: &std::ops::Range<usize>,
+    ignore_case: bool,
+) -> bool {
+    let a = &arena.str_pool[ra.clone()];
+    let b = &arena.str_pool[rb.clone()];
+    if ignore_case {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
     }
 }
 
@@ -1142,6 +1152,59 @@ mod tests {
         assert_eq!(
             shadowed[0].reason,
             UnreachableReason::ShadowedBy(vec!["cel-a".to_owned()])
+        );
+    }
+
+    #[test]
+    fn cel_string_shadowing_respects_ignore_case() {
+        let snap = PolicyCompiler::compile(
+            &[
+                make_rule(
+                    10,
+                    "sni-upper",
+                    (&[], &[]),
+                    (&[6], &[(443, 443)]),
+                    r#"tls.sni == "A.Example""#,
+                    RuleAction::Drop,
+                    RuleMode::Enforce,
+                ),
+                make_rule(
+                    20,
+                    "sni-lower",
+                    (&[], &[]),
+                    (&[6], &[(443, 443)]),
+                    r#"tls.sni == "a.example""#,
+                    RuleAction::Allow,
+                    RuleMode::Enforce,
+                ),
+                make_rule(
+                    30,
+                    "uri-upper",
+                    (&[], &[]),
+                    (&[6], &[(80, 80)]),
+                    r#"http.uri == "/Admin""#,
+                    RuleAction::Drop,
+                    RuleMode::Enforce,
+                ),
+                make_rule(
+                    40,
+                    "uri-lower",
+                    (&[], &[]),
+                    (&[6], &[(80, 80)]),
+                    r#"http.uri == "/admin""#,
+                    RuleAction::Allow,
+                    RuleMode::Enforce,
+                ),
+            ],
+            RuleAction::Allow,
+        )
+        .expect("compile");
+        let shadowed = snap.find_shadowed_rules();
+        assert_eq!(shadowed.len(), 1);
+        assert_eq!(shadowed[0].rule_id, "sni-lower");
+        assert_eq!(
+            shadowed[0].reason,
+            UnreachableReason::ShadowedBy(vec!["sni-upper".to_owned()])
         );
     }
 

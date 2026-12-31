@@ -32,7 +32,9 @@ use thunderwall_dpi::{
     classify_fet,
 };
 use thunderwall_io::parse::{ParsedIp, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, TunnelMeta};
-use thunderwall_policy::{LiveDataSetStore, PacketMeta, PolicySnapshot, RuleAction, RuleMode};
+use thunderwall_policy::{
+    FactEnsureOutcome, LiveDataSetStore, PacketMeta, PolicySnapshot, RuleAction, RuleMode,
+};
 
 use super::fact_view::{LiveFactView, copy_tls_fields_to_view};
 use super::quic::{QuicEvalMeta, UdpQuicCtx, capture_client_initial_meta, read_quic_version};
@@ -384,6 +386,7 @@ struct EvalState {
 #[derive(Default)]
 struct PassFlags {
     need_more: bool,
+    pending_facts: u32,
     newly_flagged_overlap: bool,
     newly_flagged_truncated: bool,
     pass_attempted: u32,
@@ -466,15 +469,30 @@ struct EvalRunner<'r, 'p, 'd, 'a, 'q> {
 }
 
 impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
+    const fn pending_suppressed(&self, pass: &PassFlags) -> bool {
+        self.state.cur_overlap
+            || self.state.cur_truncated
+            || pass.newly_flagged_overlap
+            || pass.newly_flagged_truncated
+    }
+
+    const fn mark_need_more(&self, pass: &mut PassFlags, facts: u32) {
+        pass.need_more = true;
+        if !self.pending_suppressed(pass) {
+            pass.pending_facts |= facts;
+        }
+    }
+
     fn provide_missing(
         &mut self,
         missing: u32,
         initial_bits: u32,
         v: &mut LiveFactView<'a, '_>,
         pass: &mut PassFlags,
-    ) -> u32 {
+    ) -> FactEnsureOutcome {
         const SYN_ALLOWED_FACTS: u32 = FACT_L3_L4 | FACT_JA4T | FACT_TUNNEL;
 
+        let pending_before = pass.pending_facts;
         let mut provided = 0u32;
         if self.spec.transport.is_syn_no_payload() {
             if (missing & FACT_JA4T) != 0 {
@@ -482,10 +500,16 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                 provided |= FACT_JA4T;
             }
             if (missing & !SYN_ALLOWED_FACTS) != 0 {
-                pass.need_more = true;
+                self.mark_need_more(pass, missing & !SYN_ALLOWED_FACTS);
             }
             pass.pass_attempted |= missing | provided;
-            return provided;
+            let pending = if self.pending_suppressed(pass) {
+                pass.pending_facts = 0;
+                0
+            } else {
+                pass.pending_facts & !pending_before
+            };
+            return FactEnsureOutcome { provided, pending };
         }
         if (missing & FACT_JA4T) != 0 {
             v.ja4t = self.spec.pre_ja4t;
@@ -542,7 +566,13 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         } else {
             missing | provided
         };
-        provided
+        let pending = if self.pending_suppressed(pass) {
+            pass.pending_facts = 0;
+            0
+        } else {
+            pass.pending_facts & !pending_before
+        };
+        FactEnsureOutcome { provided, pending }
     }
 
     fn provide_tcp_tls_quic(
@@ -566,9 +596,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                     );
                     provided |= FACT_TLS;
                 }
-                TlsParseStatus::NeedMore => {
-                    pass.need_more = true;
-                }
+                TlsParseStatus::NeedMore => self.mark_need_more(pass, FACT_TLS),
                 TlsParseStatus::Truncated => {
                     v.dpi_truncated = true;
                     pass.newly_flagged_truncated = true;
@@ -660,7 +688,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                         FACT_TLS | FACT_QUIC
                     }
                     QuicInitialOutcome::NeedMore => {
-                        pass.need_more = true;
+                        self.mark_need_more(pass, FACT_TLS);
                         self.state.quic_phase = QuicPhase::NeedMore;
                         FACT_QUIC
                     }
@@ -691,7 +719,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                         // Keep waiting if an authenticated Initial fragment is already buffered so
                         // a spoofed bad-tag datagram cannot short-circuit an in-progress handshake.
                         if reasm.packet_count() > 0 {
-                            pass.need_more = true;
+                            self.mark_need_more(pass, FACT_TLS);
                             self.state.quic_phase = QuicPhase::NeedMore;
                         }
                         FACT_QUIC
@@ -729,9 +757,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                     v.http = Some(http);
                     provided |= FACT_HTTP;
                 }
-                HttpParseStatus::NeedMore => {
-                    pass.need_more = true;
-                }
+                HttpParseStatus::NeedMore => self.mark_need_more(pass, FACT_HTTP),
                 HttpParseStatus::Truncated => {
                     v.dpi_truncated = true;
                     pass.newly_flagged_truncated = true;
@@ -751,7 +777,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                     provided |= FACT_SSH;
                 }
                 None if is_tcp && !self.spec.truncated && ssh_banner_needs_more(payload) => {
-                    pass.need_more = true;
+                    self.mark_need_more(pass, FACT_SSH);
                 }
                 None => {
                     v.ssh = None;
@@ -787,7 +813,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                         provided |= FACT_PLUGIN;
                     }
                     (AppPluginStatus::NeedMore, _) if is_tcp && !self.spec.truncated => {
-                        pass.need_more = true;
+                        self.mark_need_more(pass, FACT_PLUGIN);
                     }
                     _ => {
                         v.plugin = None;
@@ -812,6 +838,8 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                 } else if !pass.need_more {
                     v.dns_mismatch = false;
                     provided |= FACT_DNS_MISMATCH;
+                } else if !self.pending_suppressed(pass) {
+                    pass.pending_facts |= FACT_DNS_MISMATCH;
                 }
             } else {
                 v.dns_cache_hit = false;
@@ -920,6 +948,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         view: &mut LiveFactView<'a, '_>,
         action: &mut RuleAction,
         mode: &mut RuleMode,
+        matched_rule_id: &mut Option<usize>,
         need_more: &mut bool,
     ) {
         let has_domain_deny = self.datasets.has_entries("domain_deny");
@@ -959,6 +988,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         if dataset_hit && *action != RuleAction::Drop {
             *action = RuleAction::Drop;
             *mode = RuleMode::Enforce;
+            *matched_rule_id = None;
         }
         if let Some(entry) = self.spec.migrated_entry
             && entry.blocked
@@ -966,6 +996,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         {
             *action = RuleAction::Drop;
             *mode = RuleMode::Enforce;
+            *matched_rule_id = None;
         }
     }
 
@@ -1082,7 +1113,9 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                 };
             }
             explicit_zero_rtt_drop = true;
-        } else if (need_more || self.state.quic_phase == QuicPhase::NeedMore)
+        } else if (need_more
+            || outcome.pending_facts != 0
+            || self.state.quic_phase == QuicPhase::NeedMore)
             && !self.state.cur_overlap
             && !self.state.cur_truncated
         {
@@ -1213,7 +1246,7 @@ pub(super) fn evaluate_packet(
         let mut pass = PassFlags::default();
         let outcome = ctx
             .policy
-            .eval_lazy(meta, &mut view, initial_bits, |missing, v| {
+            .eval_lazy_checked(meta, &mut view, initial_bits, |missing, v| {
                 runner.provide_missing(missing, initial_bits, v, &mut pass)
             });
         runner.state.total_facts_requested |= outcome.facts_requested;
@@ -1242,6 +1275,7 @@ pub(super) fn evaluate_packet(
         &mut view,
         &mut outcome.action,
         &mut outcome.mode,
+        &mut outcome.matched_rule_id,
         &mut need_more,
     );
     runner.finish(

@@ -21,7 +21,7 @@ pub use compiler::{
     WILDCARD_RULE_WARN_THRESHOLD,
 };
 pub use dataset::{DEFAULT_MAX_DATASET_ENTRIES, LiveDataSetKind, LiveDataSetStore};
-pub use eval::EvalOutcome;
+pub use eval::{EvalOutcome, FactEnsureOutcome};
 pub use evict::{EstablishedFingerprint, EvictionIndex};
 pub use index::{BitVectorIndex, PacketMeta};
 pub use ir::{CmpOp, CompiledRule, ExprArena, ExprNode, FactView, FieldId, FieldType, StrOp};

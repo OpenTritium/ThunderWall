@@ -21,6 +21,14 @@ pub struct EvalOutcome {
     pub matched_rule_priority: Option<u32>,
     pub candidates_checked: usize,
     pub facts_requested: u32,
+    pub pending_facts: u32,
+}
+
+/// Result of lazily extracting missing DPI facts for a candidate rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FactEnsureOutcome {
+    pub provided: u32,
+    pub pending: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -55,10 +63,39 @@ impl PolicySnapshot {
         V: FactView,
         F: FnMut(u32, &mut V) -> u32,
     {
+        self.eval_lazy_checked(meta, view, current_facts, |missing, v| FactEnsureOutcome {
+            provided: ensure_facts(missing, v),
+            pending: 0,
+        })
+    }
+
+    /// Evaluates `meta` and `view` in strict First-Match order with a pending-fact barrier.
+    ///
+    /// When `ensure_facts` reports any bit in `res.pending` that overlaps the current rule's
+    /// `needed_facts`, evaluation stops immediately and returns the default outcome with
+    /// `matched_rule_id: None` and accumulated `pending_facts` so no lower-priority rule can
+    /// preempt the incomplete higher-priority rule.
+    pub fn eval_lazy_checked<V, F>(
+        &self,
+        meta: &PacketMeta,
+        view: &mut V,
+        current_facts: u32,
+        mut ensure_facts: F,
+    ) -> EvalOutcome
+    where
+        V: FactView,
+        F: FnMut(u32, &mut V) -> FactEnsureOutcome,
+    {
         let mut candidates = self.index.candidates(meta);
         let mut attempted_facts = current_facts;
+        let mut pending_facts = 0u32;
         let mut facts_requested = 0u32;
         let mut candidates_checked = 0usize;
+        let default_mode = if self.default_action == RuleAction::ShadowLog {
+            RuleMode::Shadow
+        } else {
+            RuleMode::Enforce
+        };
 
         while let Some(rule_idx) = candidates.pop_next() {
             let rule = &self.rules[rule_idx];
@@ -67,8 +104,21 @@ impl PolicySnapshot {
             let missing = rule.needed_facts & !attempted_facts;
             if missing != 0 {
                 facts_requested |= missing;
-                let provided = ensure_facts(missing, view);
-                attempted_facts |= missing | provided;
+                let res = ensure_facts(missing, view);
+                attempted_facts |= missing | res.provided;
+                pending_facts |= res.pending;
+            }
+
+            if (rule.needed_facts & pending_facts) != 0 {
+                return EvalOutcome {
+                    action: self.default_action,
+                    mode: default_mode,
+                    matched_rule_id: None,
+                    matched_rule_priority: None,
+                    candidates_checked,
+                    facts_requested,
+                    pending_facts,
+                };
             }
 
             let matched = rule
@@ -82,22 +132,19 @@ impl PolicySnapshot {
                     matched_rule_priority: Some(rule.priority),
                     candidates_checked,
                     facts_requested,
+                    pending_facts,
                 };
             }
         }
 
-        let mode = if self.default_action == RuleAction::ShadowLog {
-            RuleMode::Shadow
-        } else {
-            RuleMode::Enforce
-        };
         EvalOutcome {
             action: self.default_action,
-            mode,
+            mode: default_mode,
             matched_rule_id: None,
             matched_rule_priority: None,
             candidates_checked,
             facts_requested,
+            pending_facts,
         }
     }
 
