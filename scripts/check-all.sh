@@ -91,6 +91,8 @@ cargo test "${OFFLINE_ARG[@]}" -p thunderwall-wasm --no-default-features
 cargo clippy "${OFFLINE_ARG[@]}" -p thunderwall-l2 --all-targets -- -D warnings
 cargo test "${OFFLINE_ARG[@]}" -p thunderwall-l2
 
+RUSTDOCFLAGS="-D warnings" cargo doc "${OFFLINE_ARG[@]}" --workspace --no-deps
+
 echo "=== [4/5] thunderwall-loader 6-combo feature matrix ==="
 for feats in "${LOADER_FEATURE_MATRIX[@]}"; do
   label="${feats:-default}"
