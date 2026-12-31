@@ -10,7 +10,7 @@ use crate::daemon_common::{
 use crate::daemon_common::{RpcSession, maybe_start_rpc_session};
 use aya::{
     Ebpf,
-    maps::{Array, DevMap, HashMap, LpmTrie, RingBuf, XskMap, lpm_trie::Key as LpmKey},
+    maps::{Array, DevMap, HashMap, LpmTrie, XskMap, lpm_trie::Key as LpmKey},
     programs::{
         Xdp, XdpMode,
         links::{FdLink, PinnedLink},
@@ -265,7 +265,6 @@ struct LiveMaps {
     control_maps: LiveControlMaps,
     allow_map: HashMap<aya::maps::MapData, PodKey, PodAllow>,
     block_map: HashMap<aya::maps::MapData, PodKey, PodBlock>,
-    arp_rb: RingBuf<aya::maps::MapData>,
 }
 
 fn prepare_live_maps(
@@ -274,7 +273,6 @@ fn prepare_live_maps(
 ) -> Result<(LiveMaps, OverrideTracker), Box<dyn std::error::Error>> {
     let allow_map = HashMap::try_from(take_required_map(bpf, PinnedMap::ALLOW_FLOW_MAP)?)?;
     let block_map = HashMap::try_from(take_required_map(bpf, PinnedMap::BLOCK_FLOW_MAP)?)?;
-    let arp_rb = RingBuf::try_from(take_required_map(bpf, PinnedMap::ARP_RINGBUF)?)?;
     let mut control_maps = LiveControlMaps::take_from(bpf)?;
 
     let mut override_tracker = OverrideTracker::new();
@@ -310,10 +308,10 @@ fn prepare_live_maps(
             0,
         )?;
     }
-    Ok((LiveMaps { control_maps, allow_map, block_map, arp_rb }, override_tracker))
+    Ok((LiveMaps { control_maps, allow_map, block_map }, override_tracker))
 }
 
-/// Loads `thunderwall_xdp` into the kernel while `Ebpf` still owns all 23 relocated map FDs.
+/// Loads `thunderwall_xdp` into the kernel while `Ebpf` still owns all relocated map FDs.
 ///
 /// `aya` bakes raw integer map FDs into program bytecode during `EbpfLoader::load`, so calling
 /// `prog.load()` before any map handle is taken and dropped prevents FD closure and reuse before
@@ -348,7 +346,6 @@ struct CoordinatorCtx {
     max_seconds: Option<u64>,
     control: Coordinator<XdpBackend>,
     reassembly: Option<FragmentWorker>,
-    arp_rb: RingBuf<aya::maps::MapData>,
     dir_reloader: Option<WatchLoop>,
     #[cfg(feature = "rpc")]
     rpc_session: Option<RpcSession>,
@@ -356,27 +353,21 @@ struct CoordinatorCtx {
 
 fn run_coordinator_loop(
     ctx: &mut CoordinatorCtx, shutdown: &AtomicBool,
-) -> Result<(&'static str, u64), Box<dyn std::error::Error>> {
+) -> Result<&'static str, Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut last_ctrl_tick = Instant::now();
-    let mut arp_total = 0u64;
 
-    let stop_reason = loop {
+    loop {
         if shutdown.load(Ordering::Relaxed) {
-            break "signal";
+            return Ok("signal");
         }
         if ctx.reassembly.as_ref().is_some_and(FragmentWorker::is_finished) {
-            break "fragment_worker_failed";
+            return Ok("fragment_worker_failed");
         }
         if let Some(secs) = ctx.max_seconds
             && start.elapsed() >= Duration::from_secs(secs)
         {
-            break "timeout";
-        }
-
-        while let Some(item) = ctx.arp_rb.next() {
-            arp_total += 1;
-            tracing::info!(len = item.len(), "ARP_EVENT");
+            return Ok("timeout");
         }
 
         let tick_ns = clock_monotonic_ns()?;
@@ -404,9 +395,7 @@ fn run_coordinator_loop(
         }
 
         std::thread::sleep(COORDINATOR_SLEEP);
-    };
-
-    Ok((stop_reason, arp_total))
+    }
 }
 
 struct CleanupTargets<'a> {
@@ -420,15 +409,13 @@ struct CleanupTargets<'a> {
     unpin_on_exit: bool,
 }
 
-fn shutdown_and_cleanup(
-    ctx: CoordinatorCtx, shutdown: &AtomicBool, stop_reason: &str, arp_total: u64, targets: CleanupTargets<'_>,
-) {
+fn shutdown_and_cleanup(ctx: CoordinatorCtx, shutdown: &AtomicBool, stop_reason: &str, targets: CleanupTargets<'_>) {
     shutdown.store(true, Ordering::Relaxed);
     drop(ctx.reassembly);
     let totals = worker::join_workers(ctx.control.workers);
     #[cfg(feature = "rpc")]
     drop(ctx.rpc_session);
-    println!("STOP reason={stop_reason} {totals} arp={arp_total}");
+    println!("STOP reason={stop_reason} {totals}");
     if targets.unpin_on_exit {
         let _ = std::fs::remove_file(targets.pin_a);
         let _ = std::fs::remove_file(targets.pin_b);
@@ -582,20 +569,18 @@ pub fn run_xdp_daemon(
         max_seconds: cfg.max_seconds,
         control,
         reassembly: workers.reassembly,
-        arp_rb: live.arp_rb,
         dir_reloader,
         #[cfg(feature = "rpc")]
         rpc_session,
     };
     print_ready(cfg, xdp, ifindex_a, ifindex_b, &pin_a, &pin_b);
 
-    let (stop_reason, arp_total) = run_coordinator_loop(&mut ctx, shutdown)?;
+    let stop_reason = run_coordinator_loop(&mut ctx, shutdown)?;
     bpf_unpin_guard.disarm();
     shutdown_and_cleanup(
         ctx,
         shutdown,
         stop_reason,
-        arp_total,
         CleanupTargets {
             pin_dir: &cfg.pin_dir,
             pin_a: &pin_a,

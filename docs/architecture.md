@@ -52,7 +52,7 @@ flowchart TD
         subgraph L0["L0 Linux 内核极速快路径 (Aya eBPF · XDP_DRV · Pinned Link & Maps)"]
             XDP["XDP 入口: EtherType白名单 -> 有界包头展开 -> Override快跳 -> Allow/BlockFlowMap"]
             PRE["Stage 0 硬防线 (高优静态黑名单 LpmTrie / IpTagMap / 限速)"]
-            FAST["已卸载流的直通或镜像副本丢弃"]
+            FAST["已卸载流和 ARP 的直通或镜像副本丢弃"]
         end
     end
 
@@ -73,9 +73,8 @@ flowchart TD
     SWEEP <--> XDP
 
     NIC <--> XDP
-    XDP -->|"命中有效流 (1次查表)"| FAST
+    XDP -->|"ARP 或命中有效流"| FAST
     XDP -->|"新流 / 分片 / 需深审 (经背压与心跳检查)"| XSK
-    XDP -.->|"ARP 20B摘要进 RingBuf"| TEL
     SNAP -.->|"批次边界准备与安装"| EVAL
     XSK --> MEM --> EVAL
     EVAL <--> DNS
@@ -95,7 +94,7 @@ flowchart TD
 
 1. **EtherType 白名单与有界头解析**：
    - 仅放行 `IPv4`/`IPv6`/`ARP`/受控 `802.1Q VLAN`（最多展开 2 层 VLAN + 可选 IPv4 变长 IHL + 最多 4 层 IPv6 扩展头）；`STP`/`LLDP` 按端口开关受控透传，未知 EtherType、超深扩展头或解析畸形**默认 `XDP_DROP`**（严禁直通）。
-   - `ARP` 在 Tier 1B 立即 `DEVMAP` 直通，同时经 `ARP_RINGBUF` 写入 20B 紧凑摘要 `thunderwall_common::ArpSummaryEvent`（字段：`sender_ip` 4B、`target_ip` 4B、`sender_mac` 6B、`vlan_id` 2B、`op` 2B、`reserved` 2B）异步送 Core 0（单包不双发，L1 故障也不影响 ARP）。
+   - 展开 VLAN 后，XDP 按 EtherType 识别 ARP，跳过载荷解析和 L1。Tier 1B 通过 `DEVMAP` 转发到对端，Tier 1A 用 `XDP_DROP` 丢弃镜像副本。
    - 任何 **IPv4/IPv6 分片包**（无完整 L4 端口）统一经 `XSKMAP` 导向固定分片重组 worker，绝不在多核 RSS 下撕裂重组表。
    - 对完整 IP 包按地址和端口排序，构造双向 `CanonicalFlowKey`。方向单独保存。访问 BPF map 时转换为 40 字节的 `WireFlowKey`。
 2. **急刹位图快跳（`OverrideMap`）**：
@@ -292,7 +291,7 @@ flowchart TD
 | TCP/IP 层 | 涵盖协议分类 | 引擎归属与落地机制 | 分期归属 |
 | :--- | :--- | :--- | :--- |
 | **L1 物理层** | `IEEE 802.3 PHY`、光学 TAP、硬件 Bypass 继电器 | 网卡驱动 / 物理基础设施 | 硬件基线 |
-| **L2 数据链路层** | `Ethernet II`、`802.1Q (VLAN)`、`QinQ`、`ARP`、`LLDP`/`STP` | **L0 eBPF**：EtherType 白名单 + 有界 VLAN 剥离 + 端口对无状态直通；`ARP` 20B 摘要（`ArpSummaryEvent`）经 `ARP_RINGBUF` 送 Core 0 | Phase 1 |
+| **L2 数据链路层** | `Ethernet II`、`802.1Q (VLAN)`、`QinQ`、`ARP`、`LLDP`/`STP` | **L0 eBPF**：EtherType 白名单 + 有界 VLAN 剥离 + 端口对无状态直通 | Phase 1 |
 | **L3 网络层** | IPv4、IPv6、ICMP、ICMPv6、IP 分片、GRE、IPIP、NDP | XDP 按入口队列转交分片。L1 可在本地重组，或通过专用线程跨队列收敛后交给工作线程 0 处理 | 基础 Phase 1，NDP 与隧道 Phase 3 |
 | **L4 传输层** | `TCP`、`UDP`、**`QUIC v1/v2`** (RFC 9000/9001/9369)、**`TLS 1.2/1.3`** | **L0 eBPF**：Canonical `Allow/BlockFlowMap` + `PerCpuStats`（`FLOW_STATS_MAP`，`FlowStats` 16B）；<br>**L1**：`JA4T`、TCP 分段重组与反重叠、**只读 SNI 提取**（仅观测判决，不做代理式目标 IP 篡改；含 TLS 后量子跨段重组、SNI/ALPN/`JA4`/`has_ech`）、QUIC v1/v2 Initial 多包 `CRYPTO` 重组（终判前**拦截 0-RTT**） | TLS Phase 0；QUIC v1/v2 Phase 2 |
 | **L5 应用层** | **① 核心原生纯 Rust 解析器（Tier A，只吐客观原子字段）**：`DNS` (`valid_proto`/`qname`/`etld1`/`qtype`/`label_max_len`/`rcode`、DNSSEC 元数据 `ad`/`cd`/`do`/`has_rrsig` 及 `DS`/`RRSIG`/`NSEC`/`DNSKEY`/`NSEC3`/`NSEC3PARAM` 符号名，`DoT`/`DoH`/`DoQ` 与加密 `h2`/`h3` 握手元数据复用 TLS/QUIC；仅做元数据检测，不做密码学 `RRSIG` 验签)、极简 `HTTP/1.1` 基础头（仅 `Method`/`Host`/`URI` + Keep-Alive 边界）、内置轻量外层隧道（`SSH`/`OpenVPN`/`WireGuard`，未引用时零开销懒跳过）<br>**② 可选 Wasmtime 插件层（Tier B / Tier C，独立 crate + feature 默认关闭，详见 §6.2.1）**：`ZeroTier`（明文 `HELLO`）、`SOCKS4/5`、`HTTP CONNECT` 扩展、明文 `h2c`、`HTTP` 之上深度 L7（轻 WAF / API / GraphQL / gRPC-Web / WebSocket）、`SMB`/`RDP`/`DHCP`、`BitTorrent` & `PT (uTP/MSE-PE)`、通用反规避行为分析（`VLESS`/`Hysteria2`/`MTProto`/`Stratum`）、明文 `IKE` 及企业私有/工控 OT 协议（注：SaaS/远控/C2 在边界侧直接通过 `DOMAIN`/`JA4`/`CIDR`/`EntityTags` 实时集合匹配；加密 `h2`/`h3` 内容审计交由 TLS 终止网关/代理；已剔除数据库/中间件与载荷正则多模扫描） | **有序候选集按需懒驱动 `DpiDispatcher`**（借鉴 OpenGFW 增量产出 + **`done` 早停自我注销**，4 态：`Probing -> Dissecting / Behavioral -> Decided`，观测预算仅计非重传有效载荷包，默认 ≤16 包 / 16KB）；高频内联扩展保留 `CustomDissector` Rust Trait，长尾/高风险应用层走可选 `Wasmtime` 沙箱插件 | ① 核心 DNS/HTTP1.1/TLS Phase 0，SSH/WireGuard/OpenVPN Phase 2；② Wasmtime 插件层 Phase 3 按需 |
@@ -334,7 +333,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | **主体语言** | **Rust** (MSRV 1.88+) | 内存安全根除 DPI RCE、零 GC 停顿、`const_assert!` 钉死内存布局。 |
 | **核隔离与内存** | **原生 `libc` 绑核 + 自研定长冷热 Slab / Arena** | 128B `FlowEntry`（内联 `FlowEntryHot`/`FlowEntryMeta` 缓存行）+ 零载荷 `Stage2Slab` 索引池 + `ReasmSlab`，彻底消灭热路径全局堆分配；`thunderwall-common` 零外部依赖，核心 6 crate 仅含 `{foldhash, httparse, subtle}`（`afxdp`/`nfqueue` 按需启用 `libc`）。 |
-| **内核 eBPF** | **`aya` (0.16+)** + **`aya-ebpf` (0.3)** | 100% 纯 Rust 前后端共享 `#[repr(C)]` 类型；原生 CO-RE/BTF、`BPF Link & Map Pinning`、`PERCPU_HASH`、`RingBuf`（因 `aya-ebpf 0.3`/`aya 0.16` 尚未提供 `BPF_PROG_TYPE_SYSCALL`，原子驱逐辅助程序由 `thunderwall-loader/src/syscall_evict.rs` 直接组装并通过 `SYS_bpf` 加载执行）。 |
+| **内核 eBPF** | **`aya` (0.16+)** + **`aya-ebpf` (0.3)** | 100% 纯 Rust 前后端共享 `#[repr(C)]` 类型；原生 CO-RE/BTF、`BPF Link & Map Pinning`、`PERCPU_HASH`（因 `aya-ebpf 0.3`/`aya 0.16` 尚未提供 `BPF_PROG_TYPE_SYSCALL`，原子驱逐辅助程序由 `thunderwall-loader/src/syscall_evict.rs` 直接组装并通过 `SYS_bpf` 加载执行）。 |
 | **报文接入与 I/O** | **自持原生 AF_XDP 封装（`thunderwall-io --features afxdp`）+ `poll()` + `PacketIo` Trait** | 完全掌控 `XDP_COPY`/`XDP_ZEROCOPY`、`XDP_SHARED_UMEM` 与独立 FQ/CQ；`PacketIo` 抽象 `AfXdpIo`（支持 `XDP_DRV` 与 `XDP_SKB` 通用回退）与 `PcapIo`（离线回归）。 |
 | **协议解析** | **纯 Rust 原生核心解析器（`thunderwall-io` / `thunderwall-dpi`）** | 100% 纯 Rust 零 C++ FFI，仅引入经审计的零传递依赖 `#![no_std]` crate（`foldhash`、`httparse`），避免载荷正则/多模扫描破坏确定性 RSS 与攻击面最小化。 |
 | **可选应用层插件（默认关闭）** | **非默认 workspace crate `thunderwall-wasm`（`wasmtime 52`，离线 AOT `.cwasm` + Fuel 配额 + 零 WASI）** | 不进 `default-members` 且默认 feature 关闭，以 Tier B 内联定长缓冲 ABI 承载长尾/高危协议，通过 `tw-wasm-pack`（`clap`/`sha2`/`tempfile`，产物权限 `0644`）预编译并由无 Cranelift 的 `thunderwall-loader --features wasm-aot` 加载。 |
@@ -405,7 +404,7 @@ thunderwall/
 │   ├── thunderwall-rpc/      # ConnectRPC 0.10 + buffa 0.9（default = ["server"]）、hyper /metrics、tracing、rustls+ring 热轮换、反向出站穿 NAT 隧道
 │   ├── thunderwall-wasm/     # 可选零导入 Wasmtime Tier B 运行时与 tw-wasm-pack（--features pack；clap/sha2/tempfile，0644 权限产物）
 │   └── thunderwall-l2/       # 可选 Tier C 旁路进程（thunderwall-rpc default-features = false、lru、hyper Webhook、clap、tracing）
-├── crates/thunderwall-ebpf/  # 独立 exclude crate（独立 Cargo.lock）：Aya 0.3 XDP 内核快路径（23 maps，bpfel-unknown-none）
+├── crates/thunderwall-ebpf/  # 独立 exclude crate（独立 Cargo.lock）：Aya 0.3 XDP 内核快路径（bpfel-unknown-none）
 ├── deploy/docker/            # 多阶段 Dockerfile 与最小权限 docker-compose.yml
 ├── examples/presets/         # 低误报开箱基线 rules.conf 模板（Shadow / Enforce）
 ├── plugins/tier-b/           # 官方 10 个零导入 ABI v1 Tier B Wasm 插件（.wat）
@@ -462,7 +461,7 @@ flowchart LR
 
 | 子系统 | 实现状态与核心组件 | 验证摘要 |
 | :--- | :--- | :--- |
-| **L0 eBPF XDP (`thunderwall-ebpf`)** | 23 张 map、`XDP_DRV` + `DEVMAP` 直通、分离 `ALLOW_FLOW_MAP`/`BLOCK_FLOW_MAP`、`FLOW_STATS_MAP`（`PERCPU_HASH`）、`OVERRIDE_*` 位图快跳、`STAGE0_DENY`/`STAGE0_BYPASS`/`IP_TAG_V4_MAP`/`STAGE0_RATE_V4`、显式 `bpffs` link+map pinning 与零丢失热重启（`reused=23 created=0`）；`check-all.sh` 实跑 `bpfel-unknown-none` `clippy -D warnings`、`release` ELF 与 `xdp`/`maps` 段检查（支持 `SKIP_BPF_BUILD=1` 跳过） | verifier 通过（`xlated 27664B`、`jited 16777B`、栈 `248B`、零 `UND`、ELF `29920B`）；`42/42 bpftool prog run`；`SIGABRT`/`SIGKILL` 保活实测 |
+| **L0 eBPF XDP (`thunderwall-ebpf`)** | [已注册的 map](../crates/thunderwall-common/src/maps.rs)、`XDP_DRV` + `DEVMAP` 直通、分离 `ALLOW_FLOW_MAP`/`BLOCK_FLOW_MAP`、`FLOW_STATS_MAP`（`PERCPU_HASH`）、`OVERRIDE_*` 位图快跳、`STAGE0_DENY`/`STAGE0_BYPASS`/`IP_TAG_V4_MAP`/`STAGE0_RATE_V4`、显式 `bpffs` link+map pinning 与热重启时的全量复用；`check-all.sh` 实跑 `bpfel-unknown-none` `clippy -D warnings`、`release` ELF 与 `xdp`/`maps` 段检查（支持 `SKIP_BPF_BUILD=1` 跳过） | `check-all.sh` 比对 ELF 与 `PinnedMap::ALL`。KVM 场景以冷启动的实际 pin 数量核对热重启复用情况 |
 | **L1 I/O 与分片 (`thunderwall-io`, `thunderwall-loader`)** | `AF_XDP` `XDP_COPY` + `XDP_SHARED_UMEM`（拆分自 `afxdp_linux/{mod,umem,socket,netdev,cpu}.rs`）、`PromiscGuard`、多队列对称 RSS TPC（`--queues`/`--cpus`、`worker/`）、独立 `tw-frag` 跨队列分片重组与零堆出口重分片（`<= 1500B` MTU、原子批量 TX、`frag_bridge/`）、有界 `GRE`/`IPIP`/`6in4`/`6in6` 解封装（最多 2 层、超限 Fail-Closed） | 2 队列 `veth` `XDP_DRV` 分流、IPv4/IPv6 `2042B` 重分片逐字节一致、3 层嵌套隧道 Fail-Closed 丢弃实测通过 |
 | **核心 DPI 与流安全 (`thunderwall-dpi`, `thunderwall-engine`)** | 强类型 `FlowIdx`/`Stage2Idx`、`DomainHash`/`Etld1Hash`/`Ja4Hash`/`MonotonicSec`、`FlowFlags`、`foldhash` 驱动的零堆 `FixedLruMap<K, V>`（支撑 `QuicCidTable`/`PendingDnsTable`/`LifecycleTracker`/`RstMetaCache`）与 `FlowSlab` LRU 尾增量 TTL 回收；严格 L3/L4 流量规范化（`NormFlags`：IPv4 LSRR/SSRR、畸形选项、TCP 保留位 `0x0E` 且保留 `0x01` `AccECN`、非法标志位组合、`min_tcp_payload_ttl` 防低 TTL 诱饵、可选 `drop_syn_with_payload`，在任何 slab/DPI 分配前拒绝）；`JA4T` TCP SYN 指纹、`NDP` Rogue RA / `mac_mismatch`、`DNS`/`DNSSEC` 元数据（不做 `RRSIG` 验签）与 `DnsCache`、`httparse` 驱动的明文 HTTP/1.1 Keep-Alive 走私信号（`host_conflict`/`cl_te_conflict`/`invalid_ctl`/`path_traversal`）、零状态 `FET`、`SSH`（含分片 banner `NeedMore`）/`WireGuard`/`OpenVPN`、TLS 1.2/1.3（`tls/`，空策略预采集 `SNI`/`eTLD+1`/`JA4`/`has_ech`）、QUIC v1/v2 Initial 解密 + 双向确认 + 被动 `QuicCidTable` 迁移跟踪 + 短包无状态丢弃（`quic/`）；`InspectionPipeline` 拆分自 `pipeline/`（含 `eval/`）；零依赖确定性仿真测试（`dst_simulation.rs`，支持 `TW_DST_SEED` 复现） | 离线 BIND 9 DNSSEC PCAP、真实 Docker 协议抓包、8 种子混沌 DST 与差分等价验证及 Debian 13 KVM 内联测试全部通过 |
 | **策略引擎与主动干扰 (`thunderwall-policy`, `thunderwall-loader`)** | CEL 子集编译 → `BoolLogic` 栈式 VM（`logic.rs`）+ Bit-Vector 预索引 + 零分配 Typed IR、纯 Rust 形式化验证（`verify/`：IPv4/IPv6 独立原子区间划分遮蔽/不可达检测 + 保守健全的 L3/L4 不变量证明与反例见证，接入 `ApplyRuleSet(dry_run=true)` 与 `WARN POLICY_SHADOWED`）、支持 `@default_action allow\|drop\|shadow` 与 `--default-action`（含 `examples/presets/strict-allowlist-{shadow,enforce}.conf` 与无 `FlowSlab` 分配的纯 SYN 默认拒绝）、`dataset/`（`LiveDataSetStore`：`DOMAIN`/`JA4` + `.inDataSet(...)` 原地增量更新）、`LKG` 持久化、主动双向 `TCP RST\|ACK` 干扰、`BPF_PROG_TYPE_SYSCALL`（`BPF_F_SLEEPABLE`）原子 `flow_gen`-checked 驱逐（因 `aya-ebpf 0.3`/`aya 0.16` 尚未提供该程序类型，由 `syscall_evict.rs` 直接组装并经 `SYS_bpf` 调用）、`--watch-dir` 原子热重载、`cli/`/`control_bridge/`（`thiserror` `OverrideError`）/`live_control/`、`clap`/`signal-hook`/`tracing` | 策略零反转、遮蔽检测与不变量证明、实时数据集热切换、内核原子驱逐零 `L1_PKT` 与非法配置保留 LKG 实测通过 |

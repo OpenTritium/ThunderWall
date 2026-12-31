@@ -79,6 +79,9 @@ impl NdpMessage {
         }
     }
 
+    /// Target Address in a Neighbor Solicitation, Neighbor Advertisement or Redirect.
+    /// In a [Redirect](https://www.rfc-editor.org/rfc/rfc4861.html#section-4.5), this is the next hop
+    /// for the separate Destination Address.
     pub const fn target_ip(&self) -> Option<Ipv6Addr> {
         match *self {
             Self::Ns { target_ip } | Self::Na { target_ip, .. } | Self::Redirect { target_ip } => Some(target_ip),

@@ -2,7 +2,7 @@
 
 Aya 0.3 eBPF XDP fast-path crate (`bpfel-unknown-none`, `#![no_std]`/`#![no_main]`, opt-in `--features bpf`).
 
-Verified on Linux `6.12.122+deb13-amd64` KVM via `thunderwall-loader` (`aya 0.16`): verifier PASS (`xlated 27664B`, `jited 16777B`, `memlock 28672B`, **23 maps**, max stack `248B`, zero `UND` symbols, ELF `29920B`), **42/42 `bpftool prog run`** cases, and persistent `bpffs` link/map pinning across `SIGABRT`/`SIGKILL` and zero-loss hot restarts (`reused=23 created=0`).
+The loader keeps XDP links and maps pinned in `bpffs` across restarts. On a warm start, it reuses compatible maps and replaces the program on each pinned link.
 
 Shared `#[repr(C)]` ABI types and compile-time size/alignment assertions live in [`../thunderwall-common/src/lib.rs`](../thunderwall-common/src/lib.rs). Full architecture design lives in [`../../docs/architecture.md`](../../docs/architecture.md), and deployment/KVM notes live in [`../../docs/deployment-runbook.md`](../../docs/deployment-runbook.md).
 
@@ -13,9 +13,9 @@ cargo +nightly build --manifest-path crates/thunderwall-ebpf/Cargo.toml \
   --features bpf --target bpfel-unknown-none -Z build-std=core --release
 ```
 
-## eBPF Maps (23 Total)
+## eBPF Maps
 
-All maps are pinned under `/sys/fs/bpf/thunderwall/maps/<MAP_NAME>` and XDP links under `/sys/fs/bpf/thunderwall/links/xdp_<ifname>`:
+[`PinnedMap::ALL`](../thunderwall-common/src/maps.rs) lists the 22 maps pinned under `/sys/fs/bpf/thunderwall/maps/<MAP_NAME>`. XDP links live under `/sys/fs/bpf/thunderwall/links/xdp_<ifname>`.
 
 - `GLOBAL_CFG` (`Array<GlobalCfg>`, max 1, 32B)
 - `OVERRIDE_FLOW_MAP`, `OVERRIDE_IPV4_MAP`, `OVERRIDE_IPV6_MAP` (`HashMap`, max 16,384) and `OVERRIDE_CIDR_V4`, `OVERRIDE_CIDR_V6` (`LpmTrie`, max 16,384, `BPF_F_NO_PREALLOC`) — skipped with 0 lookups when `override_active_mask == 0`
@@ -28,11 +28,11 @@ All maps are pinned under `/sys/fs/bpf/thunderwall/maps/<MAP_NAME>` and XDP link
 - `STAGE0_BYPASS_FLOW` (`HashMap`, max 16,384) and `STAGE0_BYPASS_V4`, `STAGE0_BYPASS_V6` (`LpmTrie`, max 16,384, `BPF_F_NO_PREALLOC`, gated by `ConfigFlags::STAGE0_BYPASS_ACTIVE`)
 - `RATE_CFG_MAP` (`Array<RateLimitCfg>`, max 1) and `STAGE0_RATE_V4` (`LruHashMap`, max 65,536, gated by `ConfigFlags::RATE_LIMIT_ACTIVE`)
 - `QUEUE_TO_WORKER_MAP` (`Array<u32>`, max 128), `WORKER_STATE_MAP` (`Array<WorkerState>`, max 64)
-- `XSKMAP` (`XskMap`, max 128), `DEVMAP` (`DevMap`, max 16), `ARP_RINGBUF` (`RingBuf`, 256 KiB)
+- `XSKMAP` (`XskMap`, max 128), `DEVMAP` (`DevMap`, max 16)
 
 ## XDP Lookup Order
 
-1. **EtherType allowlist & bounded header parsing**: `IPv4` (variable IHL), `IPv6` (max 4 ext headers), `ARP` (20B `ArpSummaryEvent` to `ARP_RINGBUF` + immediate `DEVMAP`), up to 2 VLAN tags, optional per-port `STP`/`LLDP`; unknown/malformed fails closed (`XDP_DROP`). Fragments route via `XSKMAP` (`frag_xsk_slot = FRAG_SLOT_INGRESS`; cross-queue convergence runs in userspace `tw-frag` due to Linux `xsk_rcv_check`).
+1. **EtherType allowlist and bounded parsing.** XDP handles up to two VLAN tags and optional per-port `STP`/`LLDP`. For ARP it skips payload parsing, redirects inline frames via `DEVMAP` and drops mirrored copies in span mode. IP parsing supports variable IPv4 IHL and up to four IPv6 extension headers. Fragments go to `XSKMAP` on the ingress queue by default. The optional `tw-frag` worker handles cross-queue reassembly.
 2. **Override fast-skip**: 0 lookups when `override_active_mask == 0`.
 3. **Separated flow tables**: `BLOCK_FLOW_MAP` first, then `ALLOW_FLOW_MAP` + per-CPU `FLOW_STATS_MAP` + `DEVMAP` (Tier 1B) / `XDP_DROP` (Tier 1A); TCP control frames rate-limited via `CTRL_NOTIFY_MAP`.
 4. **Stage 0 hard defense** (new/undecided flows only): deny (`LpmTrie` + `IP_TAG_V4_MAP`), static bidirectional bypass, and overflow-safe new-flow IPv4 rate-limit token bucket.

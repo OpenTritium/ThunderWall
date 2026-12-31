@@ -62,7 +62,7 @@ echo 'bpffs /sys/fs/bpf bpf defaults 0 0' | sudo tee -a /etc/fstab
 | `/etc/thunderwall/` | `--watch-dir` 目录，包含 `rules.conf`、`ip_tag_v4.list`、`stage0_deny.list` |
 | `/var/lib/thunderwall/lkg/` | 可选 `--lkg-dir` 持久化目录，原子保存 `policy.lkg` 与 `datasets.lkg` 供冷启动恢复 |
 | `/run/thunderwall/` | 运行时目录，存放 `0o600` ConnectRPC Unix Domain Socket `control.sock` |
-| `/sys/fs/bpf/thunderwall/` | Pinned `bpf_link`s（`links/xdp_<ifname>`）与全部 23 张 eBPF Maps（`maps/<MAP_NAME>`） |
+| `/sys/fs/bpf/thunderwall/` | Pinned `bpf_link`s（`links/xdp_<ifname>`）与全部已注册的 eBPF maps（`maps/<MAP_NAME>`） |
 文件格式和发布过程见 [DirReloader](../crates/thunderwall-loader/src/file_reload.rs) 与[检测快照和发布回执](snapshot-publication.md)。
 文件格式（源自 `crates/thunderwall-loader/src/file_reload.rs`）：
 - 启用 `--watch-dir` 后，文件负责规则发布。它与 `--reverse-connect` 互斥，可以同时使用本地 `--rpc-uds` 或 `--rpc-bind`。RPC 规则预览仍可用，提交规则会返回 `FAILED_PRECONDITION`。避免用文件和 RPC 同时管理同一张 Stage 0 表。
@@ -183,20 +183,22 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 | 权限 / 资源 | 用途 |
 | :--- | :--- |
 | `CAP_BPF` | 加载 eBPF 程序、创建/读写 Maps、pin/update `bpf_link` |
-| `CAP_PERFMON` | verifier 加载与内核 RingBuf 相关辅助调用 |
+| `CAP_PERFMON` | 加载 eBPF 程序时的 verifier 权限 |
 | `CAP_NET_ADMIN` | 挂载 XDP、`IFF_PROMISC` 开关与 `AF_XDP` 配置 |
 | `CAP_NET_RAW` | 绑定 `AF_XDP` 套接字 |
 | `ulimits.memlock: -1` | 锁定 `UMEM` 与 eBPF Maps 内存页 |
-| `/sys/fs/bpf:rshared` | 持久化 pinned `bpf_link`s 与全部 23 张 eBPF Maps |
+| `/sys/fs/bpf:rshared` | 持久化 pinned `bpf_link`s 与全部已注册的 eBPF maps |
 
 外部 `thunderwall-l2` 旁路容器与数据面权限分离：`cap_drop: [ALL]`、`read_only: true`、`security_opt: [no-new-privileges:true]`，仅挂载 `/run/thunderwall`。
 
 ### 3.3 滚动升级序列（Zero-Detach 热替换）
 
 1. **构建新镜像**。
-2. **向旧容器发送 `SIGTERM` 优雅停止**（Compose `stop_grace_period: 5s` 匹配 `STOPSIGNAL SIGTERM`）：未传 `--unpin-on-exit` 时保留 pinned `bpf_link` 与 23 张 maps；空窗期间内核自动按 `default_fail_mode` 走 `DEVMAP`（`open`）或 `XDP_DROP`（`closed`），`BLOCK_FLOW_MAP` / `OVERRIDE_*` / `STAGE0_DENY_*` 持续生效。
-3. **启动新容器**：原地校验并复用 23 张 pinned maps（`reused=23 created=0`），重建 `OverrideTracker` 与 `GLOBAL_CFG`，再经 `bpf_link_update` 原子替换 `xdp_<ifname>`（无 `EBUSY`、存量流零回踢）。
+2. **向旧容器发送 `SIGTERM` 优雅停止**（Compose `stop_grace_period: 5s` 匹配 `STOPSIGNAL SIGTERM`）：未传 `--unpin-on-exit` 时保留 pinned `bpf_link` 与全部已注册的 maps；空窗期间内核自动按 `default_fail_mode` 走 `DEVMAP`（`open`）或 `XDP_DROP`（`closed`），`BLOCK_FLOW_MAP` / `OVERRIDE_*` / `STAGE0_DENY_*` 持续生效。
+3. **启动新容器**：原地校验并复用全部已注册的 maps（`reused` 等于 `pinned`，`created=0`），重建 `OverrideTracker` 与 `GLOBAL_CFG`，再经 `bpf_link_update` 原子替换 `xdp_<ifname>`（无 `EBUSY`、存量流零回踢）。
 4. **模式切换例外**：切换 `drv <-> skb` 前必须先删除旧的 `/sys/fs/bpf/thunderwall/links/xdp_<ifname>`。
+
+从带 ARP 事件的版本升级时，请同时更新 loader 和 XDP 对象。新版仅管理 [`PinnedMap::ALL`](../crates/thunderwall-common/src/maps.rs) 中的 map。旧的 `maps/ARP_RINGBUF` pin 可能留在 `bpffs` 中，待两端 XDP 链接都已切换且无需回滚后，可单独移除该 pin。
 
 > [!WARNING]
 > **`--xdp-mode skb` 仅作回退**：通用（generic/SKB）XDP 吞吐与延迟显著劣于 `XDP_DRV`，仅适用于无原生 `XDP_DRV` 驱动或调试环境。
@@ -219,7 +221,7 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 | 日志标记 | 含义 |
 | :--- | :--- |
 | `READY ...` | 数据面与控制面就绪（XDP 模式含 `iface_a`/`iface_b`/`mode`/`queues`/`frag_worker`；NFQUEUE 模式含 `mode`/`iface`/`queues`/`nfq_base`/`nft_table`） |
-| `BPF_MAPS dir=<path> pinned=23 reused=<n> created=<m>` | 23 张 `thunderwall-ebpf` maps 的 `bpffs` pinning 创建/复用统计（热重启应为 `reused=23 created=0`） |
+| `BPF_MAPS dir=<path> pinned=<p> reused=<n> created=<m>` | 已注册的 map 总数、复用数和新建数。冷启动时 `created` 等于 `pinned`，同版本热重启时 `reused` 等于 `pinned` |
 | `XDP_LINK iface=<if> action=<attached\|replaced> ...` | XDP `bpf_link` 首次挂载或 `bpf_link_update` 原地原子替换 |
 | `PROMISC iface=<if> enabled=<bool> already=<bool>` | `PromiscGuard` 自动开启网卡混杂模式 |
 | `CPU_PIN worker=<w> cpu=<n>` | L1 / 分片 worker 线程绑定核（在 Core 0 `tw-core0-rpc` 启动后执行） |
@@ -234,7 +236,7 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 | `WATCH_DATASET kind=<IpTagV4\|Stage0DenyCidr> upserts=<n> deletes=<m>` | `--watch-dir` 增量更新 Stage 0 map 成功 |
 | `RPC_OVERRIDE_REAP count=<n> mask=0x<hex>` | `OverrideTracker` 回收过期急刹并更新/清零 `override_active_mask` |
 | `L1_FRAG dir=<dir> len=<n> verdict=<v> submitted=<bool>` | 启用报文跟踪时显示重组后的判决和实际提交结果 |
-| `STOP reason=<signal\|timeout> rx=<n> tx=<n> drop=<n> ...` | 正常退出统计摘要（XDP 模式另含 `arp=<n>`） |
+| `STOP reason=<signal\|timeout> rx=<n> tx=<n> drop=<n> ...` | 正常退出统计摘要 |
 | `L2_READY telemetry=<bool> heuristics=<...> webhook=<...> ...` | `thunderwall-l2` 旁路进程就绪 |
 | `L2_WEBHOOK_BAN target=<ip> source=<...> reason=<...> ttl=<n> override_id=<id>` | Webhook `POST /v1/ban` 成功下发应急封禁 |
 | `L2_STOP reason=signal` | `thunderwall-l2` 旁路进程优雅停止 |
@@ -248,7 +250,7 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 | `L2_ESCALATE` / `L2_ESCALATE failed` | `info` / `warn`：`thunderwall-l2` 自动升级封禁结果（含 `ip`、`ttl`、`score`、`reason`、`override_id` 字段） |
 | `L2_HEURISTIC_ALERT`（`action=shadow`） / `L2_HEURISTIC_ESCALATE`（`action=escalate`） | `info` / `warn`：`thunderwall-l2` 跨流启发式命中（`--heuristics-shadow` 不写 `OVERRIDE_*`） |
 | `RPC_DATASET` | 已接受的集合操作，包含 `revision`、`kind`、`mode`、`upserts` 和 `deletes` |
-| `RPC_POLICY`、`RPC_OVERRIDE`、`RPC_OVERRIDE_REVOKE`、`ARP_EVENT` | RPC 操作与 ARP 摘要事件 |
+| `RPC_POLICY`、`RPC_OVERRIDE`、`RPC_OVERRIDE_REVOKE` | RPC 策略和临时覆盖操作 |
 | `snapshot committed`、`snapshot synchronized` | 提交后仍有工作待处理，或重试已完成。结合当前代号定位 |
 | `WARN WATCH_RELOAD` / `WARN WATCH_DATASET` / `WARN RPC_OVERRIDE` / `WARN RPC_OVERRIDE_REAP` / `WARN EVICT_PROG` / `WARN POLICY_SHADOWED` / `WARN SYSCTL` / `WARN LKG_SAVE` / `WARN NFT_DELETE` / `WARN XDP_LINK` | `warn`：各类可降级告警或策略保留 LKG 提示（按结构化字段输出至 `stderr`） |
 

@@ -39,7 +39,6 @@ pinned_maps! {
     WORKER_STATE_MAP,
     DEVMAP,
     XSKMAP,
-    ARP_RINGBUF,
 }
 
 impl PinnedMap {

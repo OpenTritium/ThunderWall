@@ -1,13 +1,16 @@
-//! Ethernet/IPv4 ARP decoding shared by XDP and the userspace parser.
+//! Ethernet/IPv4 ARP decoding.
 
 use crate::{EtherType, MacAddr, wire::ARP_IPV4_LEN};
 use core::net::Ipv4Addr;
 
-/// Decoded Ethernet/`IPv4` `ARP` summary.
+/// Ethernet/`IPv4` ARP summary from [RFC 826](https://www.rfc-editor.org/rfc/rfc826.html).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArpInfo {
+    /// Sender protocol address (`ar$spa`), `0.0.0.0` in an ARP Probe.
     pub sender_ip: Ipv4Addr,
+    /// Target protocol address (`ar$tpa`).
     pub target_ip: Ipv4Addr,
+    /// Sender hardware address (`ar$sha`) read from the ARP payload.
     pub sender_mac: MacAddr,
     /// Outermost VLAN ID (`0` when untagged).
     pub vlan_id: u16,
@@ -31,44 +34,6 @@ impl ArpInfo {
             op: u16::from_be_bytes([b[6], b[7]]),
         })
     }
-
-    #[inline]
-    pub const fn to_wire(&self) -> ArpSummaryEvent {
-        ArpSummaryEvent {
-            sender_ip: self.sender_ip.octets(),
-            target_ip: self.target_ip.octets(),
-            sender_mac: self.sender_mac.octets(),
-            vlan_id: self.vlan_id,
-            op: self.op,
-            reserved: 0,
-        }
-    }
-}
-
-/// Compact ARP metadata emitted from L0 to Core 0 via `BPF_MAP_TYPE_RINGBUF`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ArpSummaryEvent {
-    sender_ip: [u8; 4],
-    target_ip: [u8; 4],
-    sender_mac: [u8; 6],
-    vlan_id: u16,
-    op: u16,
-    reserved: u16,
-}
-
-const _: () = assert!(size_of::<ArpSummaryEvent>() == 20 && align_of::<ArpSummaryEvent>() == 2);
-
-impl ArpSummaryEvent {
-    pub fn decode(self) -> ArpInfo {
-        ArpInfo {
-            sender_ip: self.sender_ip.into(),
-            target_ip: self.target_ip.into(),
-            sender_mac: MacAddr::from_octets(self.sender_mac),
-            vlan_id: self.vlan_id,
-            op: self.op,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -76,16 +41,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arp_header_and_ring_buffer_agree_on_address_order() {
+    fn decodes_sender_and_target_in_packet_order() {
         let mut header = [0, 1, 8, 0, 6, 4, 0, 2, 2, 0, 0, 0, 0, 1, 192, 0, 2, 7, 2, 0, 0, 0, 0, 2, 192, 0, 2, 9];
         let arp = ArpInfo::from_header(&header, 42).unwrap();
         assert_eq!(arp.sender_ip, Ipv4Addr::new(192, 0, 2, 7));
         assert_eq!(arp.target_ip, Ipv4Addr::new(192, 0, 2, 9));
         assert_eq!(arp.sender_mac, MacAddr::new(2, 0, 0, 0, 0, 1));
-        assert_eq!(arp.to_wire().sender_mac, [2, 0, 0, 0, 0, 1]);
         assert_eq!(arp.op, 2);
         assert_eq!(arp.vlan_id, 42);
-        assert_eq!(arp.to_wire().decode(), arp);
         header[5] = 16;
         assert!(ArpInfo::from_header(&header, 42).is_none());
     }

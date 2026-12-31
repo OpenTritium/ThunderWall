@@ -10,13 +10,25 @@
 | 同一层 IP 报头 | [`IpAddrPair`](../crates/thunderwall-common/src/ip.rs) 的 `V4` 和 `V6` 分支各持有两个同族的标准库地址。`version()` 从分支推导版本 |
 | 网段 | [`Ipv4Cidr`、`Ipv6Cidr`、`IpCidr`](../crates/thunderwall-common/src/cidr.rs) 在构造时规范化网络地址，匹配使用 `contains` |
 | 报文和遥测 | [`PacketMeta`](../crates/thunderwall-common/src/flow_key.rs) 按报文方向保存地址和端口。`ParsedIp::packet_meta()` 可恢复原始方向 |
-| 邻居发现 | [`ArpInfo`](../crates/thunderwall-common/src/arp.rs) 的发送方和目标地址为 `Ipv4Addr`。[`NdpMessage::target_ip()`](../crates/thunderwall-common/src/ndp.rs) 返回 `Option<Ipv6Addr>`，Redirect 取目标地址，与报文中的目的地址区分 |
+| 邻居发现 | [`ArpInfo`](../crates/thunderwall-common/src/arp.rs) 的发送方和目标地址为 `Ipv4Addr`。[`NdpMessage::target_ip()`](../crates/thunderwall-common/src/ndp.rs) 返回 `Option<Ipv6Addr>` |
 | 双向流 | `CanonicalFlowKey` 按地址、端口依次排序，方向单独返回。`ips()` 和 `ports()` 只读，首项都指向端点 0 |
 | DNS 缓存 | 客户端和应答地址各用一个 `IpAddr`。同一条记录可包含两种地址族，例如 IPv4 客户端收到 AAAA 应答 |
 
+## 地址字段命名
+
+以太网和 IP 报头的源地址、目的地址用 `src`、`dst`。本机接口的接收、发送方向用 `rx`、`tx`，例如 `rx_queue`。
+
+- ARP 按 [RFC 826](https://www.rfc-editor.org/rfc/rfc826.html) 使用 `sender_*` 和 `target_*`。
+  `sender_mac` 取自 ARP 载荷，`src_mac` 取自以太网头。
+  [ARP Probe](https://www.rfc-editor.org/rfc/rfc5227.html#section-2.1.1) 通过广播发送，
+  `sender_ip` 为 `0.0.0.0`，`target_ip` 为待探测地址。
+- NDP 的 `target_ip` 对应 Target Address。
+  在 [Redirect](https://www.rfc-editor.org/rfc/rfc4861.html#section-4.5) 中，
+  Target Address 指明到达 Destination Address 的下一跳。
+
 ## 以太网地址
 
-[`MacAddr`](../crates/thunderwall-common/src/mac.rs) 按报文顺序保存 6 个字节。解码用 `MacAddr::from_octets`，写入报文和 ARP 事件时用 `octets()`。
+[`MacAddr`](../crates/thunderwall-common/src/mac.rs) 按报文顺序保存 6 个字节。解码用 `MacAddr::from_octets`，写入报文时用 `octets()`。
 以太网帧先写目的地址，再写源地址。[`wire::ethernet_addresses`](../crates/thunderwall-common/src/wire.rs) 与 IP 辅助函数一致，返回 `(源地址, 目的地址)`。
 裸 IP 包沿用 `MacAddr::ZERO` 作为缺少以太网头时的源地址占位值。GRETAP 解封后采用内层以太网源地址。
 
@@ -55,7 +67,7 @@ assert_eq!(flow.to_wire().decode(), Some(flow));
 - **流 ID 和隧道 ID** 通过 `flow_id()` 和 [`hash::tunnel_identity`](../crates/thunderwall-common/src/hash.rs) 计算。稳定 ID 使用约定的字段顺序和网络字节序。Rust 内存布局和 `Hash` 实现可独立演进。
 - **RPC** 的 [`FlowKey`](../crates/thunderwall-rpc/src/flow.rs) 仍用 4 或 16 字节的原始网络序地址。`FlowKey::from(packet)` 负责编码，`PacketMeta::try_from(&key)` 调用 `common` 的地址解码器并检查端口、协议号和 VLAN。控制面返回校验错误，L2 忽略无效流键。
 - **DNS** 的 [64 字节缓存槽](../crates/thunderwall-dpi/src/dns_cache.rs) 通过 `common::ip::{ip_to_words, ip_from_words}` 存取地址。两个独立的版本字节可区分 `192.0.2.1`、`c000:201::` 和 `::ffff:192.0.2.1`。空槽的版本为零。
-- **ARP** 的 [`ArpInfo`](../crates/thunderwall-common/src/arp.rs) 在 XDP 与用户态共用报头解码。写入环形缓冲区时用 `to_wire()` 转成 20 字节的 `ArpSummaryEvent`。
+- **ARP** 的 [`ArpInfo`](../crates/thunderwall-common/src/arp.rs) 由用户态解析器从报文解码。XDP 根据 EtherType 和部署模式处理 ARP，跳过载荷解析。
 
 ## Rust 调用方迁移
 

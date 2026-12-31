@@ -5,16 +5,16 @@ use aya_ebpf::{
     bindings::xdp_action,
     helpers::bpf_ktime_get_ns,
     macros::{map, xdp},
-    maps::{Array, DevMap, HashMap, LpmTrie, LruHashMap, LruPerCpuHashMap, RingBuf, XskMap, lpm_trie::Key as LpmKey},
+    maps::{Array, DevMap, HashMap, LpmTrie, LruHashMap, LruPerCpuHashMap, XskMap, lpm_trie::Key as LpmKey},
     programs::XdpContext,
 };
 use core::net::Ipv4Addr;
 use thunderwall_common::{
-    AllowFlowState, AllowFlowVal, ArpInfo, ArpSummaryEvent, BlockFlowVal, CanonicalFlowKey, ConfigFlags, CtrlNotifyKey,
-    EtherType, FailMode, FlowStats, GlobalCfg, IpAddrPair, IpProto, Ipv6Extension, MAX_QUEUES_PER_PORT, MacAddr,
-    MonotonicSec, OverrideMap, RateBucket, RateLimitCfg, TcpFlags, VlanId, WireFlowKey, WorkerState,
+    AllowFlowState, AllowFlowVal, BlockFlowVal, CanonicalFlowKey, ConfigFlags, CtrlNotifyKey, EtherType, FailMode,
+    FlowStats, GlobalCfg, IpAddrPair, IpProto, Ipv6Extension, MAX_QUEUES_PER_PORT, MacAddr, MonotonicSec, OverrideMap,
+    RateBucket, RateLimitCfg, TcpFlags, VlanId, WireFlowKey, WorkerState,
     wire::{
-        ARP_IPV4_LEN, ETH_HDR_LEN, IPV4_FRAG_OFFSET_MASK, IPV4_MAX_HDR_LEN, IPV4_MF, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN,
+        ETH_HDR_LEN, IPV4_FRAG_OFFSET_MASK, IPV4_MAX_HDR_LEN, IPV4_MF, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN,
         MAX_IPV6_EXT_HEADERS, MAX_VLAN_TAGS, TCP_MIN_HDR_LEN, UDP_HDR_LEN, VLAN_HDR_LEN, ipv4_addresses,
         ipv6_addresses,
     },
@@ -117,9 +117,6 @@ static DEVMAP: DevMap = DevMap::with_max_entries(16, 0);
 #[map]
 static XSKMAP: XskMap = XskMap::with_max_entries(QUEUE_SLOTS, 0);
 
-#[map]
-static ARP_RINGBUF: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
-
 #[inline(always)]
 fn ptr_at<T>(ctx: &XdpContext, offset: usize) -> Result<*const T, ()> {
     let start = ctx.data();
@@ -163,19 +160,6 @@ fn apply_fail_mode(ctx: &XdpContext, cfg: &GlobalCfg) -> u32 {
 fn port_id(ctx: &XdpContext, cfg: &GlobalCfg) -> u32 {
     let ingress = unsafe { (*ctx.ctx).ingress_ifindex };
     if ingress == cfg.ifindex_b { 1 } else { 0 }
-}
-
-#[inline(always)]
-fn handle_arp(ctx: &XdpContext, offset: usize, vlan_id: u16, cfg: &GlobalCfg) -> u32 {
-    // Best-effort 20B ARP summary to Core 0; never blocks transparent forwarding.
-    if let Ok(arp) = ptr_at::<[u8; ARP_IPV4_LEN]>(ctx, offset)
-        && let Some(info) = ArpInfo::from_header(unsafe { &*arp }, vlan_id)
-        && let Some(mut entry) = ARP_RINGBUF.reserve::<ArpSummaryEvent>(0)
-    {
-        entry.write(info.to_wire());
-        entry.submit(0);
-    }
-    bypass_action(ctx, cfg)
 }
 
 #[inline(always)]
@@ -501,7 +485,7 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
     }
 
     if eth_type == EtherType::ARP {
-        return Ok(handle_arp(ctx, offset, vlan_id, &cfg));
+        return Ok(bypass_action(ctx, &cfg));
     }
 
     let now_ns = unsafe { bpf_ktime_get_ns() };

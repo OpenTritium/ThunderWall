@@ -1,6 +1,6 @@
 //! Live `thunderwall-ebpf` loader + multi-queue TPC `AF_XDP` coordinator daemon.
 //!
-//! Loads the Aya eBPF ELF (`thunderwall_xdp`), pins/reuses all 23 maps and XDP `bpf_link`s under
+//! Loads the Aya eBPF ELF (`thunderwall_xdp`), pins/reuses registered maps and XDP `bpf_link`s under
 //! bpffs, spawns lock-free per-queue L1 workers (plus an optional dedicated cross-queue fragment
 //! worker), loads the `BPF_PROG_TYPE_SYSCALL` atomic eviction helper, and drives Core 0 control
 //! plane / telemetry / `--watch-dir` coordination.

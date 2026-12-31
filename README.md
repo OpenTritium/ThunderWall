@@ -30,7 +30,7 @@ thunderwall/
 │   ├── thunderwall-rpc/        # ConnectRPC 0.10 + buffa 0.9 (default = ["server"]), hyper /metrics, rustls+ring mTLS rotation, reverse NAT tunnel, tracing
 │   ├── thunderwall-wasm/       # Optional zero-import Wasmtime Tier B runtime & tw-wasm-pack (clap/sha2/tempfile, 0644 AOT output)
 │   └── thunderwall-l2/         # Optional Tier C sidecar (thunderwall-rpc default-features = false, lru, hyper webhook, clap, tracing)
-├── crates/thunderwall-ebpf/    # Excluded crate (separate Cargo.lock): Aya 0.3 XDP fast path (23 maps, bpfel-unknown-none)
+├── crates/thunderwall-ebpf/    # Excluded crate (separate Cargo.lock): Aya 0.3 XDP fast path (bpfel-unknown-none)
 ├── deploy/docker/              # Multi-stage Dockerfile & minimal-cap docker-compose.yml
 ├── examples/presets/           # Low-FP Shadow/Enforce baseline rules.conf templates
 ├── plugins/tier-b/             # Official 10-plugin zero-import Tier B Wasm pack (.wat)
@@ -49,7 +49,7 @@ The root workspace unifies all **10 host crates** (with `default-members` set to
 
 ## Capabilities
 
-- **L0 eBPF XDP (`thunderwall-ebpf`)**: 23-map `aya-ebpf 0.3` XDP program (`XDP_DRV`), `DEVMAP` zero-copy Tier 1B forwarding, separated `ALLOW_FLOW_MAP` / `BLOCK_FLOW_MAP`, `FLOW_STATS_MAP` (`PERCPU_HASH`), `OVERRIDE_*` bitmask fast-skip, `STAGE0_DENY`/`STAGE0_BYPASS`/`IP_TAG_V4_MAP`/`STAGE0_RATE_V4`, and explicit `bpffs` link + map pinning with zero-loss hot restarts.
+- **L0 eBPF XDP (`thunderwall-ebpf`)**: `aya-ebpf 0.3` XDP program (`XDP_DRV`), `DEVMAP` zero-copy Tier 1B forwarding, separated `ALLOW_FLOW_MAP` / `BLOCK_FLOW_MAP`, `FLOW_STATS_MAP` (`PERCPU_HASH`), `OVERRIDE_*` bitmask fast-skip, `STAGE0_DENY`/`STAGE0_BYPASS`/`IP_TAG_V4_MAP`/`STAGE0_RATE_V4`, and explicit `bpffs` link + map pinning with zero-loss hot restarts.
 - **L1 Data Plane (`thunderwall-io`, `thunderwall-dpi`, `thunderwall-policy`, `thunderwall-engine`)**:
   - Multi-queue symmetric RSS TPC `AF_XDP` workers (`XDP_COPY`, `XDP_SHARED_UMEM`, `PromiscGuard`, CPU pinning; modularized under `afxdp_linux/` and `worker/`) plus dedicated `tw-frag` cross-queue IPv4/IPv6 fragment reassembly and zero-heap egress re-fragmentation (`<= 1500B` MTU, atomic batch TX; `frag_bridge/`).
   - Bounded `GRE`/`IPIP`/`6in4`/`6in6` decapsulation (max 2 layers, fail-closed beyond 2), `JA4T` TCP SYN fingerprinting, RFC 4861 `NDP` Rogue RA / `mac_mismatch`, `DNS`/`DNSSEC` metadata (no cryptographic `RRSIG` verification), plaintext HTTP/1.1 Keep-Alive smuggling signals (`httparse`-backed: `host_conflict`, `cl_te_conflict`, `invalid_ctl`, bounded `path_traversal`), zero-state `FET`, `SSH`/`WireGuard`/`OpenVPN` outer detectors, TLS 1.2/1.3 (`tls/`: `SNI`/`ALPN`/`JA4`/`has_ech`), and QUIC v1/v2 Initial decryption with bidirectional confirmation and passive `QuicCidTable` migration tracking (`quic/`).

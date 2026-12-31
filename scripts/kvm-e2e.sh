@@ -23,7 +23,7 @@ Runs all 6 live Debian 13 KVM verification scenarios against a snapshot boot:
   1. tw-wasm-pack build/verify + 0644 permissions across all 10 Tier B plugins
   2. Linux 6.12 BPF verifier + XDP_DRV attach + BPF_PROG_TYPE_SYSCALL + unpin
      + split IPv4 fragments across two queues with tc and check TX ownership
-  3. SIGKILL Fail-Open survival + zero-detach hot-restart (reused=23/replaced)
+  3. SIGKILL Fail-Open survival + zero-detach hot-restart (reuse all maps and replace both links)
      + RPC snapshot, dataset publication and LKG recovery after restart
      + hyper /healthz & /metrics + thunderwall-l2 eager 413 & /v1/ban override
   4. Live TCP L0 ALLOW_FLOW_MAP offload + --watch-dir @evict_existing true
@@ -267,7 +267,11 @@ rm -rf /sys/fs/bpf/tw_w6_drv /tmp/tw-e2e/s2.log
   >/tmp/tw-e2e/s2.log 2>&1 &
 LOADER_PID=$!
 wait_for_log /tmp/tw-e2e/s2.log "^READY " "${LOADER_PID}"
-grep -q "BPF_MAPS .*pinned=23 reused=0 created=23" /tmp/tw-e2e/s2.log
+# Use the actual cold-start pins as the expected count for both startup modes.
+map_pins=(/sys/fs/bpf/tw_w6_drv/maps/*)
+[[ -e "${map_pins[0]}" ]]
+map_count="${#map_pins[@]}"
+grep -q "BPF_MAPS .*pinned=${map_count} reused=0 created=${map_count}$" /tmp/tw-e2e/s2.log
 grep -q "EVICT_PROG mode=bpf_syscall" /tmp/tw-e2e/s2.log
 grep -q "XDP_LINK iface=tw_a action=attached mode=Driver" /tmp/tw-e2e/s2.log
 grep -q "XDP_LINK iface=tw_b action=attached mode=Driver" /tmp/tw-e2e/s2.log
@@ -280,7 +284,7 @@ grep -q "STOP reason=signal" /tmp/tw-e2e/s2.log
 echo "SCENARIO2_XDP_DRV_OK"
 
 setup_veth_pair
-echo "--- Scenario 3: SIGKILL Fail-Open + hot-restart reused=23/replaced + hyper + L2 413/ban ---"
+echo "--- Scenario 3: SIGKILL Fail-Open + hot-restart reused=${map_count}/replaced + hyper + L2 413/ban ---"
 rm -rf /sys/fs/bpf/tw_w6_hot /tmp/tw-e2e/tw.sock /tmp/tw-e2e/s3a.log /tmp/tw-e2e/s3b.log /tmp/tw-e2e/l2.log
 /tmp/tw-e2e/thunderwall-loader \
   --mode inline \
@@ -296,7 +300,7 @@ rm -rf /sys/fs/bpf/tw_w6_hot /tmp/tw-e2e/tw.sock /tmp/tw-e2e/s3a.log /tmp/tw-e2e
   >/tmp/tw-e2e/s3a.log 2>&1 &
 LOADER_PID=$!
 wait_for_log /tmp/tw-e2e/s3a.log "^READY " "${LOADER_PID}"
-grep -q "BPF_MAPS .*pinned=23 reused=0 created=23" /tmp/tw-e2e/s3a.log
+grep -q "BPF_MAPS .*pinned=${map_count} reused=0 created=${map_count}$" /tmp/tw-e2e/s3a.log
 grep -q "EVICT_PROG mode=bpf_syscall" /tmp/tw-e2e/s3a.log
 
 python3 - <<'PY'
@@ -401,7 +405,7 @@ rm -f /tmp/tw-e2e/tw.sock
   >/tmp/tw-e2e/s3b.log 2>&1 &
 LOADER_PID=$!
 wait_for_log /tmp/tw-e2e/s3b.log "^READY " "${LOADER_PID}"
-grep -q "BPF_MAPS .*pinned=23 reused=23 created=0" /tmp/tw-e2e/s3b.log
+grep -q "BPF_MAPS .*pinned=${map_count} reused=${map_count} created=0$" /tmp/tw-e2e/s3b.log
 grep -q "XDP_LINK iface=tw_a action=replaced" /tmp/tw-e2e/s3b.log
 grep -q "XDP_LINK iface=tw_b action=replaced" /tmp/tw-e2e/s3b.log
 python3 /tmp/tw-e2e/check_snapshot.py restored

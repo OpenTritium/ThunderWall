@@ -14,7 +14,7 @@
 | 交付形态 | 基础镜像 / 体系 | 定位与适用场景 | 更新与回滚模型 |
 | :--- | :--- | :--- | :--- |
 | **PVE 虚拟磁盘 / 裸金属版（首选）** | **Fedora `bootc`**（`quay.io/fedora/fedora-bootc:45`，CI 按 digest 锁定）+ **全栈 `systemd`**（`systemd-boot` UEFI + `systemd-networkd` + `systemd-resolved` + `systemd-timesyncd`）+ `greenboot` + `bootc-image-builder` | PVE 专用边界网关 VM（`qcow2`，OVMF UEFI + EFI Disk）与裸金属工控机（`raw`），自带 `cloud-init` 与 `qemu-guest-agent`（移除 `NetworkManager` / `firewalld` / `chrony`） | OCI 分层增量拉取 + `bootc-fetch-apply-updates.timer` + `greenboot` 业务自检 + Watchdog 自动回滚 |
-| **Docker / OCI 容器版** | **Ubuntu 26.04 LTS**（`ubuntu:26.04`，CI 按 digest 锁定） | 专用轻量网关主机、CI 快速打包、与既有容器生态集成 | CI 定时随安全基础镜像重建 + `docker compose` Zero-Detach 滚动热替换（`reused=23 created=0`） |
+| **Docker / OCI 容器版** | **Ubuntu 26.04 LTS**（`ubuntu:26.04`，CI 按 digest 锁定） | 专用轻量网关主机、CI 快速打包、与既有容器生态集成 | CI 定时随安全基础镜像重建 + `docker compose` Zero-Detach 滚动热替换（复用全部已注册的 map） |
 
 > [!NOTE]
 > **关于 “Ubuntu 26 slim” 镜像 tag 的核实说明**：Docker Hub 官方仓库并**不存在** `ubuntu:26.04-slim` tag（`*-slim` 是 Debian 的命名习惯，如当前 [Dockerfile](../deploy/docker/Dockerfile) 使用的 `debian:trixie-slim`）。Ubuntu 26.04 LTS（*Resolute Raccoon*，标准安全支持至 2031 年，搭载 glibc 2.43，底层推进 `sudo-rs` / `rust-coreutils` 等内存安全化）官方提供由 **Rockcraft** 构建的精简基础镜像 `ubuntu:26.04`（体量与 `debian:trixie-slim` 同量级）。因此 Docker 线直接迁移至 `ubuntu:26.04`；后续 Phase 4 可针对零特权 sidecar `thunderwall-l2` 进一步评估 Chiseled Ubuntu / distroless 变体。
@@ -32,7 +32,7 @@
 | `/etc/thunderwall/` | 持久化可配置 | `--watch-dir` 目录（`rules.conf`、`ip_tag_v4.list`、`stage0_deny.list`、TLS/mTLS 凭证与环境文件） |
 | `/var/lib/thunderwall/lkg/` | 持久化可写 | `--lkg-dir` 目录，原子保存 `policy.lkg` 与 `datasets.lkg` 供冷启动恢复 |
 | `/run/thunderwall/control.sock` | `0o600` 运行时 | ConnectRPC Unix Domain Socket |
-| `/sys/fs/bpf/thunderwall/` | `bpffs` | Pinned `bpf_link`s（`links/xdp_<ifname>`）与全部 23 张 eBPF Maps（`maps/<MAP_NAME>`） |
+| `/sys/fs/bpf/thunderwall/` | `bpffs` | Pinned `bpf_link`s（`links/xdp_<ifname>`）与全部已注册的 eBPF maps（`maps/<MAP_NAME>`） |
 
 ---
 
@@ -53,7 +53,7 @@ flowchart TD
     SIGN["cosign 镜像签名并推送 OCI Registry (ghcr.io)"]
 
     subgraph DEPLOY["节点部署与自愈更新"]
-        DOCKER["Docker 宿主: Zero-Detach 滚动升级 (reused=23 / action=replaced)"]
+        DOCKER["Docker 宿主: Zero-Detach 滚动升级 (复用全部 map / action=replaced)"]
         BOOTC["Fedora bootc 节点: bootc-fetch-apply-updates.timer 增量拉取"]
         GB["greenboot 业务自检 + PVE QEMU/硬件 Watchdog"]
         BOOTC -->|"切换重启"| GB
@@ -96,7 +96,7 @@ flowchart TD
    - Ubuntu 26.04 默认推进 `rust-coreutils` 与 `sudo-rs`，迁移后需在真实 `ubuntu:26.04` 容器/VM 中完整验证所有安装、入口与冒烟脚本，避免极少数 GNU 参数差异影响运维脚本。
 3. **补丁保鲜与零拆链滚动升级**：
    - 依赖 CI 定时任务检测上游 `ubuntu:26.04` digest 变更并自动重打推送（替代在容器内运行 `apt upgrade`）。
-   - 节点侧继续遵循 [deployment-runbook.md](deployment-runbook.md) 的 Zero-Detach 升级序列：`SIGTERM` 保留 pinned `bpf_link` 与 23 张 maps → 新容器校验 `reused=23 created=0` 并经 `bpf_link_update` 原子替换（`action=replaced`）。
+   - 节点侧继续遵循 [deployment-runbook.md](deployment-runbook.md) 的 Zero-Detach 升级序列：`SIGTERM` 保留 pinned `bpf_link` 与全部已注册的 map → 新容器校验 `reused` 等于 `pinned` 且 `created=0` 并经 `bpf_link_update` 原子替换（`action=replaced`）。
 4. **后续精简方向（Phase 4 可选）**：
    - 主容器因需调用 `nft` 与运维辅助命令保持 `ubuntu:26.04`；`thunderwall-l2` 无内核特权依赖，可在稳定后评估迁移至 Chiseled Ubuntu 或 distroless 基础镜像。
 
@@ -170,7 +170,7 @@ deploy/bootc/
 | `/var/lib/thunderwall/lkg/` | `/var` 持久化 | **跨升级与回滚严格保留**；保存 `policy.lkg` / `datasets.lkg` 供断网冷启动恢复 |
 | `/var/log/journal` | `/var` 持久化（`SystemMaxUse=256M`） | 保留崩前 `journalctl -b -1` 诊断记录，同时防止写爆磁盘 |
 | `/run/thunderwall/` | tmpfs 运行时 | 存放 `0o600` `control.sock`，重启重建 |
-| `/sys/fs/bpf/thunderwall/` | `bpffs` | 跨 `thunderwall-loader` 热重启保留 23 张 maps；整机重启后由启动服务重建 |
+| `/sys/fs/bpf/thunderwall/` | `bpffs` | 跨 `thunderwall-loader` 热重启保留全部已注册的 map；整机重启后由启动服务重建 |
 
 > [!WARNING]
 > **`bootc rollback` 对 `/etc` 与 `/var` 的语义差异**：`bootc rollback` 仅重排 bootloader 启动项回到上一代 deployment，不会把故障代对 `/etc` 的新改动合并回去，而 `/var` 会严格跨回滚保留。因此**任何必须在回滚后仍保持最新的动态规则、数据集或 `LKG` 状态，应锚定在 `/var/lib/thunderwall/` 下**。
@@ -199,7 +199,7 @@ deploy/bootc/
 - **已配置网关强制校验**：
   1. OOB 管理口与数据面网卡均处于预期链路状态；
   2. `thunderwall.service` 处于 `active`；
-  3. `/sys/fs/bpf/thunderwall/maps/` 下全部 23 张 pinned maps 与 `links/xdp_<ifname>` 存在且就绪（或 NFQUEUE 模式下对应 `nft` 表就绪）；
+  3. `/sys/fs/bpf/thunderwall/maps/` 下[`PinnedMap::ALL`](../crates/thunderwall-common/src/maps.rs) 中的全部 map 与 `links/xdp_<ifname>` 存在且就绪（或 NFQUEUE 模式下对应 `nft` 表就绪）；
   4. 本地 `GET /healthz` 返回 HTTP `200`（如启用 `--features rpc` 指标端口）。
 - **Watchdog 协同**：PVE VM 配置 QEMU Watchdog（`i6300esb`），裸金属启用硬件 Watchdog 并配 `RuntimeWatchdogSec`。新版本若内核 panic、卡死或连续未通过 `greenboot` 检查，系统自动触发 **`bootc rollback`** 回退至上一代完好镜像恢复上线。
 
@@ -302,7 +302,7 @@ PVE VM 冷启动耗时主要来自引导菜单等待、臃肿 `initramfs`、网�
 - [ ] 将 [deploy/docker/Dockerfile](../deploy/docker/Dockerfile) 的 `builder`、`runtime-base`、`l2-base` 切换至 `ubuntu:26.04`（保持 `runtime`、`runtime-prebuilt`［默认］、`l2`、`l2-prebuilt` 四个 target 名不变）。
 - [ ] 按需补充 `tw-wasm-pack` 产物复制或可选构建参数，保证 `.cwasm` 权限为 `0644`。
 - [ ] 同步更新 [deploy/docker/docker-compose.yml](../deploy/docker/docker-compose.yml) 与相关注释（明确宿主 glibc `<= 2.43` 约束）。
-- [ ] **验收标准**：4 个 Docker target 全部构建成功；在真实 Ubuntu 26.04 / Linux 7.0 KVM 环境跑通 [scripts/kvm-e2e.sh](../scripts/kvm-e2e.sh)（输出 `KVM_E2E_ALL_PASS`），并验证 `rust-coreutils` / `sudo-rs` 下脚本无兼容性问题；完成一次 Zero-Detach 容器热替换（`reused=23 created=0`、`action=replaced`）。
+- [ ] **验收标准**：4 个 Docker target 全部构建成功；在真实 Ubuntu 26.04 / Linux 7.0 KVM 环境跑通 [scripts/kvm-e2e.sh](../scripts/kvm-e2e.sh)（输出 `KVM_E2E_ALL_PASS`），并验证 `rust-coreutils` / `sudo-rs` 下脚本无兼容性问题；完成一次 Zero-Detach 容器热替换（`reused` 等于 `pinned`、`created=0`、`action=replaced`）。
 
 ### Phase 2：Fedora `bootc` 骨架、全栈 `systemd` 与 PVE `qcow2` 出包
 - [ ] 创建 `deploy/bootc/` 目录及 `Containerfile`、`config.toml`（`systemd-boot` UEFI，PVE 须配置 `BIOS = OVMF (UEFI)` + EFI Disk）、`dracut/`、`network/`、`resolved/`、`cloud-init/`、`sysctl.d/`、`systemd/*`、`selinux/thunderwall.te`。
@@ -340,7 +340,7 @@ PVE VM 冷启动耗时主要来自引导菜单等待、臃肿 `initramfs`、网�
 | **移除 `NetworkManager` 后未配置 `cloud-init` renderer** | 首次启动无法从 PVE `cloud-init` 注入 OOB 网络配置导致失联 | 镜像内预置 `deploy/bootc/cloud-init/90-networkd.cfg`（`network.renderers: [networkd]`）并在 Phase 2 KVM 中实测 |
 | **`bootc rollback` 会将 `/etc` 回退至上一代快照** | 回滚后丢失故障代期间对 `/etc` 的新改动 | 明确 `/etc` vs `/var` 边界：需跨回滚保留的动态规则、数据集与 LKG 统一锚定在 `/var/lib/thunderwall/` 下 |
 | **Fedora SELinux `enforcing` 拦截 eBPF / `AF_XDP` / `nft`** | `thunderwall.service` 启动失败 | 编写并随镜像交付最小 `deploy/bootc/selinux/thunderwall.te`，并在 Phase 2 KVM 门禁中强制于 `enforcing` 模式下验证 |
-| **首次开机未配置网卡时 `greenboot` 误判失败** | 刚导入的 PVE 镜像陷入循环回滚 | 健康检查脚本显式区分“未初始化首启（放行等待 `cloud-init`/配置）”与“已配置网关（强校验 23 maps / XDP / `/healthz`）” |
+| **首次开机未配置网卡时 `greenboot` 误判失败** | 刚导入的 PVE 镜像陷入循环回滚 | 健康检查脚本显式区分“未初始化首启（放行等待 `cloud-init`/配置）”与“已配置网关（强校验全部已注册的 map / XDP / `/healthz`）” |
 | **上游 Fedora / Ubuntu 内核 BPF verifier 变更** | `aya-ebpf 0.3` 旧式 `maps` 段或 `syscall_evict.rs`（`BPF_PROG_TYPE_SYSCALL`）加载失败 | **CI 强制先过 `scripts/kvm-e2e.sh` 才允许签名推 `:stable`**；坏内核直接在 CI 阻断 |
 | **单机无 Bypass 串接网关半夜自动重启** | 业务遭遇非预期 5–8 秒闪断 | 节点端默认仅启用后台自动 stage（`bootc upgrade`），仅在双机 HA / 硬件 Bypass / 旁路场景显式开启错峰 `--apply` 自动重启 |
 
