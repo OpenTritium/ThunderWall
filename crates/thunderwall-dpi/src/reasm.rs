@@ -166,7 +166,6 @@ impl ReasmPage {
 struct SrcQuotaEntry {
     src_id: u64,
     pages_used: u32,
-    tombstone: bool,
 }
 
 impl SrcQuotaEntry {
@@ -478,11 +477,11 @@ impl ReasmSlab {
         let start = self.src_hash(src_id);
         for step in 0..self.src_quotas.len() {
             let entry = self.src_quotas[(start + step) & self.src_mask];
-            if entry.is_active() && entry.src_id == src_id {
-                return entry.pages_used as usize;
-            }
-            if !entry.is_active() && !entry.tombstone {
+            if !entry.is_active() {
                 return 0;
+            }
+            if entry.src_id == src_id {
+                return entry.pages_used as usize;
             }
         }
         0
@@ -490,7 +489,6 @@ impl ReasmSlab {
 
     fn add_source_pages(&mut self, src_id: u64, delta: u32) {
         let start = self.src_hash(src_id);
-        let mut insert_idx: Option<usize> = None;
         for step in 0..self.src_quotas.len() {
             let idx = (start + step) & self.src_mask;
             let entry = &mut self.src_quotas[idx];
@@ -498,19 +496,13 @@ impl ReasmSlab {
                 entry.pages_used += delta;
                 return;
             }
-            if !entry.is_active() && insert_idx.is_none() {
-                insert_idx = Some(idx);
+            if !entry.is_active() {
+                *entry = SrcQuotaEntry {
+                    src_id,
+                    pages_used: delta,
+                };
+                return;
             }
-            if !entry.is_active() && !entry.tombstone {
-                break;
-            }
-        }
-        if let Some(idx) = insert_idx {
-            self.src_quotas[idx] = SrcQuotaEntry {
-                src_id,
-                pages_used: delta,
-                tombstone: false,
-            };
         }
     }
 
@@ -519,17 +511,37 @@ impl ReasmSlab {
         for step in 0..self.src_quotas.len() {
             let idx = (start + step) & self.src_mask;
             let entry = &mut self.src_quotas[idx];
-            if entry.is_active() && entry.src_id == src_id {
+            if !entry.is_active() {
+                return;
+            }
+            if entry.src_id == src_id {
                 entry.pages_used = entry.pages_used.saturating_sub(delta);
                 if entry.pages_used == 0 {
-                    entry.src_id = 0;
-                    entry.tombstone = true;
+                    self.remove_source_quota_at(idx);
                 }
                 return;
             }
-            if !entry.is_active() && !entry.tombstone {
+        }
+    }
+
+    // Backward-shift deletion avoids tombstones so probe chains stay short under endless churn.
+    fn remove_source_quota_at(&mut self, mut hole: usize) {
+        let mask = self.src_mask;
+        let mut next = (hole + 1) & mask;
+        loop {
+            let entry = self.src_quotas[next];
+            if !entry.is_active() {
+                self.src_quotas[hole] = SrcQuotaEntry::default();
                 return;
             }
+            let ideal = self.src_hash(entry.src_id);
+            let dist_next = next.wrapping_sub(ideal) & mask;
+            let dist_hole = hole.wrapping_sub(ideal) & mask;
+            if dist_hole < dist_next {
+                self.src_quotas[hole] = entry;
+                hole = next;
+            }
+            next = (next + 1) & mask;
         }
     }
 }
@@ -689,5 +701,52 @@ mod tests {
         assert_eq!(n, 1510);
         assert!(out[..10].iter().all(|&b| b == b'a'));
         assert!(out[10..n].iter().all(|&b| b == b'b'));
+    }
+
+    #[test]
+    fn source_quota_churn_leaves_no_tombstones_and_preserves_collision_chains() {
+        let mut slab = ReasmSlab::with_limits(8, DEFAULT_MAX_FLOW_BYTES, Some(2));
+        let cap = slab.src_quotas.len();
+        let page = [b'q'; PAGE_SIZE];
+
+        for src_id in 1..=(4 * cap as u64) {
+            let mut stream = ReasmStream::for_source(src_id);
+            assert_eq!(slab.push(&mut stream, 0, &page).unwrap(), PAGE_SIZE);
+            slab.release(&mut stream);
+        }
+        assert_eq!(slab.free_pages(), 8);
+        assert!(
+            slab.src_quotas
+                .iter()
+                .all(|e| !e.is_active() && e.src_id == 0)
+        );
+
+        // Verify fresh insertions still enforce quota properly, including hash-colliding src_ids.
+        let mut colliding = Vec::new();
+        let target_bucket = slab.src_hash(1);
+        let mut cand = 2u64;
+        while colliding.len() < 3 {
+            if slab.src_hash(cand) == target_bucket {
+                colliding.push(cand);
+            }
+            cand += 1;
+        }
+        let mut s0 = ReasmStream::for_source(colliding[0]);
+        let mut s1 = ReasmStream::for_source(colliding[1]);
+        let mut s2 = ReasmStream::for_source(colliding[2]);
+        assert_eq!(slab.push(&mut s0, 0, &page).unwrap(), PAGE_SIZE);
+        assert_eq!(slab.push(&mut s1, 0, &page).unwrap(), PAGE_SIZE);
+        assert_eq!(slab.push(&mut s2, 0, &page).unwrap(), PAGE_SIZE);
+        slab.release(&mut s0);
+        // s1 and s2 must remain findable across the shifted probe chain.
+        assert_eq!(slab.source_pages_used(colliding[1]), 1);
+        assert_eq!(slab.source_pages_used(colliding[2]), 1);
+        slab.release(&mut s1);
+        slab.release(&mut s2);
+        assert!(
+            slab.src_quotas
+                .iter()
+                .all(|e| !e.is_active() && e.src_id == 0)
+        );
     }
 }

@@ -130,7 +130,7 @@ impl CacheSlot {
         }
         if self
             .seq
-            .compare_exchange(s, s.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
             return false;
@@ -249,6 +249,8 @@ impl DnsCache {
                 let remaining = cur.expire_sec.elapsed_since(now_sec);
                 if cur.domain_hash == entry.domain_hash
                     && cur.etld1_hash == entry.etld1_hash
+                    && cur.flags == (entry.flags | FLAG_VALID)
+                    && cur.expire_sec == entry.expire_sec
                     && remaining > ttl_sec / 2
                 {
                     return false;
@@ -349,5 +351,45 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn updating_flags_or_expire_sec_on_existing_entry_takes_effect() {
+        let cache = DnsCache::new(16, 42);
+        let entry = DnsEntry {
+            client_ip: ip4(1),
+            resolved_ip: ip4(2),
+            domain_hash: DomainHash::new(0xaaa),
+            etld1_hash: Etld1Hash::new(0xbbb),
+            expire_sec: MonotonicSec::new(160),
+            flags: 0,
+        };
+        assert!(cache.insert(entry, MonotonicSec::new(100), 60));
+
+        // Changing flags with the same expire_sec and >50% TTL left must write through.
+        let flagged = DnsEntry {
+            flags: 0x04,
+            ..entry
+        };
+        assert!(cache.insert(flagged, MonotonicSec::new(110), 60));
+        let got = cache
+            .lookup(ip4(1), ip4(2), MonotonicSec::new(110))
+            .unwrap();
+        assert_eq!(got.flags, 0x04 | FLAG_VALID);
+
+        // Unchanged entry with >50% TTL left is still skipped.
+        assert!(!cache.insert(flagged, MonotonicSec::new(115), 60));
+
+        // Changing expire_sec with the same flags and >50% TTL left also writes through.
+        let extended = DnsEntry {
+            expire_sec: MonotonicSec::new(190),
+            ..flagged
+        };
+        assert!(cache.insert(extended, MonotonicSec::new(115), 60));
+        let got = cache
+            .lookup(ip4(1), ip4(2), MonotonicSec::new(115))
+            .unwrap();
+        assert_eq!(got.expire_sec, MonotonicSec::new(190));
+        assert_eq!(got.flags, 0x04 | FLAG_VALID);
     }
 }

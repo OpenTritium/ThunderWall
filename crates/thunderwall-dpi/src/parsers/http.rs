@@ -116,9 +116,6 @@ pub fn parse_http1_request(payload: &[u8]) -> HttpParseStatus<'_> {
                         invalid_ctl = true;
                     }
                     let val_utf8 = core::str::from_utf8(raw_val).ok();
-                    if !val_bad_ctl && val_utf8.is_none() {
-                        return HttpParseStatus::NotHttp;
-                    }
 
                     if name.eq_ignore_ascii_case(b"host") {
                         if let Some(val) = val_utf8 {
@@ -129,6 +126,8 @@ pub fn parse_http1_request(payload: &[u8]) -> HttpParseStatus<'_> {
                             } else {
                                 host = Some(val);
                             }
+                        } else {
+                            invalid_ctl = true;
                         }
                     } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
                         has_transfer_encoding = true;
@@ -145,25 +144,30 @@ pub fn parse_http1_request(payload: &[u8]) -> HttpParseStatus<'_> {
                         }
                     } else if name.eq_ignore_ascii_case(b"content-length") {
                         has_content_length = true;
-                        if !val_bad_ctl && let Some(val) = val_utf8 {
-                            if val.is_empty() {
-                                return HttpParseStatus::NotHttp;
-                            }
-                            for part in val.split(',') {
-                                let item = part.trim_matches(|c: char| c == ' ' || c == '\t');
-                                if item.is_empty() || !item.bytes().all(|b| b.is_ascii_digit()) {
+                        if !val_bad_ctl {
+                            if let Some(val) = val_utf8 {
+                                if val.is_empty() {
                                     return HttpParseStatus::NotHttp;
                                 }
-                                let Ok(len) = item.parse::<u64>() else {
-                                    return HttpParseStatus::NotHttp;
-                                };
-                                if let Some(prev) = content_length {
-                                    if prev != len {
-                                        cl_te_conflict = true;
+                                for part in val.split(',') {
+                                    let item = part.trim_matches(|c: char| c == ' ' || c == '\t');
+                                    if item.is_empty() || !item.bytes().all(|b| b.is_ascii_digit())
+                                    {
+                                        return HttpParseStatus::NotHttp;
                                     }
-                                } else {
-                                    content_length = Some(len);
+                                    let Ok(len) = item.parse::<u64>() else {
+                                        return HttpParseStatus::NotHttp;
+                                    };
+                                    if let Some(prev) = content_length {
+                                        if prev != len {
+                                            cl_te_conflict = true;
+                                        }
+                                    } else {
+                                        content_length = Some(len);
+                                    }
                                 }
+                            } else {
+                                invalid_ctl = true;
                             }
                         }
                     }
@@ -630,5 +634,30 @@ mod tests {
             assert!(!facts.path_traversal, "unexpected traversal for {ok_uri}");
             assert!(!facts.invalid_ctl, "unexpected invalid_ctl for {ok_uri}");
         }
+    }
+
+    #[test]
+    fn tolerates_obs_text_in_arbitrary_headers_and_flags_non_utf8_host_or_cl() {
+        let req_obs =
+            b"GET /../etc/passwd HTTP/1.1\r\nHost: evil.example\r\nX-Obs: \xff\xfe\r\n\r\n";
+        let HttpParseStatus::Complete(f_obs) = parse_http1_request(req_obs) else {
+            panic!("expected Complete for obs-text in arbitrary header");
+        };
+        assert_eq!(f_obs.host, Some("evil.example"));
+        assert!(f_obs.path_traversal);
+        assert!(!f_obs.invalid_ctl);
+
+        let req_bad_host = b"GET / HTTP/1.1\r\nHost: \xff\xfe\r\n\r\n";
+        let HttpParseStatus::Complete(f_host) = parse_http1_request(req_bad_host) else {
+            panic!("expected Complete for non-UTF8 Host header");
+        };
+        assert!(f_host.invalid_ctl);
+        assert_eq!(f_host.host, None);
+
+        let req_bad_cl = b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: \xff\xfe\r\n\r\n";
+        let HttpParseStatus::Complete(f_cl) = parse_http1_request(req_bad_cl) else {
+            panic!("expected Complete for non-UTF8 Content-Length header");
+        };
+        assert!(f_cl.invalid_ctl);
     }
 }

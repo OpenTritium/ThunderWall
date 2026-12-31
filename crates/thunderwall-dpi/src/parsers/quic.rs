@@ -396,17 +396,10 @@ impl QuicCryptoReasm {
         if data.is_empty() {
             return Ok(self.contiguous_len);
         }
-        let Some(end) = offset.checked_add(data.len()) else {
-            self.truncated = true;
-            return Err(QuicError::Truncated);
-        };
-        if end > MAX_QUIC_CRYPTO_BYTES {
-            self.truncated = true;
-            return Err(QuicError::Truncated);
-        }
-
-        // First pass checks conflicts so a rejected write leaves buffer and bitmap unchanged.
-        for (idx, &byte) in data.iter().enumerate() {
+        // First pass checks conflicts on the in-bounds prefix before rejecting oversized writes,
+        // so padding past MAX_QUIC_CRYPTO_BYTES cannot hide an overlap attack.
+        let check_len = data.len().min(MAX_QUIC_CRYPTO_BYTES.saturating_sub(offset));
+        for (idx, &byte) in data[..check_len].iter().enumerate() {
             let pos = offset + idx;
             let word = pos / 64;
             let bit = 1u64 << (pos % 64);
@@ -414,6 +407,15 @@ impl QuicCryptoReasm {
                 self.overlap_detected = true;
                 return Err(QuicError::OverlapDetected);
             }
+        }
+
+        let Some(end) = offset.checked_add(data.len()) else {
+            self.truncated = true;
+            return Err(QuicError::Truncated);
+        };
+        if end > MAX_QUIC_CRYPTO_BYTES {
+            self.truncated = true;
+            return Err(QuicError::Truncated);
         }
 
         for (idx, &byte) in data.iter().enumerate() {
@@ -437,14 +439,14 @@ impl QuicCryptoReasm {
         while self.contiguous_len < MAX_QUIC_CRYPTO_BYTES {
             let word = self.contiguous_len / 64;
             let bit_idx = self.contiguous_len % 64;
-            if bit_idx == 0 && self.bitmap[word] == u64::MAX {
-                self.contiguous_len += 64;
-                continue;
-            }
-            if (self.bitmap[word] & (1u64 << bit_idx)) == 0 {
+            let shifted = self.bitmap[word] >> bit_idx;
+            let avail_in_word = (!shifted).trailing_zeros() as usize;
+            let max_in_word = 64 - bit_idx;
+            let step = avail_in_word.min(max_in_word);
+            self.contiguous_len += step;
+            if step < max_in_word {
                 break;
             }
-            self.contiguous_len += 1;
         }
     }
 
@@ -470,10 +472,16 @@ impl QuicCryptoReasm {
         }
 
         let mut offset = 0usize;
+        let mut saw_coalesced_zero_rtt = false;
         while offset < packet.len() {
             let slice = &packet[offset..];
-            if classify_quic_packet(slice) != QuicPacketKind::Initial {
-                break;
+            match classify_quic_packet(slice) {
+                QuicPacketKind::Initial => {}
+                QuicPacketKind::ZeroRtt => {
+                    saw_coalesced_zero_rtt = true;
+                    break;
+                }
+                _ => break,
             }
             match self.process_single_initial(slice) {
                 Ok(consumed) => offset += consumed,
@@ -481,7 +489,10 @@ impl QuicCryptoReasm {
             }
         }
 
-        self.try_parse_client_hello(ja4_out, scratch)
+        match self.try_parse_client_hello(ja4_out, scratch) {
+            QuicInitialOutcome::NeedMore if saw_coalesced_zero_rtt => QuicInitialOutcome::ZeroRtt,
+            outcome => outcome,
+        }
     }
 
     fn process_single_initial<'a>(
@@ -548,8 +559,12 @@ impl QuicCryptoReasm {
             return Err(QuicInitialOutcome::DecryptFailed);
         }
 
-        // Only after authentication succeeds may a DCID change (RFC 9000 §8.1.2 Retry) reset the
-        // in-progress CRYPTO buffer, preventing unauthenticated spoofed packets from wiping state.
+        // Validate frame framing before committing Retry reset, DCID, or packet counters so
+        // malformed trailing frames cannot wipe in-progress state or burn retry_reset_done.
+        validate_initial_frames(payload_buf)?;
+
+        // Only after authentication and frame validation succeed may a DCID change
+        // (RFC 9000 §8.1.2 Retry) reset the in-progress CRYPTO buffer.
         if self.has_dcid && header.dcid != &self.last_dcid[..usize::from(self.last_dcid_len)] {
             if self.retry_reset_done {
                 return Err(QuicInitialOutcome::DecryptFailed);
@@ -589,34 +604,23 @@ impl QuicCryptoReasm {
                     pos = skip_ack_frame(payload, pos, frame_type == 0x03)?;
                 }
                 0x06 => {
-                    let Some((crypto_off_u64, off_len)) = decode_varint(&payload[pos..]) else {
-                        return Err(QuicInitialOutcome::DecryptFailed);
-                    };
-                    pos += off_len;
-                    let Some((crypto_len_u64, len_len)) = decode_varint(&payload[pos..]) else {
-                        return Err(QuicInitialOutcome::DecryptFailed);
-                    };
-                    pos += len_len;
+                    let (crypto_off_u64, data_start, frame_end) =
+                        parse_crypto_frame_bounds(payload, pos)?;
                     let Ok(crypto_off) = usize::try_from(crypto_off_u64) else {
                         self.truncated = true;
                         return Err(QuicInitialOutcome::Truncated);
                     };
-                    let Ok(crypto_len) = usize::try_from(crypto_len_u64) else {
-                        return Err(QuicInitialOutcome::DecryptFailed);
-                    };
-                    let Some(frame_end) = pos.checked_add(crypto_len) else {
-                        return Err(QuicInitialOutcome::DecryptFailed);
-                    };
-                    if frame_end > payload.len() {
-                        return Err(QuicInitialOutcome::DecryptFailed);
-                    }
-                    if let Err(err) = self.push_crypto(crypto_off, &payload[pos..frame_end]) {
+                    if let Err(err) = self.push_crypto(crypto_off, &payload[data_start..frame_end])
+                    {
                         return Err(match err {
                             QuicError::OverlapDetected => QuicInitialOutcome::OverlapDetected,
                             QuicError::Truncated => QuicInitialOutcome::Truncated,
                         });
                     }
                     pos = frame_end;
+                }
+                0x1c => {
+                    pos = skip_connection_close_frame(payload, pos)?;
                 }
                 _ => return Err(QuicInitialOutcome::DecryptFailed),
             }
@@ -807,6 +811,84 @@ fn skip_ack_frame<'a>(
         }
     }
     Ok(pos)
+}
+
+fn parse_crypto_frame_bounds<'a>(
+    payload: &[u8],
+    mut pos: usize,
+) -> Result<(u64, usize, usize), QuicInitialOutcome<'a>> {
+    let Some((crypto_off_u64, off_len)) = decode_varint(&payload[pos..]) else {
+        return Err(QuicInitialOutcome::DecryptFailed);
+    };
+    pos += off_len;
+    let Some((crypto_len_u64, len_len)) = decode_varint(&payload[pos..]) else {
+        return Err(QuicInitialOutcome::DecryptFailed);
+    };
+    pos += len_len;
+    let Ok(crypto_len) = usize::try_from(crypto_len_u64) else {
+        return Err(QuicInitialOutcome::DecryptFailed);
+    };
+    let Some(frame_end) = pos.checked_add(crypto_len) else {
+        return Err(QuicInitialOutcome::DecryptFailed);
+    };
+    if frame_end > payload.len() {
+        return Err(QuicInitialOutcome::DecryptFailed);
+    }
+    Ok((crypto_off_u64, pos, frame_end))
+}
+
+fn skip_connection_close_frame<'a>(
+    payload: &[u8],
+    mut pos: usize,
+) -> Result<usize, QuicInitialOutcome<'a>> {
+    // RFC 9000 §19.19: Error Code (i), Frame Type (i), Reason Phrase Length (i), Reason Phrase (..).
+    let Some((_, err_len)) = decode_varint(&payload[pos..]) else {
+        return Err(QuicInitialOutcome::DecryptFailed);
+    };
+    pos += err_len;
+    let Some((_, ft_len)) = decode_varint(&payload[pos..]) else {
+        return Err(QuicInitialOutcome::DecryptFailed);
+    };
+    pos += ft_len;
+    let Some((reason_len_u64, rl_len)) = decode_varint(&payload[pos..]) else {
+        return Err(QuicInitialOutcome::DecryptFailed);
+    };
+    pos += rl_len;
+    let Ok(reason_len) = usize::try_from(reason_len_u64) else {
+        return Err(QuicInitialOutcome::DecryptFailed);
+    };
+    let Some(frame_end) = pos.checked_add(reason_len) else {
+        return Err(QuicInitialOutcome::DecryptFailed);
+    };
+    if frame_end > payload.len() {
+        return Err(QuicInitialOutcome::DecryptFailed);
+    }
+    Ok(frame_end)
+}
+
+fn validate_initial_frames<'a>(payload: &[u8]) -> Result<(), QuicInitialOutcome<'a>> {
+    let mut pos = 0usize;
+    while pos < payload.len() {
+        let Some((frame_type, ft_len)) = decode_varint(&payload[pos..]) else {
+            return Err(QuicInitialOutcome::DecryptFailed);
+        };
+        pos += ft_len;
+        match frame_type {
+            0x00 | 0x01 => {} // PADDING / PING
+            0x02 | 0x03 => {
+                pos = skip_ack_frame(payload, pos, frame_type == 0x03)?;
+            }
+            0x06 => {
+                let (_, _, frame_end) = parse_crypto_frame_bounds(payload, pos)?;
+                pos = frame_end;
+            }
+            0x1c => {
+                pos = skip_connection_close_frame(payload, pos)?;
+            }
+            _ => return Err(QuicInitialOutcome::DecryptFailed),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1615,5 +1697,204 @@ mod tests {
             reasm.process_initial(&frag1_d3, &mut ja4, &mut scratch),
             QuicInitialOutcome::DecryptFailed
         );
+    }
+
+    #[test]
+    fn push_crypto_reports_overlap_before_truncated() {
+        let mut reasm = QuicCryptoReasm::new();
+        assert_eq!(reasm.push_crypto(MAX_QUIC_CRYPTO_BYTES - 4, b"abcd"), Ok(0));
+        // Conflicting byte inside MAX_QUIC_CRYPTO_BYTES padded past the limit must still surface OverlapDetected.
+        assert_eq!(
+            reasm.push_crypto(MAX_QUIC_CRYPTO_BYTES - 4, b"abXdYYYY"),
+            Err(QuicError::OverlapDetected)
+        );
+        assert!(reasm.has_overlap());
+        assert!(!reasm.is_truncated());
+
+        // Non-conflicting oversized write still reports Truncated.
+        reasm.reset();
+        assert_eq!(reasm.push_crypto(MAX_QUIC_CRYPTO_BYTES - 4, b"abcd"), Ok(0));
+        assert_eq!(
+            reasm.push_crypto(MAX_QUIC_CRYPTO_BYTES - 4, b"abcdYYYY"),
+            Err(QuicError::Truncated)
+        );
+        assert!(reasm.is_truncated());
+        assert!(!reasm.has_overlap());
+    }
+
+    #[test]
+    fn coalesced_partial_initial_plus_zero_rtt_returns_zero_rtt() {
+        let dcid = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
+        let hs = build_client_hello("coalesced.example.com", 1600, false);
+        let split = 900usize;
+        let partial_initial = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid,
+            &[1, 2, 3, 4],
+            &[],
+            0,
+            2,
+            &crypto_frame(0, &hs[..split]),
+            true,
+        );
+        let mut coalesced = partial_initial;
+        coalesced.extend_from_slice(&[0xd0, 0x00, 0x00, 0x00, 0x01, 0x00]);
+
+        let mut reasm = QuicCryptoReasm::new();
+        let mut scratch = TlsScratch::new();
+        let mut ja4 = [0u8; 36];
+        assert_eq!(
+            reasm.process_initial(&coalesced, &mut ja4, &mut scratch),
+            QuicInitialOutcome::ZeroRtt
+        );
+
+        // Complete Initial coalesced with 0-RTT still yields Complete.
+        let complete_hs = build_client_hello("done.example.com", 0, false);
+        let mut complete_coalesced = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid,
+            &[],
+            &[],
+            0,
+            2,
+            &crypto_frame(0, &complete_hs),
+            true,
+        );
+        complete_coalesced.extend_from_slice(&[0xd0, 0x00, 0x00, 0x00, 0x01, 0x00]);
+        reasm.reset();
+        let QuicInitialOutcome::Complete(facts) =
+            reasm.process_initial(&complete_coalesced, &mut ja4, &mut scratch)
+        else {
+            panic!("expected Complete when Initial already holds full ClientHello");
+        };
+        assert_eq!(facts.sni, Some("done.example.com"));
+    }
+
+    #[test]
+    fn accepts_connection_close_frame_and_rejects_truncated_close() {
+        let dcid = [0x33; 8];
+        // CONNECTION_CLOSE (0x1c): error_code=0x0a (2-byte varint), frame_type=0x06, reason="nope"
+        let close_frame = [0x1c, 0x40, 0x0a, 0x06, 0x04, b'n', b'o', b'p', b'e'];
+        let pkt = seal_initial_packet(QUIC_VERSION_1, &dcid, &[], &[], 0, 1, &close_frame, true);
+        let mut reasm = QuicCryptoReasm::new();
+        let mut scratch = TlsScratch::new();
+        let mut ja4 = [0u8; 36];
+        assert_eq!(
+            reasm.process_initial(&pkt, &mut ja4, &mut scratch),
+            QuicInitialOutcome::NeedMore
+        );
+
+        // Truncated reason phrase (unpadded) must still return DecryptFailed.
+        let bad_close = [0x1c, 0x01, 0x06, 0x32, b'x', b'y'];
+        let bad_pkt = seal_initial_packet(QUIC_VERSION_1, &dcid, &[], &[], 1, 1, &bad_close, false);
+        reasm.reset();
+        assert_eq!(
+            reasm.process_initial(&bad_pkt, &mut ja4, &mut scratch),
+            QuicInitialOutcome::DecryptFailed
+        );
+    }
+
+    #[test]
+    fn malformed_trailing_frame_with_changed_dcid_preserves_state_and_retry_budget() {
+        let dcid1 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let dcid2 = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11];
+        let hs1 = build_client_hello("orig.example.com", 1600, false);
+        let hs2 = build_client_hello("retry-valid.example.com", 1600, false);
+        let split = 900usize;
+
+        let frag1_d1 = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid1,
+            &[1, 2, 3, 4],
+            &[],
+            0,
+            2,
+            &crypto_frame(0, &hs1[..split]),
+            true,
+        );
+        let frag2_d1 = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid1,
+            &[1, 2, 3, 4],
+            &[],
+            1,
+            2,
+            &crypto_frame(split, &hs1[split..]),
+            true,
+        );
+        let mut bad_retry_frames = crypto_frame(0, &hs2[..100]);
+        bad_retry_frames.push(0x1e); // malformed/unknown trailing frame
+        let bad_retry_d2 = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid2,
+            &[1, 2, 3, 4],
+            &[0x77; 8],
+            0,
+            2,
+            &bad_retry_frames,
+            true,
+        );
+        let frag1_d2 = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid2,
+            &[1, 2, 3, 4],
+            &[0x77; 8],
+            0,
+            2,
+            &crypto_frame(0, &hs2[..split]),
+            true,
+        );
+        let frag2_d2 = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid2,
+            &[1, 2, 3, 4],
+            &[0x77; 8],
+            1,
+            2,
+            &crypto_frame(split, &hs2[split..]),
+            true,
+        );
+
+        let mut reasm = QuicCryptoReasm::new();
+        let mut scratch = TlsScratch::new();
+        let mut ja4 = [0u8; 36];
+
+        // Case 1: malformed DCID2 packet leaves DCID1 in-progress handshake intact.
+        assert_eq!(
+            reasm.process_initial(&frag1_d1, &mut ja4, &mut scratch),
+            QuicInitialOutcome::NeedMore
+        );
+        assert_eq!(
+            reasm.process_initial(&bad_retry_d2, &mut ja4, &mut scratch),
+            QuicInitialOutcome::DecryptFailed
+        );
+        assert_eq!(reasm.packet_count(), 1);
+        let QuicInitialOutcome::Complete(orig) =
+            reasm.process_initial(&frag2_d1, &mut ja4, &mut scratch)
+        else {
+            panic!("expected original DCID1 handshake to survive malformed DCID2 frame");
+        };
+        assert_eq!(orig.sni, Some("orig.example.com"));
+
+        // Case 2: malformed DCID2 packet does NOT burn retry_reset_done.
+        reasm.reset();
+        assert_eq!(
+            reasm.process_initial(&frag1_d1, &mut ja4, &mut scratch),
+            QuicInitialOutcome::NeedMore
+        );
+        assert_eq!(
+            reasm.process_initial(&bad_retry_d2, &mut ja4, &mut scratch),
+            QuicInitialOutcome::DecryptFailed
+        );
+        assert_eq!(
+            reasm.process_initial(&frag1_d2, &mut ja4, &mut scratch),
+            QuicInitialOutcome::NeedMore
+        );
+        let QuicInitialOutcome::Complete(retried) =
+            reasm.process_initial(&frag2_d2, &mut ja4, &mut scratch)
+        else {
+            panic!("expected valid Retry DCID2 to succeed after rejected malformed DCID2");
+        };
+        assert_eq!(retried.sni, Some("retry-valid.example.com"));
     }
 }
