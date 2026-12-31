@@ -24,6 +24,9 @@
 输入必须为 6 组由冒号分隔的两位十六进制数，每一位均可使用大写或小写字母。`Display` 和 `FormattedMac` 统一输出小写。
 例如 `52:54:Ab:cD:EF:01` 输出为 `52:54:ab:cd:ef:01`。NDP 缓存 `FormattedMac`，供 CEL 的 `ndp.link_mac` 借用字符串。
 
+编译 CEL 规则时，`ndp.link_mac` 的 `==`、`!=` 和 `in` 会校验完整地址，并将合法地址统一成小写。
+空字符串保留“没有可用地址选项”的含义。`startsWith`、`endsWith` 和 `contains` 可以匹配片段，例如 `ndp.link_mac.startsWith('52:54:')`。
+
 ## 从报文到双向流
 
 `PacketMeta` 和 `CanonicalFlowKey` 的 `from_ipv4`、`from_ipv6` 参数顺序一致。两个地址之后依次传源端口、目的端口、协议号和 VLAN。

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::net::IpAddr;
 
-use thunderwall_common::{FactMask, IpCidr, IpProto, NdpType};
+use thunderwall_common::{FactMask, IpCidr, IpProto, MacAddr, NdpType};
 
 use crate::ir::{self, CmpOp, ExprArena, ExprNode, FieldId, FieldType, StrOp};
 
@@ -520,7 +520,7 @@ impl Parser<'_> {
 
     fn parse_in_str_list(&mut self, field: FieldId) -> Result<u32, ParseError> {
         let values = self.parse_bracketed_list(|this| match this.next() {
-            Some(Token::Str(s)) => Ok(s.clone()),
+            Some(Token::Str(s)) => exact_str_literal(field, s.clone()),
             Some(tok) => Err(ParseError::new(
                 ParseErrorKind::TypeMismatch,
                 format!("expected string literal in list for '{}', found {tok:?}", field.name()),
@@ -600,6 +600,7 @@ impl Parser<'_> {
                         ));
                     }
                 };
+                let value = exact_str_literal(field, value)?;
                 let range = ir::push_str(self.arena, &value);
                 ExprNode::CmpStr { field, op: str_op, range, ignore_case: field.is_case_insensitive_str() }
             }
@@ -679,6 +680,18 @@ const fn flip_cmp(op: CmpOp) -> CmpOp {
     }
 }
 
+// Equality and membership use complete values. String methods may intentionally match fragments.
+fn exact_str_literal(field: FieldId, mut value: String) -> Result<String, ParseError> {
+    // An empty ndp.link_mac means the packet had no applicable address option.
+    if field == FieldId::NdpLinkMac && !value.is_empty() {
+        value.parse::<MacAddr>().map_err(|err| {
+            ParseError::new(ParseErrorKind::InvalidLiteral, format!("invalid ndp.link_mac literal {value:?}, {err}"))
+        })?;
+        value.make_ascii_lowercase();
+    }
+    Ok(value)
+}
+
 const fn is_symbolic_u64_field(field: FieldId) -> bool {
     matches!(field, FieldId::DnsQtype | FieldId::DnsRcode | FieldId::NdpType | FieldId::TunnelProto)
 }
@@ -753,6 +766,31 @@ fn parse_symbolic_u64(field: FieldId, symbol: &str) -> Result<u64, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ndp_mac_literals_are_checked_as_whole_addresses_only() {
+        for expr in [
+            "ndp.link_mac == '52:54:Ab:cD:EF:01'",
+            "'52:54:AB:CD:EF:01' != ndp.link_mac",
+            "ndp.link_mac in ['', '52:54:ab:cd:ef:01']",
+        ] {
+            assert_eq!(parse_expr(expr).unwrap().arena.str_pool, "52:54:ab:cd:ef:01");
+        }
+        for expr in [
+            "ndp.link_mac != '52:54:ab:cd:ef:1'",
+            "'52-54-ab-cd-ef-01' == ndp.link_mac",
+            "ndp.link_mac in ['52:54:ab:cd:ef:01', '52:54:ab:cd:ef:gg']",
+        ] {
+            let err = parse_expr(expr).unwrap_err();
+            assert_eq!(err.kind, ParseErrorKind::InvalidLiteral);
+            assert!(err.detail.contains("ndp.link_mac"));
+        }
+        parse_expr("ndp.link_mac == ''").unwrap();
+        parse_expr("ndp.link_mac.startsWith('52:54:')").unwrap();
+        parse_expr("ndp.link_mac.endsWith(':CD:ef')").unwrap();
+        parse_expr("ndp.link_mac.contains('ab:')").unwrap();
+        assert_eq!(parse_expr("http.uri == 'A:b'").unwrap().arena.str_pool, "A:b");
+    }
 
     #[test]
     fn ndp_symbols_resolve_to_the_shared_message_types() {
