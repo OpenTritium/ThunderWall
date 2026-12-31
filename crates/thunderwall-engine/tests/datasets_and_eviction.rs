@@ -300,19 +300,14 @@ fn live_domain_and_ja4_datasets_enforce_and_hot_swap_without_recompiling_rules()
     );
 
     // Extract the exact JA4 computed for our ClientHello fixture and enforce via ja4_deny.
-    let mut ja4 = [0u8; 36];
     let mut scratch = thunderwall_dpi::parsers::tls::TlsScratch::new();
     let hello = client_hello_record("ja4check.example");
     let thunderwall_dpi::parsers::tls::TlsParseStatus::Complete(tls) =
-        thunderwall_dpi::parsers::tls::parse_tls_client_hello_buffered(
-            &hello,
-            &mut ja4,
-            &mut scratch,
-        )
+        thunderwall_dpi::parsers::tls::parse_tls_client_hello_buffered(&hello, &mut scratch)
     else {
         panic!("expected complete ClientHello");
     };
-    let ja4_str = std::str::from_utf8(&tls.ja4).unwrap().to_owned();
+    let ja4_str = tls.ja4.as_str().to_owned();
 
     let mut ds2 = LiveDataSetStore::new();
     ds2.apply_patch("ja4_deny", LiveDataSetKind::Ja4, &[ja4_str], &[], true)

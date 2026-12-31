@@ -1,13 +1,14 @@
+use thunderwall_common::InlineStr;
+
 use super::ja4::Ja4Collector;
 use super::view::HandshakeView;
 use super::{
     EXT_ALPN, EXT_ECH, EXT_SERVER_NAME, EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_VERSIONS,
-    TlsScratch, is_grease,
+    MAX_TLS_STR_BYTES, SniField, TlsScratch, is_grease,
 };
 
 #[derive(Default)]
 pub struct ParsedExtensions {
-    pub has_sni: bool,
     pub has_ech: bool,
     pub max_supported_ver: Option<u16>,
 }
@@ -36,7 +37,7 @@ pub fn parse_extensions(
 
         match ext_type {
             EXT_SERVER_NAME => {
-                if !parse_sni_ext(view, ext_data, ext_len, &mut out.has_sni, scratch) {
+                if !parse_sni_ext(view, ext_data, ext_len, scratch) {
                     return false;
                 }
             }
@@ -73,7 +74,6 @@ fn parse_sni_ext(
     view: &HandshakeView<'_, '_>,
     ext_data: usize,
     ext_len: usize,
-    has_sni: &mut bool,
     scratch: &mut TlsScratch,
 ) -> bool {
     if ext_len < 2 {
@@ -101,14 +101,12 @@ fn parse_sni_ext(
         if name_end > list_end {
             return false;
         }
-        if name_type == 0 && name_len > 0 && !*has_sni {
-            *has_sni = true;
-            scratch.sni_len = 0;
-            if name_len <= scratch.sni.len()
-                && view.copy_range(name_start, &mut scratch.sni[..name_len])
-                && core::str::from_utf8(&scratch.sni[..name_len]).is_ok()
-            {
-                scratch.sni_len = name_len;
+        if name_type == 0 && name_len > 0 && !scratch.sni.is_present() {
+            let mut tmp = [0u8; MAX_TLS_STR_BYTES];
+            if name_len <= MAX_TLS_STR_BYTES && view.copy_range(name_start, &mut tmp[..name_len]) {
+                scratch.sni = SniField::from_raw(&tmp[..name_len]);
+            } else {
+                scratch.sni = SniField::PresentUnparsed;
             }
         }
         cursor = name_end;
@@ -144,13 +142,14 @@ fn parse_alpn_ext(
     if proto_len == 0 || 1 + proto_len > list_len {
         return false;
     }
-    scratch.alpn_len = 0;
-    if view.copy_range(proto_start, &mut scratch.alpn[..proto_len]) {
+    scratch.alpn = InlineStr::EMPTY;
+    let mut tmp = [0u8; MAX_TLS_STR_BYTES];
+    if view.copy_range(proto_start, &mut tmp[..proto_len]) {
         ja4.has_alpn = true;
-        ja4.alpn_first = scratch.alpn[0];
-        ja4.alpn_last = scratch.alpn[proto_len - 1];
-        if core::str::from_utf8(&scratch.alpn[..proto_len]).is_ok() {
-            scratch.alpn_len = proto_len;
+        ja4.alpn_first = tmp[0];
+        ja4.alpn_last = tmp[proto_len - 1];
+        if let Some(alpn) = InlineStr::<MAX_TLS_STR_BYTES>::try_from_bytes(&tmp[..proto_len]) {
+            scratch.alpn = alpn;
         }
     }
     true

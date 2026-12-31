@@ -1,12 +1,14 @@
 //! QUIC bidirectional confirmation, CID migration table, and `0-RTT` handling.
 
-use thunderwall_common::{CanonicalFlowKey, DomainHash, Etld1Hash, Ja4Hash, MonotonicSec};
+use thunderwall_common::{
+    CanonicalFlowKey, DomainHash, Etld1Hash, InlineVec, Ja4Hash, MonotonicSec,
+};
 use thunderwall_dpi::flow_slab::{FlowSlab, Stage2Slab};
 use thunderwall_dpi::parsers::ja4t::Ja4tFacts;
 use thunderwall_dpi::parsers::quic::{
-    QuicCryptoReasm, QuicLongHeader, QuicPacketKind, parse_quic_long_header,
+    QuicCid, QuicCryptoReasm, QuicLongHeader, QuicLongKind, QuicVersion, parse_quic_long_header,
 };
-use thunderwall_dpi::quic_cid::{QUIC_MAX_CID_LEN, QuicCidEntry, QuicCidKey, QuicCidTable};
+use thunderwall_dpi::quic_cid::{QuicCidEntry, QuicCidKey, QuicCidTable};
 use thunderwall_dpi::reasm::{ReasmSlab, ReasmStream};
 use thunderwall_dpi::{FlowIdx, Stage2Idx};
 use thunderwall_io::parse::ParsedIp;
@@ -16,6 +18,7 @@ use super::eval::{record_flow_decision, release_stage2_slot_parts};
 use super::fact_view::LiveFactView;
 use super::types::{
     EvalResult, FlowDecision, FlowFlags, PendingAllow, PendingQuicAllow, PipelineReport,
+    server_endpoint_from_meta,
 };
 
 pub struct UdpQuicCtx<'a> {
@@ -35,17 +38,10 @@ pub struct UdpQuicCtx<'a> {
     pub reasm_streams: &'a mut [ReasmStream],
     pub quic_reasms: &'a mut [QuicCryptoReasm],
     pub quic_active: &'a mut [bool],
-    pub evicted_slots: [Option<FlowIdx>; 2],
-    pub evicted_len: usize,
+    pub evicted_slots: InlineVec<FlowIdx, 2>,
 }
 
 impl UdpQuicCtx<'_> {
-    fn record_evicted(&mut self, flow_idx: FlowIdx) {
-        if self.evicted_len < self.evicted_slots.len() {
-            self.evicted_slots[self.evicted_len] = Some(flow_idx);
-            self.evicted_len += 1;
-        }
-    }
     pub fn release_stage2_slot(&mut self, stage2_idx: Stage2Idx) {
         release_stage2_slot_parts(
             stage2_idx,
@@ -71,7 +67,7 @@ impl UdpQuicCtx<'_> {
             self.pending_allows[flow_idx.as_usize()] = None;
             self.flow_ja4t[flow_idx.as_usize()] = None;
             self.flow_tunnel_hash[flow_idx.as_usize()] = 0;
-            self.record_evicted(flow_idx);
+            let _ = self.evicted_slots.push(flow_idx);
         }
         let (existing_flags, existing_s2) = {
             let entry = self
@@ -119,13 +115,16 @@ impl UdpQuicCtx<'_> {
         decision: &FlowDecision,
         quic_meta: Option<&QuicEvalMeta>,
     ) {
-        let Some(meta) = quic_meta else {
+        let Some(QuicEvalMeta::ClientInitial {
+            version,
+            odcid,
+            client_scid,
+            saved,
+        }) = quic_meta
+        else {
             return;
         };
-        if !meta.is_client_initial {
-            return;
-        }
-        let mut saved = meta.saved;
+        let mut saved = *saved;
         saved.sni_hash = DomainHash::new(decision.sni_hash);
         saved.etld1_hash = Etld1Hash::new(decision.etld1_hash);
         saved.ja4_hash = Ja4Hash::new(decision.ja4_hash);
@@ -135,6 +134,9 @@ impl UdpQuicCtx<'_> {
             && decision.action == RuleAction::Allow
             && self.tunnel_depth == 0
         {
+            let Some(server) = server_endpoint_from_meta(&self.meta) else {
+                return;
+            };
             saved.blocked = false;
             let entry = self
                 .flows
@@ -146,12 +148,9 @@ impl UdpQuicCtx<'_> {
             self.pending_allows[flow_idx.as_usize()] = Some(PendingAllow::Quic(PendingQuicAllow {
                 decision: *decision,
                 initiator_is_forward: self.initiator_is_forward,
-                version: meta.version,
-                server_ip: self.meta.dst_ip,
-                server_port: self.meta.dst_port,
-                ip_version: self.meta.ip_version,
-                client_scid: meta.client_scid,
-                client_scid_len: meta.client_scid_len,
+                version: *version,
+                server,
+                client_scid: *client_scid,
                 saved,
             }));
         } else if decision.mode == RuleMode::Enforce
@@ -160,13 +159,10 @@ impl UdpQuicCtx<'_> {
         {
             self.pending_allows[flow_idx.as_usize()] = None;
             saved.blocked = true;
-            let odcid_len = usize::from(meta.odcid_len);
-            if let Some(key) = QuicCidKey::new(
-                self.meta.dst_ip,
-                self.meta.dst_port,
-                self.meta.ip_version,
-                &meta.odcid[..odcid_len],
-            ) {
+            if let Some(server) = server_endpoint_from_meta(&self.meta)
+                && let Some(cid) = odcid.try_into_tracked()
+            {
+                let key = QuicCidKey::new(server, cid);
                 let _ = self.quic_cids.insert(key, saved);
             }
         }
@@ -193,13 +189,12 @@ impl UdpQuicCtx<'_> {
                     }
                     return true;
                 }
-                let is_migrated = quic_meta.as_ref().is_some_and(|m| m.is_migrated);
-                let is_enforced_initial = quic_meta.as_ref().is_some_and(|m| {
-                    m.is_client_initial
+                let is_migrated = matches!(quic_meta, Some(QuicEvalMeta::Migrated));
+                let is_enforced_initial =
+                    matches!(quic_meta, Some(QuicEvalMeta::ClientInitial { .. }))
                         && decision.mode == RuleMode::Enforce
                         && ((decision.action == RuleAction::Allow && self.tunnel_depth == 0)
-                            || decision.action == RuleAction::Drop)
-                });
+                            || decision.action == RuleAction::Drop);
                 if let Some((flow_idx, stage2_idx)) = *quic_slot {
                     if let Some(idx) = stage2_idx {
                         self.release_stage2_slot(idx);
@@ -224,7 +219,7 @@ impl UdpQuicCtx<'_> {
                         self.pending_allows[flow_idx.as_usize()] = None;
                         self.flow_ja4t[flow_idx.as_usize()] = None;
                         self.flow_tunnel_hash[flow_idx.as_usize()] = 0;
-                        self.record_evicted(flow_idx);
+                        let _ = self.evicted_slots.push(flow_idx);
                     }
                     let (existing_flags, existing_s2) = {
                         let entry = self
@@ -259,68 +254,38 @@ impl UdpQuicCtx<'_> {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct QuicEvalMeta {
-    pub version: u32,
-    pub odcid: [u8; QUIC_MAX_CID_LEN],
-    pub odcid_len: u8,
-    pub client_scid: [u8; QUIC_MAX_CID_LEN],
-    pub client_scid_len: u8,
-    pub saved: QuicCidEntry,
-    pub is_client_initial: bool,
-    pub is_migrated: bool,
+#[derive(Clone, Copy)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stack-only return value keeps QuicCidEntry inline with zero heap allocation on the hot path"
+)]
+pub enum QuicEvalMeta {
+    ClientInitial {
+        version: QuicVersion,
+        odcid: QuicCid,
+        client_scid: QuicCid,
+        saved: QuicCidEntry,
+    },
+    Migrated,
 }
 
 pub fn capture_client_initial_meta(
-    hdr: QuicLongHeader<'_>,
+    hdr: QuicLongHeader,
     view: &LiveFactView<'_, '_>,
 ) -> QuicEvalMeta {
-    let mut odcid = [0u8; QUIC_MAX_CID_LEN];
-    let odcid_len = hdr.dcid.len().min(QUIC_MAX_CID_LEN);
-    odcid[..odcid_len].copy_from_slice(&hdr.dcid[..odcid_len]);
-    let mut client_scid = [0u8; QUIC_MAX_CID_LEN];
-    let client_scid_len = hdr.scid.len().min(QUIC_MAX_CID_LEN);
-    client_scid[..client_scid_len].copy_from_slice(&hdr.scid[..client_scid_len]);
-    let mut saved = QuicCidEntry {
-        version: hdr.version,
-        has_sni: view.tls_has_sni,
+    let saved = QuicCidEntry {
+        version: hdr.version.as_u32(),
+        sni: view.tls_sni,
         has_ech: view.tls_has_ech,
-        has_ja4: view.has_ja4,
-        ja4: view.tls_ja4_buf,
+        alpn: view.tls_alpn,
+        ja4: view.tls_ja4,
         ..QuicCidEntry::default()
     };
-    let sni_len = view.tls_sni_len.min(saved.sni_buf.len());
-    saved.sni_buf[..sni_len].copy_from_slice(&view.tls_sni_buf[..sni_len]);
-    #[expect(clippy::cast_possible_truncation)]
-    {
-        saved.sni_len = sni_len as u8;
-    }
-    let alpn_len = view.tls_alpn_len.min(saved.alpn_buf.len());
-    saved.alpn_buf[..alpn_len].copy_from_slice(&view.tls_alpn_buf[..alpn_len]);
-    #[expect(clippy::cast_possible_truncation)]
-    {
-        saved.alpn_len = alpn_len as u8;
-    }
-    #[expect(clippy::cast_possible_truncation)]
-    let (odcid_len_u8, client_scid_len_u8) = (odcid_len as u8, client_scid_len as u8);
-    QuicEvalMeta {
+    QuicEvalMeta::ClientInitial {
         version: hdr.version,
-        odcid,
-        odcid_len: odcid_len_u8,
-        client_scid,
-        client_scid_len: client_scid_len_u8,
+        odcid: hdr.dcid,
+        client_scid: hdr.scid,
         saved,
-        is_client_initial: true,
-        is_migrated: false,
-    }
-}
-
-#[inline]
-pub fn read_quic_version(payload: &[u8]) -> u32 {
-    if let Some(bytes) = payload.get(1..5) {
-        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-    } else {
-        0
     }
 }
 
@@ -332,15 +297,11 @@ pub fn peer_confirms_quic_allow(pkt: &ParsedIp<'_>, pending: &PendingQuicAllow) 
     let Some(hdr) = parse_quic_long_header(pkt.l4_payload) else {
         return false;
     };
-    if !matches!(
-        hdr.kind,
-        QuicPacketKind::Initial | QuicPacketKind::Handshake
-    ) {
+    if !matches!(hdr.kind, QuicLongKind::Initial | QuicLongKind::Handshake) {
         return false;
     }
     if hdr.version != pending.version {
         return false;
     }
-    let scid_len = usize::from(pending.client_scid_len);
-    scid_len == 0 || hdr.dcid == &pending.client_scid[..scid_len]
+    pending.client_scid.is_empty() || hdr.dcid == pending.client_scid
 }

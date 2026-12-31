@@ -9,7 +9,8 @@ use thunderwall_dpi::parsers::dns::{parse_dns, parse_dns_tcp};
 use thunderwall_dpi::parsers::http::{HttpParseStatus, parse_http1_request};
 use thunderwall_dpi::parsers::ndp::parse_ndp;
 use thunderwall_dpi::parsers::quic::{
-    QuicInitialOutcome, QuicPacketKind, classify_quic_packet, parse_quic_long_header,
+    QuicInitialOutcome, QuicLongKind, QuicPacketClass, QuicVersion, classify_quic_packet,
+    parse_quic_long_header,
 };
 use thunderwall_dpi::parsers::tls::{TlsParseStatus, parse_tls_client_hello_buffered};
 use thunderwall_dpi::parsers::tunnels::{
@@ -19,8 +20,8 @@ use thunderwall_dpi::{AppPluginInput, AppPluginStatus, DnsEntry, classify_fet};
 use thunderwall_policy::FactEnsureOutcome;
 
 use super::{EvalRunner, PassFlags, QuicPhase};
-use crate::pipeline::fact_view::{LiveFactView, copy_tls_fields_to_view};
-use crate::pipeline::quic::{capture_client_initial_meta, read_quic_version};
+use crate::pipeline::fact_view::{DnsView, LiveFactView, copy_tls_fields_to_view};
+use crate::pipeline::quic::capture_client_initial_meta;
 
 impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
     pub fn provide_missing(
@@ -86,7 +87,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             }
         }
         if (want & FACT_DNS) != 0 {
-            v.dns = Some(if self.spec.transport.is_tcp() {
+            v.dns = DnsView::from_parsed(if self.spec.transport.is_tcp() {
                 parse_dns_tcp(self.spec.payload)
             } else {
                 parse_dns(self.spec.payload)
@@ -123,14 +124,13 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
     ) -> u32 {
         let mut provided = 0u32;
         if (want & FACT_TLS) != 0 {
-            let mut ja4 = [0u8; 36];
-            match parse_tls_client_hello_buffered(self.spec.payload, &mut ja4, self.tls_scratch) {
+            match parse_tls_client_hello_buffered(self.spec.payload, self.tls_scratch) {
                 TlsParseStatus::Complete(tls) => {
                     copy_tls_fields_to_view(
                         v,
                         tls.has_sni,
-                        tls.has_ech,
                         tls.sni,
+                        tls.has_ech,
                         tls.alpn,
                         tls.ja4,
                     );
@@ -172,23 +172,32 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         }
         let payload = self.spec.payload;
         match classify_quic_packet(payload) {
-            QuicPacketKind::Initial => self.handle_quic_initial(v, pass),
-            QuicPacketKind::ZeroRtt => {
+            QuicPacketClass::Long {
+                kind: QuicLongKind::Initial,
+                version,
+            } => self.handle_quic_initial(version, v, pass),
+            QuicPacketClass::Long {
+                kind: QuicLongKind::ZeroRtt,
+                version,
+            } => {
                 v.quic_is_quic = true;
-                v.quic_version = read_quic_version(payload);
+                v.quic_version = version.as_u32();
                 v.quic_is_0rtt = true;
                 self.state.quic_phase = QuicPhase::ZeroRtt;
                 pass.need_more = true;
                 self.report.quic_0rtt_held += 1;
                 FACT_QUIC
             }
-            QuicPacketKind::Handshake | QuicPacketKind::Retry => {
+            QuicPacketClass::Long {
+                kind: QuicLongKind::Handshake | QuicLongKind::Retry,
+                version,
+            } => {
                 v.quic_is_quic = true;
-                v.quic_version = read_quic_version(payload);
+                v.quic_version = version.as_u32();
                 v.quic_is_0rtt = false;
                 FACT_QUIC
             }
-            QuicPacketKind::ShortOrOther | QuicPacketKind::NotQuic => {
+            QuicPacketClass::ShortOrOther | QuicPacketClass::NotQuic => {
                 v.quic_is_quic = false;
                 v.quic_version = 0;
                 v.quic_is_0rtt = false;
@@ -197,28 +206,32 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         }
     }
 
-    fn handle_quic_initial(&mut self, v: &mut LiveFactView<'a, '_>, pass: &mut PassFlags) -> u32 {
+    fn handle_quic_initial(
+        &mut self,
+        version: QuicVersion,
+        v: &mut LiveFactView<'a, '_>,
+        pass: &mut PassFlags,
+    ) -> u32 {
         let payload = self.spec.payload;
         let ctx = self
             .quic_ctx
             .as_deref_mut()
             .expect("checked Some before handle_quic_initial");
         v.quic_is_quic = true;
-        v.quic_version = read_quic_version(payload);
+        v.quic_version = version.as_u32();
         v.quic_is_0rtt = false;
         match ctx.ensure_quic_slot(self.pkt.flow_key, self.now_sec, self.report) {
             Ok((flow_idx, stage2_idx)) => {
                 self.state.quic_slot = Some((flow_idx, Some(stage2_idx)));
-                let mut ja4 = [0u8; 36];
                 let reasm = &mut ctx.quic_reasms[stage2_idx.as_usize()];
-                match reasm.process_initial(payload, &mut ja4, self.tls_scratch) {
+                match reasm.process_initial(payload, self.tls_scratch) {
                     QuicInitialOutcome::Complete(quic) => {
-                        v.quic_version = quic.version;
+                        v.quic_version = quic.version.as_u32();
                         copy_tls_fields_to_view(
                             v,
                             quic.has_sni,
-                            quic.has_ech,
                             quic.sni,
+                            quic.has_ech,
                             quic.alpn,
                             quic.ja4,
                         );

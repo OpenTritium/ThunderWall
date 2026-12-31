@@ -1,6 +1,6 @@
 use thunderwall_dpi::{
-    DEFAULT_FRAG_TIMEOUT_MS, DEFAULT_MAX_DATAGRAM_BYTES, DEFAULT_MAX_DATAGRAMS, FragError,
-    FragInput, FragKey, FragStatus, IpFragReasm,
+    DEFAULT_FRAG_TIMEOUT_MS, DEFAULT_MAX_DATAGRAM_BYTES, DEFAULT_MAX_DATAGRAMS, FragAddrs,
+    FragError, FragInput, FragKey, FragStatus, IpFragReasm,
 };
 
 fn v4_key(ident: u16) -> FragKey {
@@ -259,27 +259,26 @@ fn alignment_empty_and_size_bounds_rejected() {
         reasm.push(frag(key, 0, false, b"", 10), &mut out),
         FragStatus::Rejected(FragError::Malformed)
     );
-    // Invalid IP version.
-    let mut bad_ver = key;
-    bad_ver.ip_version = 5;
-    assert_eq!(
-        reasm.push(frag(bad_ver, 0, false, b"1234", 10), &mut out),
-        FragStatus::Rejected(FragError::Malformed)
-    );
-    // IPv4 key with non-zero upper address bytes.
-    let mut dirty_v4 = key;
-    dirty_v4.src_ip[15] = 1;
-    assert_eq!(
-        reasm.push(frag(dirty_v4, 0, false, b"1234", 10), &mut out),
-        FragStatus::Rejected(FragError::Malformed)
-    );
-    // IPv4 key with ident > u16::MAX.
-    let mut wide_id = key;
-    wide_id.ident = 0x1_0000;
-    assert_eq!(
-        reasm.push(frag(wide_id, 0, false, b"1234", 10), &mut out),
-        FragStatus::Rejected(FragError::Malformed)
-    );
+    // Typed FragAddrs keeps IPv4 and IPv6 shapes distinct and prevents mismatched versions.
+    assert_eq!(key.ip_version(), 4);
+    assert!(matches!(
+        key.addrs,
+        FragAddrs::V4 {
+            src: [10, 0, 0, 1],
+            dst: [10, 0, 0, 2],
+            ident: 0x6666,
+        }
+    ));
+    let k6 = v6_key(0x0001_6666);
+    assert_eq!(k6.ip_version(), 6);
+    assert!(matches!(
+        k6.addrs,
+        FragAddrs::V6 {
+            ident: 0x0001_6666,
+            ..
+        }
+    ));
+    assert_ne!(key, k6);
     // Exceeds configured max_datagram_bytes (32).
     assert_eq!(
         reasm.push(frag(key, 32, false, b"1", 10), &mut out),

@@ -1,5 +1,7 @@
 //! Zero-allocation multi-record TLS `ClientHello` parser with `FoxIO` `JA4` fingerprinting.
 
+use thunderwall_common::InlineStr;
+
 use crate::hash::extract_etld1;
 
 mod extensions;
@@ -10,6 +12,7 @@ mod view;
 mod tests;
 
 use extensions::{ParsedExtensions, parse_extensions};
+pub use ja4::Ja4Fingerprint;
 use ja4::{Ja4Collector, is_ip_literal};
 use view::{CollectedRecords, HandshakeView, ParsedClientHelloMeta, RecordSpan, TlsErrorStatus};
 
@@ -30,15 +33,71 @@ const EXT_ECH: u16 = 0xfe0d;
 const MAX_RECORDS: usize = 128;
 const MAX_TLS_STR_BYTES: usize = 255;
 
+/// Transport discriminator stamped as the first byte of a [`Ja4Fingerprint`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Ja4Transport {
+    Tcp,
+    Quic,
+}
+
+impl Ja4Transport {
+    /// Returns the `JA4` prefix byte (`b't'` for TCP, `b'q'` for QUIC).
+    #[inline]
+    pub const fn prefix_byte(self) -> u8 {
+        match self {
+            Self::Tcp => b't',
+            Self::Quic => b'q',
+        }
+    }
+}
+
+/// Parsed TLS `SNI` field distinguishing absence from an unparsed (oversized or invalid `UTF-8`)
+/// hostname so policy checks never conflate the two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(clippy::large_enum_variant)]
+pub enum SniField {
+    #[default]
+    Absent,
+    PresentUnparsed,
+    Valid(InlineStr<MAX_TLS_STR_BYTES>),
+}
+
+impl SniField {
+    /// Classifies raw `SNI` bytes into [`Self::Absent`] (empty), [`Self::Valid`] (valid `UTF-8`
+    /// within 255 bytes), or [`Self::PresentUnparsed`] (non-empty but oversized or invalid
+    /// `UTF-8`).
+    pub fn from_raw(raw: &[u8]) -> Self {
+        if raw.is_empty() {
+            return Self::Absent;
+        }
+        InlineStr::<MAX_TLS_STR_BYTES>::try_from_bytes(raw)
+            .map_or(Self::PresentUnparsed, Self::Valid)
+    }
+
+    /// Returns `true` when a non-empty `SNI` entry was present on the wire, including when it
+    /// exceeded 255 bytes or contained invalid `UTF-8`.
+    #[inline]
+    pub const fn is_present(&self) -> bool {
+        !matches!(self, Self::Absent)
+    }
+
+    /// Returns the validated `UTF-8` hostname when available.
+    #[inline]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Valid(s) => Some(s.as_str()),
+            Self::Absent | Self::PresentUnparsed => None,
+        }
+    }
+}
+
 /// Caller-provided scratch storage used by [`parse_tls_client_hello_buffered`] and
 /// [`parse_client_hello_body`] to reassemble `SNI` and `ALPN` strings split across TLS record
 /// boundaries without heap allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TlsScratch {
-    sni: [u8; MAX_TLS_STR_BYTES],
-    sni_len: usize,
-    alpn: [u8; MAX_TLS_STR_BYTES],
-    alpn_len: usize,
+    sni: SniField,
+    alpn: InlineStr<MAX_TLS_STR_BYTES>,
 }
 
 impl Default for TlsScratch {
@@ -51,33 +110,25 @@ impl TlsScratch {
     /// Creates an empty scratch buffer.
     pub const fn new() -> Self {
         Self {
-            sni: [0; MAX_TLS_STR_BYTES],
-            sni_len: 0,
-            alpn: [0; MAX_TLS_STR_BYTES],
-            alpn_len: 0,
+            sni: SniField::Absent,
+            alpn: InlineStr::EMPTY,
         }
     }
 
     #[inline]
-    fn clear(&mut self) {
-        self.sni_len = 0;
-        self.alpn_len = 0;
+    const fn clear(&mut self) {
+        self.sni = SniField::Absent;
+        self.alpn = InlineStr::EMPTY;
     }
 
     #[inline]
     fn sni(&self) -> Option<&str> {
-        if self.sni_len == 0 {
-            return None;
-        }
-        core::str::from_utf8(&self.sni[..self.sni_len]).ok()
+        self.sni.as_str()
     }
 
     #[inline]
     fn alpn(&self) -> Option<&str> {
-        if self.alpn_len == 0 {
-            return None;
-        }
-        core::str::from_utf8(&self.alpn[..self.alpn_len]).ok()
+        self.alpn.non_empty()
     }
 }
 
@@ -90,7 +141,7 @@ pub struct TlsFacts<'a> {
     pub has_sni: bool,
     pub has_ech: bool,
     pub alpn: Option<&'a str>,
-    pub ja4: [u8; 36],
+    pub ja4: Ja4Fingerprint,
 }
 
 /// Incremental parse outcome for [`parse_tls_client_hello_buffered`] and
@@ -104,16 +155,15 @@ pub enum TlsParseStatus<'a> {
 }
 
 /// Parses a raw TLS `ClientHello` handshake message (starting with `0x01` + 3-byte length) and
-/// stamps `ja4_out[0] = transport_prefix` (e.g. `b't'` for TLS over TCP, `b'q'` for QUIC).
+/// stamps [`TlsFacts::ja4`] with `transport`.
 ///
 /// Returned `sni`, `etld1`, and `alpn` slices borrow from `scratch`. Values exceeding 255 bytes
-/// or containing invalid UTF-8 are left as `None` (never truncated or lossily decoded), while
-/// `has_sni` and `ja4_out` remain populated on [`TlsParseStatus::Complete`]. On error, `scratch`
-/// is cleared and `ja4_out` is left untouched.
+/// or containing invalid `UTF-8` are left as `None` (never truncated or lossily decoded), while
+/// `has_sni` and [`TlsFacts::ja4`] remain populated on [`TlsParseStatus::Complete`]. On error,
+/// `scratch` is cleared.
 pub fn parse_client_hello_body<'s>(
     hs: &[u8],
-    transport_prefix: u8,
-    ja4_out: &mut [u8; 36],
+    transport: Ja4Transport,
     scratch: &'s mut TlsScratch,
 ) -> TlsParseStatus<'s> {
     scratch.clear();
@@ -140,18 +190,19 @@ pub fn parse_client_hello_body<'s>(
         len: hs_end,
     }];
     let view = HandshakeView::new(&hs[..hs_end], &spans, hs_end);
-    finish_client_hello_parse(&view, hs_end, transport_prefix, ja4_out, scratch)
+    finish_client_hello_parse(&view, hs_end, transport, scratch)
 }
 
-/// Parses a single- or multi-record TLS 1.0–1.3 `ClientHello`, reassembling `SNI` and `ALPN`
-/// values split across TLS record header boundaries into `scratch` without heap allocation.
+/// Parses a single- or multi-record TLS 1.0–1.3 `ClientHello` over TCP, reassembling `SNI` and
+/// `ALPN` values split across TLS record header boundaries into `scratch` without heap
+/// allocation.
 ///
 /// Returned `sni`, `etld1`, and `alpn` slices borrow from `scratch`. Values exceeding 255 bytes
-/// or containing invalid UTF-8 are left as `None` (never truncated or lossily decoded), while
-/// `has_sni` and `ja4_out` remain populated on [`TlsParseStatus::Complete`].
+/// or containing invalid `UTF-8` are left as `None` (never truncated or lossily decoded), while
+/// `has_sni` and [`TlsFacts::ja4`] remain populated on [`TlsParseStatus::Complete`]. On error,
+/// `scratch` is cleared.
 pub fn parse_tls_client_hello_buffered<'s>(
     payload: &[u8],
-    ja4_out: &mut [u8; 36],
     scratch: &'s mut TlsScratch,
 ) -> TlsParseStatus<'s> {
     scratch.clear();
@@ -164,17 +215,16 @@ pub fn parse_tls_client_hello_buffered<'s>(
         &collected.spans[..collected.span_count],
         collected.total_len,
     );
-    finish_client_hello_parse(&view, collected.hs_end, b't', ja4_out, scratch)
+    finish_client_hello_parse(&view, collected.hs_end, Ja4Transport::Tcp, scratch)
 }
 
 fn finish_client_hello_parse<'s>(
     view: &HandshakeView<'_, '_>,
     hs_end: usize,
-    transport_prefix: u8,
-    ja4_out: &mut [u8; 36],
+    transport: Ja4Transport,
     scratch: &'s mut TlsScratch,
 ) -> TlsParseStatus<'s> {
-    match parse_client_hello_view(view, hs_end, transport_prefix, ja4_out, scratch) {
+    match parse_client_hello_view(view, hs_end, transport, scratch) {
         Ok(meta) => {
             let sni = scratch.sni();
             let etld1 = sni.map(extract_etld1);
@@ -186,7 +236,7 @@ fn finish_client_hello_parse<'s>(
                 has_sni: meta.has_sni,
                 has_ech: meta.has_ech,
                 alpn,
-                ja4: *ja4_out,
+                ja4: meta.ja4,
             })
         }
         Err(err) => {
@@ -199,8 +249,7 @@ fn finish_client_hello_parse<'s>(
 fn parse_client_hello_view(
     view: &HandshakeView<'_, '_>,
     hs_end: usize,
-    transport_prefix: u8,
-    ja4_out: &mut [u8; 36],
+    transport: Ja4Transport,
     scratch: &mut TlsScratch,
 ) -> Result<ParsedClientHelloMeta, TlsErrorStatus> {
     let mut pos = TLS_HANDSHAKE_HEADER_LEN;
@@ -250,13 +299,15 @@ fn parse_client_hello_view(
     }
 
     let tls_version = ext.max_supported_ver.unwrap_or(legacy_version);
-    let has_domain_sni = ext.has_sni && !scratch.sni().is_some_and(is_ip_literal);
-    ja4.write_ja4(transport_prefix, tls_version, has_domain_sni, ja4_out);
+    let has_sni = scratch.sni.is_present();
+    let has_domain_sni = has_sni && !scratch.sni().is_some_and(is_ip_literal);
+    let ja4 = ja4.build_ja4(transport, tls_version, has_domain_sni);
 
     Ok(ParsedClientHelloMeta {
         tls_version,
-        has_sni: ext.has_sni,
+        has_sni,
         has_ech: ext.has_ech,
+        ja4,
     })
 }
 

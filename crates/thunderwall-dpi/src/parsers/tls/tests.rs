@@ -113,17 +113,13 @@ fn parses_tls13_with_sni_alpn_ech_and_grease_invariant_ja4() {
         build_client_hello_body(&[0x1a1a, 0x1302, 0x1301, 0xc02b, 0x9a9a], &grease_exts);
     let grease_rec = wrap_records(&grease_hs, 16_384);
 
-    let mut ja4_a = [0u8; 36];
-    let mut ja4_b = [0u8; 36];
     let mut scratch_a = TlsScratch::default();
     let mut scratch_b = TlsScratch::default();
-    let TlsParseStatus::Complete(fa) =
-        parse_tls_client_hello_buffered(&base_rec, &mut ja4_a, &mut scratch_a)
+    let TlsParseStatus::Complete(fa) = parse_tls_client_hello_buffered(&base_rec, &mut scratch_a)
     else {
         panic!("expected Complete");
     };
-    let TlsParseStatus::Complete(fb) =
-        parse_tls_client_hello_buffered(&grease_rec, &mut ja4_b, &mut scratch_b)
+    let TlsParseStatus::Complete(fb) = parse_tls_client_hello_buffered(&grease_rec, &mut scratch_b)
     else {
         panic!("expected Complete");
     };
@@ -133,15 +129,14 @@ fn parses_tls13_with_sni_alpn_ech_and_grease_invariant_ja4() {
     assert!(fa.has_sni);
     assert!(fa.has_ech);
     assert_eq!(fa.alpn, Some("h2"));
-    assert_eq!(ja4_a, ja4_b);
-    assert_eq!(fa.ja4, ja4_a);
-    assert_eq!(fb.ja4, ja4_b);
+    assert_eq!(fa.ja4, fb.ja4);
     assert_eq!(fb.sni, fa.sni);
-    let ja4_str = core::str::from_utf8(&ja4_a).unwrap();
+    let ja4_str = fa.ja4.as_str();
     assert_eq!(ja4_str.len(), 36);
     assert!(ja4_str.starts_with("t13d0305h2_"));
-    assert_eq!(ja4_str.as_bytes()[10], b'_');
-    assert_eq!(ja4_str.as_bytes()[23], b'_');
+    assert_eq!(fa.ja4.as_bytes()[10], b'_');
+    assert_eq!(fa.ja4.as_bytes()[23], b'_');
+    assert_eq!(fa.ja4.to_string(), ja4_str);
 }
 
 #[test]
@@ -158,48 +153,40 @@ fn parses_oversized_post_quantum_client_hello_across_two_records() {
     assert!(hs.len() > 1800);
     let recs = wrap_records(&hs, 1024);
 
-    let mut ja4_single = [0u8; 36];
-    let mut ja4_multi = [0u8; 36];
     let mut scratch_single = TlsScratch::default();
     let mut scratch_multi = TlsScratch::default();
     let single_rec = wrap_records(&hs, 16_384);
     let TlsParseStatus::Complete(fs) =
-        parse_tls_client_hello_buffered(&single_rec, &mut ja4_single, &mut scratch_single)
+        parse_tls_client_hello_buffered(&single_rec, &mut scratch_single)
     else {
         panic!("expected Complete");
     };
-    let TlsParseStatus::Complete(fm) =
-        parse_tls_client_hello_buffered(&recs, &mut ja4_multi, &mut scratch_multi)
+    let TlsParseStatus::Complete(fm) = parse_tls_client_hello_buffered(&recs, &mut scratch_multi)
     else {
         panic!("expected Complete for multi-record PQ ClientHello");
     };
     assert_eq!(fm.sni, Some("pq.example.com"));
     assert_eq!(fm.etld1, Some("example.com"));
     assert_eq!(fm.alpn, Some("http/1.1"));
-    assert!(
-        core::str::from_utf8(&ja4_multi)
-            .unwrap()
-            .starts_with("t13d0305h1_")
-    );
+    assert!(fm.ja4.as_str().starts_with("t13d0305h1_"));
     assert_eq!(fs.ja4, fm.ja4);
 
     // Truncating right after record 1 yields NeedMore.
     assert_eq!(
-        parse_tls_client_hello_buffered(&recs[..1029], &mut ja4_multi, &mut scratch_multi),
+        parse_tls_client_hello_buffered(&recs[..1029], &mut scratch_multi),
         TlsParseStatus::NeedMore
     );
 }
 
 #[test]
 fn rejects_non_tls_and_truncates_over_32kb_padding() {
-    let mut ja4 = [0u8; 36];
     let mut scratch = TlsScratch::default();
     assert_eq!(
-        parse_tls_client_hello_buffered(b"GET / HTTP/1.1\r\n\r\n", &mut ja4, &mut scratch),
+        parse_tls_client_hello_buffered(b"GET / HTTP/1.1\r\n\r\n", &mut scratch),
         TlsParseStatus::NotTls
     );
     assert_eq!(
-        parse_tls_client_hello_buffered(&[0x16, 0x03], &mut ja4, &mut scratch),
+        parse_tls_client_hello_buffered(&[0x16, 0x03], &mut scratch),
         TlsParseStatus::NeedMore
     );
 
@@ -208,7 +195,7 @@ fn rejects_non_tls_and_truncates_over_32kb_padding() {
     let hs = build_client_hello_body(&[0x1301], &exts);
     let recs = wrap_records(&hs, 16_384);
     assert_eq!(
-        parse_tls_client_hello_buffered(&recs, &mut ja4, &mut scratch),
+        parse_tls_client_hello_buffered(&recs, &mut scratch),
         TlsParseStatus::Truncated
     );
 }
@@ -218,21 +205,15 @@ fn ja4_uses_i_without_sni_and_zeroes_without_alpn() {
     let exts = vec![ext(0x0017, &[])];
     let hs = build_client_hello_body(&[0x002f, 0x0035], &exts);
     let rec = wrap_records(&hs, 16_384);
-    let mut ja4 = [0u8; 36];
     let mut scratch = TlsScratch::default();
-    let TlsParseStatus::Complete(facts) =
-        parse_tls_client_hello_buffered(&rec, &mut ja4, &mut scratch)
+    let TlsParseStatus::Complete(facts) = parse_tls_client_hello_buffered(&rec, &mut scratch)
     else {
         panic!("expected Complete");
     };
     assert!(!facts.has_sni);
     assert_eq!(facts.sni, None);
     assert_eq!(facts.tls_version, 0x0303);
-    assert!(
-        core::str::from_utf8(&ja4)
-            .unwrap()
-            .starts_with("t12i020100_")
-    );
+    assert!(facts.ja4.as_str().starts_with("t12i020100_"));
 }
 
 fn wrap_records_at(hs: &[u8], splits: &[usize]) -> Vec<u8> {
@@ -299,18 +280,15 @@ fn buffered_reassembles_mid_sni_and_mid_alpn_splits_with_identical_ja4() {
     let split_recs = wrap_records_at(&hs, &[sni_mid, alpn_mid]);
 
     let mut scratch_single = TlsScratch::default();
-    let mut ja4_single = [0u8; 36];
     let TlsParseStatus::Complete(single) =
-        parse_tls_client_hello_buffered(&single_rec, &mut ja4_single, &mut scratch_single)
+        parse_tls_client_hello_buffered(&single_rec, &mut scratch_single)
     else {
         panic!("expected Complete");
     };
 
     // Buffered parser reassembles exact contiguous SNI, eTLD+1, ALPN, and identical JA4.
     let mut scratch = TlsScratch::new();
-    let mut ja4_buf = [0u8; 36];
-    let TlsParseStatus::Complete(buf) =
-        parse_tls_client_hello_buffered(&split_recs, &mut ja4_buf, &mut scratch)
+    let TlsParseStatus::Complete(buf) = parse_tls_client_hello_buffered(&split_recs, &mut scratch)
     else {
         panic!("expected Complete");
     };
@@ -319,14 +297,12 @@ fn buffered_reassembles_mid_sni_and_mid_alpn_splits_with_identical_ja4() {
     assert_eq!(buf.etld1, Some("evil.com"));
     assert_eq!(buf.alpn, Some("h2"));
     assert_eq!(buf.ja4, single.ja4);
-    assert_eq!(ja4_buf, ja4_single);
 
     // Extreme 1-byte-per-record split across the entire ClientHello (under MAX_RECORDS).
     assert!(hs.len() <= MAX_RECORDS);
     let one_byte_recs = wrap_records(&hs, 1);
-    let mut ja4_one = [0u8; 36];
     let TlsParseStatus::Complete(one) =
-        parse_tls_client_hello_buffered(&one_byte_recs, &mut ja4_one, &mut scratch)
+        parse_tls_client_hello_buffered(&one_byte_recs, &mut scratch)
     else {
         panic!("expected Complete for 1-byte records");
     };
@@ -334,7 +310,6 @@ fn buffered_reassembles_mid_sni_and_mid_alpn_splits_with_identical_ja4() {
     assert_eq!(one.etld1, Some("evil.com"));
     assert_eq!(one.alpn, Some("h2"));
     assert_eq!(one.ja4, single.ja4);
-    assert_eq!(ja4_one, ja4_single);
 }
 
 #[test]
@@ -350,29 +325,25 @@ fn buffered_reassembles_split_ip_literal_sni_for_accurate_ja4() {
     let split_recs = wrap_records_at(&hs, &[sni_mid]);
 
     let mut scratch_single = TlsScratch::default();
-    let mut ja4_single = [0u8; 36];
     let TlsParseStatus::Complete(single) =
-        parse_tls_client_hello_buffered(&single_rec, &mut ja4_single, &mut scratch_single)
+        parse_tls_client_hello_buffered(&single_rec, &mut scratch_single)
     else {
         panic!("expected Complete");
     };
     let mut scratch = TlsScratch::new();
-    let mut ja4_buf = [0u8; 36];
-    let TlsParseStatus::Complete(buf) =
-        parse_tls_client_hello_buffered(&split_recs, &mut ja4_buf, &mut scratch)
+    let TlsParseStatus::Complete(buf) = parse_tls_client_hello_buffered(&split_recs, &mut scratch)
     else {
         panic!("expected Complete");
     };
     assert_eq!(buf.sni, Some("1.2.3.4"));
     assert!(buf.has_sni);
-    assert!(core::str::from_utf8(&ja4_buf).unwrap().starts_with("t13i"));
+    assert!(buf.ja4.as_str().starts_with("t13i"));
     assert_eq!(buf.ja4, single.ja4);
 }
 
 #[test]
 fn buffered_rejects_invalid_utf8_and_over_255_byte_sni_without_leaking_scratch() {
     let mut scratch = TlsScratch::new();
-    let mut ja4 = [0u8; 36];
 
     // Prime scratch with valid values first to ensure failed fields never leak stale data.
     let valid_hs = build_client_hello_body(
@@ -381,7 +352,7 @@ fn buffered_rejects_invalid_utf8_and_over_255_byte_sni_without_leaking_scratch()
     );
     let valid_rec = wrap_records(&valid_hs, 16_384);
     let TlsParseStatus::Complete(primed) =
-        parse_tls_client_hello_buffered(&valid_rec, &mut ja4, &mut scratch)
+        parse_tls_client_hello_buffered(&valid_rec, &mut scratch)
     else {
         panic!("expected Complete");
     };
@@ -402,8 +373,7 @@ fn buffered_rejects_invalid_utf8_and_over_255_byte_sni_without_leaking_scratch()
     let sni_mid = find_subslice(&bad_hs, bad_sni) + 5;
     let alpn_mid = find_subslice(&bad_hs, bad_alpn) + 1;
     let bad_recs = wrap_records_at(&bad_hs, &[sni_mid, alpn_mid]);
-    let TlsParseStatus::Complete(bad) =
-        parse_tls_client_hello_buffered(&bad_recs, &mut ja4, &mut scratch)
+    let TlsParseStatus::Complete(bad) = parse_tls_client_hello_buffered(&bad_recs, &mut scratch)
     else {
         panic!("expected Complete");
     };
@@ -411,34 +381,40 @@ fn buffered_rejects_invalid_utf8_and_over_255_byte_sni_without_leaking_scratch()
     assert_eq!(bad.sni, None);
     assert_eq!(bad.etld1, None);
     assert_eq!(bad.alpn, None);
+    assert_eq!(scratch.sni, SniField::PresentUnparsed);
+    assert!(scratch.sni.is_present());
+    assert_eq!(scratch.sni.as_str(), None);
 
-    // Over-255-byte SNI split across a record boundary must NOT truncate or panic.
+    // Over-255-byte SNI split across a record boundary must NOT truncate or panic,
+    // and must keep presence semantics true via SniField::PresentUnparsed.
     let long_sni = vec![b'a'; 260];
     let long_hs = build_client_hello_body(&[0x1301], &[sni_ext_bytes(&long_sni)]);
     let long_mid = find_subslice(&long_hs, &long_sni) + 130;
     let long_recs = wrap_records_at(&long_hs, &[long_mid]);
-    let TlsParseStatus::Complete(long) =
-        parse_tls_client_hello_buffered(&long_recs, &mut ja4, &mut scratch)
+    let TlsParseStatus::Complete(long) = parse_tls_client_hello_buffered(&long_recs, &mut scratch)
     else {
         panic!("expected Complete");
     };
     assert!(long.has_sni);
     assert_eq!(long.sni, None);
     assert_eq!(long.etld1, None);
+    assert_eq!(scratch.sni, SniField::PresentUnparsed);
+    assert!(scratch.sni.is_present());
+    assert_eq!(scratch.sni.as_str(), None);
 
-    // Error paths preserve caller's ja4_out buffer untouched.
-    let sentinel = [b'Z'; 36];
-    ja4 = sentinel;
+    // Error paths clear scratch completely.
     assert_eq!(
-        parse_tls_client_hello_buffered(b"GET / HTTP/1.1", &mut ja4, &mut scratch),
+        parse_tls_client_hello_buffered(b"GET / HTTP/1.1", &mut scratch),
         TlsParseStatus::NotTls
     );
-    assert_eq!(ja4, sentinel);
+    assert_eq!(scratch.sni, SniField::Absent);
+    assert_eq!(scratch.alpn, InlineStr::EMPTY);
     assert_eq!(
-        parse_tls_client_hello_buffered(&long_recs[..10], &mut ja4, &mut scratch),
+        parse_tls_client_hello_buffered(&long_recs[..10], &mut scratch),
         TlsParseStatus::NeedMore
     );
-    assert_eq!(ja4, sentinel);
+    assert_eq!(scratch.sni, SniField::Absent);
+    assert_eq!(scratch.alpn, InlineStr::EMPTY);
 }
 
 #[test]
@@ -453,76 +429,101 @@ fn parse_client_hello_body_stamps_transport_prefix_and_handles_boundaries() {
     let rec = wrap_records(&hs, 16_384);
 
     let mut scratch_t = TlsScratch::default();
-    let mut ja4_t = [0u8; 36];
-    let TlsParseStatus::Complete(tls) =
-        parse_tls_client_hello_buffered(&rec, &mut ja4_t, &mut scratch_t)
+    let TlsParseStatus::Complete(tls) = parse_tls_client_hello_buffered(&rec, &mut scratch_t)
     else {
         panic!("expected Complete TLS");
     };
-    assert_eq!(ja4_t[0], b't');
+    assert_eq!(tls.ja4.as_bytes()[0], Ja4Transport::Tcp.prefix_byte());
 
     let mut scratch_q = TlsScratch::default();
-    let mut ja4_q = [0u8; 36];
     let TlsParseStatus::Complete(quic) =
-        parse_client_hello_body(&hs, b'q', &mut ja4_q, &mut scratch_q)
+        parse_client_hello_body(&hs, Ja4Transport::Quic, &mut scratch_q)
     else {
         panic!("expected Complete body");
     };
-    assert_eq!(ja4_q[0], b'q');
-    assert_eq!(quic.ja4, ja4_q);
-    assert_eq!(&ja4_q[1..], &ja4_t[1..]);
+    assert_eq!(quic.ja4.as_bytes()[0], Ja4Transport::Quic.prefix_byte());
+    assert_eq!(&quic.ja4.as_bytes()[1..], &tls.ja4.as_bytes()[1..]);
     assert_eq!(quic.tls_version, tls.tls_version);
     assert_eq!(quic.sni, Some("quic.example.co.uk"));
     assert_eq!(quic.etld1, Some("example.co.uk"));
     assert_eq!(quic.alpn, Some("h3"));
+    let quic_ja4 = quic.ja4;
 
     // Trailing bytes past handshake length are ignored.
     let mut hs_trailing = hs.clone();
     hs_trailing.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
-    let mut ja4_trail = [0u8; 36];
     let TlsParseStatus::Complete(trail) =
-        parse_client_hello_body(&hs_trailing, b'q', &mut ja4_trail, &mut scratch_q)
+        parse_client_hello_body(&hs_trailing, Ja4Transport::Quic, &mut scratch_q)
     else {
         panic!("expected Complete with trailing bytes");
     };
-    assert_eq!(trail.ja4, ja4_q);
+    assert_eq!(trail.ja4, quic_ja4);
 
-    // Error and boundary paths clear scratch and leave ja4_out untouched.
-    let sentinel = [b'Z'; 36];
-    let mut ja4_err = sentinel;
+    // Error and boundary paths clear scratch.
     assert_eq!(
-        parse_client_hello_body(&[], b'q', &mut ja4_err, &mut scratch_q),
+        parse_client_hello_body(&[], Ja4Transport::Quic, &mut scratch_q),
         TlsParseStatus::NeedMore
     );
     assert_eq!(
-        parse_client_hello_body(&[0x02, 0, 0, 0], b'q', &mut ja4_err, &mut scratch_q),
+        parse_client_hello_body(&[0x02, 0, 0, 0], Ja4Transport::Quic, &mut scratch_q),
         TlsParseStatus::NotTls
     );
     assert_eq!(
-        parse_client_hello_body(&[0x01, 0, 0], b'q', &mut ja4_err, &mut scratch_q),
+        parse_client_hello_body(&[0x01, 0, 0], Ja4Transport::Quic, &mut scratch_q),
         TlsParseStatus::NeedMore
     );
     let over = (MAX_TLS_HANDSHAKE_BYTES + 1) as u32;
     assert_eq!(
         parse_client_hello_body(
             &[0x01, (over >> 16) as u8, (over >> 8) as u8, over as u8],
-            b'q',
-            &mut ja4_err,
+            Ja4Transport::Quic,
             &mut scratch_q
         ),
         TlsParseStatus::Truncated
     );
     assert_eq!(
-        parse_client_hello_body(&hs[..hs.len() - 1], b'q', &mut ja4_err, &mut scratch_q),
+        parse_client_hello_body(&hs[..hs.len() - 1], Ja4Transport::Quic, &mut scratch_q),
         TlsParseStatus::NeedMore
     );
     assert_eq!(
-        parse_client_hello_body(&[0x01, 0, 0, 0], b'q', &mut ja4_err, &mut scratch_q),
+        parse_client_hello_body(&[0x01, 0, 0, 0], Ja4Transport::Quic, &mut scratch_q),
         TlsParseStatus::NotTls
     );
-    assert_eq!(ja4_err, sentinel);
     assert_eq!(scratch_q.sni(), None);
     assert_eq!(scratch_q.alpn(), None);
+}
+
+#[test]
+fn sni_field_and_ja4_fingerprint_validate_invariants() {
+    assert_eq!(SniField::from_raw(b""), SniField::Absent);
+    assert!(!SniField::Absent.is_present());
+    assert_eq!(SniField::Absent.as_str(), None);
+
+    let valid = SniField::from_raw(b"example.com");
+    assert!(valid.is_present());
+    assert_eq!(valid.as_str(), Some("example.com"));
+
+    let bad_utf8 = SniField::from_raw(b"bad.\xffhost");
+    assert_eq!(bad_utf8, SniField::PresentUnparsed);
+    assert!(bad_utf8.is_present());
+    assert_eq!(bad_utf8.as_str(), None);
+
+    let oversized = SniField::from_raw(&[b'a'; 256]);
+    assert_eq!(oversized, SniField::PresentUnparsed);
+    assert!(oversized.is_present());
+    assert_eq!(oversized.as_str(), None);
+
+    let raw_ja4 = b"t13d0304h2_000000000000_000000000000";
+    let fp = Ja4Fingerprint::try_from_bytes(raw_ja4).expect("valid JA4");
+    assert_eq!(fp.as_bytes(), raw_ja4);
+    assert_eq!(fp, "t13d0304h2_000000000000_000000000000");
+    assert!(Ja4Fingerprint::try_from_bytes(&raw_ja4[..35]).is_none());
+    let mut with_space = *raw_ja4;
+    with_space[0] = b' ';
+    assert!(Ja4Fingerprint::try_from_bytes(&with_space).is_none());
+    let mut with_non_ascii = *raw_ja4;
+    with_non_ascii[5] = 0xff;
+    assert!(Ja4Fingerprint::try_from_bytes(&with_non_ascii).is_none());
 }
 
 #[test]

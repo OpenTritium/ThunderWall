@@ -6,7 +6,9 @@
 use core::mem::{align_of, size_of};
 
 pub mod checksum;
+mod cidr;
 pub mod hash;
+mod inline;
 mod types;
 
 /// Shared L2/L3/L4 wire-protocol constants used by L0 eBPF and L1 parsers.
@@ -79,11 +81,13 @@ pub const PINNED_MAP_NAMES: [&str; 23] = [
     "ARP_RINGBUF",
 ];
 
+pub use cidr::{CidrParseError, IpCidr, Ipv4Cidr, Ipv6Cidr};
 pub use hash::{
     FNV1A_32_OFFSET, FNV1A_32_PRIME, FNV1A_64_OFFSET, FNV1A_64_PRIME, extract_etld1, fnv1a_32,
     fnv1a_64, fnv1a_64_ascii_lower, fnv1a_64_update,
 };
-pub use types::{DomainHash, Etld1Hash, Ja4Hash, MonotonicNs, MonotonicSec};
+pub use inline::{InlineStr, InlineVec};
+pub use types::{DomainHash, Etld1Hash, Ja4Hash, MonotonicNs, MonotonicSec, PortRange, VlanId};
 
 /// Override map activity bitmask flags stored in L0 global config.
 pub const OVERRIDE_MASK_FLOW: u32 = 1 << 0;

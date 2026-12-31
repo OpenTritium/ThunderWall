@@ -1,13 +1,86 @@
+use core::fmt;
 use core::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::hash::sha256_trunc12_hex;
 
-use super::{EXT_ALPN, EXT_SERVER_NAME, is_grease};
+use super::{EXT_ALPN, EXT_SERVER_NAME, Ja4Transport, is_grease};
 
 const MAX_CIPHERS: usize = 128;
 const MAX_EXTS: usize = 128;
 const MAX_SIGALGS: usize = 64;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Validated 36-byte graphic-ASCII `JA4` fingerprint (`a_b_c`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Ja4Fingerprint([u8; 36]);
+
+impl Ja4Fingerprint {
+    /// Validates that `bytes` is exactly 36 printable non-whitespace ASCII bytes.
+    pub const fn try_from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 36 {
+            return None;
+        }
+        let mut out = [0u8; 36];
+        let mut i = 0;
+        while i < 36 {
+            let b = bytes[i];
+            if !b.is_ascii_graphic() {
+                return None;
+            }
+            out[i] = b;
+            i += 1;
+        }
+        Some(Self(out))
+    }
+
+    /// Returns the raw 36-byte ASCII fingerprint.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 36] {
+        &self.0
+    }
+
+    /// Returns the fingerprint as a valid UTF-8 string slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.0).unwrap_or("")
+    }
+}
+
+impl AsRef<str> for Ja4Fingerprint {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<[u8]> for Ja4Fingerprint {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for Ja4Fingerprint {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for Ja4Fingerprint {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl fmt::Debug for Ja4Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for Ja4Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.as_str(), f)
+    }
+}
 
 pub struct Ja4Collector {
     ciphers: [u16; MAX_CIPHERS],
@@ -71,14 +144,14 @@ impl Ja4Collector {
         }
     }
 
-    pub fn write_ja4(
+    pub fn build_ja4(
         &mut self,
-        transport_prefix: u8,
+        transport: Ja4Transport,
         tls_version: u16,
         has_domain_sni: bool,
-        out: &mut [u8; 36],
-    ) {
-        out[0] = transport_prefix;
+    ) -> Ja4Fingerprint {
+        let mut out = [0u8; 36];
+        out[0] = transport.prefix_byte();
         let ver_bytes = match tls_version {
             0x0304 => b"13",
             0x0303 => b"12",
@@ -123,6 +196,7 @@ impl Ja4Collector {
             sha256_trunc12_hex(&buf[..len])
         };
         out[24..36].copy_from_slice(&ext_hash);
+        Ja4Fingerprint(out)
     }
 }
 

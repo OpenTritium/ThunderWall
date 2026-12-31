@@ -12,7 +12,9 @@ use std::io::Cursor;
 
 use thunderwall_common::{FACT_OPENVPN, FACT_QUIC, FACT_SSH, FACT_WIREGUARD};
 use thunderwall_dpi::hash::{extract_etld1, fnv1a_64_ascii_lower};
-use thunderwall_dpi::{Aes128, QUIC_VERSION_1, QUIC_VERSION_2, QuicInitialKeys};
+use thunderwall_dpi::{
+    Aes128, QUIC_VERSION_1, QUIC_VERSION_2, QuicCid, QuicInitialKeys, QuicVersion,
+};
 use thunderwall_engine::{InspectionPipeline, PipelineConfig, PipelineReport};
 use thunderwall_io::{PcapIo, write_pcap};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
@@ -196,7 +198,10 @@ fn seal_initial_packet(
         QUIC_VERSION_2 => 1u8,
         _ => panic!("unsupported QUIC version"),
     };
-    let keys = QuicInitialKeys::derive(version, dcid).expect("valid version");
+    let keys = QuicInitialKeys::derive(
+        QuicVersion::from_raw(version).expect("valid version"),
+        QuicCid::parse(dcid).expect("valid dcid"),
+    );
     let first = 0xc0 | (type_bits << 4) | ((pn_len as u8) - 1);
 
     let mut payload = frames.to_vec();

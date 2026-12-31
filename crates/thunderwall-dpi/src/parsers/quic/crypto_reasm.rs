@@ -1,6 +1,6 @@
 use core::fmt;
 
-use crate::parsers::tls::{TlsParseStatus, TlsScratch, parse_client_hello_body};
+use crate::parsers::tls::{Ja4Transport, TlsParseStatus, TlsScratch, parse_client_hello_body};
 
 use super::frames::{
     parse_crypto_frame_bounds, skip_ack_frame, skip_connection_close_frame, validate_initial_frames,
@@ -9,9 +9,9 @@ use super::header::{
     classify_quic_packet, decode_varint, decrypt_initial_packet, parse_initial_header,
 };
 use super::{
-    BITMAP_WORDS, MAX_CID_LEN, MAX_INITIAL_PACKET_BYTES, MAX_QUIC_CRYPTO_BYTES,
-    MAX_QUIC_INITIAL_PACKETS, QuicError, QuicFacts, QuicInitialKeys, QuicInitialOutcome,
-    QuicPacketKind, TLS_HANDSHAKE_CLIENT_HELLO,
+    BITMAP_WORDS, MAX_INITIAL_PACKET_BYTES, MAX_QUIC_CRYPTO_BYTES, MAX_QUIC_INITIAL_PACKETS,
+    QuicCid, QuicError, QuicFacts, QuicInitialKeys, QuicInitialOutcome, QuicLongKind,
+    QuicPacketClass, QuicVersion, TLS_HANDSHAKE_CLIENT_HELLO,
 };
 
 /// Fixed-capacity inline `CRYPTO` stream reassembler for QUIC Initial `ClientHello`s.
@@ -19,10 +19,6 @@ use super::{
 /// Tracks every written byte offset with a bitmap to detect conflicting overlapping bytes
 /// (fail-closed) while accepting identical retransmissions idempotently.
 #[derive(Clone)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "inline state flags avoid extra indirection or heap allocation on the QUIC hot path"
-)]
 pub struct QuicCryptoReasm {
     buf: [u8; MAX_QUIC_CRYPTO_BYTES],
     bitmap: [u64; BITMAP_WORDS],
@@ -31,10 +27,8 @@ pub struct QuicCryptoReasm {
     packet_count: u8,
     overlap_detected: bool,
     truncated: bool,
-    last_version: u32,
-    last_dcid: [u8; MAX_CID_LEN],
-    last_dcid_len: u8,
-    has_dcid: bool,
+    last_version: Option<QuicVersion>,
+    last_dcid: Option<QuicCid>,
     retry_reset_done: bool,
 }
 
@@ -68,10 +62,8 @@ impl QuicCryptoReasm {
             packet_count: 0,
             overlap_detected: false,
             truncated: false,
-            last_version: 0,
-            last_dcid: [0; MAX_CID_LEN],
-            last_dcid_len: 0,
-            has_dcid: false,
+            last_version: None,
+            last_dcid: None,
             retry_reset_done: false,
         }
     }
@@ -84,10 +76,8 @@ impl QuicCryptoReasm {
         self.packet_count = 0;
         self.overlap_detected = false;
         self.truncated = false;
-        self.last_version = 0;
-        self.last_dcid = [0; MAX_CID_LEN];
-        self.last_dcid_len = 0;
-        self.has_dcid = false;
+        self.last_version = None;
+        self.last_dcid = None;
         self.retry_reset_done = false;
     }
 
@@ -190,18 +180,22 @@ impl QuicCryptoReasm {
 
     /// Processes a UDP datagram that may hold one or more coalesced QUIC Initial packets.
     ///
-    /// On [`QuicInitialOutcome::Complete`], `ja4_out` and `facts.ja4` carry the `q...` JA4
+    /// On [`QuicInitialOutcome::Complete`], [`QuicFacts::ja4`] carries the `q...` `JA4`
     /// fingerprint and string slices borrow from `scratch`.
     pub fn process_initial<'s>(
         &mut self,
         packet: &[u8],
-        ja4_out: &mut [u8; 36],
         scratch: &'s mut TlsScratch,
     ) -> QuicInitialOutcome<'s> {
-        let first_kind = classify_quic_packet(packet);
-        match first_kind {
-            QuicPacketKind::ZeroRtt => return QuicInitialOutcome::ZeroRtt,
-            QuicPacketKind::Initial => {}
+        match classify_quic_packet(packet) {
+            QuicPacketClass::Long {
+                kind: QuicLongKind::ZeroRtt,
+                ..
+            } => return QuicInitialOutcome::ZeroRtt,
+            QuicPacketClass::Long {
+                kind: QuicLongKind::Initial,
+                ..
+            } => {}
             _ => return QuicInitialOutcome::NotQuic,
         }
 
@@ -214,8 +208,14 @@ impl QuicCryptoReasm {
         while offset < packet.len() {
             let slice = &packet[offset..];
             match classify_quic_packet(slice) {
-                QuicPacketKind::Initial => {}
-                QuicPacketKind::ZeroRtt => {
+                QuicPacketClass::Long {
+                    kind: QuicLongKind::Initial,
+                    ..
+                } => {}
+                QuicPacketClass::Long {
+                    kind: QuicLongKind::ZeroRtt,
+                    ..
+                } => {
                     saw_coalesced_zero_rtt = true;
                     break;
                 }
@@ -227,7 +227,7 @@ impl QuicCryptoReasm {
             }
         }
 
-        match self.try_parse_client_hello(ja4_out, scratch) {
+        match self.try_parse_client_hello(scratch) {
             QuicInitialOutcome::NeedMore if saw_coalesced_zero_rtt => QuicInitialOutcome::ZeroRtt,
             outcome => outcome,
         }
@@ -243,9 +243,7 @@ impl QuicCryptoReasm {
         }
 
         let header = parse_initial_header(packet)?;
-        let Some(keys) = QuicInitialKeys::derive(header.version, header.dcid) else {
-            return Err(QuicInitialOutcome::NotQuic);
-        };
+        let keys = QuicInitialKeys::derive(header.version, header.dcid);
 
         if header.packet_end > MAX_INITIAL_PACKET_BYTES {
             self.truncated = true;
@@ -260,7 +258,9 @@ impl QuicCryptoReasm {
 
         // Only after authentication and frame validation succeed may a DCID change
         // (RFC 9000 §8.1.2 Retry) reset the in-progress CRYPTO buffer.
-        if self.has_dcid && header.dcid != &self.last_dcid[..usize::from(self.last_dcid_len)] {
+        if let Some(prev_dcid) = self.last_dcid
+            && header.dcid != prev_dcid
+        {
             if self.retry_reset_done {
                 return Err(QuicInitialOutcome::DecryptFailed);
             }
@@ -272,16 +272,9 @@ impl QuicCryptoReasm {
             self.truncated = false;
             self.retry_reset_done = true;
         }
-        let dcid_len = header.dcid.len();
-        self.last_dcid[..dcid_len].copy_from_slice(header.dcid);
-        #[expect(clippy::cast_possible_truncation)]
-        {
-            self.last_dcid_len = dcid_len as u8;
-        }
-        self.has_dcid = true;
-
+        self.last_dcid = Some(header.dcid);
         self.packet_count += 1;
-        self.last_version = header.version;
+        self.last_version = Some(header.version);
         self.parse_initial_frames(payload_buf)?;
         Ok(header.packet_end)
     }
@@ -325,7 +318,6 @@ impl QuicCryptoReasm {
 
     fn try_parse_client_hello<'s>(
         &mut self,
-        ja4_out: &mut [u8; 36],
         scratch: &'s mut TlsScratch,
     ) -> QuicInitialOutcome<'s> {
         if self.contiguous_len < 4 {
@@ -348,10 +340,13 @@ impl QuicCryptoReasm {
         if self.contiguous_len < total_hs_len {
             return QuicInitialOutcome::NeedMore;
         }
+        let Some(version) = self.last_version else {
+            return QuicInitialOutcome::NotQuic;
+        };
 
-        match parse_client_hello_body(&self.buf[..total_hs_len], b'q', ja4_out, scratch) {
+        match parse_client_hello_body(&self.buf[..total_hs_len], Ja4Transport::Quic, scratch) {
             TlsParseStatus::Complete(facts) => QuicInitialOutcome::Complete(QuicFacts {
-                version: self.last_version,
+                version,
                 tls_version: facts.tls_version,
                 sni: facts.sni,
                 etld1: facts.etld1,

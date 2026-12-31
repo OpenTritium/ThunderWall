@@ -3,7 +3,9 @@
 //! - P0.2: never offload plaintext `http.*` flows to L0 `ALLOW_FLOW_MAP` (keep-alive inspection)
 
 use thunderwall_common::CanonicalFlowKey;
-use thunderwall_dpi::{Aes128, QUIC_VERSION_1, QUIC_VERSION_2, QuicInitialKeys};
+use thunderwall_dpi::{
+    Aes128, QUIC_VERSION_1, QUIC_VERSION_2, QuicCid, QuicInitialKeys, QuicVersion,
+};
 use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_io::parse::{TCP_ACK, TCP_PSH, TCP_RST};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
@@ -244,7 +246,10 @@ fn seal_quic_initial_custom(
     frames: &[u8],
     pkt_type_bits: u8,
 ) -> Vec<u8> {
-    let keys = QuicInitialKeys::derive(version, dcid).expect("valid version");
+    let keys = QuicInitialKeys::derive(
+        QuicVersion::from_raw(version).expect("valid version"),
+        QuicCid::parse(dcid).expect("valid dcid"),
+    );
     let pn_len = 2usize;
     let pn = 1u64;
 

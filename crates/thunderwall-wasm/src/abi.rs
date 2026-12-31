@@ -22,6 +22,8 @@
 //! - `[32]`: `detail_len: u8` (clamped to [`MAX_DETAIL_LEN`])
 //! - `[33..64]`: `detail` printable ASCII bytes
 
+use thunderwall_dpi::InlineStr;
+
 /// Current Tier B Wasm plugin ABI version.
 pub const ABI_VERSION: i32 = 1;
 
@@ -65,32 +67,77 @@ pub fn encode_input_header(meta: &PluginInputMeta, payload_len: u32) -> [u8; INP
 /// Decodes a 64-byte ABI output buffer into [`PluginFacts`], clamping lengths and
 /// rejecting non-printable ASCII string fields cleanly.
 pub fn decode_output_facts(raw: &[u8; OUTPUT_FACTS_LEN]) -> PluginFacts {
-    let mut facts = PluginFacts {
+    PluginFacts {
         matched: raw[0] != 0,
         done: raw[1] != 0,
         tag_id: u16::from_le_bytes([raw[2], raw[3]]),
         aux_u32: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
-        ..PluginFacts::default()
-    };
-
-    let (proto_buf, proto_len) = copy_printable_ascii(&raw[9..9 + MAX_PROTO_NAME_LEN], raw[8]);
-    facts.proto_name_buf = proto_buf;
-    facts.proto_name_len = proto_len;
-
-    let (detail_buf, detail_len) = copy_printable_ascii(&raw[33..33 + MAX_DETAIL_LEN], raw[32]);
-    facts.detail_buf = detail_buf;
-    facts.detail_len = detail_len;
-
-    facts
+        proto_name: InlineStr::from_printable_ascii_clamped(
+            &raw[9..9 + MAX_PROTO_NAME_LEN],
+            raw[8],
+        ),
+        detail: InlineStr::from_printable_ascii_clamped(&raw[33..33 + MAX_DETAIL_LEN], raw[32]),
+    }
 }
 
-fn copy_printable_ascii<const N: usize>(src: &[u8], raw_len: u8) -> ([u8; N], u8) {
-    let mut out = [0u8; N];
-    let len = usize::from(raw_len).min(N);
-    let slice = &src[..len];
-    if slice.iter().any(|&b| !(0x20..=0x7e).contains(&b)) {
-        return (out, 0);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_output_facts_clamps_and_validates_printable_ascii() {
+        let mut raw = [0u8; OUTPUT_FACTS_LEN];
+        raw[0] = 2;
+        raw[1] = 1;
+        raw[2..4].copy_from_slice(&0x1234u16.to_le_bytes());
+        raw[4..8].copy_from_slice(&0xdead_beef_u32.to_le_bytes());
+        // Include printable ASCII boundaries (0x20, 0x7e) and ignore non-printable trailing bytes.
+        raw[8] = 4;
+        raw[9..13].copy_from_slice(b" a~z");
+        raw[13] = 0x00;
+        raw[32] = 0;
+        raw[33] = 0x7f;
+
+        let facts = decode_output_facts(&raw);
+        assert!(facts.matched);
+        assert!(facts.done);
+        assert_eq!(facts.tag_id, 0x1234);
+        assert_eq!(facts.aux_u32, 0xdead_beef);
+        assert_eq!(facts.proto_name(), " a~z");
+        assert_eq!(facts.detail(), "");
+
+        // Lengths above field capacity clamp to MAX_PROTO_NAME_LEN / MAX_DETAIL_LEN.
+        let mut clamped = [0u8; OUTPUT_FACTS_LEN];
+        clamped[8] = u8::MAX;
+        clamped[9..9 + MAX_PROTO_NAME_LEN].fill(b'p');
+        clamped[32] = u8::MAX;
+        clamped[33..33 + MAX_DETAIL_LEN].fill(b'd');
+        let clamped_facts = decode_output_facts(&clamped);
+        assert_eq!(
+            clamped_facts.proto_name().as_bytes(),
+            &[b'p'; MAX_PROTO_NAME_LEN]
+        );
+        assert_eq!(clamped_facts.detail().as_bytes(), &[b'd'; MAX_DETAIL_LEN]);
+
+        // Non-printable bytes inside the clamped length clear only that field.
+        for bad in [0x00u8, 0x1f, 0x7f, 0x80] {
+            let mut invalid = [0u8; OUTPUT_FACTS_LEN];
+            invalid[8] = 3;
+            invalid[9..12].copy_from_slice(&[b'o', bad, b'k']);
+            invalid[32] = 2;
+            invalid[33..35].copy_from_slice(b"ok");
+            let parsed = decode_output_facts(&invalid);
+            assert_eq!(parsed.proto_name(), "");
+            assert_eq!(parsed.detail(), "ok");
+
+            let mut invalid_detail = [0u8; OUTPUT_FACTS_LEN];
+            invalid_detail[8] = 2;
+            invalid_detail[9..11].copy_from_slice(b"ok");
+            invalid_detail[32] = 3;
+            invalid_detail[33..36].copy_from_slice(&[b'o', bad, b'k']);
+            let parsed_detail = decode_output_facts(&invalid_detail);
+            assert_eq!(parsed_detail.proto_name(), "ok");
+            assert_eq!(parsed_detail.detail(), "");
+        }
     }
-    out[..len].copy_from_slice(slice);
-    (out, len as u8)
 }

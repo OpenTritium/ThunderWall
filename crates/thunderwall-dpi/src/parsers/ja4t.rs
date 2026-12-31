@@ -1,5 +1,7 @@
 //! Zero-allocation `FoxIO` `JA4T` TCP `SYN` stack fingerprinter.
 
+use thunderwall_common::InlineStr;
+
 use crate::hash::fnv1a_32;
 
 /// Maximum formatted `JA4T` string length (`<win>_<opts>_<mss>_<wscale>`).
@@ -13,12 +15,9 @@ const TCP_ACK: u8 = 0x10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ja4tFacts {
     pub window: u16,
-    pub mss: u16,
-    pub has_mss: bool,
-    pub wscale: u8,
-    pub has_wscale: bool,
-    fingerprint_buf: [u8; MAX_JA4T_LEN],
-    fingerprint_len: u8,
+    pub mss: Option<u16>,
+    pub wscale: Option<u8>,
+    pub fingerprint: InlineStr<MAX_JA4T_LEN>,
     pub hash: u32,
 }
 
@@ -26,8 +25,7 @@ impl Ja4tFacts {
     /// Returns the formatted `JA4T` fingerprint string (`<window>_<options>_<mss>_<wscale>`).
     #[inline]
     pub fn fingerprint(&self) -> &str {
-        core::str::from_utf8(&self.fingerprint_buf[..usize::from(self.fingerprint_len)])
-            .unwrap_or("")
+        self.fingerprint.as_str()
     }
 }
 
@@ -46,10 +44,8 @@ pub fn parse_ja4t(tcp_flags: u8, tcp_window: u16, tcp_options: &[u8]) -> Option<
 
     let mut kinds = [0u8; 40];
     let mut kinds_len = 0usize;
-    let mut has_mss = false;
-    let mut mss = 0u16;
-    let mut has_wscale = false;
-    let mut wscale = 0u8;
+    let mut mss: Option<u16> = None;
+    let mut wscale: Option<u8> = None;
 
     let mut i = 0usize;
     while i < tcp_options.len() {
@@ -72,17 +68,15 @@ pub fn parse_ja4t(tcp_flags: u8, tcp_window: u16, tcp_options: &[u8]) -> Option<
                     if len != 4 {
                         return None;
                     }
-                    if !has_mss {
-                        mss = u16::from_be_bytes([tcp_options[i + 2], tcp_options[i + 3]]);
-                        has_mss = true;
+                    if mss.is_none() {
+                        mss = Some(u16::from_be_bytes([tcp_options[i + 2], tcp_options[i + 3]]));
                     }
                 } else if kind == 3 {
                     if len != 3 {
                         return None;
                     }
-                    if !has_wscale {
-                        wscale = tcp_options[i + 2];
-                        has_wscale = true;
+                    if wscale.is_none() {
+                        wscale = Some(tcp_options[i + 2]);
                     }
                 }
                 i += len;
@@ -107,29 +101,26 @@ pub fn parse_ja4t(tcp_flags: u8, tcp_window: u16, tcp_options: &[u8]) -> Option<
     }
 
     pos = write_byte(&mut buf, pos, b'_')?;
-    if has_mss {
-        pos = write_u16_dec(&mut buf, pos, mss)?;
+    if let Some(m) = mss {
+        pos = write_u16_dec(&mut buf, pos, m)?;
     } else {
         pos = write_bytes(&mut buf, pos, b"00")?;
     }
 
     pos = write_byte(&mut buf, pos, b'_')?;
-    if has_wscale {
-        pos = write_u16_dec(&mut buf, pos, u16::from(wscale))?;
+    if let Some(ws) = wscale {
+        pos = write_u16_dec(&mut buf, pos, u16::from(ws))?;
     } else {
         pos = write_bytes(&mut buf, pos, b"00")?;
     }
 
-    let fingerprint_len = u8::try_from(pos).ok()?;
-    let hash = fnv1a_32(&buf[..pos]);
+    let fingerprint = InlineStr::try_from_printable_ascii(&buf[..pos])?;
+    let hash = fnv1a_32(fingerprint.as_bytes());
     Some(Ja4tFacts {
         window: tcp_window,
         mss,
-        has_mss,
         wscale,
-        has_wscale,
-        fingerprint_buf: buf,
-        fingerprint_len,
+        fingerprint,
         hash,
     })
 }
@@ -184,10 +175,8 @@ mod tests {
         let linux = parse_ja4t(TCP_SYN, 64240, &linux_opts).expect("linux syn");
         assert_eq!(linux.fingerprint(), "64240_2-4-8-1-3_1460_7");
         assert_eq!(linux.window, 64240);
-        assert!(linux.has_mss);
-        assert_eq!(linux.mss, 1460);
-        assert!(linux.has_wscale);
-        assert_eq!(linux.wscale, 7);
+        assert_eq!(linux.mss, Some(1460));
+        assert_eq!(linux.wscale, Some(7));
         assert_eq!(linux.hash, fnv1a_32(b"64240_2-4-8-1-3_1460_7"));
 
         // macOS with EOL padding: MSS(1460), NOP, WS(6), NOP, NOP, TS, SACK, EOL, trailing junk
@@ -205,14 +194,13 @@ mod tests {
         // Empty options => 00 placeholders
         let empty = parse_ja4t(TCP_SYN, 1024, &[]).expect("empty syn");
         assert_eq!(empty.fingerprint(), "1024_00_00_00");
-        assert!(!empty.has_mss);
-        assert!(!empty.has_wscale);
+        assert_eq!(empty.mss, None);
+        assert_eq!(empty.wscale, None);
 
         // Explicit wscale=0 formats as "0", distinct from missing "00"
         let ws0 = parse_ja4t(TCP_SYN, 8192, &[2, 4, 0x05, 0xb4, 3, 3, 0]).expect("ws0 syn");
         assert_eq!(ws0.fingerprint(), "8192_2-3_1460_0");
-        assert!(ws0.has_wscale);
-        assert_eq!(ws0.wscale, 0);
+        assert_eq!(ws0.wscale, Some(0));
     }
 
     #[test]

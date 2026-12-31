@@ -1,6 +1,6 @@
 use core::cell::Cell;
 
-use super::{MAX_RECORDS, TlsParseStatus};
+use super::{Ja4Fingerprint, MAX_RECORDS, TlsParseStatus};
 
 #[derive(Clone, Copy, Default)]
 pub struct RecordSpan {
@@ -124,6 +124,7 @@ pub struct ParsedClientHelloMeta {
     pub tls_version: u16,
     pub has_sni: bool,
     pub has_ech: bool,
+    pub ja4: Ja4Fingerprint,
 }
 
 pub struct CollectedRecords {

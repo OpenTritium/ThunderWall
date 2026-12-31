@@ -1,6 +1,8 @@
 //! Per-protocol packet tracking, reassembly, DNS caching, and allow-confirmation lifecycle.
 
-use thunderwall_common::{DomainHash, Etld1Hash, FACT_DNS, FACT_HTTP, FACT_JA4T, MonotonicSec};
+use thunderwall_common::{
+    DomainHash, Etld1Hash, FACT_DNS, FACT_HTTP, FACT_JA4T, InlineVec, MonotonicSec,
+};
 use thunderwall_dpi::hash::fnv1a_64_ascii_lower;
 use thunderwall_dpi::parsers::dns::{DnsFacts, parse_dns};
 use thunderwall_dpi::parsers::ja4t::parse_ja4t;
@@ -16,11 +18,12 @@ use super::eval::{
     EvalCtx, EvalInput, evaluate_packet, expected_ack_for, peer_confirms_allow,
     record_flow_decision,
 };
+use super::fact_view::DnsView;
 use super::pending_dns::PendingDnsKey;
 use super::quic::{UdpQuicCtx, peer_confirms_quic_allow};
 use super::types::{
     EvalResult, FlowDecision, FlowFlags, FlowOffload, NO_MATCHED_RULE, PendingAllow,
-    PendingTcpAllow, PipelineReport, TrackOutcome,
+    PendingTcpAllow, PipelineReport, TrackOutcome, ip_addr_to_wire, server_endpoint_from_meta,
 };
 
 enum Stage2Slot {
@@ -96,13 +99,11 @@ pub fn track_udp(
 
     let short_hdr = is_quic_short_header(pkt.l4_payload);
     let migrated_entry = if short_hdr && pkt.tunnel.depth == 0 {
-        pipeline.quic_cids.lookup_short_header(
-            meta.dst_ip,
-            meta.dst_port,
-            meta.ip_version,
-            pkt.l4_payload,
-            now_sec,
-        )
+        server_endpoint_from_meta(meta).and_then(|server| {
+            pipeline
+                .quic_cids
+                .lookup_short_header(server, pkt.l4_payload, now_sec)
+        })
     } else {
         None
     };
@@ -124,8 +125,7 @@ pub fn track_udp(
         reasm_streams: &mut pipeline.reasm_streams,
         quic_reasms: &mut pipeline.quic_reasms,
         quic_active: &mut pipeline.quic_active,
-        evicted_slots: [None; 2],
-        evicted_len: 0,
+        evicted_slots: InlineVec::new(),
     };
     let mut ctx = eval_ctx!(pipeline, now_sec);
     let eval = evaluate_packet(
@@ -142,9 +142,8 @@ pub fn track_udp(
     );
     let stateless_drop = quic_ctx.apply_eval(pkt.flow_key, now_sec, &eval, report);
     let evicted_slots = quic_ctx.evicted_slots;
-    let evicted_len = quic_ctx.evicted_len;
     if let Some(dispatcher) = pipeline.plugin_dispatcher.as_deref_mut() {
-        for slot in evicted_slots.into_iter().take(evicted_len).flatten() {
+        for &slot in evicted_slots.as_slice() {
             dispatcher.reset_flow(slot.as_usize());
         }
     }
@@ -369,17 +368,14 @@ impl InspectionPipeline {
         now_sec: MonotonicSec,
         report: &mut PipelineReport,
     ) -> Option<FlowDecision> {
-        let dns = parse_dns(pkt.l4_payload);
-        if dns.valid_proto {
-            if dns.is_response {
-                self.record_dns_response(meta, &dns, now_sec, report);
-            } else {
+        let dns_view = DnsView::from_parsed(parse_dns(pkt.l4_payload));
+        if let Some(dns) = dns_view.as_valid() {
+            if dns.is_response() {
+                self.record_dns_response(meta, dns, now_sec, report);
+            } else if let Some(key) =
+                PendingDnsKey::from_flow(meta.src_ip, meta.ip_version, pkt.src_port, dns.txid)
+            {
                 let qname_hash = DomainHash::from_domain(dns.qname());
-                let key = PendingDnsKey {
-                    client_ip: meta.src_ip,
-                    src_port: pkt.src_port,
-                    txid: dns.txid,
-                };
                 if self
                     .pending_dns
                     .insert(key, qname_hash, now_sec.saturating_add(10), now_sec)
@@ -395,7 +391,7 @@ impl InspectionPipeline {
             meta,
             EvalInput::UdpDns {
                 payload: pkt.l4_payload,
-                dns: &dns,
+                dns: &dns_view,
             },
             report,
         ) {
@@ -418,10 +414,10 @@ impl InspectionPipeline {
         {
             return;
         }
-        let key = PendingDnsKey {
-            client_ip: meta.dst_ip,
-            src_port: meta.dst_port,
-            txid: dns.txid,
+        let Some(key) =
+            PendingDnsKey::from_flow(meta.dst_ip, meta.ip_version, meta.dst_port, dns.txid)
+        else {
+            return;
         };
         let Some(pending) = self.pending_dns.remove(&key) else {
             return;
@@ -434,12 +430,11 @@ impl InspectionPipeline {
             return;
         }
         let etld1_hash = Etld1Hash::from_etld1(dns.etld1());
-        let max_records = usize::from(dns.answer_count).min(8);
-        for ans in &dns.answers[..max_records] {
+        for ans in dns.answers.as_slice() {
             let ttl = ans.ttl.max(1);
             let entry = DnsEntry {
                 client_ip: meta.dst_ip,
-                resolved_ip: ans.ip,
+                resolved_ip: ip_addr_to_wire(ans.ip),
                 domain_hash: qname_hash,
                 etld1_hash,
                 expire_sec: now_sec.saturating_add(ttl),
@@ -576,13 +571,9 @@ impl InspectionPipeline {
             .without_allow_pending()
             .raw();
         if let Some(hdr) = parse_quic_long_header(pkt.l4_payload)
-            && let Some(key) = QuicCidKey::new(
-                pending.server_ip,
-                pending.server_port,
-                pending.ip_version,
-                hdr.scid,
-            )
+            && let Some(cid) = hdr.scid.try_into_tracked()
         {
+            let key = QuicCidKey::new(pending.server, cid);
             let mut saved = pending.saved;
             saved.blocked = false;
             saved.last_seen_sec = now_sec;

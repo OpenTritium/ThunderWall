@@ -12,7 +12,6 @@ use thunderwall_common::{
 use thunderwall_dpi::flow::FlowEntry;
 use thunderwall_dpi::flow_slab::Stage2Slab;
 use thunderwall_dpi::hash::fnv1a_64;
-use thunderwall_dpi::parsers::dns::DnsFacts;
 use thunderwall_dpi::parsers::ja4t::Ja4tFacts;
 use thunderwall_dpi::parsers::quic::QuicCryptoReasm;
 use thunderwall_dpi::parsers::tls::TlsScratch;
@@ -22,6 +21,7 @@ use thunderwall_dpi::{AppPluginDispatcher, DnsCache, FlowIdx, Stage2Idx};
 use thunderwall_io::parse::{ParsedIp, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, TunnelMeta};
 use thunderwall_policy::{LiveDataSetStore, PacketMeta, PolicySnapshot, RuleAction, RuleMode};
 
+use super::fact_view::DnsView;
 use super::quic::{QuicEvalMeta, UdpQuicCtx};
 use super::types::{
     EvalResult, FlowDecision, FlowFlags, FlowOffload, NO_MATCHED_RULE, PacketOutcome,
@@ -210,7 +210,7 @@ pub enum EvalInput<'a, 'q> {
     },
     UdpDns {
         payload: &'a [u8],
-        dns: &'a DnsFacts,
+        dns: &'a DnsView,
     },
     UdpQuic {
         payload: &'a [u8],
@@ -255,7 +255,7 @@ struct EvalSpec<'a> {
     flow_slot: Option<usize>,
     overlap: bool,
     truncated: bool,
-    pre_dns: Option<&'a DnsFacts>,
+    pre_dns: Option<&'a DnsView>,
     pre_ja4t: Option<Ja4tFacts>,
     is_short_hint: bool,
     migrated_entry: Option<&'a QuicCidEntry>,

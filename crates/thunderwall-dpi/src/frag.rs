@@ -18,61 +18,65 @@ pub const DEFAULT_FRAG_TIMEOUT_MS: u64 = 50;
 /// Maximum legal IPv4/IPv6 non-jumbogram payload length representable by 16-bit offset/length.
 const MAX_IP_DATAGRAM_BYTES: usize = u16::MAX as usize;
 
-/// Canonical lookup key identifying one fragmented IPv4 or IPv6 datagram.
+/// Version-tagged IP source/destination addresses and fragment identification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FragAddrs {
+    /// `IPv4` addresses and 16-bit identification field.
+    V4 {
+        src: [u8; 4],
+        dst: [u8; 4],
+        ident: u16,
+    },
+    /// `IPv6` addresses and 32-bit fragment identification field.
+    V6 {
+        src: [u8; 16],
+        dst: [u8; 16],
+        ident: u32,
+    },
+}
+
+/// Canonical lookup key identifying one fragmented `IPv4` or `IPv6` datagram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FragKey {
-    /// Source address (IPv4 stored in `[0..4]` with `[4..16]` zeroed).
-    pub src_ip: [u8; 16],
-    /// Destination address (IPv4 stored in `[0..4]` with `[4..16]` zeroed).
-    pub dst_ip: [u8; 16],
-    /// IPv4 identification zero-extended to 32 bits, or full IPv6 32-bit fragment identification.
-    pub ident: u32,
+    /// Version-tagged source/destination addresses and fragment identification.
+    pub addrs: FragAddrs,
     /// Upper-layer IP protocol / next-header number.
     pub ip_proto: u8,
-    /// IP version (`4` or `6`).
-    pub ip_version: u8,
-    /// Outer VLAN identifier (`0` when untagged).
+    /// Outer `VLAN` identifier (`0` when untagged).
     pub vlan_id: u16,
 }
 
 impl FragKey {
-    /// Constructs a canonical IPv4 fragment key with zeroed upper address bytes.
+    /// Constructs a canonical `IPv4` fragment key.
     pub const fn ipv4(src: [u8; 4], dst: [u8; 4], ident: u16, ip_proto: u8, vlan_id: u16) -> Self {
-        let mut src_ip = [0u8; 16];
-        let mut dst_ip = [0u8; 16];
-        src_ip[0] = src[0];
-        src_ip[1] = src[1];
-        src_ip[2] = src[2];
-        src_ip[3] = src[3];
-        dst_ip[0] = dst[0];
-        dst_ip[1] = dst[1];
-        dst_ip[2] = dst[2];
-        dst_ip[3] = dst[3];
         Self {
-            src_ip,
-            dst_ip,
-            ident: ident as u32,
+            addrs: FragAddrs::V4 { src, dst, ident },
             ip_proto,
-            ip_version: 4,
             vlan_id,
         }
     }
 
-    /// Constructs a canonical IPv6 fragment key preserving the full 32-bit identification.
+    /// Constructs a canonical `IPv6` fragment key preserving the full 32-bit identification.
     pub const fn ipv6(
-        src_ip: [u8; 16],
-        dst_ip: [u8; 16],
+        src: [u8; 16],
+        dst: [u8; 16],
         ident: u32,
         ip_proto: u8,
         vlan_id: u16,
     ) -> Self {
         Self {
-            src_ip,
-            dst_ip,
-            ident,
+            addrs: FragAddrs::V6 { src, dst, ident },
             ip_proto,
-            ip_version: 6,
             vlan_id,
+        }
+    }
+
+    /// Returns the IP version (`4` or `6`).
+    #[inline]
+    pub const fn ip_version(&self) -> u8 {
+        match self.addrs {
+            FragAddrs::V4 { .. } => 4,
+            FragAddrs::V6 { .. } => 6,
         }
     }
 }
@@ -101,7 +105,7 @@ pub enum FragError {
     TooLarge,
     /// Conflicting byte overlap or inconsistent terminal datagram length detected.
     OverlapDetected,
-    /// Fragment payload was empty or key metadata was invalid (e.g., bad IP version).
+    /// Fragment payload was empty.
     Malformed,
     /// All datagram slots are currently occupied by live, unexpired entries.
     TableFull,
@@ -119,7 +123,7 @@ impl fmt::Display for FragError {
             }
             Self::TooLarge => "IP fragment exceeds maximum reassembled datagram size",
             Self::OverlapDetected => "conflicting IP fragment overlap or total length detected",
-            Self::Malformed => "malformed IP fragment metadata or empty payload",
+            Self::Malformed => "empty IP fragment payload",
             Self::TableFull => "IP fragment reassembly table is full",
             Self::TimedOut => "IP fragment reassembly timed out",
             Self::OutBufTooSmall => "output buffer is too small for reassembled IP datagram",
@@ -147,8 +151,7 @@ pub enum FragStatus {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SlotMeta {
-    active: bool,
+struct ActiveFragSlot {
     key: FragKey,
     created_ms: u64,
     total_len: Option<usize>,
@@ -156,29 +159,9 @@ struct SlotMeta {
     max_end: usize,
 }
 
-impl SlotMeta {
-    const fn empty() -> Self {
-        Self {
-            active: false,
-            key: FragKey {
-                src_ip: [0u8; 16],
-                dst_ip: [0u8; 16],
-                ident: 0,
-                ip_proto: 0,
-                ip_version: 0,
-                vlan_id: 0,
-            },
-            created_ms: 0,
-            total_len: None,
-            present_bytes: 0,
-            max_end: 0,
-        }
-    }
-}
-
-/// Deterministic, fixed-capacity, zero-allocation-after-`new()` IPv4/IPv6 fragment reassembler.
+/// Deterministic, fixed-capacity, zero-allocation-after-`new()` `IPv4`/`IPv6` fragment reassembler.
 pub struct IpFragReasm {
-    slots: Box<[SlotMeta]>,
+    slots: Box<[Option<ActiveFragSlot>]>,
     buffers: Box<[u8]>,
     bitmaps: Box<[u64]>,
     max_datagram_bytes: usize,
@@ -235,7 +218,7 @@ impl IpFragReasm {
             .expect("fragment bitmap slab overflow");
 
         Self {
-            slots: vec![SlotMeta::empty(); max_datagrams].into_boxed_slice(),
+            slots: vec![None; max_datagrams].into_boxed_slice(),
             buffers: vec![0u8; total_buf_bytes].into_boxed_slice(),
             bitmaps: vec![0u64; total_bitmap_words].into_boxed_slice(),
             max_datagram_bytes,
@@ -275,7 +258,10 @@ impl IpFragReasm {
     pub fn reap_expired(&mut self, now_ms: u64) -> usize {
         let mut reaped = 0;
         for idx in 0..self.slots.len() {
-            if self.slots[idx].active && self.is_expired(idx, now_ms) {
+            let expired = self.slots[idx]
+                .as_ref()
+                .is_some_and(|slot| self.is_expired(slot, now_ms));
+            if expired {
                 self.free_slot(idx);
                 reaped += 1;
             }
@@ -325,15 +311,16 @@ impl IpFragReasm {
             return FragStatus::Rejected(err);
         }
 
-        if let Some(total_len) = self.slots[slot_idx].total_len
-            && self.slots[slot_idx].present_bytes == total_len
+        if let Some(slot) = &self.slots[slot_idx]
+            && let Some(total_len) = slot.total_len
+            && slot.present_bytes == total_len
         {
             if out.len() < total_len {
                 return FragStatus::Rejected(FragError::OutBufTooSmall);
             }
+            let key = slot.key;
             let base_byte = slot_idx * self.max_datagram_bytes;
             out[..total_len].copy_from_slice(&self.buffers[base_byte..base_byte + total_len]);
-            let key = self.slots[slot_idx].key;
             self.free_slot(slot_idx);
             return FragStatus::Complete {
                 key,
@@ -345,16 +332,7 @@ impl IpFragReasm {
     }
 
     fn validate_input(&self, input: FragInput<'_>) -> Result<(usize, usize), FragError> {
-        let valid_key = match input.key.ip_version {
-            4 => {
-                u16::try_from(input.key.ident).is_ok()
-                    && input.key.src_ip[4..].iter().all(|&b| b == 0)
-                    && input.key.dst_ip[4..].iter().all(|&b| b == 0)
-            }
-            6 => true,
-            _ => false,
-        };
-        if !valid_key || input.payload.is_empty() {
+        if input.payload.is_empty() {
             return Err(FragError::Malformed);
         }
         if !input.frag_offset_bytes.is_multiple_of(8)
@@ -383,16 +361,16 @@ impl IpFragReasm {
         let mut key_timed_out = false;
 
         for idx in 0..self.slots.len() {
-            if self.slots[idx].active {
-                if self.is_expired(idx, now_ms) {
-                    if self.slots[idx].key == key {
+            if let Some(slot) = &self.slots[idx] {
+                if self.is_expired(slot, now_ms) {
+                    if slot.key == key {
                         key_timed_out = true;
                     }
                     self.free_slot(idx);
                     if first_free_idx.is_none() {
                         first_free_idx = Some(idx);
                     }
-                } else if self.slots[idx].key == key {
+                } else if slot.key == key {
                     matched_idx = Some(idx);
                 }
             } else if first_free_idx.is_none() {
@@ -410,7 +388,7 @@ impl IpFragReasm {
         end: usize,
         input: &FragInput<'_>,
     ) -> Result<(), FragError> {
-        let slot = &self.slots[slot_idx];
+        let mut slot = self.slots[slot_idx].expect("apply_fragment called on active slot");
         if let Some(existing_total) = slot.total_len
             && ((!input.more_fragments && end != existing_total) || end > existing_total)
         {
@@ -439,7 +417,6 @@ impl IpFragReasm {
             }
         }
 
-        let slot = &mut self.slots[slot_idx];
         slot.present_bytes += newly_present;
         if !input.more_fragments {
             slot.total_len = Some(end);
@@ -447,33 +424,30 @@ impl IpFragReasm {
         if end > slot.max_end {
             slot.max_end = end;
         }
+        self.slots[slot_idx] = Some(slot);
         Ok(())
     }
 
     #[inline]
-    fn is_expired(&self, idx: usize, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.slots[idx].created_ms) > self.timeout_ms
+    const fn is_expired(&self, slot: &ActiveFragSlot, now_ms: u64) -> bool {
+        now_ms.saturating_sub(slot.created_ms) > self.timeout_ms
     }
 
     fn alloc_slot(&mut self, idx: usize, key: FragKey, now_ms: u64) {
-        debug_assert!(!self.slots[idx].active);
-        self.slots[idx] = SlotMeta {
-            active: true,
+        debug_assert!(self.slots[idx].is_none());
+        self.slots[idx] = Some(ActiveFragSlot {
             key,
             created_ms: now_ms,
             total_len: None,
             present_bytes: 0,
             max_end: 0,
-        };
+        });
         self.active_count += 1;
     }
 
     fn free_slot(&mut self, idx: usize) {
-        debug_assert!(self.slots[idx].active);
-        self.slots[idx].active = false;
-        self.slots[idx].total_len = None;
-        self.slots[idx].present_bytes = 0;
-        self.slots[idx].max_end = 0;
+        debug_assert!(self.slots[idx].is_some());
+        self.slots[idx] = None;
         let word_start = idx * self.bitmap_words;
         self.bitmaps[word_start..word_start + self.bitmap_words].fill(0);
         self.active_count -= 1;

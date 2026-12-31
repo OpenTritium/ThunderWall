@@ -14,17 +14,15 @@ const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
 
 #[derive(Clone)]
 struct LruSlot<K, V> {
-    key: K,
-    value: V,
+    entry: Option<(K, V)>,
     prev: u32,
     next: u32,
 }
 
-impl<K: Default, V: Default> Default for LruSlot<K, V> {
+impl<K, V> Default for LruSlot<K, V> {
     fn default() -> Self {
         Self {
-            key: K::default(),
-            value: V::default(),
+            entry: None,
             prev: NONE_IDX,
             next: NONE_IDX,
         }
@@ -56,7 +54,7 @@ impl<K, V, S> fmt::Debug for FixedLruMap<K, V, S> {
     }
 }
 
-impl<K: Copy + Default + Eq + Hash, V: Default> FixedLruMap<K, V, RandomState> {
+impl<K: Eq + Hash, V> FixedLruMap<K, V, RandomState> {
     /// Allocates a new fixed-capacity LRU map with all backing memory initialized upfront
     /// and a seeded DoS-resistant [`RandomState`] hasher.
     ///
@@ -67,7 +65,7 @@ impl<K: Copy + Default + Eq + Hash, V: Default> FixedLruMap<K, V, RandomState> {
     }
 }
 
-impl<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> FixedLruMap<K, V, S> {
+impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
     /// Allocates a new fixed-capacity LRU map using `hasher` for bucket selection.
     ///
     /// # Panics
@@ -78,6 +76,8 @@ impl<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> FixedLruMap<K, V
             capacity <= MAX_CAPACITY,
             "FixedLruMap capacity exceeds u32 index space"
         );
+        let cap_u32 =
+            u32::try_from(capacity).expect("FixedLruMap capacity exceeds u32 index space");
         // Keep load factor <= 0.5 so linear probing always encounters an empty slot.
         let index_len = capacity
             .checked_mul(2)
@@ -85,8 +85,7 @@ impl<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> FixedLruMap<K, V
             .expect("FixedLruMap index table size overflow");
         let slots: Box<[LruSlot<K, V>]> = (0..capacity).map(|_| LruSlot::default()).collect();
         let index_slots = vec![NONE_IDX; index_len].into_boxed_slice();
-        #[expect(clippy::cast_possible_truncation)]
-        let free_list: Box<[u32]> = (0..capacity).rev().map(|idx| idx as u32).collect();
+        let free_list: Box<[u32]> = (0..cap_u32).rev().collect();
         Self {
             slots,
             index_slots,
@@ -123,7 +122,7 @@ impl<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> FixedLruMap<K, V
     pub fn get(&self, key: &K) -> Option<&V> {
         let pos = self.find_index_pos(key)?;
         let idx = self.index_slots[pos];
-        Some(&self.slots[idx as usize].value)
+        self.slots[idx as usize].entry.as_ref().map(|(_, v)| v)
     }
 
     /// Looks up `key` mutably without modifying its LRU position.
@@ -131,7 +130,7 @@ impl<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> FixedLruMap<K, V
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         let pos = self.find_index_pos(key)?;
         let idx = self.index_slots[pos];
-        Some(&mut self.slots[idx as usize].value)
+        self.slots[idx as usize].entry.as_mut().map(|(_, v)| v)
     }
 
     /// Looks up `key` mutably and promotes it to the MRU head.
@@ -142,7 +141,7 @@ impl<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> FixedLruMap<K, V
             self.unlink(idx);
             self.push_front(idx);
         }
-        Some(&mut self.slots[idx as usize].value)
+        self.slots[idx as usize].entry.as_mut().map(|(_, v)| v)
     }
 
     /// Inserts or refreshes `key`, promoting it to the MRU head.
@@ -155,7 +154,9 @@ impl<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> FixedLruMap<K, V
     pub fn insert(&mut self, key: K, value: V) -> Option<(K, V)> {
         if let Some(pos) = self.find_index_pos(&key) {
             let idx = self.index_slots[pos];
-            self.slots[idx as usize].value = value;
+            if let Some((_, existing_val)) = &mut self.slots[idx as usize].entry {
+                *existing_val = value;
+            }
             if self.head != idx {
                 self.unlink(idx);
                 self.push_front(idx);
@@ -169,36 +170,48 @@ impl<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> FixedLruMap<K, V
         } else {
             let victim_idx = self.tail;
             debug_assert_ne!(victim_idx, NONE_IDX);
-            let victim_key = self.slots[victim_idx as usize].key;
-            let victim_val = core::mem::take(&mut self.slots[victim_idx as usize].value);
-            let victim_pos = self
-                .find_index_pos(&victim_key)
-                .expect("evicted FixedLruMap slot missing from index");
+            let victim_pos = {
+                let (victim_key, _) = self.slots[victim_idx as usize]
+                    .entry
+                    .as_ref()
+                    .expect("evicted FixedLruMap slot missing entry");
+                self.find_index_pos(victim_key)
+                    .expect("evicted FixedLruMap slot missing from index")
+            };
             self.remove_from_index(victim_pos);
             self.unlink(victim_idx);
+            let evicted_entry = self.slots[victim_idx as usize]
+                .entry
+                .take()
+                .expect("evicted FixedLruMap slot missing entry");
             self.len -= 1;
-            (victim_idx, Some((victim_key, victim_val)))
+            (victim_idx, Some(evicted_entry))
         };
 
+        self.insert_into_index(idx, &key);
         self.slots[idx as usize] = LruSlot {
-            key,
-            value,
+            entry: Some((key, value)),
             prev: NONE_IDX,
             next: NONE_IDX,
         };
         self.len += 1;
-        self.insert_into_index(idx, &key);
         self.push_front(idx);
         evicted
     }
 
     /// Removes `key` from the map, returning its stored value if present.
+    ///
+    /// # Panics
+    /// Panics only if the internal open-addressing index invariant is violated.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let pos = self.find_index_pos(key)?;
         let idx = self.index_slots[pos];
-        let value = core::mem::take(&mut self.slots[idx as usize].value);
         self.remove_from_index(pos);
         self.unlink(idx);
+        let (_, value) = self.slots[idx as usize]
+            .entry
+            .take()
+            .expect("removed FixedLruMap slot missing entry");
         self.slots[idx as usize] = LruSlot::default();
         self.free_list[self.free_top] = idx;
         self.free_top += 1;
@@ -212,8 +225,8 @@ impl<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> FixedLruMap<K, V
         if self.tail == NONE_IDX {
             return None;
         }
-        let slot = &self.slots[self.tail as usize];
-        Some((&slot.key, &slot.value))
+        let (key, value) = self.slots[self.tail as usize].entry.as_ref()?;
+        Some((key, value))
     }
 
     /// Removes and returns the least-recently-used entry at the tail, if non-empty.
@@ -225,18 +238,25 @@ impl<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> FixedLruMap<K, V
             return None;
         }
         let idx = self.tail;
-        let key = self.slots[idx as usize].key;
-        let value = core::mem::take(&mut self.slots[idx as usize].value);
-        let pos = self
-            .find_index_pos(&key)
-            .expect("LRU tail slot missing from FixedLruMap index");
+        let pos = {
+            let (key, _) = self.slots[idx as usize]
+                .entry
+                .as_ref()
+                .expect("LRU tail slot missing entry");
+            self.find_index_pos(key)
+                .expect("LRU tail slot missing from FixedLruMap index")
+        };
         self.remove_from_index(pos);
         self.unlink(idx);
+        let entry = self.slots[idx as usize]
+            .entry
+            .take()
+            .expect("LRU tail slot missing entry");
         self.slots[idx as usize] = LruSlot::default();
         self.free_list[self.free_top] = idx;
         self.free_top += 1;
         self.len -= 1;
-        Some((key, value))
+        Some(entry)
     }
 
     /// Pops up to `max_steps` LRU tail entries while `should_reap(key, value)` returns `true`.
@@ -284,7 +304,9 @@ impl<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> FixedLruMap<K, V
             if slot_idx == NONE_IDX {
                 return None;
             }
-            if &self.slots[slot_idx as usize].key == key {
+            if let Some((slot_key, _)) = &self.slots[slot_idx as usize].entry
+                && slot_key == key
+            {
                 return Some(pos);
             }
             pos = (pos + 1) & self.index_mask;
@@ -312,7 +334,11 @@ impl<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> FixedLruMap<K, V
                 self.index_slots[hole] = NONE_IDX;
                 return;
             }
-            let ideal = self.bucket_for_key(&self.slots[slot_idx as usize].key);
+            let (slot_key, _) = self.slots[slot_idx as usize]
+                .entry
+                .as_ref()
+                .expect("indexed FixedLruMap slot missing entry");
+            let ideal = self.bucket_for_key(slot_key);
             let dist_next = next.wrapping_sub(ideal) & mask;
             let dist_hole = hole.wrapping_sub(ideal) & mask;
             if dist_hole < dist_next {
@@ -354,9 +380,7 @@ impl<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> FixedLruMap<K, V
     }
 }
 
-impl<'a, K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> IntoIterator
-    for &'a FixedLruMap<K, V, S>
-{
+impl<'a, K: Eq + Hash, V, S: BuildHasher> IntoIterator for &'a FixedLruMap<K, V, S> {
     type Item = (&'a K, &'a V);
     type IntoIter = FixedLruIter<'a, K, V, S>;
 
@@ -383,7 +407,8 @@ impl<'a, K, V, S> Iterator for FixedLruIter<'a, K, V, S> {
         }
         let slot = &self.map.slots[self.cur as usize];
         self.cur = slot.next;
-        Some((&slot.key, &slot.value))
+        let (key, value) = slot.entry.as_ref()?;
+        Some((key, value))
     }
 }
 
@@ -428,9 +453,7 @@ mod tests {
         }
     }
 
-    fn assert_invariants<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher>(
-        map: &FixedLruMap<K, V, S>,
-    ) {
+    fn assert_invariants<K: Eq + Hash, V, S: BuildHasher>(map: &FixedLruMap<K, V, S>) {
         let occupied = map.index_slots.iter().filter(|&&s| s != NONE_IDX).count();
         assert_eq!(occupied, map.len);
         assert_eq!(map.free_top + map.len, map.capacity());
@@ -463,10 +486,36 @@ mod tests {
         assert_eq!(forward, backward);
 
         for &idx in &forward {
-            let k = map.slots[idx as usize].key;
-            let pos = map.find_index_pos(&k).expect("live key missing");
+            let (k, _) = map.slots[idx as usize]
+                .entry
+                .as_ref()
+                .expect("live slot missing entry");
+            let pos = map.find_index_pos(k).expect("live key missing");
             assert_eq!(map.index_slots[pos], idx);
         }
+        for &free_idx in &map.free_list[..map.free_top] {
+            assert!(map.slots[free_idx as usize].entry.is_none());
+        }
+    }
+
+    #[test]
+    fn supports_non_default_keys_and_values() {
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct NoDefaultKey(u32);
+        #[derive(Debug, PartialEq, Eq)]
+        struct NoDefaultVal(u32);
+
+        let mut map = FixedLruMap::new(2);
+        assert!(map.insert(NoDefaultKey(1), NoDefaultVal(10)).is_none());
+        assert!(map.insert(NoDefaultKey(2), NoDefaultVal(20)).is_none());
+        assert_eq!(
+            map.insert(NoDefaultKey(3), NoDefaultVal(30)),
+            Some((NoDefaultKey(1), NoDefaultVal(10)))
+        );
+        assert_eq!(map.get(&NoDefaultKey(2)), Some(&NoDefaultVal(20)));
+        assert_eq!(map.remove(&NoDefaultKey(2)), Some(NoDefaultVal(20)));
+        assert_eq!(map.pop_lru(), Some((NoDefaultKey(3), NoDefaultVal(30))));
+        assert_invariants(&map);
     }
 
     #[test]

@@ -1,9 +1,10 @@
 use crate::crypto::{Aes128, aes128_gcm_decrypt_in_place, hkdf_expand_label, hkdf_extract};
+use crate::quic_cid::QUIC_MAX_CID_LEN;
 
 use super::{
-    AEAD_TAG_LEN, HP_SAMPLE_LEN, HP_SAMPLE_OFFSET, MAX_CID_LEN, MAX_INITIAL_PACKET_BYTES,
-    MIN_QUIC_SHORT_HEADER_BYTES, QUIC_V1_INITIAL_SALT, QUIC_V2_INITIAL_SALT, QUIC_VERSION_1,
-    QUIC_VERSION_2, QuicInitialKeys, QuicInitialOutcome, QuicLongHeader, QuicPacketKind,
+    AEAD_TAG_LEN, HP_SAMPLE_LEN, HP_SAMPLE_OFFSET, MAX_INITIAL_PACKET_BYTES,
+    MIN_QUIC_SHORT_HEADER_BYTES, QuicCid, QuicInitialKeys, QuicInitialOutcome, QuicLongHeader,
+    QuicLongKind, QuicPacketClass, QuicVersion,
 };
 
 const LABEL_CLIENT_IN: &[u8] = b"client in";
@@ -15,25 +16,15 @@ const LABEL_V2_IV: &[u8] = b"quicv2 iv";
 const LABEL_V2_HP: &[u8] = b"quicv2 hp";
 
 impl QuicInitialKeys {
-    /// Derives client Initial AEAD key, IV, and header-protection key for QUIC v1 or v2.
-    pub fn derive(version: u32, dcid: &[u8]) -> Option<Self> {
-        let (salt, key_label, iv_label, hp_label) = match version {
-            QUIC_VERSION_1 => (
-                &QUIC_V1_INITIAL_SALT,
-                LABEL_V1_KEY,
-                LABEL_V1_IV,
-                LABEL_V1_HP,
-            ),
-            QUIC_VERSION_2 => (
-                &QUIC_V2_INITIAL_SALT,
-                LABEL_V2_KEY,
-                LABEL_V2_IV,
-                LABEL_V2_HP,
-            ),
-            _ => return None,
+    /// Derives client Initial AEAD key, IV, and header-protection key for a supported
+    /// [`QuicVersion`] and validated [`QuicCid`].
+    pub fn derive(version: QuicVersion, dcid: QuicCid) -> Self {
+        let (key_label, iv_label, hp_label) = match version {
+            QuicVersion::V1 => (LABEL_V1_KEY, LABEL_V1_IV, LABEL_V1_HP),
+            QuicVersion::V2 => (LABEL_V2_KEY, LABEL_V2_IV, LABEL_V2_HP),
         };
 
-        let initial_secret = hkdf_extract(salt, dcid);
+        let initial_secret = hkdf_extract(version.initial_salt(), dcid.as_bytes());
         let mut client_secret = [0u8; 32];
         hkdf_expand_label(&initial_secret, LABEL_CLIENT_IN, &mut client_secret);
 
@@ -43,7 +34,7 @@ impl QuicInitialKeys {
         hkdf_expand_label(&client_secret, key_label, &mut key);
         hkdf_expand_label(&client_secret, iv_label, &mut iv);
         hkdf_expand_label(&client_secret, hp_label, &mut hp);
-        Some(Self { key, iv, hp })
+        Self { key, iv, hp }
     }
 }
 
@@ -52,48 +43,42 @@ impl QuicInitialKeys {
 /// Strictly handles version-dependent long-header packet types:
 /// - QUIC v1 (`0x0000_0001`): `0=Initial`, `1=0-RTT`, `2=Handshake`, `3=Retry`
 /// - QUIC v2 (`0x6b33_43cf`): `0=Retry`, `1=Initial`, `2=0-RTT`, `3=Handshake`
-pub fn classify_quic_packet(packet: &[u8]) -> QuicPacketKind {
+pub fn classify_quic_packet(packet: &[u8]) -> QuicPacketClass {
     let Some(&first) = packet.first() else {
-        return QuicPacketKind::NotQuic;
+        return QuicPacketClass::NotQuic;
     };
 
     if (first & 0x80) == 0 {
         return if (first & 0x40) != 0 {
-            QuicPacketKind::ShortOrOther
+            QuicPacketClass::ShortOrOther
         } else {
-            QuicPacketKind::NotQuic
+            QuicPacketClass::NotQuic
         };
     }
 
     if packet.len() < 5 {
-        return QuicPacketKind::NotQuic;
+        return QuicPacketClass::NotQuic;
     }
-    let version = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
-    if version == 0 {
-        return QuicPacketKind::ShortOrOther;
+    let raw_version = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
+    if raw_version == 0 {
+        return QuicPacketClass::ShortOrOther;
     }
     if (first & 0x40) == 0 {
-        return QuicPacketKind::NotQuic;
+        return QuicPacketClass::NotQuic;
     }
 
+    let Some(version) = QuicVersion::from_raw(raw_version) else {
+        return QuicPacketClass::ShortOrOther;
+    };
     let pkt_type = (first >> 4) & 0x03;
-    match version {
-        QUIC_VERSION_1 => match pkt_type {
-            0 => QuicPacketKind::Initial,
-            1 => QuicPacketKind::ZeroRtt,
-            2 => QuicPacketKind::Handshake,
-            3 => QuicPacketKind::Retry,
-            _ => unreachable!("2-bit mask"),
-        },
-        QUIC_VERSION_2 => match pkt_type {
-            0 => QuicPacketKind::Retry,
-            1 => QuicPacketKind::Initial,
-            2 => QuicPacketKind::ZeroRtt,
-            3 => QuicPacketKind::Handshake,
-            _ => unreachable!("2-bit mask"),
-        },
-        _ => QuicPacketKind::ShortOrOther,
-    }
+    let kind = match (version, pkt_type) {
+        (QuicVersion::V1, 0) | (QuicVersion::V2, 1) => QuicLongKind::Initial,
+        (QuicVersion::V1, 1) | (QuicVersion::V2, 2) => QuicLongKind::ZeroRtt,
+        (QuicVersion::V1, 2) | (QuicVersion::V2, 3) => QuicLongKind::Handshake,
+        (QuicVersion::V1, 3) | (QuicVersion::V2, 0) => QuicLongKind::Retry,
+        _ => unreachable!("2-bit mask"),
+    };
+    QuicPacketClass::Long { kind, version }
 }
 
 /// Returns `true` when `packet` matches the QUIC 1-RTT short-header framing (`form=0, fixed=1`)
@@ -105,36 +90,12 @@ pub fn is_quic_short_header(packet: &[u8]) -> bool {
 
 /// Parses the unencrypted long-header prefix (`kind`, `version`, `dcid`, `scid`) for QUIC v1/v2
 /// `Initial`, `ZeroRtt`, `Handshake`, and `Retry` packets.
-pub fn parse_quic_long_header(packet: &[u8]) -> Option<QuicLongHeader<'_>> {
-    let kind = classify_quic_packet(packet);
-    if !matches!(
-        kind,
-        QuicPacketKind::Initial
-            | QuicPacketKind::ZeroRtt
-            | QuicPacketKind::Handshake
-            | QuicPacketKind::Retry
-    ) {
+pub fn parse_quic_long_header(packet: &[u8]) -> Option<QuicLongHeader> {
+    let QuicPacketClass::Long { kind, version } = classify_quic_packet(packet) else {
         return None;
-    }
-    let version = u32::from_be_bytes([
-        *packet.get(1)?,
-        *packet.get(2)?,
-        *packet.get(3)?,
-        *packet.get(4)?,
-    ]);
-    let dcid_len = usize::from(*packet.get(5)?);
-    if dcid_len > MAX_CID_LEN {
-        return None;
-    }
-    let scid_len_off = 6usize.checked_add(dcid_len)?;
-    let dcid = packet.get(6..scid_len_off)?;
-    let scid_len = usize::from(*packet.get(scid_len_off)?);
-    if scid_len > MAX_CID_LEN {
-        return None;
-    }
-    let scid_start = scid_len_off.checked_add(1)?;
-    let scid_end = scid_start.checked_add(scid_len)?;
-    let scid = packet.get(scid_start..scid_end)?;
+    };
+    let (dcid, rest) = QuicCid::parse_prefixed(packet.get(5..)?)?;
+    let (scid, _) = QuicCid::parse_prefixed(rest)?;
     Some(QuicLongHeader {
         kind,
         version,
@@ -157,40 +118,40 @@ pub fn decode_varint(bytes: &[u8]) -> Option<(u64, usize)> {
     Some((val, len))
 }
 
-pub struct InitialHeader<'a> {
-    pub version: u32,
-    pub dcid: &'a [u8],
+pub struct InitialHeader {
+    pub version: QuicVersion,
+    pub dcid: QuicCid,
     pn_offset: usize,
     pub packet_end: usize,
 }
 
-pub fn parse_initial_header<'s>(
-    packet: &[u8],
-) -> Result<InitialHeader<'_>, QuicInitialOutcome<'s>> {
+pub fn parse_initial_header<'s>(packet: &[u8]) -> Result<InitialHeader, QuicInitialOutcome<'s>> {
     if packet.len() < 7 {
         return Err(QuicInitialOutcome::Truncated);
     }
-    let version = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
+    let Some(version) = QuicVersion::from_raw(u32::from_be_bytes([
+        packet[1], packet[2], packet[3], packet[4],
+    ])) else {
+        return Err(QuicInitialOutcome::NotQuic);
+    };
     let dcid_len = usize::from(packet[5]);
-    if dcid_len > MAX_CID_LEN {
+    if dcid_len > QUIC_MAX_CID_LEN {
         return Err(QuicInitialOutcome::NotQuic);
     }
-    let Some(scid_len_off) = 6usize.checked_add(dcid_len) else {
+    let Some((dcid, after_dcid)) = QuicCid::parse_prefixed(&packet[5..]) else {
         return Err(QuicInitialOutcome::Truncated);
     };
-    if scid_len_off >= packet.len() {
+    let Some(&scid_len_u8) = after_dcid.first() else {
         return Err(QuicInitialOutcome::Truncated);
-    }
-    let dcid = &packet[6..scid_len_off];
-
-    let scid_len = usize::from(packet[scid_len_off]);
-    if scid_len > MAX_CID_LEN {
+    };
+    if usize::from(scid_len_u8) > QUIC_MAX_CID_LEN {
         return Err(QuicInitialOutcome::NotQuic);
     }
-    let Some(token_len_off) = scid_len_off.checked_add(1 + scid_len) else {
+    let Some((_src_cid, after_src)) = QuicCid::parse_prefixed(after_dcid) else {
         return Err(QuicInitialOutcome::Truncated);
     };
-    let Some((token_len_u64, tok_varint_len)) = decode_varint(&packet[token_len_off..]) else {
+    let token_len_off = packet.len() - after_src.len();
+    let Some((token_len_u64, tok_varint_len)) = decode_varint(after_src) else {
         return Err(QuicInitialOutcome::Truncated);
     };
     let Ok(token_len) = usize::try_from(token_len_u64) else {
@@ -236,7 +197,7 @@ pub fn parse_initial_header<'s>(
 
 pub fn decrypt_initial_packet<'a, 'p>(
     packet: &[u8],
-    header: &InitialHeader<'_>,
+    header: &InitialHeader,
     keys: &QuicInitialKeys,
     pkt_buf: &'p mut [u8; MAX_INITIAL_PACKET_BYTES],
 ) -> Result<&'p mut [u8], QuicInitialOutcome<'a>> {

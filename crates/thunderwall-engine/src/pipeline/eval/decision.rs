@@ -11,7 +11,7 @@ use thunderwall_common::{
 use thunderwall_dpi::classify_fet;
 use thunderwall_dpi::hash::{extract_etld1, fnv1a_64_ascii_lower};
 use thunderwall_dpi::parsers::quic::{
-    QuicInitialOutcome, QuicPacketKind, classify_quic_packet, parse_quic_long_header,
+    QuicInitialOutcome, QuicLongKind, QuicPacketClass, classify_quic_packet, parse_quic_long_header,
 };
 use thunderwall_dpi::parsers::tls::{TlsParseStatus, parse_tls_client_hello_buffered};
 use thunderwall_io::parse::ParsedIp;
@@ -51,7 +51,7 @@ pub fn init_eval_view<'a, 'd>(
         }
     }
     if let Some(dns) = spec.pre_dns {
-        view.dns = Some(*dns);
+        view.dns = *dns;
         initial_bits |= FACT_DNS;
     }
     if let Some(entry) = spec.migrated_entry {
@@ -59,26 +59,13 @@ pub fn init_eval_view<'a, 'd>(
         view.quic_version = entry.version;
         view.quic_is_short_header = true;
         view.quic_migrated = true;
-        view.tls_has_sni = entry.has_sni;
+        view.tls_sni = entry.sni;
         view.tls_has_ech = entry.has_ech;
-        let sni_n = usize::from(entry.sni_len).min(view.tls_sni_buf.len());
-        view.tls_sni_buf[..sni_n].copy_from_slice(&entry.sni_buf[..sni_n]);
-        view.tls_sni_len = sni_n;
-        let alpn_n = usize::from(entry.alpn_len).min(view.tls_alpn_buf.len());
-        view.tls_alpn_buf[..alpn_n].copy_from_slice(&entry.alpn_buf[..alpn_n]);
-        view.tls_alpn_len = alpn_n;
-        if entry.has_ja4 {
-            view.tls_ja4_buf = entry.ja4;
-            view.has_ja4 = true;
-        }
+        view.tls_alpn = entry.alpn;
+        view.tls_ja4 = entry.ja4;
         initial_bits |= FACT_TLS | FACT_QUIC;
         state.quic_phase = QuicPhase::Done;
-        state.quic_meta = Some(QuicEvalMeta {
-            version: entry.version,
-            saved: *entry,
-            is_migrated: true,
-            ..QuicEvalMeta::default()
-        });
+        state.quic_meta = Some(QuicEvalMeta::Migrated);
     }
     (view, initial_bits)
 }
@@ -91,7 +78,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         want_eager_tls: bool,
         need_more: &mut bool,
     ) {
-        if !(need_dataset_tls || want_eager_tls) || view.has_ja4 {
+        if !(need_dataset_tls || want_eager_tls) || view.tls_ja4.is_some() {
             return;
         }
         let payload = self.spec.payload;
@@ -100,14 +87,13 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             && payload[0] == 0x16
             && payload[1] == 0x03
         {
-            let mut ja4 = [0u8; 36];
-            match parse_tls_client_hello_buffered(payload, &mut ja4, self.tls_scratch) {
+            match parse_tls_client_hello_buffered(payload, self.tls_scratch) {
                 TlsParseStatus::Complete(tls) => {
                     copy_tls_fields_to_view(
                         view,
                         tls.has_sni,
-                        tls.has_ech,
                         tls.sni,
+                        tls.has_ech,
                         tls.alpn,
                         tls.ja4,
                     );
@@ -119,7 +105,13 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             }
         } else if !self.spec.transport.is_tcp()
             && self.state.quic_phase == QuicPhase::Uninspected
-            && classify_quic_packet(payload) == QuicPacketKind::Initial
+            && matches!(
+                classify_quic_packet(payload),
+                QuicPacketClass::Long {
+                    kind: QuicLongKind::Initial,
+                    ..
+                }
+            )
         {
             if need_dataset_tls
                 && let Some(qctx) = self.quic_ctx.as_deref_mut()
@@ -127,17 +119,16 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                     qctx.ensure_quic_slot(self.pkt.flow_key, self.now_sec, self.report)
             {
                 self.state.quic_slot = Some((flow_idx, Some(stage2_idx)));
-                let mut ja4 = [0u8; 36];
                 let reasm = &mut qctx.quic_reasms[stage2_idx.as_usize()];
-                match reasm.process_initial(payload, &mut ja4, self.tls_scratch) {
+                match reasm.process_initial(payload, self.tls_scratch) {
                     QuicInitialOutcome::Complete(quic) => {
                         view.quic_is_quic = true;
-                        view.quic_version = quic.version;
+                        view.quic_version = quic.version.as_u32();
                         copy_tls_fields_to_view(
                             view,
                             quic.has_sni,
-                            quic.has_ech,
                             quic.sni,
+                            quic.has_ech,
                             quic.alpn,
                             quic.ja4,
                         );
@@ -152,19 +143,17 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                     _ => {}
                 }
             } else if want_eager_tls {
-                let mut ja4 = [0u8; 36];
                 self.eager_quic.reset();
                 if let QuicInitialOutcome::Complete(quic) =
-                    self.eager_quic
-                        .process_initial(payload, &mut ja4, self.tls_scratch)
+                    self.eager_quic.process_initial(payload, self.tls_scratch)
                 {
                     view.quic_is_quic = true;
-                    view.quic_version = quic.version;
+                    view.quic_version = quic.version.as_u32();
                     copy_tls_fields_to_view(
                         view,
                         quic.has_sni,
-                        quic.has_ech,
                         quic.sni,
+                        quic.has_ech,
                         quic.alpn,
                         quic.ja4,
                     );
@@ -193,15 +182,16 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             }
             return;
         }
-        let need_dataset_tls =
-            (has_domain_deny || has_ja4_deny) && !view.has_ja4 && self.spec.pre_dns.is_none();
+        let need_dataset_tls = (has_domain_deny || has_ja4_deny)
+            && view.tls_ja4.is_none()
+            && self.spec.pre_dns.is_none();
         let want_eager_tls = eager_tls_fingerprints
             && !*need_more
             && !matches!(
                 self.state.quic_phase,
                 QuicPhase::NeedMore | QuicPhase::ZeroRtt
             )
-            && !view.has_ja4
+            && view.tls_ja4.is_none()
             && *action != RuleAction::Drop;
         self.apply_eager_tls(view, need_dataset_tls, want_eager_tls, need_more);
 
@@ -211,14 +201,12 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                 .is_some_and(|s| self.datasets.matches_domain("domain_deny", s))
                 || view
                     .dns
-                    .as_ref()
+                    .as_valid()
                     .is_some_and(|d| self.datasets.matches_domain("domain_deny", d.qname()))))
             || (has_ja4_deny
-                && view.has_ja4
-                && self.datasets.matches_ja4(
-                    "ja4_deny",
-                    core::str::from_utf8(&view.tls_ja4_buf).unwrap_or(""),
-                ));
+                && view
+                    .tls_ja4()
+                    .is_some_and(|ja4| self.datasets.matches_ja4("ja4_deny", ja4)));
         if dataset_hit && *action != RuleAction::Drop {
             *action = RuleAction::Drop;
             *mode = RuleMode::Enforce;
@@ -248,30 +236,22 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                 fnv1a_64_ascii_lower(extract_etld1(sni).as_bytes()),
             )
         });
-        let ja4_hash = if view.has_ja4 {
-            fnv1a_64_ascii_lower(&view.tls_ja4_buf)
-        } else {
-            0
-        };
+        let ja4_hash = view
+            .tls_ja4
+            .map_or(0, |ja4| fnv1a_64_ascii_lower(ja4.as_bytes()));
         let (dns_qname_hash, dns_etld1_hash, dns_qtype, dns_label_max_len, dns_rcode) =
-            view.dns.as_ref().map_or((0, 0, 0, 0, 0), |dns| {
-                let (qname_hash, etld1_hash) = if dns.valid_proto {
-                    let q = dns.qname();
-                    let e = dns.etld1();
-                    (
-                        if q.is_empty() {
-                            0
-                        } else {
-                            fnv1a_64_ascii_lower(q.as_bytes())
-                        },
-                        if e.is_empty() {
-                            0
-                        } else {
-                            fnv1a_64_ascii_lower(e.as_bytes())
-                        },
-                    )
+            view.dns.as_valid().map_or((0, 0, 0, 0, 0), |dns| {
+                let q = dns.qname();
+                let e = dns.etld1();
+                let qname_hash = if q.is_empty() {
+                    0
                 } else {
-                    (0, 0)
+                    fnv1a_64_ascii_lower(q.as_bytes())
+                };
+                let etld1_hash = if e.is_empty() {
+                    0
+                } else {
+                    fnv1a_64_ascii_lower(e.as_bytes())
                 };
                 (
                     qname_hash,
@@ -291,7 +271,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             }
             if (self.state.total_facts_requested & FACT_FET) == 0
                 && app_proto_id == 0
-                && view.dns.is_none()
+                && !view.dns.is_inspected()
             {
                 let sample = &self.spec.payload[..self.spec.payload.len().min(256)];
                 view.fet_yes = classify_fet(sample).is_fully_encrypted;
@@ -304,7 +284,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             matched_rule_id,
             facts_requested: self.state.total_facts_requested,
             tls_has_ech: view.tls_has_ech,
-            dns_valid_proto: view.dns.is_some_and(|d| d.valid_proto),
+            dns_valid_proto: view.dns.is_valid(),
             fet_yes: view.fet_yes,
             tcp_overlap: view.tcp_overlap,
             dpi_truncated: view.dpi_truncated,
@@ -402,7 +382,7 @@ fn collect_evasion_signals(view: &LiveFactView<'_, '_>) -> u32 {
     if view.dns_mismatch {
         signals |= EVASION_SIGNAL_DNS_MISMATCH;
     }
-    if view.ndp.mac_mismatch {
+    if view.ndp.is_some_and(|n| n.mac_mismatch) {
         signals |= EVASION_SIGNAL_NDP_MAC_MISMATCH;
     }
     if let Some(http) = view.http {
@@ -419,24 +399,22 @@ fn collect_evasion_signals(view: &LiveFactView<'_, '_>) -> u32 {
             signals |= EVASION_SIGNAL_HTTP_PATH_TRAVERSAL;
         }
     }
-    if view.dns.is_some_and(|d| !d.valid_proto) {
+    if view.dns.is_invalid_proto() {
         signals |= EVASION_SIGNAL_DNS_INVALID_PROTO;
     }
     signals
 }
 
 fn classify_app_proto_id(view: &LiveFactView<'_, '_>) -> u16 {
-    let proto = if let Some(dns) = view.dns.as_ref()
-        && dns.valid_proto
-    {
-        if dns.is_response {
+    let proto = if let Some(dns) = view.dns.as_valid() {
+        if dns.is_response() {
             AppProtoId::DnsResponse
         } else {
             AppProtoId::DnsQuery
         }
     } else if view.quic_is_quic {
         AppProtoId::Quic
-    } else if view.has_ja4 {
+    } else if view.tls_ja4.is_some() {
         AppProtoId::Tls
     } else if view.http.is_some() {
         AppProtoId::Http

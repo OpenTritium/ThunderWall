@@ -6,10 +6,12 @@
 
 use core::fmt;
 
-/// Maximum printable ASCII bytes in [`AppPluginFacts::proto_name`].
+use thunderwall_common::InlineStr;
+
+/// Maximum printable `ASCII` bytes in [`AppPluginFacts::proto_name`].
 pub const MAX_PLUGIN_PROTO_LEN: usize = 23;
 
-/// Maximum printable ASCII bytes in [`AppPluginFacts::detail`].
+/// Maximum printable `ASCII` bytes in [`AppPluginFacts::detail`].
 pub const MAX_PLUGIN_DETAIL_LEN: usize = 31;
 
 /// Packet/flow metadata passed to an [`AppPluginDispatcher`] invocation.
@@ -32,46 +34,27 @@ pub enum AppPluginStatus {
 }
 
 /// Fixed-size objective facts returned by an optional Tier B plugin.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AppPluginFacts {
     pub matched: bool,
     pub done: bool,
     pub tag_id: u16,
     pub aux_u32: u32,
-    pub proto_name_buf: [u8; MAX_PLUGIN_PROTO_LEN],
-    pub proto_name_len: u8,
-    pub detail_buf: [u8; MAX_PLUGIN_DETAIL_LEN],
-    pub detail_len: u8,
-}
-
-impl Default for AppPluginFacts {
-    fn default() -> Self {
-        Self {
-            matched: false,
-            done: false,
-            tag_id: 0,
-            aux_u32: 0,
-            proto_name_buf: [0u8; MAX_PLUGIN_PROTO_LEN],
-            proto_name_len: 0,
-            detail_buf: [0u8; MAX_PLUGIN_DETAIL_LEN],
-            detail_len: 0,
-        }
-    }
+    pub proto_name: InlineStr<MAX_PLUGIN_PROTO_LEN>,
+    pub detail: InlineStr<MAX_PLUGIN_DETAIL_LEN>,
 }
 
 impl AppPluginFacts {
     /// Returns the validated protocol name slice.
     #[inline]
     pub fn proto_name(&self) -> &str {
-        let len = usize::from(self.proto_name_len).min(MAX_PLUGIN_PROTO_LEN);
-        core::str::from_utf8(&self.proto_name_buf[..len]).unwrap_or("")
+        self.proto_name.as_str()
     }
 
     /// Returns the validated detail string slice.
     #[inline]
     pub fn detail(&self) -> &str {
-        let len = usize::from(self.detail_len).min(MAX_PLUGIN_DETAIL_LEN);
-        core::str::from_utf8(&self.detail_buf[..len]).unwrap_or("")
+        self.detail.as_str()
     }
 }
 
@@ -87,4 +70,38 @@ pub trait AppPluginDispatcher: fmt::Debug {
 
     /// Clears per-flow plugin state when a `FlowSlab` slot is evicted or explicitly reset.
     fn reset_flow(&mut self, flow_slot: usize);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_strings_enforce_bounds_and_printable_ascii() {
+        let empty = AppPluginFacts::default();
+        assert_eq!(empty.proto_name(), "");
+        assert_eq!(empty.detail(), "");
+
+        let populated = AppPluginFacts {
+            matched: true,
+            done: true,
+            tag_id: 7,
+            aux_u32: 99,
+            proto_name: InlineStr::try_from_printable_ascii(b"zerotier").expect("valid proto"),
+            detail: InlineStr::from_printable_ascii_clamped(
+                b"01234567890123456789012345678901234",
+                99,
+            ),
+        };
+        assert_eq!(populated.proto_name(), "zerotier");
+        assert_eq!(populated.detail().len(), MAX_PLUGIN_DETAIL_LEN);
+
+        let rejected = AppPluginFacts {
+            proto_name: InlineStr::from_printable_ascii_clamped(b"bad\nname", 8),
+            detail: InlineStr::from_printable_ascii_clamped(b"ok\x00bad", 6),
+            ..AppPluginFacts::default()
+        };
+        assert_eq!(rejected.proto_name(), "");
+        assert_eq!(rejected.detail(), "");
+    }
 }

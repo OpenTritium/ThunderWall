@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use thunderwall_common::CanonicalFlowKey;
 use thunderwall_dpi::hash::{extract_etld1, fnv1a_64_ascii_lower};
-use thunderwall_dpi::{Aes128, QUIC_VERSION_1, QUIC_VERSION_2, QuicInitialKeys};
+use thunderwall_dpi::{
+    Aes128, QUIC_VERSION_1, QUIC_VERSION_2, QuicCid, QuicInitialKeys, QuicVersion,
+};
 use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{
     LiveDataSetKind, LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec,
@@ -198,7 +200,10 @@ fn seal_client_initial(version: u32, dcid: &[u8], scid: &[u8], sni: &str) -> Vec
         QUIC_VERSION_2 => 1u8,
         _ => panic!("unsupported version"),
     };
-    let keys = QuicInitialKeys::derive(version, dcid).expect("keys");
+    let keys = QuicInitialKeys::derive(
+        QuicVersion::from_raw(version).expect("valid version"),
+        QuicCid::parse(dcid).expect("valid dcid"),
+    );
     let pn_len = 2usize;
     let pn = 1u64;
 

@@ -3,6 +3,7 @@
 //! All types are `#[repr(transparent)]` over their underlying integer representation so they add
 //! zero bytes or runtime overhead while preventing accidental argument swaps across table APIs.
 
+use core::fmt;
 use core::mem::{align_of, size_of};
 
 use crate::hash::{extract_etld1, fnv1a_64_ascii_lower};
@@ -182,6 +183,123 @@ const _: () = assert!(size_of::<Ja4Hash>() == 8 && align_of::<Ja4Hash>() == 8);
 const _: () = assert!(size_of::<MonotonicSec>() == 4 && align_of::<MonotonicSec>() == 4);
 const _: () = assert!(size_of::<MonotonicNs>() == 8 && align_of::<MonotonicNs>() == 8);
 
+/// Validated inclusive TCP/UDP port range (`start <= end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PortRange {
+    start: u16,
+    end: u16,
+}
+
+impl PortRange {
+    /// Matches all 16-bit port numbers (`0..=65535`).
+    pub const ANY: Self = Self {
+        start: 0,
+        end: u16::MAX,
+    };
+
+    /// Constructs a validated inclusive port range, returning `None` if `start > end`.
+    #[inline]
+    pub const fn new(start: u16, end: u16) -> Option<Self> {
+        if start <= end {
+            Some(Self { start, end })
+        } else {
+            None
+        }
+    }
+
+    /// Constructs a single-port range `[port, port]`.
+    #[inline]
+    pub const fn single(port: u16) -> Self {
+        Self {
+            start: port,
+            end: port,
+        }
+    }
+
+    /// Returns the inclusive lower bound.
+    #[inline]
+    pub const fn start(self) -> u16 {
+        self.start
+    }
+
+    /// Returns the inclusive upper bound.
+    #[inline]
+    pub const fn end(self) -> u16 {
+        self.end
+    }
+
+    /// Returns `true` if `port` lies within `[start, end]`.
+    #[inline]
+    pub const fn contains(self, port: u16) -> bool {
+        port >= self.start && port <= self.end
+    }
+
+    /// Returns `true` if `self` and `other` share at least one port.
+    #[inline]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.start <= other.end && other.start <= self.end
+    }
+
+    /// Returns `true` when this range equals [`Self::ANY`].
+    #[inline]
+    pub const fn is_any(self) -> bool {
+        self.start == 0 && self.end == u16::MAX
+    }
+}
+
+impl fmt::Display for PortRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.start == self.end {
+            write!(f, "{}", self.start)
+        } else {
+            write!(f, "{}-{}", self.start, self.end)
+        }
+    }
+}
+
+/// Validated IEEE 802.1Q VLAN identifier in `0..=4095` (`0` = untagged).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VlanId(u16);
+
+impl VlanId {
+    /// Maximum valid 12-bit VLAN identifier (`4095`).
+    pub const MAX: u16 = 4095;
+    /// Untagged sentinel (`0`).
+    pub const UNTAGGED: Self = Self(0);
+
+    /// Wraps `raw` if it lies within `0..=4095`.
+    #[inline]
+    pub const fn new(raw: u16) -> Option<Self> {
+        if raw <= Self::MAX {
+            Some(Self(raw))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the underlying 12-bit identifier.
+    #[inline]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    /// Returns `true` when untagged (`0`).
+    #[inline]
+    pub const fn is_untagged(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl fmt::Display for VlanId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+const _: () = assert!(size_of::<PortRange>() == 4 && align_of::<PortRange>() == 2);
+const _: () = assert!(size_of::<VlanId>() == 2 && align_of::<VlanId>() == 2);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +342,22 @@ mod tests {
             MonotonicSec::new(u32::MAX - 2).saturating_add(10),
             MonotonicSec::new(u32::MAX)
         );
+    }
+
+    #[test]
+    fn port_range_and_vlan_id_enforce_bounds() {
+        assert!(PortRange::new(443, 80).is_none());
+        let r = PortRange::new(80, 443).unwrap();
+        assert!(r.contains(80));
+        assert!(r.contains(443));
+        assert!(!r.contains(444));
+        assert!(r.overlaps(PortRange::single(443)));
+        assert!(!r.overlaps(PortRange::single(444)));
+        assert!(PortRange::ANY.is_any());
+
+        assert_eq!(VlanId::UNTAGGED.raw(), 0);
+        assert!(VlanId::UNTAGGED.is_untagged());
+        assert_eq!(VlanId::new(4095).unwrap().raw(), 4095);
+        assert!(VlanId::new(4096).is_none());
     }
 }

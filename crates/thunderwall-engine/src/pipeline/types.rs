@@ -1,13 +1,15 @@
 //! Public configuration/decision types and internal pipeline state enums.
 
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use thunderwall_common::CanonicalFlowKey;
+use thunderwall_dpi::parsers::quic::{QuicCid, QuicVersion};
 use thunderwall_dpi::quic_cid::{
-    DEFAULT_QUIC_CID_CAPACITY, DEFAULT_QUIC_CID_TTL_SEC, QUIC_MAX_CID_LEN, QuicCidEntry,
+    DEFAULT_QUIC_CID_CAPACITY, DEFAULT_QUIC_CID_TTL_SEC, QuicCidEntry, ServerEndpoint,
 };
 use thunderwall_dpi::{FlowIdx, Stage2Idx};
-use thunderwall_policy::{RuleAction, RuleMode};
+use thunderwall_policy::{PacketMeta, RuleAction, RuleMode};
 
 use super::quic::QuicEvalMeta;
 
@@ -351,13 +353,41 @@ pub struct PendingTcpAllow {
 pub struct PendingQuicAllow {
     pub decision: FlowDecision,
     pub initiator_is_forward: bool,
-    pub version: u32,
-    pub server_ip: [u8; 16],
-    pub server_port: u16,
-    pub ip_version: u8,
-    pub client_scid: [u8; QUIC_MAX_CID_LEN],
-    pub client_scid_len: u8,
+    pub version: QuicVersion,
+    pub server: ServerEndpoint,
+    pub client_scid: QuicCid,
     pub saved: QuicCidEntry,
+}
+
+/// Decodes an L0/policy wire IP buffer (`[u8; 16]` + `ip_version`) into [`IpAddr`].
+#[inline]
+pub fn ip_addr_from_wire(ip: [u8; 16], ip_version: u8) -> Option<IpAddr> {
+    match ip_version {
+        4 => Some(IpAddr::V4(Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]))),
+        6 => Some(IpAddr::V6(Ipv6Addr::from(ip))),
+        _ => None,
+    }
+}
+
+/// Encodes an [`IpAddr`] into the L0/policy `[u8; 16]` buffer (`IPv4` zero-padded in `[4..16]`).
+#[inline]
+pub const fn ip_addr_to_wire(ip: IpAddr) -> [u8; 16] {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            [o[0], o[1], o[2], o[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        }
+        IpAddr::V6(v6) => v6.octets(),
+    }
+}
+
+/// Builds a [`ServerEndpoint`] from a packet's destination IP, port, and IP version.
+#[inline]
+pub fn server_endpoint_from_meta(meta: &PacketMeta) -> Option<ServerEndpoint> {
+    Some(ServerEndpoint {
+        ip: ip_addr_from_wire(meta.dst_ip, meta.ip_version)?,
+        port: meta.dst_port,
+    })
 }
 
 #[derive(Clone, Copy)]

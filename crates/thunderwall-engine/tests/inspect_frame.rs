@@ -944,7 +944,9 @@ fn dnssec_metadata_and_symbolic_qtypes_work_end_to_end_on_udp_and_tcp() {
 fn plugin_dispatcher_is_lazy_supports_udp_drop_tcp_need_more_and_reset_flow() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use thunderwall_dpi::{AppPluginDispatcher, AppPluginFacts, AppPluginInput, AppPluginStatus};
+    use thunderwall_dpi::{
+        AppPluginDispatcher, AppPluginFacts, AppPluginInput, AppPluginStatus, InlineStr,
+    };
 
     #[derive(Debug)]
     struct MockPlugin {
@@ -962,28 +964,28 @@ fn plugin_dispatcher_is_lazy_supports_udp_drop_tcp_need_more_and_reset_flow() {
         ) -> (AppPluginStatus, AppPluginFacts) {
             self.calls.fetch_add(1, Ordering::Relaxed);
             if input.ip_proto == 17 && payload.starts_with(b"ZT") {
-                let mut f = AppPluginFacts {
+                let f = AppPluginFacts {
                     matched: true,
                     done: true,
                     tag_id: 1,
                     aux_u32: 42,
+                    proto_name: InlineStr::try_from_printable_ascii(b"zerotier")
+                        .expect("valid proto"),
                     ..AppPluginFacts::default()
                 };
-                f.proto_name_buf[..8].copy_from_slice(b"zerotier");
-                f.proto_name_len = 8;
                 return (AppPluginStatus::Matched, f);
             }
             if input.ip_proto == 6 {
                 let slot = flow_slot.expect("tcp flow slot");
                 if self.tcp_seen.contains(&slot) && payload.starts_with(b"BAD12") {
-                    let mut f = AppPluginFacts {
+                    let f = AppPluginFacts {
                         matched: true,
                         done: true,
                         tag_id: 2,
+                        proto_name: InlineStr::try_from_printable_ascii(b"demo")
+                            .expect("valid proto"),
                         ..AppPluginFacts::default()
                     };
-                    f.proto_name_buf[..4].copy_from_slice(b"demo");
-                    f.proto_name_len = 4;
                     return (AppPluginStatus::Matched, f);
                 }
                 if payload.starts_with(b"BAD1") {
