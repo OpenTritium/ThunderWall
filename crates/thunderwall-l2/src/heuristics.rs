@@ -4,14 +4,16 @@
 //! long-label ratios), `Hysteria2` UDP port-hopping correlation, `PT` peer/port fan-out, opaque
 //! encrypted TCP (`VLESS`/`MTProto`), and `Stratum` mining heuristics.
 
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
+use std::num::NonZeroUsize;
 
 use buffa::EnumValue;
+use lru::LruCache;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::{Action, FlowEvent};
 
 use crate::allowlist::IpAllowlist;
+use crate::window::{DualBucket, parse_ip_bytes};
 
 const HLL_REGISTERS: usize = 64;
 const HLL_ALPHA_64: f64 = 0.709;
@@ -74,6 +76,35 @@ impl Default for HeuristicConfig {
             opaque_tcp_min_flows: 10,
             stratum_min_flows: 5,
         }
+    }
+}
+
+impl HeuristicConfig {
+    /// Validates exact-set detector thresholds when heuristics are enabled.
+    ///
+    /// # Errors
+    /// Returns an error if `self.enabled` is `true` and any of `hysteria2_min_ports`,
+    /// `pt_min_peers`, `pt_min_ports`, `opaque_tcp_min_flows`, or `stratum_min_flows` is `0` or
+    /// exceeds `EXACT_SET_CAP` (`32`).
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let max = u32::try_from(EXACT_SET_CAP).unwrap_or(u32::MAX);
+        for (name, val) in [
+            ("hysteria2-min-ports", self.hysteria2_min_ports),
+            ("pt-min-peers", self.pt_min_peers),
+            ("pt-min-ports", self.pt_min_ports),
+            ("opaque-tcp-min-flows", self.opaque_tcp_min_flows),
+            ("stratum-min-flows", self.stratum_min_flows),
+        ] {
+            if val == 0 || val > max {
+                return Err(format!(
+                    "invalid --{name} value {val}: must be in 1..={max} when heuristics are enabled"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -215,22 +246,6 @@ impl Hll64 {
     }
 }
 
-fn parse_ip(bytes: &[u8]) -> Option<IpAddr> {
-    match bytes.len() {
-        4 => {
-            let mut octets = [0u8; 4];
-            octets.copy_from_slice(bytes);
-            Some(IpAddr::V4(Ipv4Addr::from(octets)))
-        }
-        16 => {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(bytes);
-            Some(IpAddr::V6(Ipv6Addr::from(octets)))
-        }
-        _ => None,
-    }
-}
-
 const fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -262,8 +277,8 @@ pub fn extract_heuristic_signal(event: &FlowEvent) -> Option<HeuristicSignal<'_>
         return None;
     };
     let key = verdict.key.as_option()?;
-    let src_ip = parse_ip(&key.src_ip)?;
-    let dst_ip = parse_ip(&key.dst_ip)?;
+    let src_ip = parse_ip_bytes(&key.src_ip)?;
+    let dst_ip = parse_ip_bytes(&key.dst_ip)?;
     let src_port = u16::try_from(key.src_port).ok()?;
     let dst_port = u16::try_from(key.dst_port).ok()?;
     let ip_proto = u8::try_from(key.ip_proto).ok()?;
@@ -296,7 +311,6 @@ pub fn extract_heuristic_signal(event: &FlowEvent) -> Option<HeuristicSignal<'_>
 }
 
 const EXACT_SET_CAP: usize = 32;
-const LRU_NONE: usize = usize::MAX;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Set32 {
@@ -342,157 +356,8 @@ struct PtBucket {
     ports: Set32,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct DualBucket<B: Default + Copy> {
-    cur: B,
-    prev: B,
-    cur_bucket: u64,
-    last_sec: u64,
-}
-
-impl<B: Default + Copy> DualBucket<B> {
-    fn new(bucket: u64, now_sec: u64) -> Self {
-        Self {
-            cur: B::default(),
-            prev: B::default(),
-            cur_bucket: bucket,
-            last_sec: now_sec,
-        }
-    }
-
-    fn advance(&mut self, bucket: u64, now_sec: u64) -> bool {
-        if now_sec < self.last_sec {
-            return false;
-        }
-        if bucket != self.cur_bucket {
-            if bucket == self.cur_bucket.saturating_add(1) {
-                self.prev = self.cur;
-            } else {
-                self.prev = B::default();
-            }
-            self.cur = B::default();
-            self.cur_bucket = bucket;
-        }
-        self.last_sec = now_sec;
-        true
-    }
-
-    fn clear(&mut self) {
-        self.cur = B::default();
-        self.prev = B::default();
-    }
-}
-
-#[derive(Debug)]
-struct LruNode<K, V> {
-    key: K,
-    val: V,
-    prev: usize,
-    next: usize,
-}
-
-#[derive(Debug)]
-struct BoundedLruMap<K, V> {
-    cap: usize,
-    index: HashMap<K, usize>,
-    nodes: Vec<LruNode<K, V>>,
-    head: usize,
-    tail: usize,
-}
-
-impl<K: Copy + Eq + std::hash::Hash, V> BoundedLruMap<K, V> {
-    fn with_capacity(cap: usize, init_cap: usize) -> Self {
-        let cap = cap.max(1);
-        let init_cap = init_cap.min(cap);
-        Self {
-            cap,
-            index: HashMap::with_capacity(init_cap),
-            nodes: Vec::with_capacity(init_cap),
-            head: LRU_NONE,
-            tail: LRU_NONE,
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    fn get(&self, key: &K) -> Option<&V> {
-        let &idx = self.index.get(key)?;
-        Some(&self.nodes[idx].val)
-    }
-
-    fn touch(&mut self, idx: usize) {
-        if self.head == idx {
-            return;
-        }
-        let prev = self.nodes[idx].prev;
-        let next = self.nodes[idx].next;
-        if prev != LRU_NONE {
-            self.nodes[prev].next = next;
-        }
-        if next != LRU_NONE {
-            self.nodes[next].prev = prev;
-        }
-        if self.tail == idx {
-            self.tail = prev;
-        }
-        self.nodes[idx].prev = LRU_NONE;
-        self.nodes[idx].next = self.head;
-        if self.head != LRU_NONE {
-            self.nodes[self.head].prev = idx;
-        }
-        self.head = idx;
-        if self.tail == LRU_NONE {
-            self.tail = idx;
-        }
-    }
-
-    fn get_or_insert_touch(&mut self, key: K, init: impl FnOnce() -> V) -> &mut V {
-        if let Some(&idx) = self.index.get(&key) {
-            self.touch(idx);
-            return &mut self.nodes[idx].val;
-        }
-        if self.nodes.len() < self.cap {
-            let idx = self.nodes.len();
-            let old_head = self.head;
-            self.nodes.push(LruNode {
-                key,
-                val: init(),
-                prev: LRU_NONE,
-                next: old_head,
-            });
-            if old_head == LRU_NONE {
-                self.tail = idx;
-            } else {
-                self.nodes[old_head].prev = idx;
-            }
-            self.head = idx;
-            self.index.insert(key, idx);
-            return &mut self.nodes[idx].val;
-        }
-        let victim_idx = self.tail;
-        let old_key = self.nodes[victim_idx].key;
-        self.index.remove(&old_key);
-        self.nodes[victim_idx].key = key;
-        self.nodes[victim_idx].val = init();
-        self.index.insert(key, victim_idx);
-        self.touch(victim_idx);
-        &mut self.nodes[victim_idx].val
-    }
-
-    fn upsert_touch(&mut self, key: K, val: V) {
-        if let Some(&idx) = self.index.get(&key) {
-            self.nodes[idx].val = val;
-            self.touch(idx);
-        } else {
-            let _ = self.get_or_insert_touch(key, || val);
-        }
-    }
-}
-
 fn observe_distinct<K: Copy + Eq + std::hash::Hash>(
-    table: &mut BoundedLruMap<K, DualBucket<Set32>>,
+    table: &mut LruCache<K, DualBucket<Set32>>,
     window_sec: u64,
     key: K,
     sample: u64,
@@ -500,7 +365,7 @@ fn observe_distinct<K: Copy + Eq + std::hash::Hash>(
     now_sec: u64,
 ) -> Option<u32> {
     let bucket = now_sec / window_sec;
-    let entry = table.get_or_insert_touch(key, || DualBucket::new(bucket, now_sec));
+    let entry = table.get_or_insert_mut(key, || DualBucket::new(bucket, now_sec));
     if !entry.advance(bucket, now_sec) {
         return None;
     }
@@ -518,31 +383,31 @@ fn observe_distinct<K: Copy + Eq + std::hash::Hash>(
 pub struct HeuristicEngine {
     config: HeuristicConfig,
     allowlist: IpAllowlist,
-    dns_entries: BoundedLruMap<(IpAddr, u64), DualBucket<DnsBucket>>,
-    hysteria2_entries: BoundedLruMap<(IpAddr, IpAddr), DualBucket<Set32>>,
-    pt_entries: BoundedLruMap<IpAddr, DualBucket<PtBucket>>,
-    opaque_tcp_entries: BoundedLruMap<(IpAddr, IpAddr, u16), DualBucket<Set32>>,
-    stratum_entries: BoundedLruMap<(IpAddr, IpAddr, u16), DualBucket<Set32>>,
-    cooldowns: BoundedLruMap<(IpAddr, HeuristicKind), u64>,
+    dns_entries: LruCache<(IpAddr, u64), DualBucket<DnsBucket>>,
+    hysteria2_entries: LruCache<(IpAddr, IpAddr), DualBucket<Set32>>,
+    pt_entries: LruCache<IpAddr, DualBucket<PtBucket>>,
+    opaque_tcp_entries: LruCache<(IpAddr, IpAddr, u16), DualBucket<Set32>>,
+    stratum_entries: LruCache<(IpAddr, IpAddr, u16), DualBucket<Set32>>,
+    cooldowns: LruCache<(IpAddr, HeuristicKind), u64>,
 }
 
 impl HeuristicEngine {
     /// Creates a bounded heuristic engine protecting `allowlist`.
     pub fn new(config: HeuristicConfig, allowlist: IpAllowlist) -> Self {
+        let cap = NonZeroUsize::new(config.max_entries).unwrap_or(NonZeroUsize::MIN);
         let mut cfg = config;
         cfg.window_sec = cfg.window_sec.max(1);
         cfg.ban_ttl_sec = cfg.ban_ttl_sec.max(1);
-        cfg.max_entries = cfg.max_entries.max(1);
-        let init_cap = cfg.max_entries.min(1_024);
+        cfg.max_entries = cap.get();
         Self {
-            config: cfg.clone(),
+            config: cfg,
             allowlist,
-            dns_entries: BoundedLruMap::with_capacity(cfg.max_entries, init_cap),
-            hysteria2_entries: BoundedLruMap::with_capacity(cfg.max_entries, init_cap),
-            pt_entries: BoundedLruMap::with_capacity(cfg.max_entries, init_cap),
-            opaque_tcp_entries: BoundedLruMap::with_capacity(cfg.max_entries, init_cap),
-            stratum_entries: BoundedLruMap::with_capacity(cfg.max_entries, init_cap),
-            cooldowns: BoundedLruMap::with_capacity(cfg.max_entries, init_cap),
+            dns_entries: LruCache::sparse(cap),
+            hysteria2_entries: LruCache::sparse(cap),
+            pt_entries: LruCache::sparse(cap),
+            opaque_tcp_entries: LruCache::sparse(cap),
+            stratum_entries: LruCache::sparse(cap),
+            cooldowns: LruCache::sparse(cap),
         }
     }
 
@@ -610,7 +475,7 @@ impl HeuristicEngine {
 
     fn is_cooling_down(&self, ip: IpAddr, kind: HeuristicKind, now_sec: u64) -> bool {
         self.cooldowns
-            .get(&(ip, kind))
+            .peek(&(ip, kind))
             .is_some_and(|&until| until > now_sec)
     }
 
@@ -622,7 +487,7 @@ impl HeuristicEngine {
         now_sec: u64,
     ) -> HeuristicAction {
         self.cooldowns
-            .upsert_touch((ip, kind), now_sec.saturating_add(self.config.cooldown_sec));
+            .put((ip, kind), now_sec.saturating_add(self.config.cooldown_sec));
         HeuristicAction {
             kind,
             ip,
@@ -660,7 +525,7 @@ impl HeuristicEngine {
         let bucket = now_sec / self.config.window_sec;
         let entry = self
             .dns_entries
-            .get_or_insert_touch(key, || DualBucket::new(bucket, now_sec));
+            .get_or_insert_mut(key, || DualBucket::new(bucket, now_sec));
         if !entry.advance(bucket, now_sec) {
             return None;
         }
@@ -767,7 +632,7 @@ impl HeuristicEngine {
         let bucket = now_sec / self.config.window_sec;
         let entry = self
             .pt_entries
-            .get_or_insert_touch(sig.src_ip, || DualBucket::new(bucket, now_sec));
+            .get_or_insert_mut(sig.src_ip, || DualBucket::new(bucket, now_sec));
         if !entry.advance(bucket, now_sec) {
             return None;
         }
@@ -851,60 +716,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dual_bucket_rolls_resets_gaps_and_guards_backwards_clock() {
-        let mut db = DualBucket::<Set32>::new(1, 10);
-        db.cur.insert(11);
-        assert!(db.advance(1, 12));
-        db.cur.insert(22);
-        assert_eq!(db.cur.union_len(&db.prev), 2);
+    fn heuristic_config_validate_rejects_zero_and_above_exact_set_cap() {
+        let disabled = HeuristicConfig {
+            enabled: false,
+            hysteria2_min_ports: 0,
+            pt_min_peers: 99,
+            pt_min_ports: 0,
+            opaque_tcp_min_flows: 99,
+            stratum_min_flows: 0,
+            ..HeuristicConfig::default()
+        };
+        assert!(disabled.validate().is_ok());
 
-        // Backwards clock is ignored without mutating window state.
-        assert!(!db.advance(0, 11));
-        assert_eq!(db.cur_bucket, 1);
-        assert_eq!(db.last_sec, 12);
+        let valid_default = HeuristicConfig {
+            enabled: true,
+            ..HeuristicConfig::default()
+        };
+        assert!(valid_default.validate().is_ok());
 
-        // Contiguous bucket rolls cur into prev.
-        assert!(db.advance(2, 20));
-        assert_eq!(db.cur.union_len(&db.prev), 2);
-        db.cur.insert(33);
-        assert_eq!(db.cur.union_len(&db.prev), 3);
+        let valid_edges = HeuristicConfig {
+            enabled: true,
+            hysteria2_min_ports: 1,
+            pt_min_peers: 32,
+            pt_min_ports: 1,
+            opaque_tcp_min_flows: 32,
+            stratum_min_flows: 32,
+            ..HeuristicConfig::default()
+        };
+        assert!(valid_edges.validate().is_ok());
 
-        // Multi-bucket gap clears prev completely.
-        assert!(db.advance(5, 50));
-        assert_eq!(db.cur.union_len(&db.prev), 0);
-
-        db.cur.insert(44);
-        db.clear();
-        assert_eq!(db.cur.union_len(&db.prev), 0);
-    }
-
-    #[test]
-    fn bounded_lru_map_evicts_lru_tail_promotes_hits_and_handles_cap_one() {
-        let mut map = BoundedLruMap::with_capacity(2, 2);
-        *map.get_or_insert_touch(1u32, || 10u32) = 10;
-        *map.get_or_insert_touch(2u32, || 20u32) = 20;
-        // Touch key 1 so key 2 becomes LRU tail.
-        assert_eq!(*map.get_or_insert_touch(1, || 99), 10);
-        // Inserting key 3 evicts key 2 while keeping key 1.
-        let _ = map.get_or_insert_touch(3, || 30);
-        assert_eq!(map.len(), 2);
-        assert_eq!(map.get(&1), Some(&10));
-        assert_eq!(map.get(&2), None);
-        assert_eq!(map.get(&3), Some(&30));
-
-        // upsert_touch refreshes existing value and promotes key 3.
-        map.upsert_touch(3, 300);
-        let _ = map.get_or_insert_touch(4, || 40);
-        assert_eq!(map.get(&1), None);
-        assert_eq!(map.get(&3), Some(&300));
-        assert_eq!(map.get(&4), Some(&40));
-
-        // Capacity 1 replaces cleanly in place.
-        let mut single = BoundedLruMap::with_capacity(1, 4);
-        single.upsert_touch(7u32, 70u32);
-        single.upsert_touch(8u32, 80u32);
-        assert_eq!(single.len(), 1);
-        assert_eq!(single.get(&7), None);
-        assert_eq!(single.get(&8), Some(&80));
+        for bad_val in [0u32, 33u32] {
+            let cases = [
+                (
+                    "hysteria2-min-ports",
+                    HeuristicConfig {
+                        enabled: true,
+                        hysteria2_min_ports: bad_val,
+                        ..HeuristicConfig::default()
+                    },
+                ),
+                (
+                    "pt-min-peers",
+                    HeuristicConfig {
+                        enabled: true,
+                        pt_min_peers: bad_val,
+                        ..HeuristicConfig::default()
+                    },
+                ),
+                (
+                    "pt-min-ports",
+                    HeuristicConfig {
+                        enabled: true,
+                        pt_min_ports: bad_val,
+                        ..HeuristicConfig::default()
+                    },
+                ),
+                (
+                    "opaque-tcp-min-flows",
+                    HeuristicConfig {
+                        enabled: true,
+                        opaque_tcp_min_flows: bad_val,
+                        ..HeuristicConfig::default()
+                    },
+                ),
+                (
+                    "stratum-min-flows",
+                    HeuristicConfig {
+                        enabled: true,
+                        stratum_min_flows: bad_val,
+                        ..HeuristicConfig::default()
+                    },
+                ),
+            ];
+            for (flag, cfg) in cases {
+                let err = cfg.validate().expect_err("invalid threshold must fail");
+                assert!(err.contains(flag), "expected {flag} in error: {err}");
+            }
+        }
     }
 }

@@ -1,15 +1,23 @@
 //! Bounded HTTP/1.1 JSON webhook bridge translating external WAF/reverse-proxy bans into
 //! `ThunderWall` L0 TTL overrides (`UpsertFlowOverride`).
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
+use http::{HeaderMap, Method, Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use thunderwall_api::{constant_time_eq, parse_cidr};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
@@ -36,8 +44,9 @@ impl WebhookConfig {
     /// Validates bind exposure rules before starting the HTTP listener.
     ///
     /// # Errors
-    /// Returns [`io::ErrorKind::InvalidInput`] if bound to a non-loopback address without both
-    /// `unsafe_allow_non_loopback = true` and a non-empty auth token, or if TTL bounds are zero.
+    /// Returns an [`io::ErrorKind::InvalidInput`] error if bound to a non-loopback address without
+    /// both `unsafe_allow_non_loopback = true` and a non-empty auth token, or if TTL bounds are
+    /// zero.
     pub fn validate(&self) -> io::Result<()> {
         if self.default_ttl_sec == 0 || self.max_ttl_sec == 0 {
             return Err(io::Error::new(
@@ -138,7 +147,7 @@ where
                     tokio::spawn(async move {
                         let _ = tokio::time::timeout(
                             SATURATED_WRITE_TIMEOUT,
-                            write_json_response(
+                            write_raw_json_response(
                                 &mut stream,
                                 503,
                                 "Service Unavailable",
@@ -156,8 +165,30 @@ where
                 let client = Arc::clone(&client);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(err) = handle_connection(stream, &cfg, &allowlist, &client).await {
-                        eprintln!("WARN L2_WEBHOOK conn err={err}");
+                    let io = TokioIo::new(stream);
+                    let service = service_fn(move |req| {
+                        let cfg = Arc::clone(&cfg);
+                        let allowlist = Arc::clone(&allowlist);
+                        let client = Arc::clone(&client);
+                        async move {
+                            Ok::<_, Infallible>(
+                                handle_request(req, &cfg, &allowlist, &client).await,
+                            )
+                        }
+                    });
+                    if let Err(err) = http1::Builder::new()
+                        .max_buf_size(MAX_HEADER_BYTES)
+                        .header_read_timeout(READ_TIMEOUT)
+                        .timer(TokioTimer::new())
+                        .keep_alive(false)
+                        .serve_connection(io, service)
+                        .await
+                    {
+                        tracing::warn!(
+                            target: "thunderwall_l2::webhook",
+                            error = %err,
+                            "L2_WEBHOOK connection error"
+                        );
                     }
                 });
             }
@@ -165,221 +196,121 @@ where
     }
 }
 
-#[derive(Debug)]
-struct ParsedHttpRequest {
-    method: String,
-    path: String,
-    auth_token: Option<String>,
-    body: Vec<u8>,
+fn extract_auth_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .or_else(|| {
+            headers
+                .get("x-thunderwall-token")
+                .and_then(|v| v.to_str().ok())
+        })
 }
 
-async fn read_http_request(
-    stream: &mut TcpStream,
-) -> Result<ParsedHttpRequest, (u16, &'static str, &'static str)> {
-    let mut buf = Vec::with_capacity(1_024);
-    let header_end = loop {
-        if let Some(pos) = find_header_end(&buf) {
-            break pos;
-        }
-        if buf.len() >= MAX_HEADER_BYTES {
-            return Err((431, "Request Header Fields Too Large", "headers too large"));
-        }
-        let mut chunk = [0u8; 1_024];
-        let n = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|_| (400, "Bad Request", "read error"))?;
-        if n == 0 {
-            return Err((400, "Bad Request", "incomplete request"));
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if buf.len() > MAX_HEADER_BYTES && find_header_end(&buf).is_none() {
-            return Err((431, "Request Header Fields Too Large", "headers too large"));
-        }
-    };
-
-    let head = std::str::from_utf8(&buf[..header_end])
-        .map_err(|_| (400, "Bad Request", "non-utf8 headers"))?;
-    let mut lines = head.split("\r\n");
-    let req_line = lines
-        .next()
-        .ok_or((400, "Bad Request", "missing request line"))?;
-    let mut parts = req_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or((400, "Bad Request", "missing method"))?
-        .to_owned();
-    let raw_target = parts.next().ok_or((400, "Bad Request", "missing target"))?;
-    let _version = parts
-        .next()
-        .ok_or((400, "Bad Request", "missing HTTP version"))?;
-    let path = raw_target
-        .split('?')
-        .next()
-        .unwrap_or(raw_target)
-        .to_owned();
-
-    let mut content_length: usize = 0;
-    let mut seen_content_length = false;
-    let mut auth_token: Option<String> = None;
-    for line in lines {
-        let Some((name, val)) = line.split_once(':') else {
-            return Err((400, "Bad Request", "malformed header"));
-        };
-        let name = name.trim();
-        let val = val.trim();
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            return Err((400, "Bad Request", "transfer-encoding not supported"));
-        } else if name.eq_ignore_ascii_case("content-length") {
-            if seen_content_length {
-                return Err((400, "Bad Request", "duplicate content-length header"));
-            }
-            seen_content_length = true;
-            let len = val
-                .parse::<usize>()
-                .map_err(|_| (400, "Bad Request", "invalid content-length"))?;
-            if len > MAX_BODY_BYTES {
-                return Err((413, "Payload Too Large", "body exceeds 16 KiB limit"));
-            }
-            content_length = len;
-        } else if name.eq_ignore_ascii_case("authorization") {
-            if let Some(tok) = val.strip_prefix("Bearer ") {
-                auth_token = Some(tok.trim().to_owned());
-            }
-        } else if name.eq_ignore_ascii_case("x-thunderwall-token") && auth_token.is_none() {
-            auth_token = Some(val.to_owned());
-        }
-    }
-
-    let body_start = header_end + 4;
-    let already_read = &buf[body_start..];
-    if already_read.len() > content_length {
-        return Err((400, "Bad Request", "unexpected trailing body bytes"));
-    }
-    let mut body = Vec::with_capacity(content_length);
-    body.extend_from_slice(already_read);
-    while body.len() < content_length {
-        let mut chunk = [0u8; 2_048];
-        let remaining = content_length - body.len();
-        let to_read = remaining.min(chunk.len());
-        let n = stream
-            .read(&mut chunk[..to_read])
-            .await
-            .map_err(|_| (400, "Bad Request", "body read error"))?;
-        if n == 0 {
-            return Err((400, "Bad Request", "truncated request body"));
-        }
-        body.extend_from_slice(&chunk[..n]);
-    }
-
-    Ok(ParsedHttpRequest {
-        method,
-        path,
-        auth_token,
-        body,
-    })
-}
-
-async fn handle_connection(
-    mut stream: TcpStream,
+async fn handle_request(
+    req: Request<Incoming>,
     cfg: &WebhookConfig,
     allowlist: &IpAllowlist,
     client: &Arc<dyn ControlClient>,
-) -> io::Result<()> {
-    let req = match tokio::time::timeout(READ_TIMEOUT, read_http_request(&mut stream)).await {
-        Ok(Ok(req)) => req,
-        Ok(Err((code, reason, msg))) => {
-            return write_json_response(&mut stream, code, reason, &ErrorResponse { error: msg })
-                .await;
-        }
-        Err(_) => {
-            return write_json_response(
-                &mut stream,
-                408,
-                "Request Timeout",
-                &ErrorResponse {
-                    error: "request timed out",
-                },
-            )
-            .await;
-        }
-    };
+) -> Response<Full<Bytes>> {
+    if req.headers().contains_key(header::TRANSFER_ENCODING) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &ErrorResponse {
+                error: "transfer-encoding not supported",
+            },
+        );
+    }
 
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/healthz") => {
-            write_json_response(
-                &mut stream,
-                200,
-                "OK",
-                &serde_json::json!({ "status": "ok" }),
+    let (parts, body) = req.into_parts();
+    match (&parts.method, parts.uri.path()) {
+        (&Method::GET, "/healthz") => {
+            json_response(StatusCode::OK, &serde_json::json!({ "status": "ok" }))
+        }
+        (&Method::POST, "/v1/ban") => {
+            let collected = match tokio::time::timeout(
+                READ_TIMEOUT,
+                Limited::new(body, MAX_BODY_BYTES).collect(),
             )
             .await
+            {
+                Ok(Ok(collected)) => collected.to_bytes(),
+                Ok(Err(err)) => {
+                    if err.is::<LengthLimitError>() {
+                        return json_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            &ErrorResponse {
+                                error: "body exceeds 16 KiB limit",
+                            },
+                        );
+                    }
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &ErrorResponse {
+                            error: "body read error",
+                        },
+                    );
+                }
+                Err(_) => {
+                    return json_response(
+                        StatusCode::REQUEST_TIMEOUT,
+                        &ErrorResponse {
+                            error: "request timed out",
+                        },
+                    );
+                }
+            };
+            handle_ban(cfg, allowlist, client, &parts.headers, &collected).await
         }
-        ("POST", "/v1/ban") => handle_ban(&mut stream, cfg, allowlist, client, &req).await,
-        _ => {
-            write_json_response(
-                &mut stream,
-                404,
-                "Not Found",
-                &ErrorResponse { error: "not found" },
-            )
-            .await
-        }
+        _ => json_response(StatusCode::NOT_FOUND, &ErrorResponse { error: "not found" }),
     }
 }
 
 #[expect(clippy::too_many_lines)]
 async fn handle_ban(
-    stream: &mut TcpStream,
     cfg: &WebhookConfig,
     allowlist: &IpAllowlist,
     client: &Arc<dyn ControlClient>,
-    req: &ParsedHttpRequest,
-) -> io::Result<()> {
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Response<Full<Bytes>> {
     if let Some(expected) = cfg.token.as_deref()
         && !expected.is_empty()
     {
-        let provided = req.auth_token.as_deref().unwrap_or("");
+        let provided = extract_auth_token(headers).unwrap_or("");
         if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
-            return write_json_response(
-                stream,
-                401,
-                "Unauthorized",
+            return json_response(
+                StatusCode::UNAUTHORIZED,
                 &ErrorResponse {
                     error: "invalid or missing webhook token",
                 },
-            )
-            .await;
+            );
         }
     }
 
-    let payload: BanRequest = match serde_json::from_slice(&req.body) {
+    let payload: BanRequest = match serde_json::from_slice(body) {
         Ok(p) => p,
         Err(_) => {
-            return write_json_response(
-                stream,
-                400,
-                "Bad Request",
+            return json_response(
+                StatusCode::BAD_REQUEST,
                 &ErrorResponse {
                     error: "invalid JSON body",
                 },
-            )
-            .await;
+            );
         }
     };
 
     let ttl_sec = match payload.ttl_sec {
         None => cfg.default_ttl_sec.min(cfg.max_ttl_sec),
         Some(0) => {
-            return write_json_response(
-                stream,
-                400,
-                "Bad Request",
+            return json_response(
+                StatusCode::BAD_REQUEST,
                 &ErrorResponse {
                     error: "ttl_sec must be >= 1",
                 },
-            )
-            .await;
+            );
         }
         Some(v) => v.min(cfg.max_ttl_sec),
     };
@@ -392,52 +323,40 @@ async fn handle_ban(
     let (target, display_target) = match (raw_ip, payload.cidr.as_deref()) {
         (Some(ip_s), None) => {
             let Ok(ip) = ip_s.trim().parse::<IpAddr>() else {
-                return write_json_response(
-                    stream,
-                    400,
-                    "Bad Request",
+                return json_response(
+                    StatusCode::BAD_REQUEST,
                     &ErrorResponse {
                         error: "invalid IP address",
                     },
-                )
-                .await;
+                );
             };
             if allowlist.is_protected_ip(ip) {
-                return write_json_response(
-                    stream,
-                    403,
-                    "Forbidden",
+                return json_response(
+                    StatusCode::FORBIDDEN,
                     &ErrorResponse {
                         error: "target IP is protected by allowlist",
                     },
-                )
-                .await;
+                );
             }
             (OverrideTargetKind::Ip(ip), ip.to_string())
         }
         (None, Some(cidr_s)) => {
             let trimmed = cidr_s.trim();
             if parse_cidr(trimmed).is_err() {
-                return write_json_response(
-                    stream,
-                    400,
-                    "Bad Request",
+                return json_response(
+                    StatusCode::BAD_REQUEST,
                     &ErrorResponse {
                         error: "invalid CIDR",
                     },
-                )
-                .await;
+                );
             }
             if allowlist.is_protected_cidr(trimmed).unwrap_or(true) {
-                return write_json_response(
-                    stream,
-                    403,
-                    "Forbidden",
+                return json_response(
+                    StatusCode::FORBIDDEN,
                     &ErrorResponse {
                         error: "target CIDR overlaps allowlist",
                     },
-                )
-                .await;
+                );
             }
             (
                 OverrideTargetKind::Cidr(trimmed.to_owned()),
@@ -445,15 +364,12 @@ async fn handle_ban(
             )
         }
         _ => {
-            return write_json_response(
-                stream,
-                400,
-                "Bad Request",
+            return json_response(
+                StatusCode::BAD_REQUEST,
                 &ErrorResponse {
                     error: "provide exactly one of ip/src_ip/client_ip or cidr",
                 },
-            )
-            .await;
+            );
         }
     };
 
@@ -471,17 +387,14 @@ async fn handle_ban(
                 receipt.override_id
             );
             let _ = std::io::Write::flush(&mut std::io::stdout());
-            write_json_response(
-                stream,
-                200,
-                "OK",
+            json_response(
+                StatusCode::OK,
                 &BanResponse {
                     accepted: true,
                     override_id: receipt.override_id,
                     expire_unix_sec: receipt.expire_unix_sec,
                 },
             )
-            .await
         }
         Ok(receipt) => {
             let msg = if receipt.error_detail.is_empty() {
@@ -489,28 +402,36 @@ async fn handle_ban(
             } else {
                 receipt.error_detail.as_str()
             };
-            write_json_response(stream, 502, "Bad Gateway", &ErrorResponse { error: msg }).await
+            json_response(StatusCode::BAD_GATEWAY, &ErrorResponse { error: msg })
         }
         Err(err) => {
-            eprintln!("WARN L2_WEBHOOK_BAN target={display_target} err={err}");
-            write_json_response(
-                stream,
-                502,
-                "Bad Gateway",
+            tracing::warn!(
+                target: "thunderwall_l2::webhook",
+                target_ip = %display_target,
+                error = %err,
+                "L2_WEBHOOK_BAN upstream RPC error"
+            );
+            json_response(
+                StatusCode::BAD_GATEWAY,
                 &ErrorResponse {
                     error: "upstream RPC error",
                 },
             )
-            .await
         }
     }
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
+fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
+    let encoded = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONNECTION, "close")
+        .body(Full::new(Bytes::from(encoded)))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"{}"))))
 }
 
-async fn write_json_response<T: Serialize>(
+async fn write_raw_json_response<T: Serialize>(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
@@ -530,6 +451,7 @@ async fn write_json_response<T: Serialize>(
 mod tests {
     use super::*;
     use crate::client::{BoxFuture, OverrideResult};
+    use tokio::io::AsyncReadExt;
     use tokio::sync::oneshot;
 
     #[derive(Debug)]
@@ -560,8 +482,11 @@ mod tests {
         String::from_utf8(buf).expect("utf8 response")
     }
 
-    #[tokio::test]
-    async fn saturated_webhook_returns_503_and_recovers_on_release() {
+    async fn spawn_test_server() -> (
+        SocketAddr,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<io::Result<()>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let cfg = WebhookConfig {
@@ -580,6 +505,12 @@ mod tests {
             })
             .await
         });
+        (addr, sd_tx, srv_task)
+    }
+
+    #[tokio::test]
+    async fn saturated_webhook_returns_503_and_recovers_on_release() {
+        let (addr, sd_tx, srv_task) = spawn_test_server().await;
 
         let mut held = Vec::with_capacity(MAX_CONCURRENT_CONNS);
         for _ in 0..MAX_CONCURRENT_CONNS {
@@ -627,6 +558,46 @@ mod tests {
         );
 
         drop(held);
+        let _ = sd_tx.send(());
+        srv_task.await.expect("join").expect("ok");
+    }
+
+    #[tokio::test]
+    async fn rejects_chunked_transfer_encoding_and_oversized_body() {
+        let (addr, sd_tx, srv_task) = spawn_test_server().await;
+
+        let mut chunked = TcpStream::connect(addr).await.expect("connect chunked");
+        chunked
+            .write_all(
+                b"POST /v1/ban HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            )
+            .await
+            .expect("write chunked");
+        let chunked_resp = read_response(chunked).await;
+        assert!(
+            chunked_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "unexpected chunked resp: {chunked_resp}"
+        );
+        assert!(chunked_resp.contains("transfer-encoding not supported"));
+
+        let oversized_body = vec![b'a'; MAX_BODY_BYTES + 1];
+        let mut oversized = TcpStream::connect(addr).await.expect("connect oversized");
+        let head = format!(
+            "POST /v1/ban HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            oversized_body.len()
+        );
+        oversized
+            .write_all(head.as_bytes())
+            .await
+            .expect("write oversized head");
+        let _ = oversized.write_all(&oversized_body).await;
+        let oversized_resp = read_response(oversized).await;
+        assert!(
+            oversized_resp.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "unexpected oversized resp: {oversized_resp}"
+        );
+        assert!(oversized_resp.contains("body exceeds 16 KiB limit"));
+
         let _ = sd_tx.send(());
         srv_task.await.expect("join").expect("ok");
     }

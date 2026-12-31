@@ -284,9 +284,11 @@ pub async fn run_telemetry_loop(
                 s
             }
             Err(err) => {
-                eprintln!(
-                    "WARN L2_TELEMETRY err={err} retry_ms={}",
-                    backoff.as_millis()
+                tracing::warn!(
+                    target: "thunderwall_l2::client",
+                    error = %err,
+                    retry_ms = backoff.as_millis(),
+                    "L2_TELEMETRY subscribe failed"
                 );
                 tokio::select! {
                     () = tokio::time::sleep(backoff) => {}
@@ -305,11 +307,18 @@ pub async fn run_telemetry_loop(
             let maybe_batch = match next_msg {
                 Ok(Some(msg)) => msg.to_owned_message(),
                 Ok(None) => {
-                    eprintln!("WARN L2_TELEMETRY stream closed; reconnecting");
+                    tracing::warn!(
+                        target: "thunderwall_l2::client",
+                        "L2_TELEMETRY stream closed; reconnecting"
+                    );
                     break;
                 }
                 Err(err) => {
-                    eprintln!("WARN L2_TELEMETRY recv err={err}; reconnecting");
+                    tracing::warn!(
+                        target: "thunderwall_l2::client",
+                        error = %err,
+                        "L2_TELEMETRY recv error; reconnecting"
+                    );
                     break;
                 }
             };
@@ -330,32 +339,38 @@ pub async fn run_telemetry_loop(
                         .await
                     {
                         Ok(receipt) => {
-                            println!(
-                                "L2_ESCALATE ip={} ttl={} score={} reason={} accepted={} override_id={}",
-                                action.ip,
-                                action.ttl_sec,
-                                action.score,
-                                action.reason,
-                                receipt.accepted,
-                                receipt.override_id
+                            tracing::info!(
+                                target: "thunderwall_l2::client",
+                                ip = %action.ip,
+                                ttl = action.ttl_sec,
+                                score = action.score,
+                                reason = %action.reason,
+                                accepted = receipt.accepted,
+                                override_id = receipt.override_id,
+                                "L2_ESCALATE"
                             );
-                            let _ = std::io::Write::flush(&mut std::io::stdout());
                         }
                         Err(err) => {
-                            eprintln!("WARN L2_ESCALATE ip={} err={err}", action.ip);
+                            tracing::warn!(
+                                target: "thunderwall_l2::client",
+                                ip = %action.ip,
+                                error = %err,
+                                "L2_ESCALATE failed"
+                            );
                         }
                     }
                 }
                 if let Some(engine) = heuristics.as_mut() {
                     for action in engine.observe_event(event, now_sec) {
                         if action.shadow_only {
-                            println!(
-                                "L2_HEURISTIC_ALERT kind={} ip={} action=shadow reason={}",
-                                action.kind.as_str(),
-                                action.ip,
-                                action.reason
+                            tracing::info!(
+                                target: "thunderwall_l2::client",
+                                kind = action.kind.as_str(),
+                                ip = %action.ip,
+                                action = "shadow",
+                                reason = %action.reason,
+                                "L2_HEURISTIC_ALERT"
                             );
-                            let _ = std::io::Write::flush(&mut std::io::stdout());
                             continue;
                         }
                         let reason_text =
@@ -370,22 +385,25 @@ pub async fn run_telemetry_loop(
                             .await
                         {
                             Ok(receipt) => {
-                                println!(
-                                    "L2_HEURISTIC_ESCALATE kind={} ip={} ttl={} reason={} accepted={} override_id={}",
-                                    action.kind.as_str(),
-                                    action.ip,
-                                    action.ttl_sec,
-                                    action.reason,
-                                    receipt.accepted,
-                                    receipt.override_id
+                                tracing::info!(
+                                    target: "thunderwall_l2::client",
+                                    kind = action.kind.as_str(),
+                                    ip = %action.ip,
+                                    ttl = action.ttl_sec,
+                                    action = "escalate",
+                                    reason = %action.reason,
+                                    accepted = receipt.accepted,
+                                    override_id = receipt.override_id,
+                                    "L2_HEURISTIC_ESCALATE"
                                 );
-                                let _ = std::io::Write::flush(&mut std::io::stdout());
                             }
                             Err(err) => {
-                                eprintln!(
-                                    "WARN L2_HEURISTIC_ESCALATE kind={} ip={} err={err}",
-                                    action.kind.as_str(),
-                                    action.ip
+                                tracing::warn!(
+                                    target: "thunderwall_l2::client",
+                                    kind = action.kind.as_str(),
+                                    ip = %action.ip,
+                                    error = %err,
+                                    "L2_HEURISTIC_ESCALATE failed"
                                 );
                             }
                         }

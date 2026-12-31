@@ -1,11 +1,11 @@
 //! CLI entrypoint for the out-of-process `thunderwall-l2` Tier C sidecar.
 
-use std::env;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use clap::{ArgGroup, Parser};
 use thunderwall_api::MAX_OVERRIDE_TTL_SEC;
 use thunderwall_l2::{
     AutoEscalator, ConnectRpcClient, ControlClient, EscalatorConfig, HeuristicConfig,
@@ -13,8 +13,79 @@ use thunderwall_l2::{
     serve_webhook,
 };
 use tokio::sync::watch;
+use tracing_subscriber::EnvFilter;
 
 const DEFAULT_WEBHOOK_TTL_SEC: u32 = 600;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "thunderwall-l2",
+    about = "Out-of-process Tier C sidecar for ThunderWall"
+)]
+#[command(group(ArgGroup::new("rpc_endpoint").required(true).args(["rpc_uds", "rpc_url"])))]
+#[expect(clippy::struct_excessive_bools)]
+struct Cli {
+    #[arg(long)]
+    rpc_uds: Option<PathBuf>,
+    #[arg(long)]
+    rpc_url: Option<String>,
+    #[arg(long, env = "THUNDERWALL_RPC_TOKEN", hide_env_values = true)]
+    rpc_token: Option<String>,
+    #[arg(long)]
+    webhook_bind: Option<SocketAddr>,
+    #[arg(long, env = "THUNDERWALL_WEBHOOK_TOKEN", hide_env_values = true)]
+    webhook_token: Option<String>,
+    #[arg(long)]
+    unsafe_allow_webhook_non_loopback: bool,
+    #[arg(long, default_value_t = DEFAULT_WEBHOOK_TTL_SEC)]
+    webhook_default_ttl: u32,
+    #[arg(long = "allowlist-cidr")]
+    allowlist_cidrs: Vec<String>,
+    #[arg(long, default_value_t = EscalatorConfig::default().threshold)]
+    threshold: u32,
+    #[arg(long, default_value_t = EscalatorConfig::default().window_sec)]
+    window_sec: u64,
+    #[arg(long, default_value_t = EscalatorConfig::default().cooldown_sec)]
+    cooldown_sec: u64,
+    #[arg(long, default_value_t = EscalatorConfig::default().ban_ttl_sec)]
+    ban_ttl: u32,
+    #[arg(long, default_value_t = EscalatorConfig::default().drop_weight)]
+    drop_weight: u32,
+    #[arg(long, default_value_t = EscalatorConfig::default().evasion_bit_weight)]
+    evasion_weight: u32,
+    #[arg(long, default_value_t = EscalatorConfig::default().shadow_weight)]
+    shadow_weight: u32,
+    #[arg(long, default_value_t = EscalatorConfig::default().max_tracked_ips)]
+    max_tracked_ips: usize,
+    #[arg(long)]
+    send_rst: bool,
+    #[arg(long)]
+    heuristics: bool,
+    #[arg(long)]
+    heuristics_shadow: bool,
+    #[arg(long, default_value_t = HeuristicConfig::default().window_sec)]
+    heuristic_window_sec: u64,
+    #[arg(long, default_value_t = HeuristicConfig::default().cooldown_sec)]
+    heuristic_cooldown_sec: u64,
+    #[arg(long, default_value_t = HeuristicConfig::default().dns_tunnel_min_queries)]
+    dns_tunnel_min_queries: u32,
+    #[arg(long, default_value_t = HeuristicConfig::default().dns_tunnel_min_unique)]
+    dns_tunnel_min_unique: u32,
+    #[arg(long, default_value_t = HeuristicConfig::default().dns_tunnel_long_label)]
+    dns_tunnel_long_label: u32,
+    #[arg(long, default_value_t = HeuristicConfig::default().hysteria2_min_ports)]
+    hysteria2_min_ports: u32,
+    #[arg(long, default_value_t = HeuristicConfig::default().pt_min_peers)]
+    pt_min_peers: u32,
+    #[arg(long, default_value_t = HeuristicConfig::default().pt_min_ports)]
+    pt_min_ports: u32,
+    #[arg(long, default_value_t = HeuristicConfig::default().opaque_tcp_min_flows)]
+    opaque_tcp_min_flows: u32,
+    #[arg(long, default_value_t = HeuristicConfig::default().stratum_min_flows)]
+    stratum_min_flows: u32,
+    #[arg(long, requires = "webhook_bind")]
+    no_telemetry: bool,
+}
 
 struct CliArgs {
     rpc_endpoint: RpcEndpoint,
@@ -29,212 +100,58 @@ struct CliArgs {
     no_telemetry: bool,
 }
 
-fn next_val(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
-    it.next().ok_or_else(|| format!("missing value for {flag}"))
-}
+impl Cli {
+    fn into_args(self) -> CliArgs {
+        let rpc_endpoint = match (self.rpc_uds, self.rpc_url) {
+            (Some(path), None) => RpcEndpoint::Uds(path),
+            (None, Some(url)) => RpcEndpoint::Url(url),
+            _ => unreachable!("clap ArgGroup enforces exactly one of --rpc-uds or --rpc-url"),
+        };
 
-#[expect(clippy::too_many_lines)]
-fn parse_args() -> Result<CliArgs, String> {
-    let mut rpc_uds: Option<PathBuf> = None;
-    let mut rpc_url: Option<String> = None;
-    let mut rpc_token: Option<String> = None;
-    let mut webhook_bind: Option<SocketAddr> = None;
-    let mut webhook_token: Option<String> = None;
-    let mut unsafe_allow_webhook_non_loopback = false;
-    let mut webhook_default_ttl_sec = DEFAULT_WEBHOOK_TTL_SEC;
-    let mut allowlist_cidrs = Vec::new();
-    let mut escalator = EscalatorConfig::default();
-    let mut heuristics = HeuristicConfig::default();
-    let mut no_telemetry = false;
+        let escalator = EscalatorConfig {
+            threshold: self.threshold,
+            window_sec: self.window_sec,
+            cooldown_sec: self.cooldown_sec,
+            ban_ttl_sec: self.ban_ttl,
+            send_rst: self.send_rst,
+            drop_weight: self.drop_weight,
+            evasion_bit_weight: self.evasion_weight,
+            shadow_weight: self.shadow_weight,
+            max_tracked_ips: self.max_tracked_ips,
+            ..EscalatorConfig::default()
+        };
 
-    let mut it = env::args().skip(1);
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--rpc-uds" => rpc_uds = Some(PathBuf::from(next_val(&mut it, "--rpc-uds")?)),
-            "--rpc-url" => rpc_url = Some(next_val(&mut it, "--rpc-url")?),
-            "--rpc-token" => rpc_token = Some(next_val(&mut it, "--rpc-token")?),
-            "--webhook-bind" => {
-                let raw = next_val(&mut it, "--webhook-bind")?;
-                webhook_bind = Some(
-                    raw.parse::<SocketAddr>()
-                        .map_err(|err| format!("invalid --webhook-bind '{raw}': {err}"))?,
-                );
-            }
-            "--webhook-token" => webhook_token = Some(next_val(&mut it, "--webhook-token")?),
-            "--unsafe-allow-webhook-non-loopback" => unsafe_allow_webhook_non_loopback = true,
-            "--webhook-default-ttl" => {
-                let raw = next_val(&mut it, "--webhook-default-ttl")?;
-                webhook_default_ttl_sec = raw
-                    .parse::<u32>()
-                    .map_err(|err| format!("invalid --webhook-default-ttl '{raw}': {err}"))?;
-            }
-            "--allowlist-cidr" => allowlist_cidrs.push(next_val(&mut it, "--allowlist-cidr")?),
-            "--threshold" => {
-                let raw = next_val(&mut it, "--threshold")?;
-                escalator.threshold = raw
-                    .parse::<u32>()
-                    .map_err(|err| format!("invalid --threshold '{raw}': {err}"))?;
-            }
-            "--window-sec" => {
-                let raw = next_val(&mut it, "--window-sec")?;
-                escalator.window_sec = raw
-                    .parse::<u64>()
-                    .map_err(|err| format!("invalid --window-sec '{raw}': {err}"))?;
-            }
-            "--cooldown-sec" => {
-                let raw = next_val(&mut it, "--cooldown-sec")?;
-                escalator.cooldown_sec = raw
-                    .parse::<u64>()
-                    .map_err(|err| format!("invalid --cooldown-sec '{raw}': {err}"))?;
-            }
-            "--ban-ttl" => {
-                let raw = next_val(&mut it, "--ban-ttl")?;
-                escalator.ban_ttl_sec = raw
-                    .parse::<u32>()
-                    .map_err(|err| format!("invalid --ban-ttl '{raw}': {err}"))?;
-            }
-            "--drop-weight" => {
-                let raw = next_val(&mut it, "--drop-weight")?;
-                escalator.drop_weight = raw
-                    .parse::<u32>()
-                    .map_err(|err| format!("invalid --drop-weight '{raw}': {err}"))?;
-            }
-            "--evasion-weight" => {
-                let raw = next_val(&mut it, "--evasion-weight")?;
-                escalator.evasion_bit_weight = raw
-                    .parse::<u32>()
-                    .map_err(|err| format!("invalid --evasion-weight '{raw}': {err}"))?;
-            }
-            "--shadow-weight" => {
-                let raw = next_val(&mut it, "--shadow-weight")?;
-                escalator.shadow_weight = raw
-                    .parse::<u32>()
-                    .map_err(|err| format!("invalid --shadow-weight '{raw}': {err}"))?;
-            }
-            "--max-tracked-ips" => {
-                let raw = next_val(&mut it, "--max-tracked-ips")?;
-                escalator.max_tracked_ips = raw
-                    .parse::<usize>()
-                    .map_err(|err| format!("invalid --max-tracked-ips '{raw}': {err}"))?;
-            }
-            "--send-rst" => {
-                escalator.send_rst = true;
-                heuristics.send_rst = true;
-            }
-            "--heuristics" => heuristics.enabled = true,
-            "--heuristics-shadow" => {
-                heuristics.enabled = true;
-                heuristics.shadow_only = true;
-            }
-            "--heuristic-window-sec" => {
-                let raw = next_val(&mut it, "--heuristic-window-sec")?;
-                heuristics.window_sec = raw
-                    .parse::<u64>()
-                    .map_err(|err| format!("invalid --heuristic-window-sec '{raw}': {err}"))?;
-            }
-            "--heuristic-cooldown-sec" => {
-                let raw = next_val(&mut it, "--heuristic-cooldown-sec")?;
-                heuristics.cooldown_sec = raw
-                    .parse::<u64>()
-                    .map_err(|err| format!("invalid --heuristic-cooldown-sec '{raw}': {err}"))?;
-            }
-            "--dns-tunnel-min-queries" => {
-                let raw = next_val(&mut it, "--dns-tunnel-min-queries")?;
-                heuristics.dns_tunnel_min_queries = raw
-                    .parse::<u32>()
-                    .map_err(|err| format!("invalid --dns-tunnel-min-queries '{raw}': {err}"))?;
-            }
-            "--dns-tunnel-min-unique" => {
-                let raw = next_val(&mut it, "--dns-tunnel-min-unique")?;
-                heuristics.dns_tunnel_min_unique = raw
-                    .parse::<u32>()
-                    .map_err(|err| format!("invalid --dns-tunnel-min-unique '{raw}': {err}"))?;
-            }
-            "--dns-tunnel-long-label" => {
-                let raw = next_val(&mut it, "--dns-tunnel-long-label")?;
-                heuristics.dns_tunnel_long_label = raw
-                    .parse::<u32>()
-                    .map_err(|err| format!("invalid --dns-tunnel-long-label '{raw}': {err}"))?;
-            }
-            "--hysteria2-min-ports" => {
-                let raw = next_val(&mut it, "--hysteria2-min-ports")?;
-                heuristics.hysteria2_min_ports = raw
-                    .parse::<u32>()
-                    .map_err(|err| format!("invalid --hysteria2-min-ports '{raw}': {err}"))?;
-            }
-            "--pt-min-peers" => {
-                let raw = next_val(&mut it, "--pt-min-peers")?;
-                heuristics.pt_min_peers = raw
-                    .parse::<u32>()
-                    .map_err(|err| format!("invalid --pt-min-peers '{raw}': {err}"))?;
-            }
-            "--pt-min-ports" => {
-                let raw = next_val(&mut it, "--pt-min-ports")?;
-                heuristics.pt_min_ports = raw
-                    .parse::<u32>()
-                    .map_err(|err| format!("invalid --pt-min-ports '{raw}': {err}"))?;
-            }
-            "--opaque-tcp-min-flows" => {
-                let raw = next_val(&mut it, "--opaque-tcp-min-flows")?;
-                heuristics.opaque_tcp_min_flows = raw
-                    .parse::<u32>()
-                    .map_err(|err| format!("invalid --opaque-tcp-min-flows '{raw}': {err}"))?;
-            }
-            "--stratum-min-flows" => {
-                let raw = next_val(&mut it, "--stratum-min-flows")?;
-                heuristics.stratum_min_flows = raw
-                    .parse::<u32>()
-                    .map_err(|err| format!("invalid --stratum-min-flows '{raw}': {err}"))?;
-            }
-            "--no-telemetry" => no_telemetry = true,
-            "-h" | "--help" => {
-                return Err(
-                    "usage: thunderwall-l2 (--rpc-uds <path> | --rpc-url <url>) [--rpc-token <tok>] \
-                     [--webhook-bind <addr>] [--webhook-token <tok>] [--unsafe-allow-webhook-non-loopback] \
-                     [--webhook-default-ttl <sec>] [--allowlist-cidr <cidr>]... \
-                     [--threshold <n>] [--window-sec <sec>] [--cooldown-sec <sec>] [--ban-ttl <sec>] \
-                     [--drop-weight <n>] [--evasion-weight <n>] [--shadow-weight <n>] \
-                     [--max-tracked-ips <n>] [--send-rst] [--heuristics] [--heuristics-shadow] \
-                     [--heuristic-window-sec <sec>] [--heuristic-cooldown-sec <sec>] \
-                     [--dns-tunnel-min-queries <n>] [--dns-tunnel-min-unique <n>] \
-                     [--dns-tunnel-long-label <n>] [--hysteria2-min-ports <n>] \
-                     [--pt-min-peers <n>] [--pt-min-ports <n>] [--opaque-tcp-min-flows <n>] \
-                     [--stratum-min-flows <n>] [--no-telemetry]"
-                        .to_owned(),
-                );
-            }
-            other => return Err(format!("unknown argument: {other}")),
+        let heuristics = HeuristicConfig {
+            enabled: self.heuristics || self.heuristics_shadow,
+            shadow_only: self.heuristics_shadow,
+            window_sec: self.heuristic_window_sec,
+            cooldown_sec: self.heuristic_cooldown_sec,
+            ban_ttl_sec: escalator.ban_ttl_sec,
+            send_rst: self.send_rst,
+            dns_tunnel_min_queries: self.dns_tunnel_min_queries,
+            dns_tunnel_min_unique: self.dns_tunnel_min_unique,
+            dns_tunnel_long_label: self.dns_tunnel_long_label,
+            hysteria2_min_ports: self.hysteria2_min_ports,
+            pt_min_peers: self.pt_min_peers,
+            pt_min_ports: self.pt_min_ports,
+            opaque_tcp_min_flows: self.opaque_tcp_min_flows,
+            stratum_min_flows: self.stratum_min_flows,
+            ..HeuristicConfig::default()
+        };
+
+        CliArgs {
+            rpc_endpoint,
+            rpc_token: self.rpc_token,
+            webhook_bind: self.webhook_bind,
+            webhook_token: self.webhook_token,
+            unsafe_allow_webhook_non_loopback: self.unsafe_allow_webhook_non_loopback,
+            webhook_default_ttl_sec: self.webhook_default_ttl,
+            allowlist_cidrs: self.allowlist_cidrs,
+            escalator,
+            heuristics,
+            no_telemetry: self.no_telemetry,
         }
     }
-
-    let rpc_endpoint = match (rpc_uds, rpc_url) {
-        (Some(path), None) => RpcEndpoint::Uds(path),
-        (None, Some(url)) => RpcEndpoint::Url(url),
-        (Some(_), Some(_)) => {
-            return Err("pass only one of --rpc-uds or --rpc-url".to_owned());
-        }
-        (None, None) => {
-            return Err("one of --rpc-uds or --rpc-url is required".to_owned());
-        }
-    };
-    if no_telemetry && webhook_bind.is_none() {
-        return Err("--no-telemetry requires --webhook-bind".to_owned());
-    }
-
-    heuristics.ban_ttl_sec = escalator.ban_ttl_sec;
-
-    Ok(CliArgs {
-        rpc_endpoint,
-        rpc_token,
-        webhook_bind,
-        webhook_token,
-        unsafe_allow_webhook_non_loopback,
-        webhook_default_ttl_sec,
-        allowlist_cidrs,
-        escalator,
-        heuristics,
-        no_telemetry,
-    })
 }
 
 async fn wait_for_shutdown_signal() {
@@ -256,14 +173,22 @@ async fn wait_for_shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
     if let Err(err) = run().await {
-        eprintln!("ERR {err}");
+        tracing::error!(error = %err, "startup failed");
         std::process::exit(1);
     }
 }
 
 async fn run() -> Result<(), String> {
-    let args = parse_args()?;
+    let args = Cli::parse().into_args();
+    args.heuristics.validate()?;
     let allowlist = Arc::new(IpAllowlist::from_strings(&args.allowlist_cidrs)?);
     let client = Arc::new(ConnectRpcClient::new(RpcClientConfig {
         endpoint: args.rpc_endpoint.clone(),
@@ -319,7 +244,7 @@ async fn run() -> Result<(), String> {
                 }
             };
             if let Err(err) = serve_webhook(cfg, wh_allowlist, wh_client, shutdown_fut).await {
-                eprintln!("ERR L2_WEBHOOK server error: {err}");
+                tracing::error!(error = %err, "L2_WEBHOOK server error");
             }
         }));
     }
@@ -342,5 +267,84 @@ async fn run() -> Result<(), String> {
         let _ = task.await;
     }
     println!("L2_STOP reason=signal");
+    let _ = std::io::stdout().flush();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_uds_url_and_propagates_shared_flags() {
+        let uds = Cli::try_parse_from([
+            "thunderwall-l2",
+            "--rpc-uds",
+            "/run/tw.sock",
+            "--allowlist-cidr",
+            "10.0.0.0/8",
+            "--allowlist-cidr",
+            "192.168.0.0/16",
+            "--send-rst",
+            "--heuristics-shadow",
+            "--ban-ttl",
+            "180",
+        ])
+        .expect("valid UDS CLI")
+        .into_args();
+        assert_eq!(
+            uds.rpc_endpoint,
+            RpcEndpoint::Uds(PathBuf::from("/run/tw.sock"))
+        );
+        assert_eq!(uds.allowlist_cidrs, vec!["10.0.0.0/8", "192.168.0.0/16"]);
+        assert!(uds.escalator.send_rst);
+        assert!(uds.heuristics.send_rst);
+        assert!(uds.heuristics.enabled);
+        assert!(uds.heuristics.shadow_only);
+        assert_eq!(uds.escalator.ban_ttl_sec, 180);
+        assert_eq!(uds.heuristics.ban_ttl_sec, 180);
+
+        let url = Cli::try_parse_from([
+            "thunderwall-l2",
+            "--rpc-url",
+            "http://127.0.0.1:9090",
+            "--webhook-bind",
+            "127.0.0.1:18080",
+            "--no-telemetry",
+        ])
+        .expect("valid URL CLI")
+        .into_args();
+        assert_eq!(
+            url.rpc_endpoint,
+            RpcEndpoint::Url("http://127.0.0.1:9090".to_owned())
+        );
+        assert_eq!(url.webhook_bind, Some("127.0.0.1:18080".parse().unwrap()));
+        assert!(url.no_telemetry);
+        assert!(!url.escalator.send_rst);
+        assert!(!url.heuristics.send_rst);
+    }
+
+    #[test]
+    fn cli_enforces_endpoint_mutual_exclusion_and_no_telemetry_dependency() {
+        assert!(Cli::try_parse_from(["thunderwall-l2"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "thunderwall-l2",
+                "--rpc-uds",
+                "/run/tw.sock",
+                "--rpc-url",
+                "http://127.0.0.1:9090",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "thunderwall-l2",
+                "--rpc-uds",
+                "/run/tw.sock",
+                "--no-telemetry"
+            ])
+            .is_err()
+        );
+    }
 }

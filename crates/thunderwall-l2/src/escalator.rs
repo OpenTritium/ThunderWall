@@ -1,13 +1,15 @@
 //! Bounded two-bucket sliding-window auto-escalation engine (`StreamFlowEvents` -> L0 TTL ban).
 
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
+use std::num::NonZeroUsize;
 
 use buffa::EnumValue;
+use lru::LruCache;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::{Action, FlowEvent};
 
 use crate::allowlist::IpAllowlist;
+use crate::window::{DualBucket, parse_ip_bytes};
 
 /// Policy knobs controlling how [`AutoEscalator`] scores and escalates repeated offenders.
 #[derive(Clone, Debug)]
@@ -80,19 +82,7 @@ pub fn extract_verdict_signal(event: &FlowEvent) -> Option<VerdictSignal> {
         return None;
     };
     let key = verdict.key.as_option()?;
-    let src_ip = match key.src_ip.len() {
-        4 => {
-            let mut octets = [0u8; 4];
-            octets.copy_from_slice(&key.src_ip);
-            IpAddr::V4(Ipv4Addr::from(octets))
-        }
-        16 => {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&key.src_ip);
-            IpAddr::V6(Ipv6Addr::from(octets))
-        }
-        _ => return None,
-    };
+    let src_ip = parse_ip_bytes(&key.src_ip)?;
     let dst_port = if key.dst_port == 0 {
         None
     } else {
@@ -109,61 +99,39 @@ pub fn extract_verdict_signal(event: &FlowEvent) -> Option<VerdictSignal> {
     })
 }
 
-#[derive(Clone, Copy, Debug)]
-struct IpWindow {
-    cur_bucket: u64,
-    cur_score: u32,
-    prev_score: u32,
-    cur_ports: [u64; 4],
-    prev_ports: [u64; 4],
+#[derive(Clone, Copy, Debug, Default)]
+struct EscalatorBucket {
+    score: u32,
+    ports: [u64; 4],
     port_bonus_applied: bool,
     last_evasion_mask: u32,
-    last_sec: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IpWindow {
+    window: DualBucket<EscalatorBucket>,
     cooldown_until_sec: u64,
 }
 
 impl IpWindow {
-    const fn new(bucket: u64, now_sec: u64) -> Self {
+    fn new(bucket: u64, now_sec: u64) -> Self {
         Self {
-            cur_bucket: bucket,
-            cur_score: 0,
-            prev_score: 0,
-            cur_ports: [0; 4],
-            prev_ports: [0; 4],
-            port_bonus_applied: false,
-            last_evasion_mask: 0,
-            last_sec: now_sec,
+            window: DualBucket::new(bucket, now_sec),
             cooldown_until_sec: 0,
         }
     }
 
-    fn roll_to(&mut self, bucket: u64) {
-        if bucket == self.cur_bucket {
-            return;
-        }
-        if bucket == self.cur_bucket.saturating_add(1) {
-            self.prev_score = self.cur_score;
-            self.prev_ports = self.cur_ports;
-        } else {
-            self.prev_score = 0;
-            self.prev_ports = [0; 4];
-        }
-        self.cur_bucket = bucket;
-        self.cur_score = 0;
-        self.cur_ports = [0; 4];
-        self.port_bonus_applied = false;
-        self.last_evasion_mask = 0;
-    }
-
     fn record_port(&mut self, port: u16) {
         let slot = usize::from(port) & 0xff;
-        self.cur_ports[slot / 64] |= 1u64 << (slot % 64);
+        self.window.cur.ports[slot / 64] |= 1u64 << (slot % 64);
     }
 
     fn distinct_port_estimate(&self) -> u32 {
         let mut count = 0u32;
         for i in 0..4 {
-            count = count.saturating_add((self.cur_ports[i] | self.prev_ports[i]).count_ones());
+            count = count.saturating_add(
+                (self.window.cur.ports[i] | self.window.prev.ports[i]).count_ones(),
+            );
         }
         count
     }
@@ -171,11 +139,13 @@ impl IpWindow {
     fn effective_score(&self, now_sec: u64, window_sec: u64) -> u32 {
         let elapsed_in_bucket = now_sec % window_sec;
         let remaining = window_sec.saturating_sub(elapsed_in_bucket);
-        let weighted_prev = u64::from(self.prev_score)
+        let weighted_prev = u64::from(self.window.prev.score)
             .saturating_mul(remaining)
             .checked_div(window_sec)
             .unwrap_or(0);
-        self.cur_score
+        self.window
+            .cur
+            .score
             .saturating_add(u32::try_from(weighted_prev).unwrap_or(u32::MAX))
     }
 }
@@ -185,21 +155,21 @@ impl IpWindow {
 pub struct AutoEscalator {
     config: EscalatorConfig,
     allowlist: IpAllowlist,
-    entries: HashMap<IpAddr, IpWindow>,
+    entries: LruCache<IpAddr, IpWindow>,
 }
 
 impl AutoEscalator {
     /// Creates an escalator capped at `config.max_tracked_ips` protecting `allowlist`.
     pub fn new(config: EscalatorConfig, allowlist: IpAllowlist) -> Self {
-        let cap = config.max_tracked_ips.max(1);
+        let cap = NonZeroUsize::new(config.max_tracked_ips).unwrap_or(NonZeroUsize::MIN);
         let mut cfg = config;
-        cfg.max_tracked_ips = cap;
+        cfg.max_tracked_ips = cap.get();
         cfg.window_sec = cfg.window_sec.max(1);
         cfg.ban_ttl_sec = cfg.ban_ttl_sec.max(1);
         Self {
             config: cfg,
             allowlist,
-            entries: HashMap::with_capacity(cap.min(1_024)),
+            entries: LruCache::sparse(cap),
         }
     }
 
@@ -226,36 +196,33 @@ impl AutoEscalator {
         let window_sec = self.config.window_sec;
         let bucket = now_sec / window_sec;
 
-        if !self.entries.contains_key(&signal.src_ip)
-            && self.entries.len() >= self.config.max_tracked_ips
-        {
-            self.evict_oldest();
-        }
-
         let entry = self
             .entries
-            .entry(signal.src_ip)
-            .or_insert_with(|| IpWindow::new(bucket, now_sec));
-        if now_sec < entry.last_sec {
+            .get_or_insert_mut(signal.src_ip, || IpWindow::new(bucket, now_sec));
+        if !entry.window.advance(bucket, now_sec) {
             return None;
         }
-        entry.roll_to(bucket);
-        entry.last_sec = now_sec;
 
         if entry.cooldown_until_sec > now_sec {
             return None;
         }
 
-        entry.cur_score = entry.cur_score.saturating_add(delta);
-        entry.last_evasion_mask |= signal.evasion_signals;
+        entry.window.cur.score = entry.window.cur.score.saturating_add(delta);
+        entry.window.cur.last_evasion_mask |= signal.evasion_signals;
 
         let mut distinct_ports = 0u32;
         if tracks_ports && let Some(port) = signal.dst_port {
             entry.record_port(port);
             distinct_ports = entry.distinct_port_estimate();
-            if !entry.port_bonus_applied && distinct_ports >= self.config.port_scan_threshold {
-                entry.cur_score = entry.cur_score.saturating_add(self.config.port_scan_bonus);
-                entry.port_bonus_applied = true;
+            if !entry.window.cur.port_bonus_applied
+                && distinct_ports >= self.config.port_scan_threshold
+            {
+                entry.window.cur.score = entry
+                    .window
+                    .cur
+                    .score
+                    .saturating_add(self.config.port_scan_bonus);
+                entry.window.cur.port_bonus_applied = true;
             }
         }
 
@@ -265,10 +232,13 @@ impl AutoEscalator {
         }
 
         let mut reasons = Vec::new();
-        if entry.last_evasion_mask != 0 {
-            reasons.push(format!("evasion=0x{:x}", entry.last_evasion_mask));
+        if entry.window.cur.last_evasion_mask != 0 {
+            reasons.push(format!(
+                "evasion=0x{:x}",
+                entry.window.cur.last_evasion_mask
+            ));
         }
-        if entry.port_bonus_applied {
+        if entry.window.cur.port_bonus_applied {
             reasons.push(format!("port_scan={distinct_ports}"));
         }
         if signal.is_drop {
@@ -280,12 +250,7 @@ impl AutoEscalator {
             reasons.push("threshold".to_owned());
         }
 
-        entry.cur_score = 0;
-        entry.prev_score = 0;
-        entry.cur_ports = [0; 4];
-        entry.prev_ports = [0; 4];
-        entry.port_bonus_applied = false;
-        entry.last_evasion_mask = 0;
+        entry.window.clear();
         entry.cooldown_until_sec = now_sec.saturating_add(self.config.cooldown_sec);
 
         Some(EscalationAction {
@@ -309,11 +274,5 @@ impl AutoEscalator {
             score = score.saturating_add(bits.saturating_mul(self.config.evasion_bit_weight));
         }
         score
-    }
-
-    fn evict_oldest(&mut self) {
-        if let Some((&victim, _)) = self.entries.iter().min_by_key(|(_, w)| w.last_sec) {
-            self.entries.remove(&victim);
-        }
     }
 }

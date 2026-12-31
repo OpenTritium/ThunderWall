@@ -9,6 +9,7 @@ pub mod client;
 pub mod escalator;
 pub mod heuristics;
 pub mod webhook;
+mod window;
 
 pub use allowlist::IpAllowlist;
 pub use client::{
