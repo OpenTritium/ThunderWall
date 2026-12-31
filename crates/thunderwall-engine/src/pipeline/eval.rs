@@ -745,8 +745,19 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             provided |= FACT_FET;
         }
         if (missing & FACT_SSH) != 0 {
-            v.ssh = parse_ssh_banner(payload);
-            provided |= FACT_SSH;
+            match parse_ssh_banner(payload) {
+                Some(ssh) => {
+                    v.ssh = Some(ssh);
+                    provided |= FACT_SSH;
+                }
+                None if is_tcp && !self.spec.truncated && ssh_banner_needs_more(payload) => {
+                    pass.need_more = true;
+                }
+                None => {
+                    v.ssh = None;
+                    provided |= FACT_SSH;
+                }
+            }
         }
         if (missing & FACT_WIREGUARD) != 0 {
             v.wg_kind = if is_tcp {
@@ -1287,6 +1298,15 @@ pub(super) fn packet_meta_from_parsed(pkt: &ParsedIp<'_>) -> PacketMeta {
         dst_port,
         vlan_id: pkt.vlan_id,
     }
+}
+
+fn ssh_banner_needs_more(payload: &[u8]) -> bool {
+    if payload.is_empty() || b"SSH-2.0-".starts_with(payload) || b"SSH-1.99-".starts_with(payload) {
+        return true;
+    }
+    (payload.starts_with(b"SSH-2.0-") || payload.starts_with(b"SSH-1.99-"))
+        && payload.len() < 255
+        && !payload.contains(&b'\n')
 }
 
 #[cfg(test)]
