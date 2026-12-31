@@ -231,7 +231,7 @@ pub fn parse_rules_file(contents: &str) -> Result<ParsedRulesFile, String> {
         }
 
         let (tokens, cel_expr) = split_rule_tokens(line, line_no)?;
-        let priority = parse_strict_u32(tokens[0])
+        let priority = parse_strict_uint::<u32>(tokens[0])
             .map_err(|err| format!("line {line_no}: invalid priority '{}': {err}", tokens[0]))?;
         let id = tokens[1];
         if !seen_ids.insert(id) {
@@ -291,7 +291,7 @@ pub fn parse_ip_tag_v4_file(contents: &str) -> Result<BTreeMap<[u8; 4], u32>, St
             .parse()
             .map_err(|err| format!("line {line_no}: invalid IPv4 address '{ip_str}': {err}"))?;
         let tag = if let Some(tag_str) = parts.next() {
-            let parsed = parse_strict_u32(tag_str)
+            let parsed = parse_strict_uint::<u32>(tag_str)
                 .map_err(|err| format!("line {line_no}: invalid tag '{tag_str}': {err}"))?;
             if parsed == 0 {
                 return Err(format!("line {line_no}: tag must be non-zero"));
@@ -455,7 +455,7 @@ fn parse_protos(raw: &str, line_no: usize) -> Result<Vec<u8>, String> {
             "gre" => 47,
             "esp" => 50,
             "" => return Err(format!("line {line_no}: empty protocol in '{raw}'")),
-            _ => parse_strict_u8(item)
+            _ => parse_strict_uint::<u8>(item)
                 .map_err(|err| format!("line {line_no}: invalid protocol '{item}': {err}"))?,
         };
         protos.push(proto);
@@ -473,16 +473,16 @@ fn parse_ports(raw: &str, line_no: usize) -> Result<Vec<(u16, u16)>, String> {
             return Err(format!("line {line_no}: empty port entry in '{raw}'"));
         }
         if let Some((start_s, end_s)) = item.split_once('-') {
-            let start = parse_strict_u16(start_s)
+            let start = parse_strict_uint::<u16>(start_s)
                 .map_err(|err| format!("line {line_no}: invalid port start '{start_s}': {err}"))?;
-            let end = parse_strict_u16(end_s)
+            let end = parse_strict_uint::<u16>(end_s)
                 .map_err(|err| format!("line {line_no}: invalid port end '{end_s}': {err}"))?;
             if start > end {
                 return Err(format!("line {line_no}: inverted port range '{item}'"));
             }
             ports.push((start, end));
         } else {
-            let port = parse_strict_u16(item)
+            let port = parse_strict_uint::<u16>(item)
                 .map_err(|err| format!("line {line_no}: invalid port '{item}': {err}"))?;
             ports.push((port, port));
         }
@@ -490,23 +490,13 @@ fn parse_ports(raw: &str, line_no: usize) -> Result<Vec<(u16, u16)>, String> {
     Ok(ports)
 }
 
-fn parse_strict_u8(raw: &str) -> Result<u8, String> {
+fn parse_strict_uint<T>(raw: &str) -> Result<T, String>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err("expected unsigned integer".to_owned());
     }
-    raw.parse::<u8>().map_err(|err| err.to_string())
-}
-
-fn parse_strict_u16(raw: &str) -> Result<u16, String> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("expected unsigned integer".to_owned());
-    }
-    raw.parse::<u16>().map_err(|err| err.to_string())
-}
-
-fn parse_strict_u32(raw: &str) -> Result<u32, String> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("expected unsigned integer".to_owned());
-    }
-    raw.parse::<u32>().map_err(|err| err.to_string())
+    raw.parse::<T>().map_err(|err| err.to_string())
 }

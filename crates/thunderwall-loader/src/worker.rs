@@ -45,7 +45,7 @@ use crate::rst_inject::{RstFlowMeta, RstMetaCache, build_tcp_rst_pair};
 const FILL_TARGET: usize = 128;
 const BURST: usize = 32;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(25);
-const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
+pub(crate) const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
 const FLOW_REAP_INTERVAL: Duration = Duration::from_secs(1);
 const FLOW_REAP_MAX_STEPS: usize = 32;
 const LIFECYCLE_CAPACITY: usize = 4_096;
@@ -137,24 +137,37 @@ pub fn open_pinned_hash_map<K: Pod, V: Pod>(path: &Path) -> Result<HashMap<MapDa
     HashMap::try_from(map).map_err(|e| format!("HashMap {}: {e}", path.display()))
 }
 
+fn broadcast_control<R>(
+    workers: &[WorkerHandle],
+    timeout: Duration,
+    mut build_msg: impl FnMut(mpsc::SyncSender<R>) -> WorkerControlMsg,
+    mut on_ack: impl FnMut(R),
+) {
+    for w in workers {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if w.ctrl_tx.send(build_msg(ack_tx)).is_ok()
+            && let Ok(reply) = ack_rx.recv_timeout(timeout)
+        {
+            on_ack(reply);
+        }
+    }
+}
+
 /// Broadcasts a compiled policy snapshot to all workers and waits up to `timeout` per worker.
 pub fn broadcast_policy(
     workers: &[WorkerHandle],
     snapshot: &Arc<PolicySnapshot>,
     timeout: Duration,
 ) {
-    for w in workers {
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if w.ctrl_tx
-            .send(WorkerControlMsg::SwapPolicy {
-                snapshot: Arc::clone(snapshot),
-                ack: ack_tx,
-            })
-            .is_ok()
-        {
-            let _ = ack_rx.recv_timeout(timeout);
-        }
-    }
+    broadcast_control(
+        workers,
+        timeout,
+        |ack| WorkerControlMsg::SwapPolicy {
+            snapshot: Arc::clone(snapshot),
+            ack,
+        },
+        |()| {},
+    );
 }
 
 /// Broadcasts a live `DOMAIN`/`JA4` dataset snapshot to all workers.
@@ -164,18 +177,15 @@ pub fn broadcast_datasets(
     datasets: &Arc<LiveDataSetStore>,
     timeout: Duration,
 ) {
-    for w in workers {
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if w.ctrl_tx
-            .send(WorkerControlMsg::SwapDataSets {
-                datasets: Arc::clone(datasets),
-                ack: ack_tx,
-            })
-            .is_ok()
-        {
-            let _ = ack_rx.recv_timeout(timeout);
-        }
-    }
+    broadcast_control(
+        workers,
+        timeout,
+        |ack| WorkerControlMsg::SwapDataSets {
+            datasets: Arc::clone(datasets),
+            ack,
+        },
+        |()| {},
+    );
 }
 
 /// Broadcasts an active TCP `RST|ACK` teardown command to all workers, returning total sent.
@@ -186,87 +196,80 @@ pub fn broadcast_inject_rst(
     timeout: Duration,
 ) -> usize {
     let mut total = 0usize;
-    for w in workers {
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if w.ctrl_tx
-            .send(WorkerControlMsg::InjectRst {
-                target,
-                ack: ack_tx,
-            })
-            .is_ok()
-            && let Ok(n) = ack_rx.recv_timeout(timeout)
-        {
-            total = total.saturating_add(n);
-        }
-    }
+    broadcast_control(
+        workers,
+        timeout,
+        |ack| WorkerControlMsg::InjectRst { target, ack },
+        |n| total = total.saturating_add(n),
+    );
     total
 }
 
-/// Parameters for spawning one thread-per-core L1 `AF_XDP` worker.
-pub struct L1WorkerParams {
+/// Configuration fields shared across L1 `AF_XDP`, fragment, and `NFQUEUE` workers.
+pub struct CommonWorkerConfig {
     pub worker_id: u32,
     pub cpu_id: Option<usize>,
-    pub maps_dir: PathBuf,
-    pub deploy_mode: u32,
     pub send_rst: bool,
     pub eager_tls_fingerprints: bool,
-    pub egress_l3_mtu: usize,
     pub initial_policy: Arc<PolicySnapshot>,
     pub initial_datasets: Arc<LiveDataSetStore>,
-    pub sock_a: AfXdpSocket,
-    pub sock_b: AfXdpSocket,
-    pub pool: FramePool,
     pub shutdown: Arc<AtomicBool>,
-    pub frag_tx: Option<mpsc::SyncSender<FragJob>>,
-    pub tx_inject_rx: Option<mpsc::Receiver<TxInjectJob>>,
     #[cfg(feature = "rpc")]
     pub telemetry_ring: Option<Arc<DualTelemetryRing>>,
     #[cfg(feature = "wasm-aot")]
     pub wasm_plugins: Option<Arc<crate::wasm_bridge::WasmPluginBundle>>,
 }
 
-impl std::fmt::Debug for L1WorkerParams {
+impl std::fmt::Debug for CommonWorkerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("L1WorkerParams")
+        f.debug_struct("CommonWorkerConfig")
             .field("worker_id", &self.worker_id)
             .field("cpu_id", &self.cpu_id)
-            .field("maps_dir", &self.maps_dir)
-            .field("deploy_mode", &self.deploy_mode)
             .field("send_rst", &self.send_rst)
             .field("eager_tls_fingerprints", &self.eager_tls_fingerprints)
             .finish_non_exhaustive()
     }
 }
 
-/// Parameters for spawning the dedicated cross-queue fragment-reassembly worker.
-pub struct FragWorkerParams {
-    pub worker_id: u32,
-    pub cpu_id: Option<usize>,
+/// Parameters for spawning one thread-per-core L1 `AF_XDP` worker.
+pub struct L1WorkerParams {
+    pub common: CommonWorkerConfig,
     pub maps_dir: PathBuf,
     pub deploy_mode: u32,
-    pub send_rst: bool,
-    pub eager_tls_fingerprints: bool,
     pub egress_l3_mtu: usize,
-    pub initial_policy: Arc<PolicySnapshot>,
-    pub initial_datasets: Arc<LiveDataSetStore>,
-    pub shutdown: Arc<AtomicBool>,
+    pub sock_a: AfXdpSocket,
+    pub sock_b: AfXdpSocket,
+    pub pool: FramePool,
+    pub frag_tx: Option<mpsc::SyncSender<FragJob>>,
+    pub tx_inject_rx: Option<mpsc::Receiver<TxInjectJob>>,
+}
+
+impl std::fmt::Debug for L1WorkerParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("L1WorkerParams")
+            .field("common", &self.common)
+            .field("maps_dir", &self.maps_dir)
+            .field("deploy_mode", &self.deploy_mode)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parameters for spawning the dedicated cross-queue fragment-reassembly worker.
+pub struct FragWorkerParams {
+    pub common: CommonWorkerConfig,
+    pub maps_dir: PathBuf,
+    pub deploy_mode: u32,
+    pub egress_l3_mtu: usize,
     pub frag_rx: mpsc::Receiver<FragJob>,
     pub tx_inject_tx: mpsc::SyncSender<TxInjectJob>,
-    #[cfg(feature = "rpc")]
-    pub telemetry_ring: Option<Arc<DualTelemetryRing>>,
-    #[cfg(feature = "wasm-aot")]
-    pub wasm_plugins: Option<Arc<crate::wasm_bridge::WasmPluginBundle>>,
 }
 
 impl std::fmt::Debug for FragWorkerParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FragWorkerParams")
-            .field("worker_id", &self.worker_id)
-            .field("cpu_id", &self.cpu_id)
+            .field("common", &self.common)
             .field("maps_dir", &self.maps_dir)
             .field("deploy_mode", &self.deploy_mode)
-            .field("send_rst", &self.send_rst)
-            .field("eager_tls_fingerprints", &self.eager_tls_fingerprints)
             .finish_non_exhaustive()
     }
 }
@@ -276,7 +279,7 @@ impl std::fmt::Debug for FragWorkerParams {
 /// # Errors
 /// Returns an error if the OS refuses to spawn the worker thread.
 pub fn spawn_l1_worker(params: L1WorkerParams) -> Result<WorkerHandle, String> {
-    let worker_id = params.worker_id;
+    let worker_id = params.common.worker_id;
     let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(64);
     let counters = Arc::new(WorkerCounters::default());
     let counters_worker = Arc::clone(&counters);
@@ -298,7 +301,7 @@ pub fn spawn_l1_worker(params: L1WorkerParams) -> Result<WorkerHandle, String> {
 /// # Errors
 /// Returns an error if the OS refuses to spawn the fragment worker thread.
 pub fn spawn_frag_worker(params: FragWorkerParams) -> Result<WorkerHandle, String> {
-    let worker_id = params.worker_id;
+    let worker_id = params.common.worker_id;
     let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(64);
     let counters = Arc::new(WorkerCounters::default());
     let counters_worker = Arc::clone(&counters);
@@ -314,14 +317,77 @@ pub fn spawn_frag_worker(params: FragWorkerParams) -> Result<WorkerHandle, Strin
     })
 }
 
-pub(crate) fn pipeline_config(
-    eager_tls_fingerprints: bool,
-    eager_fet_telemetry: bool,
-) -> PipelineConfig {
+fn pipeline_config(eager_tls_fingerprints: bool, eager_fet_telemetry: bool) -> PipelineConfig {
     PipelineConfig {
         eager_tls_fingerprints,
         eager_fet_telemetry,
         ..PipelineConfig::default()
+    }
+}
+
+pub(crate) fn init_worker_pipeline(
+    common: &CommonWorkerConfig,
+    pin_err_prefix: &str,
+) -> Result<(InspectionPipeline, usize), String> {
+    if let Some(cpu_id) = common.cpu_id {
+        pin_current_thread(cpu_id)
+            .map_err(|e| format!("{pin_err_prefix} {}: {e}", common.worker_id))?;
+        println!("CPU_PIN worker={} cpu={cpu_id}", common.worker_id);
+        let _ = std::io::stdout().flush();
+    }
+
+    #[cfg(feature = "rpc")]
+    let eager_fet = common.telemetry_ring.is_some();
+    #[cfg(not(feature = "rpc"))]
+    let eager_fet = false;
+    let pipe_cfg = pipeline_config(common.eager_tls_fingerprints, eager_fet);
+    let mut pipeline = InspectionPipeline::new((*common.initial_policy).clone(), &pipe_cfg);
+    pipeline.replace_datasets(Arc::clone(&common.initial_datasets));
+    #[cfg(feature = "wasm-aot")]
+    if let Some(bundle) = &common.wasm_plugins {
+        let dispatcher = bundle.instantiate_for_worker(pipe_cfg.flow_capacity)?;
+        let count = dispatcher.len();
+        pipeline.set_plugin_dispatcher(Some(Box::new(dispatcher)));
+        println!("WASM_PLUGINS loaded={count} worker={}", common.worker_id);
+        let _ = std::io::stdout().flush();
+    }
+    Ok((pipeline, pipe_cfg.flow_capacity))
+}
+
+pub(crate) fn drain_worker_control<F>(
+    pipeline: &mut InspectionPipeline,
+    ctrl_rx: &mpsc::Receiver<WorkerControlMsg>,
+    mut on_inject_rst: F,
+) where
+    F: FnMut(OverrideTargetSpec) -> usize,
+{
+    while let Ok(msg) = ctrl_rx.try_recv() {
+        match msg {
+            WorkerControlMsg::SwapPolicy { snapshot, ack } => {
+                let _ = pipeline.replace_policy((*snapshot).clone());
+                let _ = ack.send(());
+            }
+            WorkerControlMsg::SwapDataSets { datasets, ack } => {
+                pipeline.replace_datasets(datasets);
+                let _ = ack.send(());
+            }
+            WorkerControlMsg::InjectRst { target, ack } => {
+                let sent = on_inject_rst(target);
+                let _ = ack.send(sent);
+            }
+        }
+    }
+}
+
+pub(crate) fn reap_worker_pipeline(
+    pipeline: &mut InspectionPipeline,
+    last_reap: &mut Instant,
+    now_sec: u32,
+) {
+    if last_reap.elapsed() >= FLOW_REAP_INTERVAL {
+        let _ = pipeline.reap_expired_flows(now_sec, FLOW_IDLE_TIMEOUT_SEC, FLOW_REAP_MAX_STEPS);
+        let _ = pipeline.reap_stale_stage2(now_sec, 256);
+        *last_reap = Instant::now();
     }
 }
 
@@ -498,6 +564,7 @@ fn handle_lifecycle_ctrl(
     pipeline: &mut InspectionPipeline,
     allow_map: &mut HashMap<MapData, PodKey, PodAllow>,
     now_sec: u32,
+    trace_packets: bool,
 ) {
     if !was_offloaded_before {
         return;
@@ -522,14 +589,18 @@ fn handle_lifecycle_ctrl(
             entry.0.last_seen_sec = now_sec;
             entry.0.timeout_sec = ttl_sec;
             let _ = allow_map.insert(&key, &entry, 0);
-            println!("LIFECYCLE action=closing ttl={ttl_sec}");
-            let _ = std::io::stdout().flush();
+            if trace_packets {
+                println!("LIFECYCLE action=closing ttl={ttl_sec}");
+                let _ = std::io::stdout().flush();
+            }
         }
         LifecycleAction::ResetToProbing { flow_key } => {
             let _ = allow_map.remove(&key);
             let _ = pipeline.reset_flow(&flow_key);
-            println!("LIFECYCLE action=reset_to_probing");
-            let _ = std::io::stdout().flush();
+            if trace_packets {
+                println!("LIFECYCLE action=reset_to_probing");
+                let _ = std::io::stdout().flush();
+            }
         }
     }
 }
@@ -642,22 +713,6 @@ impl RstEmitter for ChannelRstEmitter<'_> {
     }
 }
 
-struct WorkerCoreInit<'a> {
-    worker_id: u32,
-    cpu_id: Option<usize>,
-    maps_dir: &'a Path,
-    deploy_mode: u32,
-    send_rst: bool,
-    eager_tls_fingerprints: bool,
-    egress_l3_mtu: usize,
-    initial_policy: &'a PolicySnapshot,
-    initial_datasets: &'a Arc<LiveDataSetStore>,
-    #[cfg(feature = "rpc")]
-    telemetry_ring: Option<Arc<DualTelemetryRing>>,
-    #[cfg(feature = "wasm-aot")]
-    wasm_plugins: Option<&'a crate::wasm_bridge::WasmPluginBundle>,
-}
-
 struct InspectedFrame {
     outcome: PacketOutcome,
     should_forward: bool,
@@ -692,49 +747,31 @@ struct WorkerCore {
 
 impl WorkerCore {
     fn init(
-        init: &WorkerCoreInit<'_>,
+        common: &CommonWorkerConfig,
+        maps_dir: &Path,
+        deploy_mode: u32,
+        egress_l3_mtu: usize,
         pin_err_prefix: &str,
         counters: &WorkerCounters,
     ) -> Result<Self, String> {
-        if let Some(cpu_id) = init.cpu_id {
-            pin_current_thread(cpu_id)
-                .map_err(|e| format!("{pin_err_prefix} {}: {e}", init.worker_id))?;
-            println!("CPU_PIN worker={} cpu={cpu_id}", init.worker_id);
-            let _ = std::io::stdout().flush();
-        }
+        let (pipeline, flow_capacity) = init_worker_pipeline(common, pin_err_prefix)?;
         let mut ws_map: Array<MapData, PodWorkerState> =
-            open_pinned_array(&init.maps_dir.join("WORKER_STATE_MAP"))?;
+            open_pinned_array(&maps_dir.join("WORKER_STATE_MAP"))?;
         let allow_map: HashMap<MapData, PodKey, PodAllow> =
-            open_pinned_hash_map(&init.maps_dir.join("ALLOW_FLOW_MAP"))?;
+            open_pinned_hash_map(&maps_dir.join("ALLOW_FLOW_MAP"))?;
         let block_map: HashMap<MapData, PodKey, PodBlock> =
-            open_pinned_hash_map(&init.maps_dir.join("BLOCK_FLOW_MAP"))?;
-
-        #[cfg(feature = "rpc")]
-        let eager_fet = init.telemetry_ring.is_some();
-        #[cfg(not(feature = "rpc"))]
-        let eager_fet = false;
-        let pipe_cfg = pipeline_config(init.eager_tls_fingerprints, eager_fet);
-        let mut pipeline = InspectionPipeline::new(init.initial_policy.clone(), &pipe_cfg);
-        pipeline.replace_datasets(Arc::clone(init.initial_datasets));
-        #[cfg(feature = "wasm-aot")]
-        if let Some(bundle) = init.wasm_plugins {
-            let dispatcher = bundle.instantiate_for_worker(pipe_cfg.flow_capacity)?;
-            let count = dispatcher.len();
-            pipeline.set_plugin_dispatcher(Some(Box::new(dispatcher)));
-            println!("WASM_PLUGINS loaded={count} worker={}", init.worker_id);
-            let _ = std::io::stdout().flush();
-        }
-        update_heartbeat(&mut ws_map, init.worker_id, false, counters)?;
+            open_pinned_hash_map(&maps_dir.join("BLOCK_FLOW_MAP"))?;
+        update_heartbeat(&mut ws_map, common.worker_id, false, counters)?;
         let now = Instant::now();
         Ok(Self {
-            worker_id: init.worker_id,
-            deploy_mode: init.deploy_mode,
-            send_rst: init.send_rst,
+            worker_id: common.worker_id,
+            deploy_mode,
+            send_rst: common.send_rst,
             trace_packets: parse_trace_packets_flag(
                 std::env::var_os("THUNDERWALL_TRACE_PKT").as_deref(),
             ),
-            egress_l3_mtu: init.egress_l3_mtu,
-            flow_capacity: pipe_cfg.flow_capacity,
+            egress_l3_mtu,
+            flow_capacity,
             ws_map,
             allow_map,
             block_map,
@@ -749,7 +786,7 @@ impl WorkerCore {
             tx_total: 0,
             drop_total: 0,
             #[cfg(feature = "rpc")]
-            telemetry_ring: init.telemetry_ring.clone(),
+            telemetry_ring: common.telemetry_ring.clone(),
         })
     }
 
@@ -772,45 +809,24 @@ impl WorkerCore {
         counters: &WorkerCounters,
         emitter: &mut E,
     ) {
-        while let Ok(msg) = ctrl_rx.try_recv() {
-            match msg {
-                WorkerControlMsg::SwapPolicy { snapshot, ack } => {
-                    let _ = self.pipeline.replace_policy((*snapshot).clone());
-                    let _ = ack.send(());
-                }
-                WorkerControlMsg::SwapDataSets { datasets, ack } => {
-                    self.pipeline.replace_datasets(datasets);
-                    let _ = ack.send(());
-                }
-                WorkerControlMsg::InjectRst { target, ack } => {
-                    let matches = self
-                        .rst_cache
-                        .matching_target(&target, MAX_OVERRIDE_RST_MATCHES);
-                    let mut sent = 0usize;
-                    for meta in &matches {
-                        sent += emitter.emit_rst_pair(meta);
-                    }
-                    if sent > 0 {
-                        counters.rst_sent.fetch_add(sent as u64, Ordering::Relaxed);
-                        println!("RST_INJECT sent={sent} reason=override");
-                        let _ = std::io::stdout().flush();
-                    }
-                    let _ = ack.send(sent);
-                }
+        let rst_cache = &self.rst_cache;
+        drain_worker_control(&mut self.pipeline, ctrl_rx, |target| {
+            let matches = rst_cache.matching_target(&target, MAX_OVERRIDE_RST_MATCHES);
+            let mut sent = 0usize;
+            for meta in &matches {
+                sent += emitter.emit_rst_pair(meta);
             }
-        }
+            if sent > 0 {
+                counters.rst_sent.fetch_add(sent as u64, Ordering::Relaxed);
+                println!("RST_INJECT sent={sent} reason=override");
+                let _ = std::io::stdout().flush();
+            }
+            sent
+        });
     }
 
     fn maybe_reap_flows(&mut self, now_sec: u32) {
-        if self.last_reap.elapsed() >= FLOW_REAP_INTERVAL {
-            let _ = self.pipeline.reap_expired_flows(
-                now_sec,
-                FLOW_IDLE_TIMEOUT_SEC,
-                FLOW_REAP_MAX_STEPS,
-            );
-            let _ = self.pipeline.reap_stale_stage2(now_sec, 256);
-            self.last_reap = Instant::now();
-        }
+        reap_worker_pipeline(&mut self.pipeline, &mut self.last_reap, now_sec);
     }
 
     fn reap_expired_frags(&mut self, tick_ns: u64) {
@@ -863,6 +879,7 @@ impl WorkerCore {
             &mut self.pipeline,
             &mut self.allow_map,
             now_sec,
+            self.trace_packets,
         );
         InspectedFrame {
             outcome,
@@ -914,7 +931,9 @@ impl WorkerCore {
             let sent = emitter.emit_rst_pair(&meta);
             if sent > 0 {
                 counters.rst_sent.fetch_add(sent as u64, Ordering::Relaxed);
-                println!("RST_INJECT sent={sent} reason=policy");
+                if self.trace_packets {
+                    println!("RST_INJECT sent={sent} reason=policy");
+                }
             }
         }
     }
@@ -1198,21 +1217,10 @@ fn run_l1_worker(
     counters: &WorkerCounters,
 ) -> Result<(), String> {
     let mut core = WorkerCore::init(
-        &WorkerCoreInit {
-            worker_id: params.worker_id,
-            cpu_id: params.cpu_id,
-            maps_dir: &params.maps_dir,
-            deploy_mode: params.deploy_mode,
-            send_rst: params.send_rst,
-            eager_tls_fingerprints: params.eager_tls_fingerprints,
-            egress_l3_mtu: params.egress_l3_mtu,
-            initial_policy: &params.initial_policy,
-            initial_datasets: &params.initial_datasets,
-            #[cfg(feature = "rpc")]
-            telemetry_ring: params.telemetry_ring.clone(),
-            #[cfg(feature = "wasm-aot")]
-            wasm_plugins: params.wasm_plugins.as_deref(),
-        },
+        &params.common,
+        &params.maps_dir,
+        params.deploy_mode,
+        params.egress_l3_mtu,
         "pin worker",
         counters,
     )?;
@@ -1224,7 +1232,7 @@ fn run_l1_worker(
     refill_fill_queue(&mut params.sock_b, &mut params.pool, &mut inflight_b);
     let mut rx_buf = [XdpDesc::default(); BURST];
 
-    while !params.shutdown.load(Ordering::Relaxed) {
+    while !params.common.shutdown.load(Ordering::Relaxed) {
         let prev_overloaded = bp_monitor.is_overloaded();
         let now_overloaded = bp_monitor.update(&[
             Occupancy {
@@ -1309,7 +1317,7 @@ fn maybe_sleep_l1_worker(
             &[(params.sock_a.raw_fd(), ev), (params.sock_b.raw_fd(), ev)],
             timeout_ms,
         )
-        .map_err(|e| format!("poll worker {}: {e}", params.worker_id))?;
+        .map_err(|e| format!("poll worker {}: {e}", params.common.worker_id))?;
     }
     Ok(())
 }
@@ -1449,28 +1457,20 @@ fn run_frag_worker(
     counters: &WorkerCounters,
 ) -> Result<(), String> {
     let mut core = WorkerCore::init(
-        &WorkerCoreInit {
-            worker_id: params.worker_id,
-            cpu_id: params.cpu_id,
-            maps_dir: &params.maps_dir,
-            deploy_mode: params.deploy_mode,
-            send_rst: params.send_rst,
-            eager_tls_fingerprints: params.eager_tls_fingerprints,
-            egress_l3_mtu: params.egress_l3_mtu,
-            initial_policy: &params.initial_policy,
-            initial_datasets: &params.initial_datasets,
-            #[cfg(feature = "rpc")]
-            telemetry_ring: params.telemetry_ring.clone(),
-            #[cfg(feature = "wasm-aot")]
-            wasm_plugins: params.wasm_plugins.as_deref(),
-        },
+        &params.common,
+        &params.maps_dir,
+        params.deploy_mode,
+        params.egress_l3_mtu,
         "pin frag worker",
         counters,
     )?;
-    println!("FRAG_WORKER worker={} status=ready", params.worker_id);
+    println!(
+        "FRAG_WORKER worker={} status=ready",
+        params.common.worker_id
+    );
     let _ = std::io::stdout().flush();
 
-    while !params.shutdown.load(Ordering::Relaxed) {
+    while !params.common.shutdown.load(Ordering::Relaxed) {
         core.maybe_heartbeat(false, false, counters)?;
         let mut emitter = ChannelRstEmitter {
             tx_inject_tx: &params.tx_inject_tx,

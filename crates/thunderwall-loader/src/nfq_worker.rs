@@ -4,66 +4,47 @@
 //! `InspectionPipeline` with zero cross-worker locks on the packet hot path, and commits offload
 //! verdicts via `NFQA_MARK` for `nftables` `ct mark` fast-path bypass.
 
-use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-#[cfg(feature = "rpc")]
-use thunderwall_api::DualTelemetryRing;
 use thunderwall_common::FailMode;
 use thunderwall_engine::{
     FlowOffload, InspectionPipeline, PacketOutcome, PacketVerdict, PipelineReport,
 };
-use thunderwall_io::afxdp_linux::{clock_monotonic_ns, pin_current_thread};
+use thunderwall_io::afxdp_linux::clock_monotonic_ns;
 use thunderwall_io::nfqueue_abi::{
     NetlinkEvent, NfqueueConfig, NfqueuePacket, parse_netlink_messages,
 };
 use thunderwall_io::nfqueue_linux::NfqueueSocket;
 use thunderwall_io::parse::IP_PROTO_TCP;
-use thunderwall_policy::{LiveDataSetStore, PolicySnapshot};
 
 use crate::nft::{NFQ_MARK_BLOCK, NFQ_MARK_BLOCK_RST, allow_mark};
 use crate::worker::{
-    WorkerControlMsg, WorkerCounters, WorkerHandle, emit_allow_verdict_if_enabled,
-    emit_verdict_if_enabled, pipeline_config,
+    CommonWorkerConfig, WorkerControlMsg, WorkerCounters, WorkerHandle, drain_worker_control,
+    emit_allow_verdict_if_enabled, emit_verdict_if_enabled, init_worker_pipeline,
+    reap_worker_pipeline,
 };
 
 const NFQ_RECV_BUF_LEN: usize = 65_536;
 const NFQ_POLL_TIMEOUT_MS: i32 = 5;
 const NFQ_DRAIN_BURST: usize = 64;
-const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
-const FLOW_REAP_INTERVAL: Duration = Duration::from_secs(1);
-const FLOW_REAP_MAX_STEPS: usize = 32;
 
 /// Parameters for spawning one `NFQUEUE` worker thread.
 pub struct NfqWorkerParams {
-    pub worker_id: u32,
+    pub common: CommonWorkerConfig,
     pub queue_num: u16,
-    pub cpu_id: Option<usize>,
     pub fail_mode: FailMode,
-    pub send_rst: bool,
-    pub eager_tls_fingerprints: bool,
     pub allow_gen: Arc<AtomicU32>,
-    pub initial_policy: Arc<PolicySnapshot>,
-    pub initial_datasets: Arc<LiveDataSetStore>,
-    pub shutdown: Arc<AtomicBool>,
-    #[cfg(feature = "rpc")]
-    pub telemetry_ring: Option<Arc<DualTelemetryRing>>,
-    #[cfg(feature = "wasm-aot")]
-    pub wasm_plugins: Option<Arc<crate::wasm_bridge::WasmPluginBundle>>,
 }
 
 impl std::fmt::Debug for NfqWorkerParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NfqWorkerParams")
-            .field("worker_id", &self.worker_id)
+            .field("common", &self.common)
             .field("queue_num", &self.queue_num)
-            .field("cpu_id", &self.cpu_id)
             .field("fail_mode", &self.fail_mode)
-            .field("send_rst", &self.send_rst)
-            .field("eager_tls_fingerprints", &self.eager_tls_fingerprints)
             .finish_non_exhaustive()
     }
 }
@@ -76,7 +57,7 @@ impl std::fmt::Debug for NfqWorkerParams {
 /// # Errors
 /// Returns an error if binding the netlink queue or spawning the OS thread fails.
 pub fn spawn_nfq_worker(params: NfqWorkerParams) -> Result<WorkerHandle, String> {
-    let worker_id = params.worker_id;
+    let worker_id = params.common.worker_id;
     let queue_num = params.queue_num;
     let fail_open = params.fail_mode == FailMode::Open;
     let sock = NfqueueSocket::open(&NfqueueConfig::new(queue_num, fail_open))
@@ -127,27 +108,6 @@ fn resolve_nfq_verdict(
     }
 }
 
-fn drain_nfq_control(
-    pipeline: &mut InspectionPipeline,
-    ctrl_rx: &mpsc::Receiver<WorkerControlMsg>,
-) {
-    while let Ok(msg) = ctrl_rx.try_recv() {
-        match msg {
-            WorkerControlMsg::SwapPolicy { snapshot, ack } => {
-                let _ = pipeline.replace_policy((*snapshot).clone());
-                let _ = ack.send(());
-            }
-            WorkerControlMsg::SwapDataSets { datasets, ack } => {
-                pipeline.replace_datasets(datasets);
-                let _ = ack.send(());
-            }
-            WorkerControlMsg::InjectRst { ack, .. } => {
-                let _ = ack.send(0);
-            }
-        }
-    }
-}
-
 fn record_nfq_counters(counters: &WorkerCounters, verdict: PacketVerdict, mark: Option<u32>) {
     counters.rx_packets.fetch_add(1, Ordering::Relaxed);
     if matches!(verdict, PacketVerdict::Drop | PacketVerdict::Hold) {
@@ -179,7 +139,7 @@ fn handle_nfq_packet(
         report.decisions.last(),
         allow_pending,
         #[cfg(feature = "rpc")]
-        params.telemetry_ring.as_deref(),
+        params.common.telemetry_ring.as_deref(),
     );
     if outcome.verdict == PacketVerdict::Forward
         && let Some(off) = outcome.offload.as_ref()
@@ -187,13 +147,13 @@ fn handle_nfq_packet(
         emit_allow_verdict_if_enabled(
             off,
             #[cfg(feature = "rpc")]
-            params.telemetry_ring.as_deref(),
+            params.common.telemetry_ring.as_deref(),
         );
     }
 
     let (accept, mark) = resolve_nfq_verdict(
         outcome,
-        params.send_rst,
+        params.common.send_rst,
         params.allow_gen.load(Ordering::Relaxed),
     );
     record_nfq_counters(counters, outcome.verdict, mark);
@@ -206,45 +166,19 @@ fn run_nfq_worker(
     ctrl_rx: &mpsc::Receiver<WorkerControlMsg>,
     counters: &WorkerCounters,
 ) -> Result<(), String> {
-    if let Some(cpu_id) = params.cpu_id {
-        pin_current_thread(cpu_id)
-            .map_err(|e| format!("pin nfq worker {}: {e}", params.worker_id))?;
-        println!("CPU_PIN worker={} cpu={cpu_id}", params.worker_id);
-        let _ = std::io::stdout().flush();
-    }
-
-    #[cfg(feature = "rpc")]
-    let eager_fet = params.telemetry_ring.is_some();
-    #[cfg(not(feature = "rpc"))]
-    let eager_fet = false;
-    let pipe_cfg = pipeline_config(params.eager_tls_fingerprints, eager_fet);
-    let mut pipeline = InspectionPipeline::new((*params.initial_policy).clone(), &pipe_cfg);
-    pipeline.replace_datasets(Arc::clone(&params.initial_datasets));
-    #[cfg(feature = "wasm-aot")]
-    if let Some(bundle) = &params.wasm_plugins {
-        let dispatcher = bundle.instantiate_for_worker(pipe_cfg.flow_capacity)?;
-        let count = dispatcher.len();
-        pipeline.set_plugin_dispatcher(Some(Box::new(dispatcher)));
-        println!("WASM_PLUGINS loaded={count} worker={}", params.worker_id);
-        let _ = std::io::stdout().flush();
-    }
+    let (mut pipeline, _flow_capacity) = init_worker_pipeline(&params.common, "pin nfq worker")?;
 
     let mut report = PipelineReport::default();
     let mut recv_buf = vec![0u8; NFQ_RECV_BUF_LEN];
     let mut last_reap = Instant::now();
 
-    while !params.shutdown.load(Ordering::Relaxed) {
-        drain_nfq_control(&mut pipeline, ctrl_rx);
+    while !params.common.shutdown.load(Ordering::Relaxed) {
+        drain_worker_control(&mut pipeline, ctrl_rx, |_| 0);
         let tick_ns = clock_monotonic_ns().map_err(|e| format!("clock_monotonic_ns: {e}"))?;
         let now_sec = (tick_ns / 1_000_000_000) as u32;
         counters.last_heartbeat_ns.store(tick_ns, Ordering::Relaxed);
 
-        if last_reap.elapsed() >= FLOW_REAP_INTERVAL {
-            let _ =
-                pipeline.reap_expired_flows(now_sec, FLOW_IDLE_TIMEOUT_SEC, FLOW_REAP_MAX_STEPS);
-            let _ = pipeline.reap_stale_stage2(now_sec, 256);
-            last_reap = Instant::now();
-        }
+        reap_worker_pipeline(&mut pipeline, &mut last_reap, now_sec);
         counters
             .active_flows
             .store(pipeline.active_flows() as u64, Ordering::Relaxed);

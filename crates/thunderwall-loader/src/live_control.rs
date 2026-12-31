@@ -75,20 +75,13 @@ fn map_err_string(ctx: &str, err: &MapError) -> String {
 /// Deterministic 64-bit FNV-1a flow identifier derived from a canonical 5-tuple key.
 #[cfg(feature = "rpc")]
 pub fn flow_key_to_id(key: &CanonicalFlowKey) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in key
-        .ep0_ip
-        .into_iter()
-        .chain(key.ep1_ip)
-        .chain(key.ep0_port.to_be_bytes())
-        .chain(key.ep1_port.to_be_bytes())
-        .chain(key.vlan_id.to_be_bytes())
-        .chain([key.ip_proto, key.ip_version])
-    {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    let mut hash = thunderwall_common::FNV1A_64_OFFSET;
+    hash = thunderwall_common::fnv1a_64_update(hash, &key.ep0_ip);
+    hash = thunderwall_common::fnv1a_64_update(hash, &key.ep1_ip);
+    hash = thunderwall_common::fnv1a_64_update(hash, &key.ep0_port.to_be_bytes());
+    hash = thunderwall_common::fnv1a_64_update(hash, &key.ep1_port.to_be_bytes());
+    hash = thunderwall_common::fnv1a_64_update(hash, &key.vlan_id.to_be_bytes());
+    thunderwall_common::fnv1a_64_update(hash, &[key.ip_proto, key.ip_version])
 }
 
 /// Returns current wall-clock time in Unix epoch milliseconds.
@@ -99,6 +92,16 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or_default()
         .as_millis();
     u64::try_from(millis).unwrap_or(u64::MAX)
+}
+
+#[cfg(feature = "rpc")]
+fn page_size_bytes() -> u64 {
+    static PAGE_SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is read-only and has no preconditions.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        u64::try_from(size).ok().filter(|&v| v > 0).unwrap_or(4096)
+    })
 }
 
 /// Reads process resident set size (RSS) from `/proc/self/statm`, returning `0` if unavailable.
@@ -113,7 +116,39 @@ pub fn read_rss_bytes() -> u64 {
     let Ok(pages) = resident_pages.parse::<u64>() else {
         return 0;
     };
-    pages.saturating_mul(4096)
+    pages.saturating_mul(page_size_bytes())
+}
+
+/// Formats policy diagnostic warnings for wildcard L3/L4 rule explosions and shadowed rules.
+pub fn policy_diagnostic_warnings(snapshot: &PolicySnapshot) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let wildcards = snapshot.wildcard_l3_l4_rule_count();
+    if wildcards > WILDCARD_RULE_WARN_THRESHOLD {
+        warnings.push(format!(
+            "WARN POLICY_WILDCARD count={wildcards} threshold={WILDCARD_RULE_WARN_THRESHOLD}"
+        ));
+    }
+    let shadowed = snapshot.find_shadowed_rules();
+    if !shadowed.is_empty() {
+        let ids: Vec<&str> = shadowed
+            .iter()
+            .take(8)
+            .map(|item| item.rule_id.as_str())
+            .collect();
+        warnings.push(format!(
+            "WARN POLICY_SHADOWED count={} rules={}",
+            shadowed.len(),
+            ids.join(",")
+        ));
+    }
+    warnings
+}
+
+/// Prints policy diagnostic warnings (wildcard count and shadowed rules) to stderr.
+pub fn warn_policy_diagnostics(snapshot: &PolicySnapshot) {
+    for warning in policy_diagnostic_warnings(snapshot) {
+        eprintln!("{warning}");
+    }
 }
 
 /// Emits a compact `FlowEventKind::Verdict` event onto `ring` without blocking L1.
@@ -647,25 +682,7 @@ impl Core0ControlCtx<'_> {
         evict_existing: bool,
         now_sec: u32,
     ) -> u64 {
-        let wildcards = snapshot.wildcard_l3_l4_rule_count();
-        if wildcards > WILDCARD_RULE_WARN_THRESHOLD {
-            eprintln!(
-                "WARN POLICY_WILDCARD count={wildcards} threshold={WILDCARD_RULE_WARN_THRESHOLD}"
-            );
-        }
-        let shadowed = snapshot.find_shadowed_rules();
-        if !shadowed.is_empty() {
-            let ids: Vec<&str> = shadowed
-                .iter()
-                .take(8)
-                .map(|item| item.rule_id.as_str())
-                .collect();
-            eprintln!(
-                "WARN POLICY_SHADOWED count={} rules={}",
-                shadowed.len(),
-                ids.join(",")
-            );
-        }
+        warn_policy_diagnostics(snapshot);
         *self.evict_policy = (**snapshot).clone();
         worker::broadcast_policy(self.workers, snapshot, WORKER_ACK_TIMEOUT);
         if evict_existing {
@@ -1021,13 +1038,15 @@ impl Core0ControlCtx<'_> {
     }
 }
 
+/// Arguments for applying a live dataset patch command in XDP or `NFQUEUE` mode.
 #[cfg(feature = "rpc")]
-struct PatchCmdArgs {
-    kind: DataSetPatchKind,
-    upserts: Vec<(String, u32)>,
-    deletes: Vec<String>,
-    replace_all: bool,
-    evict_existing: bool,
+#[derive(Debug)]
+pub struct PatchCmdArgs {
+    pub kind: DataSetPatchKind,
+    pub upserts: Vec<(String, u32)>,
+    pub deletes: Vec<String>,
+    pub replace_all: bool,
+    pub evict_existing: bool,
 }
 
 #[cfg(feature = "rpc")]

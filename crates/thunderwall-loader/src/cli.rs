@@ -112,7 +112,6 @@ pub struct Config {
     pub xdp_mode: XdpMode,
     pub fail_mode: FailMode,
     pub default_action: RuleAction,
-    pub deploy_mode: u32,
     pub queues: u32,
     pub cpus: Option<Vec<usize>>,
     pub frag_worker: bool,
@@ -506,7 +505,9 @@ struct RawCoreArgs {
     iface_b: Option<String>,
     iface: Option<String>,
     nfq_base: u16,
+    nfq_base_set: bool,
     nft_table: String,
+    nft_table_set: bool,
     manage_nft: bool,
     keep_nft_on_exit: bool,
     print_nft: bool,
@@ -514,7 +515,9 @@ struct RawCoreArgs {
     allow_mgmt_ports: Vec<u16>,
     allow_host_default_drop: bool,
     pin_dir: PathBuf,
+    pin_dir_set: bool,
     xdp_mode: XdpMode,
+    xdp_mode_set: bool,
     fail_mode: FailMode,
     default_action: RuleAction,
     queues: u32,
@@ -552,7 +555,9 @@ impl RawCoreArgs {
             iface_b: None,
             iface: None,
             nfq_base: 0,
+            nfq_base_set: false,
             nft_table: DEFAULT_NFT_TABLE.to_owned(),
+            nft_table_set: false,
             manage_nft: false,
             keep_nft_on_exit: false,
             print_nft: false,
@@ -560,7 +565,9 @@ impl RawCoreArgs {
             allow_mgmt_ports: Vec::new(),
             allow_host_default_drop: false,
             pin_dir: PathBuf::from("/sys/fs/bpf/thunderwall"),
+            pin_dir_set: false,
             xdp_mode: XdpMode::Driver,
+            xdp_mode_set: false,
             fail_mode: FailMode::Open,
             default_action: RuleAction::Allow,
             queues: 1,
@@ -602,8 +609,12 @@ impl RawCoreArgs {
                 self.nfq_base = s
                     .parse::<u16>()
                     .map_err(|e| format!("bad --nfq-base: {e}"))?;
+                self.nfq_base_set = true;
             }
-            "--nft-table" => self.nft_table = next_value(it, "--nft-table")?,
+            "--nft-table" => {
+                self.nft_table = next_value(it, "--nft-table")?;
+                self.nft_table_set = true;
+            }
             "--manage-nft" => self.manage_nft = true,
             "--keep-nft-on-exit" => self.keep_nft_on_exit = true,
             "--print-nft" => self.print_nft = true,
@@ -636,8 +647,14 @@ impl RawCoreArgs {
             "--bpf-obj" => self.bpf_obj = Some(PathBuf::from(next_value(it, "--bpf-obj")?)),
             "--iface-a" => self.iface_a = Some(next_value(it, "--iface-a")?),
             "--iface-b" => self.iface_b = Some(next_value(it, "--iface-b")?),
-            "--pin-dir" => self.pin_dir = PathBuf::from(next_value(it, "--pin-dir")?),
-            "--xdp-mode" => self.xdp_mode = parse_xdp_mode(&next_value(it, "--xdp-mode")?)?,
+            "--pin-dir" => {
+                self.pin_dir = PathBuf::from(next_value(it, "--pin-dir")?);
+                self.pin_dir_set = true;
+            }
+            "--xdp-mode" => {
+                self.xdp_mode = parse_xdp_mode(&next_value(it, "--xdp-mode")?)?;
+                self.xdp_mode_set = true;
+            }
             "--fail-mode" => {
                 self.fail_mode = match next_value(it, "--fail-mode")?.as_str() {
                     "open" => FailMode::Open,
@@ -737,6 +754,8 @@ fn validate_and_resolve_mode(core: &RawCoreArgs) -> Result<DeployMode, String> {
 
     if !mode.is_nfqueue() {
         if core.iface.is_some()
+            || core.nfq_base_set
+            || core.nft_table_set
             || core.manage_nft
             || core.keep_nft_on_exit
             || core.print_nft
@@ -745,16 +764,25 @@ fn validate_and_resolve_mode(core: &RawCoreArgs) -> Result<DeployMode, String> {
             || core.allow_host_default_drop
         {
             return Err(format!(
-                "--iface/--manage-nft/--keep-nft-on-exit/--print-nft/--no-snat/--allow-mgmt-port/--allow-host-default-drop require --mode host or --mode side-router (got {})",
+                "--iface/--nfq-base/--nft-table/--manage-nft/--keep-nft-on-exit/--print-nft/--no-snat/--allow-mgmt-port/--allow-host-default-drop require --mode host or --mode side-router (got {})",
                 mode.as_str()
             ));
         }
         return Ok(mode);
     }
 
-    if core.bpf_obj.is_some() || core.iface_a.is_some() || core.iface_b.is_some() {
+    if core.bpf_obj.is_some()
+        || core.iface_a.is_some()
+        || core.iface_b.is_some()
+        || core.pin_dir_set
+        || core.xdp_mode_set
+        || core.allow_stp
+        || core.allow_lldp
+        || core.unpin_on_exit
+        || core.no_promisc
+    {
         return Err(format!(
-            "--bpf-obj/--iface-a/--iface-b cannot be used with --mode {}",
+            "--bpf-obj/--iface-a/--iface-b/--pin-dir/--xdp-mode/--allow-stp/--allow-lldp/--unpin-on-exit/--no-promisc cannot be used with --mode {}",
             mode.as_str()
         ));
     }
@@ -866,7 +894,6 @@ pub fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Config,
         xdp_mode: core.xdp_mode,
         fail_mode: core.fail_mode,
         default_action: core.default_action,
-        deploy_mode: mode.as_ebpf_u32(),
         queues: core.queues,
         cpus,
         frag_worker: core.frag_worker,
@@ -1131,5 +1158,71 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn xdp_modes_reject_explicit_nfqueue_only_flags() {
+        let base_inline = [
+            "--bpf-obj",
+            "/tmp/x.o",
+            "--iface-a",
+            "eth1",
+            "--iface-b",
+            "eth2",
+        ];
+        let base_span = [
+            "--mode",
+            "span",
+            "--bpf-obj",
+            "/tmp/x.o",
+            "--iface-a",
+            "eth1",
+            "--iface-b",
+            "eth2",
+        ];
+        let nfq_only_flags: [&[&str]; 6] = [
+            &["--nfq-base", "0"],
+            &["--nfq-base", "10"],
+            &["--nft-table", "thunderwall"],
+            &["--nft-table", "tw_custom"],
+            &["--manage-nft"],
+            &["--keep-nft-on-exit"],
+        ];
+        for base in [base_inline.as_slice(), base_span.as_slice()] {
+            for extra in nfq_only_flags {
+                let res =
+                    parse_args_from(base.iter().chain(extra.iter()).copied().map(str::to_owned));
+                assert!(
+                    res.is_err(),
+                    "expected XDP mode {base:?} to reject {extra:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nfqueue_modes_reject_explicit_xdp_only_flags() {
+        let base_host = ["--mode", "host"];
+        let base_sr = ["--mode", "side-router", "--iface", "eth0"];
+        let xdp_only_flags: [&[&str]; 8] = [
+            &["--pin-dir", "/sys/fs/bpf/thunderwall"],
+            &["--pin-dir", "/tmp/pin"],
+            &["--xdp-mode", "drv"],
+            &["--xdp-mode", "skb"],
+            &["--allow-stp"],
+            &["--allow-lldp"],
+            &["--unpin-on-exit"],
+            &["--no-promisc"],
+        ];
+        for base in [base_host.as_slice(), base_sr.as_slice()] {
+            for extra in xdp_only_flags {
+                let res =
+                    parse_args_from(base.iter().chain(extra.iter()).copied().map(str::to_owned));
+                assert!(
+                    res.is_err(),
+                    "expected NFQUEUE mode {base:?} to reject {extra:?}"
+                );
+            }
+        }
     }
 }

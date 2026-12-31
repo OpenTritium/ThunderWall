@@ -28,7 +28,7 @@ use thunderwall_rpc::{
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
 
-use crate::control_bridge::{OverrideTargetSpec, parse_cidr_v4, parse_cidr_v6};
+use crate::control_bridge::{OverrideTargetSpec, ParsedCidr, parse_cidr};
 
 /// Default bounded capacity of the control-plane-to-L1 command queue.
 pub const DEFAULT_CMD_QUEUE_CAPACITY: usize = 64;
@@ -265,22 +265,12 @@ fn convert_override_target(
                 IpAddr::V6(v6) => OverrideTargetSpec::Ipv6(v6.octets()),
             })
         }
-        Some(OverrideTarget::Cidr(raw)) => {
-            let (ip, _) = thunderwall_api::parse_cidr(raw)
-                .map_err(|err| HookError::new("INVALID_ARGUMENT", err.to_string()))?;
-            match ip {
-                IpAddr::V4(_) => {
-                    let (prefix_len, addr) = parse_cidr_v4(raw)
-                        .map_err(|err| HookError::new("INVALID_ARGUMENT", err))?;
-                    Ok(OverrideTargetSpec::CidrV4 { prefix_len, addr })
-                }
-                IpAddr::V6(_) => {
-                    let (prefix_len, addr) = parse_cidr_v6(raw)
-                        .map_err(|err| HookError::new("INVALID_ARGUMENT", err))?;
-                    Ok(OverrideTargetSpec::CidrV6 { prefix_len, addr })
-                }
-            }
-        }
+        Some(OverrideTarget::Cidr(raw)) => match parse_cidr(raw)
+            .map_err(|err| HookError::new("INVALID_ARGUMENT", err))?
+        {
+            ParsedCidr::V4(prefix_len, addr) => Ok(OverrideTargetSpec::CidrV4 { prefix_len, addr }),
+            ParsedCidr::V6(prefix_len, addr) => Ok(OverrideTargetSpec::CidrV6 { prefix_len, addr }),
+        },
         Some(OverrideTarget::Flow(flow)) => convert_flow_target(flow),
     }
 }
@@ -627,9 +617,27 @@ fn pump_telemetry_once(ring: &DualTelemetryRing, state: &EngineState) {
     }
 }
 
+async fn abort_aux_tasks(
+    reverse_task: Option<tokio::task::JoinHandle<()>>,
+    metrics_task: Option<tokio::task::JoinHandle<()>>,
+    sighup_task: Option<tokio::task::JoinHandle<()>>,
+    pump_task: tokio::task::JoinHandle<()>,
+) {
+    for task in [reverse_task, metrics_task, sighup_task]
+        .into_iter()
+        .flatten()
+    {
+        task.abort();
+        let _ = task.await;
+    }
+    pump_task.abort();
+    let _ = pump_task.await;
+}
+
 #[expect(clippy::too_many_lines)]
 fn run_rpc_thread(
     cfg: RpcRuntimeConfig,
+    server_tls: Option<Arc<HotReloadServerTls>>,
     state: Arc<EngineState>,
     ring: Arc<DualTelemetryRing>,
     shutdown_rx: watch::Receiver<bool>,
@@ -753,20 +761,7 @@ fn run_rpc_thread(
                 let bound = match connectrpc::Server::bind(bind).await {
                     Ok(bound) => bound,
                     Err(err) => {
-                        if let Some(t) = reverse_task {
-                            t.abort();
-                            let _ = t.await;
-                        }
-                        if let Some(t) = metrics_task {
-                            t.abort();
-                            let _ = t.await;
-                        }
-                        if let Some(t) = sighup_task {
-                            t.abort();
-                            let _ = t.await;
-                        }
-                        pump_task.abort();
-                        let _ = pump_task.await;
+                        abort_aux_tasks(reverse_task, metrics_task, sighup_task, pump_task).await;
                         let io_err = err
                             .downcast::<io::Error>()
                             .map_or_else(io::Error::other, |boxed| *boxed);
@@ -783,45 +778,23 @@ fn run_rpc_thread(
                 }
             }
             Some(BindMode::TcpTls { bind, tls }) => {
-                let hot_tls = match HotReloadServerTls::load(&tls) {
-                    Ok(loaded) => Arc::new(loaded),
-                    Err(err) => {
-                        if let Some(t) = reverse_task {
-                            t.abort();
-                            let _ = t.await;
+                let hot_tls = match server_tls {
+                    Some(loaded) => loaded,
+                    None => match HotReloadServerTls::load(&tls) {
+                        Ok(loaded) => Arc::new(loaded),
+                        Err(err) => {
+                            abort_aux_tasks(reverse_task, metrics_task, sighup_task, pump_task)
+                                .await;
+                            let _ = ready_tx
+                                .send(Err(io::Error::new(io::ErrorKind::InvalidInput, err)));
+                            return;
                         }
-                        if let Some(t) = metrics_task {
-                            t.abort();
-                            let _ = t.await;
-                        }
-                        if let Some(t) = sighup_task {
-                            t.abort();
-                            let _ = t.await;
-                        }
-                        pump_task.abort();
-                        let _ = pump_task.await;
-                        let _ =
-                            ready_tx.send(Err(io::Error::new(io::ErrorKind::InvalidInput, err)));
-                        return;
-                    }
+                    },
                 };
                 let listener = match TcpListener::bind(bind).await {
                     Ok(l) => l,
                     Err(err) => {
-                        if let Some(t) = reverse_task {
-                            t.abort();
-                            let _ = t.await;
-                        }
-                        if let Some(t) = metrics_task {
-                            t.abort();
-                            let _ = t.await;
-                        }
-                        if let Some(t) = sighup_task {
-                            t.abort();
-                            let _ = t.await;
-                        }
-                        pump_task.abort();
-                        let _ = pump_task.await;
+                        abort_aux_tasks(reverse_task, metrics_task, sighup_task, pump_task).await;
                         let _ = ready_tx.send(Err(err));
                         return;
                     }
@@ -870,13 +843,16 @@ pub fn spawn_rpc_runtime(
     state: Arc<EngineState>,
     ring: Arc<DualTelemetryRing>,
 ) -> io::Result<RpcRuntimeHandle> {
+    let mut server_tls = None;
     if let Some(bind_mode) = &cfg.bind_mode {
         bind_mode
             .validate_bind()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         if let BindMode::TcpTls { tls, .. } = bind_mode {
-            let _ = HotReloadServerTls::load(tls)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            server_tls =
+                Some(Arc::new(HotReloadServerTls::load(tls).map_err(|err| {
+                    io::Error::new(io::ErrorKind::InvalidInput, err)
+                })?));
         }
         if let BindMode::Uds { socket_path } = bind_mode {
             if let Some(parent) = socket_path.parent()
@@ -915,7 +891,17 @@ pub fn spawn_rpc_runtime(
 
     let thread = std::thread::Builder::new()
         .name("tw-core0-rpc".to_owned())
-        .spawn(move || run_rpc_thread(cfg, state, ring, shutdown_rx, thread_notify, &ready_tx))?;
+        .spawn(move || {
+            run_rpc_thread(
+                cfg,
+                server_tls,
+                state,
+                ring,
+                shutdown_rx,
+                thread_notify,
+                &ready_tx,
+            );
+        })?;
 
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(RpcRuntimeHandle {

@@ -35,8 +35,8 @@ use thunderwall_loader::control_bridge::{
 };
 use thunderwall_loader::file_reload::DirReloader;
 #[cfg(feature = "rpc")]
-use thunderwall_loader::live_control;
-use thunderwall_loader::live_control::{Core0ControlCtx, LiveControlMaps};
+use thunderwall_loader::live_control::PatchCmdArgs;
+use thunderwall_loader::live_control::{self, Core0ControlCtx, LiveControlMaps};
 use thunderwall_loader::map_pin::{self, required_map, required_map_mut, take_required_map};
 use thunderwall_loader::nfq_worker::{NfqWorkerParams, spawn_nfq_worker};
 use thunderwall_loader::nft::{
@@ -52,13 +52,13 @@ use thunderwall_loader::syscall_evict::SyscallEvictProg;
 #[cfg(feature = "wasm-aot")]
 use thunderwall_loader::wasm_bridge::WasmPluginBundle;
 use thunderwall_loader::worker::{
-    self, FragWorkerParams, L1WorkerParams, PodWorkerState, WorkerHandle,
+    self, CommonWorkerConfig, FragWorkerParams, L1WorkerParams, PodWorkerState, WorkerHandle,
 };
 #[cfg(feature = "rpc")]
 use thunderwall_policy::{LiveDataSetKind, save_datasets_lkg_atomic};
 use thunderwall_policy::{
     LiveDataSetStore, PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec,
-    WILDCARD_RULE_WARN_THRESHOLD, load_datasets_lkg_file, load_lkg_file, save_lkg_atomic,
+    load_datasets_lkg_file, load_lkg_file, save_lkg_atomic,
 };
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::{BindMode, EngineState, HookError, PatchHookResult, WorkerStatus};
@@ -450,11 +450,24 @@ fn build_cli_global_cfg(cfg: &Config, ifindex_a: u32, ifindex_b: u32) -> PodGlob
         default_fail_mode: cfg.fail_mode as u32,
         ifindex_a,
         ifindex_b,
-        deploy_mode: cfg.deploy_mode,
+        deploy_mode: cfg.mode.as_ebpf_u32(),
         l2_flags,
         frag_xsk_slot: FRAG_SLOT_INGRESS,
         reserved: 0,
     }
+}
+
+#[cfg(feature = "wasm-aot")]
+fn load_wasm_bundle(
+    cfg: &Config,
+) -> Result<Option<Arc<WasmPluginBundle>>, Box<dyn std::error::Error>> {
+    if cfg.wasm_plugins.is_empty() {
+        return Ok(None);
+    }
+    // SAFETY: Operator-provided `.cwasm` paths must come from a trusted compatible build.
+    Ok(Some(unsafe {
+        WasmPluginBundle::load_bundle(&cfg.wasm_plugins, cfg.wasm_max_mem_bytes, cfg.wasm_fuel)?
+    }))
 }
 
 struct SharedWorkerCtx<'a> {
@@ -476,6 +489,7 @@ fn spawn_all_workers(
     let policy_arc = shared.policy_arc;
     let datasets_arc = shared.datasets_arc;
     let shutdown = shared.shutdown;
+    let deploy_mode = cfg.mode.as_ebpf_u32();
     let total_workers = cfg.queues + u32::from(cfg.frag_worker);
     let (frag_sender, frag_receiver, inject_sender, inject_receiver) = if cfg.frag_worker {
         let (ftx, frx) = mpsc::sync_channel(FRAG_JOB_CAPACITY);
@@ -486,39 +500,34 @@ fn spawn_all_workers(
     };
 
     #[cfg(feature = "wasm-aot")]
-    let wasm_bundle = if cfg.wasm_plugins.is_empty() {
-        None
-    } else {
-        // SAFETY: Operator-provided `.cwasm` paths must come from a trusted compatible build.
-        Some(unsafe {
-            WasmPluginBundle::load_bundle(&cfg.wasm_plugins, cfg.wasm_max_mem_bytes, cfg.wasm_fuel)?
-        })
-    };
+    let wasm_bundle = load_wasm_bundle(cfg)?;
 
     let mut workers = Vec::with_capacity(total_workers as usize);
     let mut inject_receiver_slot = inject_receiver;
     for (q, (sock_a, sock_b, pool)) in queue_pairs.into_iter().enumerate() {
         let cpu_id = cfg.cpus.as_ref().and_then(|list| list.get(q).copied());
         workers.push(worker::spawn_l1_worker(L1WorkerParams {
-            worker_id: q as u32,
-            cpu_id,
+            common: CommonWorkerConfig {
+                worker_id: q as u32,
+                cpu_id,
+                send_rst: cfg.send_rst,
+                eager_tls_fingerprints: cfg.eager_tls_fingerprints,
+                initial_policy: Arc::clone(policy_arc),
+                initial_datasets: Arc::clone(datasets_arc),
+                shutdown: Arc::clone(shutdown),
+                #[cfg(feature = "rpc")]
+                telemetry_ring: telemetry_ring_shared.cloned(),
+                #[cfg(feature = "wasm-aot")]
+                wasm_plugins: wasm_bundle.clone(),
+            },
             maps_dir: maps_dir.to_path_buf(),
-            deploy_mode: cfg.deploy_mode,
-            send_rst: cfg.send_rst,
-            eager_tls_fingerprints: cfg.eager_tls_fingerprints,
+            deploy_mode,
             egress_l3_mtu,
-            initial_policy: Arc::clone(policy_arc),
-            initial_datasets: Arc::clone(datasets_arc),
             sock_a,
             sock_b,
             pool,
-            shutdown: Arc::clone(shutdown),
             frag_tx: frag_sender.clone(),
             tx_inject_rx: (q == 0).then(|| inject_receiver_slot.take()).flatten(),
-            #[cfg(feature = "rpc")]
-            telemetry_ring: telemetry_ring_shared.cloned(),
-            #[cfg(feature = "wasm-aot")]
-            wasm_plugins: wasm_bundle.clone(),
         })?);
     }
     drop(frag_sender);
@@ -530,25 +539,54 @@ fn spawn_all_workers(
             .as_ref()
             .and_then(|list| list.get(frag_worker_id as usize).copied());
         workers.push(worker::spawn_frag_worker(FragWorkerParams {
-            worker_id: frag_worker_id,
-            cpu_id,
+            common: CommonWorkerConfig {
+                worker_id: frag_worker_id,
+                cpu_id,
+                send_rst: cfg.send_rst,
+                eager_tls_fingerprints: cfg.eager_tls_fingerprints,
+                initial_policy: Arc::clone(policy_arc),
+                initial_datasets: Arc::clone(datasets_arc),
+                shutdown: Arc::clone(shutdown),
+                #[cfg(feature = "rpc")]
+                telemetry_ring: telemetry_ring_shared.cloned(),
+                #[cfg(feature = "wasm-aot")]
+                wasm_plugins: wasm_bundle,
+            },
             maps_dir: maps_dir.to_path_buf(),
-            deploy_mode: cfg.deploy_mode,
-            send_rst: cfg.send_rst,
-            eager_tls_fingerprints: cfg.eager_tls_fingerprints,
+            deploy_mode,
             egress_l3_mtu,
-            initial_policy: Arc::clone(policy_arc),
-            initial_datasets: Arc::clone(datasets_arc),
-            shutdown: Arc::clone(shutdown),
             frag_rx,
             tx_inject_tx,
-            #[cfg(feature = "rpc")]
-            telemetry_ring: telemetry_ring_shared.cloned(),
-            #[cfg(feature = "wasm-aot")]
-            wasm_plugins: wasm_bundle,
         })?);
     }
     Ok(workers)
+}
+
+#[cfg(feature = "rpc")]
+fn build_worker_statuses(
+    session: &RpcSession,
+    workers: &[WorkerHandle],
+    tick_ns: u64,
+) -> Vec<WorkerStatus> {
+    let drop_low = session.ring.dropped_low_total();
+    let drop_high = session.ring.dropped_high_total();
+    workers
+        .iter()
+        .map(|w| {
+            let hb = w.counters.last_heartbeat_ns.load(Ordering::Relaxed);
+            WorkerStatus {
+                worker_id: w.worker_id,
+                last_heartbeat_age_ms: tick_ns.saturating_sub(hb) / 1_000_000,
+                overloaded: w.counters.overloaded.load(Ordering::Relaxed),
+                rx_packets: w.counters.rx_packets.load(Ordering::Relaxed),
+                active_flows: w.counters.active_flows.load(Ordering::Relaxed),
+                stage2_flows: w.counters.stage2_flows.load(Ordering::Relaxed),
+                dropped_low_prio_events: drop_low,
+                dropped_high_prio_events: drop_high,
+                ..WorkerStatus::default()
+            }
+        })
+        .collect()
 }
 
 #[cfg(feature = "rpc")]
@@ -567,25 +605,7 @@ fn update_rpc_metrics(
     rpc_session
         .state
         .set_active_overrides(u32::try_from(override_tracker.len()).unwrap_or(u32::MAX));
-    let drop_low = rpc_session.ring.dropped_low_total();
-    let drop_high = rpc_session.ring.dropped_high_total();
-    let statuses: Vec<WorkerStatus> = workers
-        .iter()
-        .map(|w| {
-            let hb = w.counters.last_heartbeat_ns.load(Ordering::Relaxed);
-            WorkerStatus {
-                worker_id: w.worker_id,
-                last_heartbeat_age_ms: tick_ns.saturating_sub(hb) / 1_000_000,
-                overloaded: w.counters.overloaded.load(Ordering::Relaxed),
-                rx_packets: w.counters.rx_packets.load(Ordering::Relaxed),
-                active_flows: w.counters.active_flows.load(Ordering::Relaxed),
-                stage2_flows: w.counters.stage2_flows.load(Ordering::Relaxed),
-                dropped_low_prio_events: drop_low,
-                dropped_high_prio_events: drop_high,
-                ..WorkerStatus::default()
-            }
-        })
-        .collect();
+    let statuses = build_worker_statuses(rpc_session, workers, tick_ns);
     rpc_session.state.set_workers(statuses);
 }
 
@@ -608,18 +628,9 @@ fn attach_dir_reloader(
     watch_dir: Option<PathBuf>,
     ctx: &mut CoordinatorCtx,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut ctrl = Core0ControlCtx {
-        maps: &mut ctx.live.control_maps,
-        evict_policy: &mut ctx.evict_policy,
-        workers: &ctx.workers,
-        syscall_prog: ctx.syscall_evict.as_ref(),
-        allow_map: &mut ctx.live.allow_map,
-        block_map: &mut ctx.live.block_map,
-        block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
-        watch_dir_owns_policy: ctx.watch_dir_owns_policy,
-        lkg_dir: ctx.lkg_dir.as_deref(),
-    };
-    ctx.dir_reloader = init_dir_reloader(watch_dir, &mut ctrl)?;
+    let mut ctrl = ctx.control_ctx();
+    let reloader = init_dir_reloader(watch_dir, &mut ctrl)?;
+    ctx.dir_reloader = reloader;
     Ok(())
 }
 
@@ -728,6 +739,22 @@ struct CoordinatorCtx {
     rpc_session: Option<RpcSession>,
 }
 
+impl CoordinatorCtx {
+    fn control_ctx(&mut self) -> Core0ControlCtx<'_> {
+        Core0ControlCtx {
+            maps: &mut self.live.control_maps,
+            evict_policy: &mut self.evict_policy,
+            workers: &self.workers,
+            syscall_prog: self.syscall_evict.as_ref(),
+            allow_map: &mut self.live.allow_map,
+            block_map: &mut self.live.block_map,
+            block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
+            watch_dir_owns_policy: self.watch_dir_owns_policy,
+            lkg_dir: self.lkg_dir.as_deref(),
+        }
+    }
+}
+
 fn run_coordinator_loop(
     ctx: &mut CoordinatorCtx,
 ) -> Result<(&'static str, u64), Box<dyn std::error::Error>> {
@@ -756,48 +783,30 @@ fn run_coordinator_loop(
         let now_sec = (tick_ns / 1_000_000_000) as u32;
 
         #[cfg(feature = "rpc")]
-        if let Some(session) = ctx.rpc_session.as_mut() {
-            let mut ctrl = Core0ControlCtx {
-                maps: &mut ctx.live.control_maps,
-                evict_policy: &mut ctx.evict_policy,
-                workers: &ctx.workers,
-                syscall_prog: ctx.syscall_evict.as_ref(),
-                allow_map: &mut ctx.live.allow_map,
-                block_map: &mut ctx.live.block_map,
-                block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
-                watch_dir_owns_policy: ctx.watch_dir_owns_policy,
-                lkg_dir: ctx.lkg_dir.as_deref(),
-            };
-            let _ = ctrl.drain_control_cmds(
+        if let Some(session) = ctx.rpc_session.take() {
+            let mut override_tracker = std::mem::take(&mut ctx.override_tracker);
+            let mut datasets_store = std::mem::take(&mut ctx.datasets_store);
+            let _ = ctx.control_ctx().drain_control_cmds(
                 &session.cmd_rx,
-                &mut ctx.override_tracker,
-                &mut ctx.datasets_store,
+                &mut override_tracker,
+                &mut datasets_store,
                 now_sec,
             );
+            ctx.override_tracker = override_tracker;
+            ctx.datasets_store = datasets_store;
+            ctx.rpc_session = Some(session);
         }
 
-        if let Some(reloader) = ctx.dir_reloader.as_mut()
-            && last_watch_poll.elapsed() >= reloader.poll_interval()
-        {
-            match reloader.poll() {
-                Ok(Some(event)) => {
-                    let mut ctrl = Core0ControlCtx {
-                        maps: &mut ctx.live.control_maps,
-                        evict_policy: &mut ctx.evict_policy,
-                        workers: &ctx.workers,
-                        syscall_prog: ctx.syscall_evict.as_ref(),
-                        allow_map: &mut ctx.live.allow_map,
-                        block_map: &mut ctx.live.block_map,
-                        block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
-                        watch_dir_owns_policy: ctx.watch_dir_owns_policy,
-                        lkg_dir: ctx.lkg_dir.as_deref(),
-                    };
-                    ctrl.apply_file_reload_event(event, now_sec);
+        if let Some(mut reloader) = ctx.dir_reloader.take() {
+            if last_watch_poll.elapsed() >= reloader.poll_interval() {
+                match reloader.poll() {
+                    Ok(Some(event)) => ctx.control_ctx().apply_file_reload_event(event, now_sec),
+                    Ok(None) => {}
+                    Err(err) => eprintln!("WARN WATCH_POLL err={err}"),
                 }
-                Ok(None) => {}
-                Err(err) => eprintln!("WARN WATCH_POLL err={err}"),
+                last_watch_poll = Instant::now();
             }
-            last_watch_poll = Instant::now();
+            ctx.dir_reloader = Some(reloader);
         }
 
         if last_ctrl_tick.elapsed() >= CONTROL_TICK_INTERVAL {
@@ -933,11 +942,7 @@ fn load_syscall_evict(maps_dir: &Path) -> Option<SyscallEvictProg> {
 }
 
 fn print_ready(cfg: &Config, ifindex_a: u32, ifindex_b: u32, pin_a: &Path, pin_b: &Path) {
-    let mode = if cfg.deploy_mode == 1 {
-        "span"
-    } else {
-        "inline"
-    };
+    let mode = cfg.mode.as_str();
     println!(
         "READY iface_a={}({ifindex_a}) iface_b={}({ifindex_b}) mode={mode} fail_mode={:?} default_action={:?} queues={} frag_worker={} pin_a={} pin_b={}",
         cfg.iface_a,
@@ -1039,7 +1044,7 @@ fn load_cold_start_lkg(cfg: &Config) -> Result<InitialState, Box<dyn std::error:
             cfg.default_action,
         )?
     };
-    warn_policy_diagnostics(&policy);
+    live_control::warn_policy_diagnostics(&policy);
     Ok(InitialState {
         lkg_version,
         policy,
@@ -1096,14 +1101,7 @@ fn spawn_all_nfq_workers(
     #[cfg(feature = "rpc")] telemetry_ring_shared: Option<&Arc<DualTelemetryRing>>,
 ) -> Result<Vec<WorkerHandle>, Box<dyn std::error::Error>> {
     #[cfg(feature = "wasm-aot")]
-    let wasm_bundle = if cfg.wasm_plugins.is_empty() {
-        None
-    } else {
-        // SAFETY: Operator-provided `.cwasm` paths must come from a trusted compatible build.
-        Some(unsafe {
-            WasmPluginBundle::load_bundle(&cfg.wasm_plugins, cfg.wasm_max_mem_bytes, cfg.wasm_fuel)?
-        })
-    };
+    let wasm_bundle = load_wasm_bundle(cfg)?;
 
     let mut workers = Vec::with_capacity(cfg.queues as usize);
     for q in 0..cfg.queues {
@@ -1112,20 +1110,22 @@ fn spawn_all_nfq_workers(
             .as_ref()
             .and_then(|list| list.get(q as usize).copied());
         workers.push(spawn_nfq_worker(NfqWorkerParams {
-            worker_id: q,
+            common: CommonWorkerConfig {
+                worker_id: q,
+                cpu_id,
+                send_rst: cfg.send_rst,
+                eager_tls_fingerprints: cfg.eager_tls_fingerprints,
+                initial_policy: Arc::clone(policy_arc),
+                initial_datasets: Arc::clone(datasets_arc),
+                shutdown: Arc::clone(shutdown),
+                #[cfg(feature = "rpc")]
+                telemetry_ring: telemetry_ring_shared.cloned(),
+                #[cfg(feature = "wasm-aot")]
+                wasm_plugins: wasm_bundle.clone(),
+            },
             queue_num: cfg.nfq_base + q as u16,
-            cpu_id,
             fail_mode: cfg.fail_mode,
-            send_rst: cfg.send_rst,
-            eager_tls_fingerprints: cfg.eager_tls_fingerprints,
             allow_gen: Arc::clone(allow_gen),
-            initial_policy: Arc::clone(policy_arc),
-            initial_datasets: Arc::clone(datasets_arc),
-            shutdown: Arc::clone(shutdown),
-            #[cfg(feature = "rpc")]
-            telemetry_ring: telemetry_ring_shared.cloned(),
-            #[cfg(feature = "wasm-aot")]
-            wasm_plugins: wasm_bundle.clone(),
         })?);
     }
     Ok(workers)
@@ -1144,7 +1144,7 @@ fn apply_nfq_watch_event(
         let rule_count = parsed.snapshot.rule_count();
         let default_action = parsed.snapshot.default_action();
         let snap_arc = Arc::new(parsed.snapshot);
-        warn_policy_diagnostics(&snap_arc);
+        live_control::warn_policy_diagnostics(&snap_arc);
         worker::broadcast_policy(workers, &snap_arc, Duration::from_secs(2));
         if parsed.evict_existing
             && let Err(err) = bump_nfq_allow_gen(cfg, allow_gen)
@@ -1176,21 +1176,12 @@ fn apply_nfq_watch_event(
 }
 
 #[cfg(feature = "rpc")]
-struct NfqPatchCmd {
-    kind: DataSetPatchKind,
-    upserts: Vec<(String, u32)>,
-    deletes: Vec<String>,
-    replace_all: bool,
-    evict_existing: bool,
-}
-
-#[cfg(feature = "rpc")]
 fn handle_nfq_patch_dataset_cmd(
     cfg: &Config,
     workers: &[WorkerHandle],
     allow_gen: &std::sync::atomic::AtomicU32,
     datasets: &mut LiveDataSetStore,
-    cmd: &NfqPatchCmd,
+    cmd: &PatchCmdArgs,
 ) -> Result<PatchHookResult, HookError> {
     let ds_kind = match &cmd.kind {
         DataSetPatchKind::Domain { set_id } => (LiveDataSetKind::Domain, set_id),
@@ -1249,7 +1240,7 @@ fn drain_nfq_rpc_cmds(
                     )));
                     continue;
                 }
-                warn_policy_diagnostics(&snapshot);
+                live_control::warn_policy_diagnostics(&snapshot);
                 worker::broadcast_policy(workers, &snapshot, Duration::from_secs(2));
                 if evict_existing && let Err(err) = bump_nfq_allow_gen(cfg, allow_gen) {
                     eprintln!("WARN NFQ_EVICT err={err}");
@@ -1285,7 +1276,7 @@ fn drain_nfq_rpc_cmds(
                     workers,
                     allow_gen,
                     datasets,
-                    &NfqPatchCmd {
+                    &PatchCmdArgs {
                         kind,
                         upserts,
                         deletes,
@@ -1302,25 +1293,7 @@ fn drain_nfq_rpc_cmds(
 #[cfg(feature = "rpc")]
 fn update_nfq_rpc_metrics(session: &RpcSession, workers: &[WorkerHandle], tick_ns: u64) {
     session.state.set_rss_bytes(live_control::read_rss_bytes());
-    let drop_low = session.ring.dropped_low_total();
-    let drop_high = session.ring.dropped_high_total();
-    let statuses: Vec<WorkerStatus> = workers
-        .iter()
-        .map(|w| {
-            let hb = w.counters.last_heartbeat_ns.load(Ordering::Relaxed);
-            WorkerStatus {
-                worker_id: w.worker_id,
-                last_heartbeat_age_ms: tick_ns.saturating_sub(hb) / 1_000_000,
-                overloaded: w.counters.overloaded.load(Ordering::Relaxed),
-                rx_packets: w.counters.rx_packets.load(Ordering::Relaxed),
-                active_flows: w.counters.active_flows.load(Ordering::Relaxed),
-                stage2_flows: w.counters.stage2_flows.load(Ordering::Relaxed),
-                dropped_low_prio_events: drop_low,
-                dropped_high_prio_events: drop_high,
-                ..WorkerStatus::default()
-            }
-        })
-        .collect();
+    let statuses = build_worker_statuses(session, workers, tick_ns);
     session.state.set_workers(statuses);
 }
 
@@ -1409,36 +1382,6 @@ impl Drop for BpfUnpinGuard<'_> {
             let _ = std::fs::remove_file(self.pin_b);
             let _ = map_pin::unpin_all_maps(self.pin_dir);
         }
-    }
-}
-
-fn policy_diagnostic_warnings(snapshot: &PolicySnapshot) -> Vec<String> {
-    let mut warnings = Vec::new();
-    let wildcards = snapshot.wildcard_l3_l4_rule_count();
-    if wildcards > WILDCARD_RULE_WARN_THRESHOLD {
-        warnings.push(format!(
-            "WARN POLICY_WILDCARD count={wildcards} threshold={WILDCARD_RULE_WARN_THRESHOLD}"
-        ));
-    }
-    let shadowed = snapshot.find_shadowed_rules();
-    if !shadowed.is_empty() {
-        let ids: Vec<&str> = shadowed
-            .iter()
-            .take(8)
-            .map(|item| item.rule_id.as_str())
-            .collect();
-        warnings.push(format!(
-            "WARN POLICY_SHADOWED count={} rules={}",
-            shadowed.len(),
-            ids.join(",")
-        ));
-    }
-    warnings
-}
-
-fn warn_policy_diagnostics(snapshot: &PolicySnapshot) {
-    for warning in policy_diagnostic_warnings(snapshot) {
-        eprintln!("{warning}");
     }
 }
 
@@ -1803,11 +1746,11 @@ mod tests {
 
     #[test]
     fn policy_diagnostic_warnings_reports_wildcard_and_shadowed() {
-        let rules: Vec<RuleSpec> = (0..=WILDCARD_RULE_WARN_THRESHOLD)
+        let rules: Vec<RuleSpec> = (0..=thunderwall_policy::WILDCARD_RULE_WARN_THRESHOLD)
             .map(|i| wildcard_rule(i as u32 + 1, &format!("r{i}"), RuleAction::Allow))
             .collect();
         let snap = PolicyCompiler::compile(&rules, RuleAction::Allow).unwrap();
-        let warnings = policy_diagnostic_warnings(&snap);
+        let warnings = live_control::policy_diagnostic_warnings(&snap);
         assert!(
             warnings
                 .iter()
