@@ -11,9 +11,10 @@ use connectrpc::http::Uri;
 use thunderwall_api::{OverrideTarget as ApiOverrideTarget, ValidatedOverride};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
-    Action, ControlPlaneHook, DataSetDelta, DataSetEntry, DataSetKind, EngineState,
-    FirewallControlClient, FlowOverrideRequest, HookError, HookErrorCode, PortRange, Rule,
-    RuleMode, RuleSetSnapshot, StatusRequest, ThunderwallRpcService, build_router_for_service,
+    Action, ApplyHookResult, ControlPlaneHook, DataSetDelta, DataSetEntry, DataSetKind,
+    DataSetPatch, EngineState, FirewallControlClient, FlowOverrideRequest, HookError,
+    HookErrorCode, PatchHookResult, PortRange, Rule, RuleMode, RuleSetSnapshot, StatusRequest,
+    ThunderwallRpcService, build_router_for_service,
 };
 use tokio::sync::oneshot;
 
@@ -89,11 +90,7 @@ struct OverrideCall {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PatchCall {
-    set_id: String,
-    kind: EnumValue<DataSetKind>,
-    replace_all: bool,
-    upsert_count: usize,
-    delete_count: usize,
+    patch: DataSetPatch,
     next_revision: u64,
 }
 
@@ -104,7 +101,7 @@ struct RecordingHook {
     patch_calls: Mutex<Vec<PatchCall>>,
     policy_result: Mutex<Option<Result<u64, HookError>>>,
     override_result: Mutex<Option<Result<(), HookError>>>,
-    patch_result: Mutex<Option<Result<(u32, u32), HookError>>>,
+    patch_result: Mutex<Option<Result<PatchHookResult, HookError>>>,
 }
 
 impl RecordingHook {
@@ -116,7 +113,7 @@ impl RecordingHook {
         *self.override_result.lock().unwrap() = Some(result);
     }
 
-    fn set_patch_result(&self, result: Result<(u32, u32), HookError>) {
+    fn set_patch_result(&self, result: Result<PatchHookResult, HookError>) {
         *self.patch_result.lock().unwrap() = Some(result);
     }
 }
@@ -126,16 +123,24 @@ impl ControlPlaneHook for RecordingHook {
         &self,
         version: &str,
         generation: u32,
-        snapshot: &Arc<thunderwall_policy::PolicySnapshot>,
+        snapshot: &thunderwall_policy::PolicySnapshot,
         evict_existing: bool,
-    ) -> Result<u64, HookError> {
+    ) -> Result<ApplyHookResult, HookError> {
         self.policy_calls.lock().unwrap().push(PolicyCall {
             version: version.to_owned(),
             generation,
             rule_count: snapshot.rule_count(),
             evict_existing,
         });
-        self.policy_result.lock().unwrap().clone().unwrap_or(Ok(0))
+        self.policy_result
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(Ok(0))
+            .map(|evicted_flows| ApplyHookResult {
+                evicted_flows,
+                ..ApplyHookResult::default()
+            })
     }
 
     fn on_upsert_override(
@@ -161,22 +166,18 @@ impl ControlPlaneHook for RecordingHook {
 
     fn on_patch_dataset(
         &self,
-        req: &DataSetDelta,
+        req: DataSetPatch,
         next_revision: u64,
-    ) -> Result<(u32, u32), HookError> {
+    ) -> Result<PatchHookResult, HookError> {
         self.patch_calls.lock().unwrap().push(PatchCall {
-            set_id: req.set_id.clone(),
-            kind: req.kind,
-            replace_all: req.replace_all,
-            upsert_count: req.upserts.len(),
-            delete_count: req.deletes.len(),
+            patch: req,
             next_revision,
         });
         self.patch_result
             .lock()
             .unwrap()
             .clone()
-            .unwrap_or(Ok((0, 0)))
+            .unwrap_or_else(|| Ok(PatchHookResult::default()))
     }
 }
 
@@ -213,8 +214,7 @@ fn sample_delta(set_id: &str, keys: &[&str], deletes: &[&str]) -> DataSetDelta {
             .iter()
             .map(|k| DataSetEntry {
                 key: (*k).to_owned(),
-                tag_bits: 1,
-                ttl_sec: 60,
+                tag_bits: u64::from(set_id == "stage0_bypass"),
                 ..DataSetEntry::default()
             })
             .collect(),
@@ -255,7 +255,12 @@ fn hook_error_display_and_error_trait() {
 async fn hook_receives_exact_args_propagates_counts_and_rss_status() {
     let hook = Arc::new(RecordingHook::default());
     hook.set_policy_result(Ok(17));
-    hook.set_patch_result(Ok((9, 4)));
+    hook.set_patch_result(Ok(PatchHookResult {
+        applied_upserts: 9,
+        applied_deletes: 4,
+        set_len: Some(12),
+        ..Default::default()
+    }));
     hook.set_override_result(Ok(()));
 
     let state = Arc::new(EngineState::default().with_hook(Arc::clone(&hook) as _));
@@ -291,7 +296,11 @@ async fn hook_receives_exact_args_propagates_counts_and_rss_status() {
     );
 
     let patch_ack = control
-        .patch_data_set(sample_delta("block-cidrs", &["198.51.100.0/24"], &["old"]))
+        .patch_data_set(sample_delta(
+            "stage0_deny",
+            &["198.51.100.0/24"],
+            &["203.0.113.0/24"],
+        ))
         .await
         .expect("patch_data_set")
         .into_owned();
@@ -300,16 +309,14 @@ async fn hook_receives_exact_args_propagates_counts_and_rss_status() {
     // Counts come from the hook return value rather than the in-memory delta counts (1, 0).
     assert_eq!(patch_ack.applied_upserts, 9);
     assert_eq!(patch_ack.applied_deletes, 4);
-    assert_eq!(server.state.dataset_len("block-cidrs"), Some(1));
+    assert_eq!(server.state.dataset_len("stage0_deny"), Some(12));
 
     assert_eq!(
         *hook.patch_calls.lock().unwrap(),
         vec![PatchCall {
-            set_id: "block-cidrs".to_owned(),
-            kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR),
-            replace_all: false,
-            upsert_count: 1,
-            delete_count: 1,
+            patch: sample_delta("stage0_deny", &["198.51.100.0/24"], &["203.0.113.0/24"])
+                .try_into()
+                .unwrap(),
             next_revision: 1,
         }]
     );
@@ -331,7 +338,12 @@ async fn hook_receives_exact_args_propagates_counts_and_rss_status() {
         }]
     );
 
-    server.state.set_rss_bytes(134_217_728);
+    server
+        .state
+        .set_runtime_status(thunderwall_rpc::RuntimeStatus {
+            rss_bytes: 134_217_728,
+            ..Default::default()
+        });
     let status = control
         .get_engine_status(StatusRequest::default())
         .await
@@ -347,7 +359,7 @@ async fn hook_receives_exact_args_propagates_counts_and_rss_status() {
 async fn seed_lkg_state(
     control: &SharedControlClient,
     state: &EngineState,
-) -> Arc<thunderwall_policy::PolicySnapshot> {
+) -> thunderwall_policy::PolicySnapshot {
     let seed_policy = control
         .apply_rule_set(RuleSetSnapshot {
             version: "lkg-v1".to_owned(),
@@ -361,7 +373,7 @@ async fn seed_lkg_state(
 
     let seed_patch = control
         .patch_data_set(sample_delta(
-            "block-cidrs",
+            "stage0_deny",
             &["198.51.100.0/24", "203.0.113.0/24"],
             &[],
         ))
@@ -401,7 +413,7 @@ async fn assert_invalid_inputs_skip_hook(control: &SharedControlClient, hook: &R
 
     let bad_patch_kind = control
         .patch_data_set(DataSetDelta {
-            set_id: "block-cidrs".to_owned(),
+            set_id: "stage0_deny".to_owned(),
             kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_DOMAIN),
             ..DataSetDelta::default()
         })
@@ -436,7 +448,12 @@ async fn assert_next_success_reuses_ids(
 ) {
     // Subsequent successes reuse uncommitted IDs; evicted_flows > u32::MAX saturates.
     hook.set_policy_result(Ok(u64::from(u32::MAX) + 5));
-    hook.set_patch_result(Ok((1, 0)));
+    hook.set_patch_result(Ok(PatchHookResult {
+        applied_upserts: 1,
+        applied_deletes: 0,
+        set_len: Some(3),
+        ..Default::default()
+    }));
     hook.set_override_result(Ok(()));
 
     let next_policy = control
@@ -453,13 +470,13 @@ async fn assert_next_success_reuses_ids(
     assert_eq!(next_policy.evicted_flows, u32::MAX);
 
     let next_patch = control
-        .patch_data_set(sample_delta("block-cidrs", &["192.0.2.0/24"], &[]))
+        .patch_data_set(sample_delta("stage0_deny", &["192.0.2.0/24"], &[]))
         .await
         .expect("next valid patch")
         .into_owned();
     assert!(next_patch.accepted);
     assert_eq!(next_patch.revision, 2);
-    assert_eq!(state.dataset_len("block-cidrs"), Some(3));
+    assert_eq!(state.dataset_len("stage0_deny"), Some(3));
 
     let next_override = control
         .upsert_flow_override(sample_override("192.0.2.10", 300))
@@ -475,7 +492,12 @@ async fn assert_next_success_reuses_ids(
 async fn hook_errors_preserve_lkg_state_and_validation_skips_hook() {
     let hook = Arc::new(RecordingHook::default());
     hook.set_policy_result(Ok(3));
-    hook.set_patch_result(Ok((2, 0)));
+    hook.set_patch_result(Ok(PatchHookResult {
+        applied_upserts: 2,
+        applied_deletes: 0,
+        set_len: Some(2),
+        ..Default::default()
+    }));
     hook.set_override_result(Ok(()));
 
     let state = Arc::new(EngineState::default().with_hook(Arc::clone(&hook) as _));
@@ -517,14 +539,14 @@ async fn hook_errors_preserve_lkg_state_and_validation_skips_hook() {
     assert_eq!(server.state.active_policy_version(), "lkg-v1");
     assert_eq!(server.state.policy_generation(), 1);
     assert_eq!(server.state.active_rule_count(), 1);
-    assert!(Arc::ptr_eq(
-        &lkg_snapshot,
-        &server.state.active_policy().expect("LKG preserved"),
+    assert!(std::ptr::eq(
+        lkg_snapshot.index(),
+        server.state.active_policy().expect("LKG preserved").index(),
     ));
 
     let nack_patch_existing = control
         .patch_data_set(sample_delta(
-            "block-cidrs",
+            "stage0_deny",
             &["192.0.2.0/24"],
             &["198.51.100.0/24"],
         ))
@@ -541,16 +563,16 @@ async fn hook_errors_preserve_lkg_state_and_validation_skips_hook() {
             .error_detail
             .contains("dataset map capacity")
     );
-    assert_eq!(server.state.dataset_len("block-cidrs"), Some(2));
+    assert_eq!(server.state.dataset_len("stage0_deny"), Some(2));
 
     let nack_patch_new = control
-        .patch_data_set(sample_delta("new-set", &["192.0.2.0/24"], &[]))
+        .patch_data_set(sample_delta("stage0_bypass", &["192.0.2.0/24"], &[]))
         .await
         .expect("failed patch new")
         .into_owned();
     assert!(!nack_patch_new.accepted);
     assert_eq!(nack_patch_new.revision, 1);
-    assert_eq!(server.state.dataset_len("new-set"), None);
+    assert_eq!(server.state.dataset_len("stage0_bypass"), None);
 
     let nack_override = control
         .upsert_flow_override(sample_override("192.0.2.9", 300))
@@ -596,9 +618,12 @@ impl ReentrantHook {
         let _ = state.active_rule_count();
         let _ = state.active_policy_version();
         let _ = state.policy_generation();
-        let _ = state.dataset_len("block-cidrs");
+        let _ = state.dataset_len("stage0_deny");
         let _ = state.override_count();
-        state.set_rss_bytes(rss);
+        state.set_runtime_status(thunderwall_rpc::RuntimeStatus {
+            rss_bytes: rss,
+            ..Default::default()
+        });
     }
 }
 
@@ -607,9 +632,9 @@ impl ControlPlaneHook for ReentrantHook {
         &self,
         _version: &str,
         generation: u32,
-        _snapshot: &Arc<thunderwall_policy::PolicySnapshot>,
+        _snapshot: &thunderwall_policy::PolicySnapshot,
         _evict_existing: bool,
-    ) -> Result<u64, HookError> {
+    ) -> Result<ApplyHookResult, HookError> {
         let state = self.state.get().expect("state initialized");
         // Commit must not happen before the hook returns Ok.
         assert_eq!(state.policy_generation(), generation - 1);
@@ -622,7 +647,10 @@ impl ControlPlaneHook for ReentrantHook {
             rx.recv_timeout(Duration::from_secs(2))
                 .expect("timed out waiting to resume policy hook");
         }
-        Ok(5)
+        Ok(ApplyHookResult {
+            evicted_flows: 5,
+            ..ApplyHookResult::default()
+        })
     }
 
     fn on_upsert_override(
@@ -639,12 +667,15 @@ impl ControlPlaneHook for ReentrantHook {
 
     fn on_patch_dataset(
         &self,
-        _req: &DataSetDelta,
+        _req: DataSetPatch,
         _next_revision: u64,
-    ) -> Result<(u32, u32), HookError> {
+    ) -> Result<PatchHookResult, HookError> {
         self.read_all_getters(16_384);
         self.patch_entered.store(true, Ordering::SeqCst);
-        Ok((1, 0))
+        Ok(PatchHookResult {
+            applied_upserts: 1,
+            ..PatchHookResult::default()
+        })
     }
 }
 
@@ -717,7 +748,7 @@ async fn hooks_allow_reentrant_reads_and_concurrent_engine_status() {
 
     let patch_ack = tokio::time::timeout(
         Duration::from_secs(2),
-        control.patch_data_set(sample_delta("block-cidrs", &["198.51.100.0/24"], &[])),
+        control.patch_data_set(sample_delta("stage0_deny", &["198.51.100.0/24"], &[])),
     )
     .await
     .expect("patch deadlocked")
@@ -753,15 +784,15 @@ impl ControlPlaneHook for SerializingHook {
         &self,
         _version: &str,
         generation: u32,
-        _snapshot: &Arc<thunderwall_policy::PolicySnapshot>,
+        _snapshot: &thunderwall_policy::PolicySnapshot,
         _evict_existing: bool,
-    ) -> Result<u64, HookError> {
+    ) -> Result<ApplyHookResult, HookError> {
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_in_flight.fetch_max(now, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(20));
         self.generations.lock().unwrap().push(generation);
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
-        Ok(0)
+        Ok(ApplyHookResult::default())
     }
 
     fn on_upsert_override(
@@ -774,10 +805,10 @@ impl ControlPlaneHook for SerializingHook {
 
     fn on_patch_dataset(
         &self,
-        _req: &DataSetDelta,
+        _req: DataSetPatch,
         _next_revision: u64,
-    ) -> Result<(u32, u32), HookError> {
-        Ok((0, 0))
+    ) -> Result<PatchHookResult, HookError> {
+        Ok(PatchHookResult::default())
     }
 }
 
@@ -892,7 +923,7 @@ async fn dry_run_dataset_optimistic_lock_override_revoke_priority_and_status_fie
     let dry_warn = control
         .apply_rule_set(RuleSetSnapshot {
             version: "dry-warn".to_owned(),
-            rules: vec![r_broad, r_shadowed],
+            rules: vec![r_broad.clone(), r_shadowed.clone()],
             dry_run: true,
             ..RuleSetSnapshot::default()
         })
@@ -900,26 +931,37 @@ async fn dry_run_dataset_optimistic_lock_override_revoke_priority_and_status_fie
         .expect("dry_run shadowed warning")
         .into_owned();
     assert!(dry_warn.accepted);
-    assert!(
-        dry_warn
-            .error_detail
-            .contains("WARN shadowed_rules=1: r-shadowed"),
-        "unexpected error_detail: {:?}",
-        dry_warn.error_detail
+    assert_eq!(dry_warn.error_detail, "");
+    assert_eq!(
+        dry_warn.warnings,
+        ["WARN POLICY_SHADOWED count=1 rules=r-shadowed"]
     );
     assert_eq!(state.policy_generation(), 0);
     assert!(hook.policy_calls.lock().unwrap().is_empty());
 
+    let applied = control
+        .apply_rule_set(RuleSetSnapshot {
+            version: "applied-warn".to_owned(),
+            rules: vec![r_broad, r_shadowed],
+            ..RuleSetSnapshot::default()
+        })
+        .await
+        .expect("apply after preview")
+        .into_owned();
+    assert!(applied.accepted);
+    assert_eq!(applied.warnings, dry_warn.warnings);
+    assert_eq!(state.policy_generation(), 1);
+
     // 2) Dataset optimistic lock: NEED_FULL_SYNC on base mismatch, replace_all bypasses check.
     let p1 = control
-        .patch_data_set(sample_delta("block-cidrs", &["198.51.100.0/24"], &[]))
+        .patch_data_set(sample_delta("stage0_deny", &["198.51.100.0/24"], &[]))
         .await
         .expect("patch 1")
         .into_owned();
     assert!(p1.accepted);
     assert_eq!(p1.revision, 1);
 
-    let mut outdated = sample_delta("block-cidrs", &["203.0.113.0/24"], &[]);
+    let mut outdated = sample_delta("stage0_deny", &["203.0.113.0/24"], &[]);
     outdated.expected_base_revision = 99;
     let p_stale = control
         .patch_data_set(outdated)
@@ -930,7 +972,7 @@ async fn dry_run_dataset_optimistic_lock_override_revoke_priority_and_status_fie
     assert!(p_stale.error_detail.contains("NEED_FULL_SYNC"));
     assert_eq!(p_stale.revision, 1);
 
-    let mut matched = sample_delta("block-cidrs", &["203.0.113.0/24"], &[]);
+    let mut matched = sample_delta("stage0_deny", &["203.0.113.0/24"], &[]);
     matched.expected_base_revision = 1;
     let p2 = control
         .patch_data_set(matched)
@@ -940,7 +982,7 @@ async fn dry_run_dataset_optimistic_lock_override_revoke_priority_and_status_fie
     assert!(p2.accepted);
     assert_eq!(p2.revision, 2);
 
-    let mut full = sample_delta("block-cidrs", &["192.0.2.0/24"], &[]);
+    let mut full = sample_delta("stage0_deny", &["192.0.2.0/24"], &[]);
     full.replace_all = true;
     full.expected_base_revision = 999;
     let p3 = control

@@ -21,9 +21,9 @@ use thunderwall_rpc::tls::{
     connect_h2_tls, serve_tls_listener,
 };
 use thunderwall_rpc::{
-    Action, ControlPlaneHook, DataSetDelta, EngineState, FirewallControlClient,
+    Action, ApplyHookResult, ControlPlaneHook, DataSetPatch, EngineState, FirewallControlClient,
     FirewallTelemetryClient, FlowEvent, FlowEventBatch, FlowOverrideRequest, HookError,
-    StatusRequest, TelemetrySubscribe, ThunderwallRpcService, WorkerStatus,
+    PatchHookResult, StatusRequest, TelemetrySubscribe, ThunderwallRpcService, WorkerStatus,
     build_router_for_service,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -40,10 +40,10 @@ impl ControlPlaneHook for RecordingHook {
         &self,
         _version: &str,
         _generation: u32,
-        _snapshot: &Arc<PolicySnapshot>,
+        _snapshot: &PolicySnapshot,
         _evict_existing: bool,
-    ) -> Result<u64, HookError> {
-        Ok(0)
+    ) -> Result<ApplyHookResult, HookError> {
+        Ok(ApplyHookResult::default())
     }
 
     fn on_upsert_override(
@@ -57,10 +57,10 @@ impl ControlPlaneHook for RecordingHook {
 
     fn on_patch_dataset(
         &self,
-        _req: &DataSetDelta,
+        _req: DataSetPatch,
         _next_revision: u64,
-    ) -> Result<(u32, u32), HookError> {
-        Ok((0, 0))
+    ) -> Result<PatchHookResult, HookError> {
+        Ok(PatchHookResult::default())
     }
 }
 
@@ -120,6 +120,53 @@ async fn send_http(addr: std::net::SocketAddr, req: &str) -> (u16, String, Strin
     (status, head.to_owned(), body.to_owned())
 }
 
+fn metrics_fixture() -> Arc<EngineState> {
+    let state = Arc::new(EngineState::new("0.1.0\"test\\\n", 16));
+    state.record_tls_cert_loaded(2, true);
+    state.set_reverse_tunnel_connected(true);
+    state.inc_reverse_tunnel_reconnects();
+    state.set_runtime_status(thunderwall_rpc::RuntimeStatus {
+        degraded: true,
+        rss_bytes: 12_345,
+        snapshot_generation: 6,
+        flow_stats: Some(thunderwall_rpc::FlowStatsStatus {
+            tracked: 123,
+            overflow: 7,
+            scan_errors: 2,
+            reaped: 8,
+            last_scan_us: 404,
+            dropped_events: 9,
+            ..Default::default()
+        }),
+        active_overrides: None,
+        workers: vec![WorkerStatus {
+            worker_id: 1,
+            last_heartbeat_age_ms: 17,
+            overloaded: false,
+            rx_packets: 99,
+            tx_packets: 20,
+            drop_packets: 21,
+            verdict_errors: 22,
+            tx_errors: 23,
+            offload_errors: 24,
+            rst_requested: 25,
+            rst_submitted: 26,
+            fragments_buffered: 27,
+            fragment_drops: 28,
+            active_flows: 5,
+            stage2_flows: 2,
+            snapshot_generation: 5,
+            pending_allows: 12,
+            reassembly_pages: 4,
+            dropped_low_prio_events: 3,
+            dropped_high_prio_events: 1,
+            ..WorkerStatus::default()
+        }],
+    });
+
+    state
+}
+
 #[tokio::test]
 async fn prometheus_metrics_validates_bind_and_serves_text_exposition() {
     let non_lo = MetricsConfig {
@@ -133,24 +180,7 @@ async fn prometheus_metrics_validates_bind_and_serves_text_exposition() {
     };
     assert!(non_lo_ok.validate().is_ok());
 
-    let state = Arc::new(EngineState::new("0.1.0\"test\\\n", 16));
-    state.set_rss_bytes(12_345);
-    state.set_degraded(true);
-    state.record_tls_cert_loaded(2, true);
-    state.set_reverse_tunnel_connected(true);
-    state.inc_reverse_tunnel_reconnects();
-    state.set_workers(vec![WorkerStatus {
-        worker_id: 1,
-        last_heartbeat_age_ms: 17,
-        overloaded: false,
-        rx_packets: 99,
-        active_flows: 5,
-        stage2_flows: 2,
-        dropped_low_prio_events: 3,
-        dropped_high_prio_events: 1,
-        ..WorkerStatus::default()
-    }]);
-
+    let state = metrics_fixture();
     let direct = render_prometheus_metrics(&state);
     assert!(direct.contains(r#"thunderwall_build_info{version="0.1.0\"test\\\n"} 1"#));
 
@@ -176,6 +206,25 @@ async fn prometheus_metrics_validates_bind_and_serves_text_exposition() {
     for expected in [
         "thunderwall_process_resident_memory_bytes 12345",
         "thunderwall_engine_degraded 1",
+        "thunderwall_snapshot_generation 6",
+        "thunderwall_stats_tracked 123",
+        "thunderwall_stats_overflow_total 7",
+        "thunderwall_stats_scan_errors_total 2",
+        "thunderwall_stats_reaped_total 8",
+        "thunderwall_stats_last_scan_microseconds 404",
+        "thunderwall_stats_dropped_events_total 9",
+        r#"thunderwall_worker_snapshot_generation{worker_id="1"} 5"#,
+        r#"thunderwall_worker_pending_allows{worker_id="1"} 12"#,
+        r#"thunderwall_worker_reassembly_pages{worker_id="1"} 4"#,
+        r#"thunderwall_worker_tx_packets_total{worker_id="1"} 20"#,
+        r#"thunderwall_worker_drop_packets_total{worker_id="1"} 21"#,
+        r#"thunderwall_worker_verdict_errors_total{worker_id="1"} 22"#,
+        r#"thunderwall_worker_tx_errors_total{worker_id="1"} 23"#,
+        r#"thunderwall_worker_offload_errors_total{worker_id="1"} 24"#,
+        r#"thunderwall_worker_rst_requested_total{worker_id="1"} 25"#,
+        r#"thunderwall_worker_rst_submitted_total{worker_id="1"} 26"#,
+        r#"thunderwall_worker_fragments_buffered_total{worker_id="1"} 27"#,
+        r#"thunderwall_worker_fragment_drops_total{worker_id="1"} 28"#,
         "thunderwall_tls_cert_generation 2",
         "thunderwall_tls_cert_reload_total 1",
         "thunderwall_reverse_tunnel_connected 1",

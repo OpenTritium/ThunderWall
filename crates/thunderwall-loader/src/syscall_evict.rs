@@ -312,6 +312,9 @@ impl SyscallEvictProg {
     /// Runs `BPF_PROG_TYPE_SYSCALL` via `BPF_PROG_TEST_RUN` to check `flow_gen`, insert `block`
     /// into `BLOCK_FLOW_MAP`, and delete `key` from `ALLOW_FLOW_MAP` inside one kernel call.
     ///
+    /// # Errors
+    /// Returns a kernel error if the eviction program did not run.
+    ///
     /// # Panics
     /// Panics if the fixed-size `EvictArgs` struct size does not fit in `u32`.
     pub fn evict_if_gen_matches(
@@ -319,7 +322,7 @@ impl SyscallEvictProg {
         key: &CanonicalFlowKey,
         expected_flow_gen: u32,
         block: &BlockFlowVal,
-    ) -> bool {
+    ) -> std::io::Result<bool> {
         let mut args = EvictArgs {
             key: *key,
             block: *block,
@@ -356,10 +359,10 @@ impl SyscallEvictProg {
                 attr_len,
             );
             if rc != 0 {
-                return false;
+                return Err(std::io::Error::last_os_error());
             }
             let out = std::ptr::read(attr_buf.as_ptr().cast::<BpfProgTestRunAttr>());
-            out.retval == 1
+            Ok(out.retval == 1)
         }
     }
 }

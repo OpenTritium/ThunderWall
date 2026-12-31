@@ -4,9 +4,10 @@ use thunderwall_common::{
 use thunderwall_io::parse::{TCP_ACK, TCP_SYN};
 use thunderwall_policy::{PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec};
 
+use super::super::PacketVerdict;
 use super::super::types::DecisionFlags;
 use super::super::{InspectionPipeline, PipelineConfig, PipelineReport};
-use super::{FlowDecision, FlowFlags, NO_MATCHED_RULE, PacketVerdict, record_flow_decision};
+use super::{FlowDecision, FlowFlags, record_flow_decision};
 
 #[test]
 fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
@@ -29,15 +30,20 @@ fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
     )
     .expect("policy compiles");
     let mut pipeline = InspectionPipeline::new(policy, &PipelineConfig::default());
-    let (idx, _) = pipeline.flows.insert_or_evict(key, MonotonicSec::new(1));
-    let s2 = pipeline.stage2.alloc().expect("stage2 slot");
-    pipeline.flows.get_by_idx_mut(idx).unwrap().hot.stage2_idx = Some(s2);
+    let (idx, _) = pipeline
+        .store
+        .flows
+        .insert_or_evict(key, MonotonicSec::new(1));
+    let s2 = pipeline
+        .store
+        .alloc_quic(idx, MonotonicSec::new(1))
+        .expect("stage2 slot");
 
     let decision = FlowDecision {
         flow_key: key,
         action: RuleAction::Drop,
         mode: RuleMode::Enforce,
-        matched_rule_id: Some(0),
+        matched_rule_index: Some(0),
         facts_requested: FACT_TLS,
         flags: DecisionFlags::EMPTY,
         sni_hash: 0x11,
@@ -53,10 +59,24 @@ fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
         src_is_ep0: true,
         evasion_signals: 0,
     };
-    pipeline.release_stage2_slot(s2);
-    record_flow_decision(pipeline.flows.get_by_idx_mut(idx).unwrap(), &decision);
+    pipeline.store.release_stage2_slot(s2);
+    assert!(
+        pipeline
+            .store
+            .flows
+            .get(&key)
+            .unwrap()
+            .hot
+            .stage2_idx
+            .is_none()
+    );
+    record_flow_decision(pipeline.store.flows.get_by_idx_mut(idx).unwrap(), &decision);
 
-    let entry = pipeline.flows.get(&key).expect("flow remains in slab");
+    let entry = pipeline
+        .store
+        .flows
+        .get(&key)
+        .expect("flow remains in slab");
     assert_eq!(entry.hot.stage2_idx, None);
     let drop_flags = FlowFlags::from_raw(entry.hot.flags);
     assert!(drop_flags.is_decided());
@@ -64,7 +84,7 @@ fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
     assert!(drop_flags.is_drop());
     assert!(!drop_flags.is_allow());
     assert_eq!(entry.hot.flags, FlowFlags::fail_closed_drop().raw());
-    assert_eq!(entry.hot.matched_rule_id, 0);
+    assert_eq!(entry.hot.matched_rule_index, Some(0));
     assert_eq!(entry.meta.sni_hash, DomainHash::new(0x11));
     assert_eq!(entry.meta.etld1_hash, Etld1Hash::new(0x22));
     assert_eq!(entry.meta.ja4_hash, Ja4Hash::new(0x33));
@@ -72,11 +92,18 @@ fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
 
     let allow_decision = FlowDecision {
         action: RuleAction::Allow,
-        matched_rule_id: None,
+        matched_rule_index: None,
         ..decision
     };
-    record_flow_decision(pipeline.flows.get_by_idx_mut(idx).unwrap(), &allow_decision);
-    let entry = pipeline.flows.get(&key).expect("flow remains in slab");
+    record_flow_decision(
+        pipeline.store.flows.get_by_idx_mut(idx).unwrap(),
+        &allow_decision,
+    );
+    let entry = pipeline
+        .store
+        .flows
+        .get(&key)
+        .expect("flow remains in slab");
     let allow_flags = FlowFlags::from_raw(entry.hot.flags);
     assert!(allow_flags.is_decided());
     assert!(allow_flags.is_enforce());
@@ -86,7 +113,7 @@ fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
         entry.hot.flags,
         FlowFlags::from_decision(&allow_decision).raw()
     );
-    assert_eq!(entry.hot.matched_rule_id, NO_MATCHED_RULE);
+    assert_eq!(entry.hot.matched_rule_index, None);
 }
 
 fn internet_checksum(bytes: &[u8]) -> u16 {
@@ -253,7 +280,7 @@ fn sentinel_decision(action: RuleAction) -> FlowDecision {
         flow_key: CanonicalFlowKey::from_ipv4([192, 0, 2, 1], [192, 0, 2, 2], 1, 2, 6, 0).0,
         action,
         mode: RuleMode::Enforce,
-        matched_rule_id: Some(999),
+        matched_rule_index: Some(999),
         facts_requested: 0,
         flags: DecisionFlags::EMPTY,
         sni_hash: 0,
@@ -309,31 +336,40 @@ fn tcp_and_dns_policy() -> PolicySnapshot {
 #[test]
 fn outcome_decision_matches_emitted_tcp_and_dns_decisions() {
     let mut pipeline = InspectionPipeline::new(tcp_and_dns_policy(), &PipelineConfig::default());
-    let mut report = PipelineReport::default();
+    let mut report = PipelineReport::recording();
 
-    // Pre-seed report.decisions with a bogus Drop sentinel; undecided TCP packet must NOT see it.
-    report.decisions.push(sentinel_decision(RuleAction::Drop));
+    // Pre-seed report.decisions() with a bogus Drop sentinel; undecided TCP packet must NOT see it.
+    report.observe(&super::super::PacketOutcome::Decided(sentinel_decision(
+        RuleAction::Drop,
+    )));
     let hello_blocked = build_tls_client_hello_record("blocked.example");
     let partial = build_ipv4_tcp_frame(false, 51001, 443, 1, 0, 0x18, &hello_blocked[..16]);
     let partial_out = pipeline.inspect_frame(&partial, 10, &mut report);
-    assert_eq!(partial_out.verdict, PacketVerdict::Forward);
-    assert_eq!(partial_out.offload, None);
-    assert_eq!(partial_out.decision, None);
+    assert_eq!(partial_out.verdict(), PacketVerdict::Forward);
+    assert_eq!(partial_out.offload(), None);
+    assert_eq!(partial_out.decision(), None);
 
-    // Clearing report.decisions before completing the ClientHello still returns exact decision + offload.
-    report.decisions.clear();
+    // Clearing report.decisions() before completing the ClientHello still returns exact decision + offload.
+    report.clear_decisions();
     let rest = build_ipv4_tcp_frame(false, 51001, 443, 17, 0, 0x18, &hello_blocked[16..]);
     let drop_out = pipeline.inspect_frame(&rest, 10, &mut report);
-    assert_eq!(drop_out.verdict, PacketVerdict::Drop);
-    let emitted = drop_out.decision.expect("enforced drop decision returned");
+    assert_eq!(drop_out.verdict(), PacketVerdict::Drop);
+    let emitted = drop_out
+        .decision()
+        .expect("enforced drop decision returned");
     assert_eq!(emitted.action, RuleAction::Drop);
-    assert_eq!(emitted.matched_rule_id, Some(0));
-    assert_eq!(report.decisions.as_slice(), &[emitted]);
-    assert_eq!(drop_out.offload.map(|o| o.decision), Some(emitted));
+    assert_eq!(emitted.matched_rule_index, Some(0));
+    assert_eq!(report.decisions(), std::slice::from_ref(emitted));
+    assert_eq!(
+        drop_out.offload().map(crate::FlowOffload::decision),
+        Some(emitted)
+    );
 
     // Untracked UDP/53 DNS drop ignores a stale Allow sentinel and returns its own Drop decision.
-    report.decisions.clear();
-    report.decisions.push(sentinel_decision(RuleAction::Allow));
+    report.clear_decisions();
+    report.observe(&super::super::PacketOutcome::Decided(sentinel_decision(
+        RuleAction::Allow,
+    )));
     let dns_bad = build_ipv4_udp_frame(
         [10, 0, 0, 1],
         [8, 8, 8, 8],
@@ -342,12 +378,12 @@ fn outcome_decision_matches_emitted_tcp_and_dns_decisions() {
         &build_dns_query(0x1234, "bad.example"),
     );
     let dns_out = pipeline.inspect_frame(&dns_bad, 11, &mut report);
-    assert_eq!(dns_out.verdict, PacketVerdict::Drop);
-    assert_eq!(dns_out.offload, None);
-    let dns_dec = dns_out.decision.expect("DNS drop decision returned");
+    assert_eq!(dns_out.verdict(), PacketVerdict::Drop);
+    assert_eq!(dns_out.offload(), None);
+    let dns_dec = dns_out.decision().expect("DNS drop decision returned");
     assert_eq!(dns_dec.action, RuleAction::Drop);
-    assert_eq!(dns_dec.matched_rule_id, Some(1));
-    assert_eq!(report.decisions.last().copied(), Some(dns_dec));
+    assert_eq!(dns_dec.matched_rule_index, Some(1));
+    assert_eq!(report.decisions().last(), Some(dns_dec));
 }
 
 #[test]
@@ -370,23 +406,23 @@ fn default_deny_syn_and_stage2_exhaustion_return_committed_decisions_only() {
     )
     .expect("default-deny policy compiles");
     let mut deny_pipe = InspectionPipeline::new(deny_with_allow, &PipelineConfig::default());
-    let mut deny_rep = PipelineReport::default();
+    let mut deny_rep = PipelineReport::recording();
 
-    // Speculative SYN that can pass must NOT push to report.decisions.
+    // Speculative SYN that can pass must NOT push to report.decisions().
     let syn_443 = build_ipv4_tcp_frame(false, 52000, 443, 1, 0, TCP_SYN, b"");
     let syn_pass_out = deny_pipe.inspect_frame(&syn_443, 1, &mut deny_rep);
-    assert_eq!(syn_pass_out.verdict, PacketVerdict::Forward);
-    assert_eq!(syn_pass_out.decision, None);
-    assert_eq!(deny_rep.decisions, []);
+    assert_eq!(syn_pass_out.verdict(), PacketVerdict::Forward);
+    assert_eq!(syn_pass_out.decision(), None);
+    assert_eq!(deny_rep.decisions(), []);
 
     // SYN matching no passing rule emits Drop in both outcome and report.
     let syn_80 = build_ipv4_tcp_frame(false, 52001, 80, 1, 0, TCP_SYN, b"");
     let syn_drop_out = deny_pipe.inspect_frame(&syn_80, 2, &mut deny_rep);
-    assert_eq!(syn_drop_out.verdict, PacketVerdict::Drop);
-    assert_eq!(syn_drop_out.offload, None);
-    let syn_dec = syn_drop_out.decision.expect("default-deny SYN decision");
+    assert_eq!(syn_drop_out.verdict(), PacketVerdict::Drop);
+    assert_eq!(syn_drop_out.offload(), None);
+    let syn_dec = syn_drop_out.decision().expect("default-deny SYN decision");
     assert_eq!(syn_dec.action, RuleAction::Drop);
-    assert_eq!(deny_rep.decisions.as_slice(), &[syn_dec]);
+    assert_eq!(deny_rep.decisions(), std::slice::from_ref(syn_dec));
 
     // Stage2Slab exhaustion returns fail-closed decision directly.
     let exhaust_policy = PolicyCompiler::compile(
@@ -411,17 +447,20 @@ fn default_deny_syn_and_stage2_exhaustion_return_committed_decisions_only() {
         ..PipelineConfig::default()
     };
     let mut exhaust_pipe = InspectionPipeline::new(exhaust_policy, &exhaust_cfg);
-    let mut exhaust_rep = PipelineReport::default();
+    let mut exhaust_rep = PipelineReport::recording();
     let hello = build_tls_client_hello_record("blocked.example");
     let seg = build_ipv4_tcp_frame(false, 52002, 443, 1, 0, 0x18, &hello[..16]);
     let ex_out = exhaust_pipe.inspect_frame(&seg, 5, &mut exhaust_rep);
-    assert_eq!(ex_out.verdict, PacketVerdict::Drop);
+    assert_eq!(ex_out.verdict(), PacketVerdict::Drop);
     let ex_dec = ex_out
-        .decision
+        .decision()
         .expect("stage2 exhaustion decision returned");
     assert!(ex_dec.flags.dpi_truncated());
-    assert_eq!(ex_out.offload.map(|o| o.decision), Some(ex_dec));
-    assert_eq!(exhaust_rep.decisions.as_slice(), &[ex_dec]);
+    assert_eq!(
+        ex_out.offload().map(crate::FlowOffload::decision),
+        Some(ex_dec)
+    );
+    assert_eq!(exhaust_rep.decisions(), std::slice::from_ref(ex_dec));
 }
 
 #[test]
@@ -459,8 +498,8 @@ fn inspect_parsed_matches_inspect_frame_parity() {
     let cfg = PipelineConfig::default();
     let mut pipe_frame = InspectionPipeline::new(tcp_and_dns_policy(), &cfg);
     let mut pipe_parsed = InspectionPipeline::new(tcp_and_dns_policy(), &cfg);
-    let mut rep_frame = PipelineReport::default();
-    let mut rep_parsed = PipelineReport::default();
+    let mut rep_frame = PipelineReport::recording();
+    let mut rep_parsed = PipelineReport::recording();
 
     for (ts, frame) in &frames {
         let out_frame = pipe_frame.inspect_frame(frame, *ts, &mut rep_frame);

@@ -1,26 +1,14 @@
 //! Live-path contract of `InspectionPipeline::inspect_frame`: per-frame verdict + L0 offload hint.
 
+pub mod support;
+
+use support::{client_hello_record, internet_checksum};
 use thunderwall_common::{CanonicalFlowKey, PortRange};
 use thunderwall_engine::{
-    InspectionPipeline, NormalizationConfig, PacketVerdict, PipelineConfig, PipelineReport,
+    FlowInvalidation, InspectionPipeline, NormalizationConfig, PacketVerdict, PipelineConfig,
+    PipelineReport,
 };
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
-
-fn internet_checksum(bytes: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        sum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
-        i += 2;
-    }
-    if i < bytes.len() {
-        sum += u32::from(bytes[i]) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
 
 const CLIENT: [u8; 4] = [10, 0, 0, 10];
 const SERVER: [u8; 4] = [93, 184, 216, 34];
@@ -90,40 +78,6 @@ fn arp_frame() -> Vec<u8> {
     f
 }
 
-fn client_hello_record(sni: &str) -> Vec<u8> {
-    let mut sni_body = Vec::new();
-    sni_body.extend_from_slice(&((1 + 2 + sni.len()) as u16).to_be_bytes());
-    sni_body.push(0);
-    sni_body.extend_from_slice(&(sni.len() as u16).to_be_bytes());
-    sni_body.extend_from_slice(sni.as_bytes());
-    let mut exts = Vec::new();
-    exts.extend_from_slice(&0u16.to_be_bytes());
-    exts.extend_from_slice(&(sni_body.len() as u16).to_be_bytes());
-    exts.extend_from_slice(&sni_body);
-    exts.extend_from_slice(&0x002bu16.to_be_bytes());
-    exts.extend_from_slice(&3u16.to_be_bytes());
-    exts.push(2);
-    exts.extend_from_slice(&0x0304u16.to_be_bytes());
-    let mut ch = Vec::new();
-    ch.extend_from_slice(&0x0303u16.to_be_bytes());
-    ch.extend_from_slice(&[0x22; 32]);
-    ch.push(0);
-    ch.extend_from_slice(&2u16.to_be_bytes());
-    ch.extend_from_slice(&0x1301u16.to_be_bytes());
-    ch.push(1);
-    ch.push(0);
-    ch.extend_from_slice(&(exts.len() as u16).to_be_bytes());
-    ch.extend_from_slice(&exts);
-    let mut hs = vec![0x01];
-    let len = ch.len();
-    hs.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
-    hs.extend_from_slice(&ch);
-    let mut rec = vec![0x16, 0x03, 0x01];
-    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
-    rec.extend_from_slice(&hs);
-    rec
-}
-
 fn spec(id: &str, dst_port: u16, proto: u8, cel: &str, mode: RuleMode) -> RuleSpec {
     RuleSpec {
         priority: 10,
@@ -166,10 +120,12 @@ fn denied_sni_drops_and_offloads_block_then_later_packets_drop_without_reoffload
         100,
         &mut rep,
     );
-    assert_eq!(out.verdict, PacketVerdict::Drop);
-    let off = out.offload.expect("first decision must request L0 offload");
-    assert_eq!(off.action, RuleAction::Drop);
-    assert_eq!(off.flow_key, key(50000, 443));
+    assert_eq!(out.verdict(), PacketVerdict::Drop);
+    let off = out
+        .offload()
+        .expect("first decision must request L0 offload");
+    assert_eq!(off.decision().action, RuleAction::Drop);
+    assert_eq!(off.decision().flow_key, key(50000, 443));
 
     // Retransmission on the decided flow: still dropped by L1, but no second offload.
     let out2 = p.inspect_frame(
@@ -177,8 +133,8 @@ fn denied_sni_drops_and_offloads_block_then_later_packets_drop_without_reoffload
         100,
         &mut rep,
     );
-    assert_eq!(out2.verdict, PacketVerdict::Drop);
-    assert!(out2.offload.is_none());
+    assert_eq!(out2.verdict(), PacketVerdict::Drop);
+    assert!(out2.offload().is_none());
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -247,8 +203,8 @@ fn allowed_flow_forwards_and_offloads_allow_once() {
         100,
         &mut rep,
     );
-    assert_eq!(out.verdict, PacketVerdict::Forward);
-    assert!(out.offload.is_none());
+    assert_eq!(out.verdict(), PacketVerdict::Forward);
+    assert!(out.offload().is_none());
 
     let confirm = p.inspect_frame(
         &tcp_ack_frame(
@@ -264,8 +220,11 @@ fn allowed_flow_forwards_and_offloads_allow_once() {
         100,
         &mut rep,
     );
-    assert_eq!(confirm.verdict, PacketVerdict::Forward);
-    assert_eq!(confirm.offload.expect("offload").action, RuleAction::Allow);
+    assert_eq!(confirm.verdict(), PacketVerdict::Forward);
+    assert_eq!(
+        confirm.offload().expect("offload").decision().action,
+        RuleAction::Allow
+    );
 
     // Subsequent packet after confirmation must not emit a second offload.
     let after = p.inspect_frame(
@@ -281,8 +240,8 @@ fn allowed_flow_forwards_and_offloads_allow_once() {
         100,
         &mut rep,
     );
-    assert_eq!(after.verdict, PacketVerdict::Forward);
-    assert!(after.offload.is_none());
+    assert_eq!(after.verdict(), PacketVerdict::Forward);
+    assert!(after.offload().is_none());
 
     // Port 80 never matches the 443-only rule: allowed after peer ACK confirms.
     let req = b"GET / HTTP/1.1\r\n\r\n";
@@ -291,8 +250,8 @@ fn allowed_flow_forwards_and_offloads_allow_once() {
         100,
         &mut rep,
     );
-    assert_eq!(out80.verdict, PacketVerdict::Forward);
-    assert!(out80.offload.is_none());
+    assert_eq!(out80.verdict(), PacketVerdict::Forward);
+    assert!(out80.offload().is_none());
 
     let confirm80 = p.inspect_frame(
         &tcp_ack_frame(
@@ -308,9 +267,9 @@ fn allowed_flow_forwards_and_offloads_allow_once() {
         100,
         &mut rep,
     );
-    assert_eq!(confirm80.verdict, PacketVerdict::Forward);
+    assert_eq!(confirm80.verdict(), PacketVerdict::Forward);
     assert_eq!(
-        confirm80.offload.expect("offload").action,
+        confirm80.offload().expect("offload").decision().action,
         RuleAction::Allow
     );
 }
@@ -337,12 +296,12 @@ fn tls_client_hello_split_across_tcp_segments_forwards_first_then_drops_on_compl
         &mut rep,
     );
     assert_eq!(
-        out1.verdict,
+        out1.verdict(),
         PacketVerdict::Forward,
         "undecided handshake prefix must pass"
     );
     assert!(
-        out1.offload.is_none(),
+        out1.offload().is_none(),
         "no offload before a decision exists"
     );
 
@@ -359,8 +318,11 @@ fn tls_client_hello_split_across_tcp_segments_forwards_first_then_drops_on_compl
         100,
         &mut rep,
     );
-    assert_eq!(out2.verdict, PacketVerdict::Drop);
-    assert_eq!(out2.offload.expect("offload").action, RuleAction::Drop);
+    assert_eq!(out2.verdict(), PacketVerdict::Drop);
+    assert_eq!(
+        out2.offload().expect("offload").decision().action,
+        RuleAction::Drop
+    );
 }
 
 #[test]
@@ -372,23 +334,27 @@ fn shadow_mode_drop_rule_forwards_and_never_offloads() {
         "tls.sni == 'blocked.example'",
         RuleMode::Shadow,
     )]);
-    let mut rep = PipelineReport::default();
+    let mut rep = PipelineReport::recording();
     let hello = client_hello_record("blocked.example");
     let out = p.inspect_frame(
         &tcp_frame(CLIENT, SERVER, 50004, 443, 1, &hello, false),
         100,
         &mut rep,
     );
-    assert_eq!(out.verdict, PacketVerdict::Forward);
-    assert!(out.offload.is_none());
-    assert_eq!(rep.decisions.len(), 1, "shadow decision is still reported");
+    assert_eq!(out.verdict(), PacketVerdict::Forward);
+    assert!(out.offload().is_none());
+    assert_eq!(
+        rep.decisions().len(),
+        1,
+        "shadow decision is still reported"
+    );
     // Next packet of the same flow stays forwarded.
     let out2 = p.inspect_frame(
         &tcp_frame(CLIENT, SERVER, 50004, 443, 1, &hello, false),
         100,
         &mut rep,
     );
-    assert_eq!(out2.verdict, PacketVerdict::Forward);
+    assert_eq!(out2.verdict(), PacketVerdict::Forward);
 }
 
 #[test]
@@ -396,18 +362,18 @@ fn malformed_and_bad_checksum_drop_but_arp_forwards() {
     let mut p = pipeline(&[]);
     let mut rep = PipelineReport::default();
     assert_eq!(
-        p.inspect_frame(&[0xaa; 5], 1, &mut rep).verdict,
+        p.inspect_frame(&[0xaa; 5], 1, &mut rep).verdict(),
         PacketVerdict::Drop
     );
     assert_eq!(rep.dropped_malformed, 1);
     let bad = tcp_frame(CLIENT, SERVER, 1, 2, 1, b"x", true);
     assert_eq!(
-        p.inspect_frame(&bad, 1, &mut rep).verdict,
+        p.inspect_frame(&bad, 1, &mut rep).verdict(),
         PacketVerdict::Drop
     );
     assert_eq!(rep.dropped_bad_csum, 1);
     assert_eq!(
-        p.inspect_frame(&arp_frame(), 1, &mut rep).verdict,
+        p.inspect_frame(&arp_frame(), 1, &mut rep).verdict(),
         PacketVerdict::Forward
     );
     assert_eq!(rep.arp_frames, 1);
@@ -431,15 +397,18 @@ fn ssh_banner_rule_drops_via_tunnel_parser_on_live_path() {
         100,
         &mut rep,
     );
-    assert_eq!(out.verdict, PacketVerdict::Drop);
-    assert_eq!(out.offload.expect("offload").action, RuleAction::Drop);
+    assert_eq!(out.verdict(), PacketVerdict::Drop);
+    assert_eq!(
+        out.offload().expect("offload").decision().action,
+        RuleAction::Drop
+    );
     // Non-SSH bytes on port 22 do not match and are allowed.
     let out2 = p.inspect_frame(
         &tcp_frame(CLIENT, SERVER, 50006, 22, 1, b"hello world\r\n", false),
         100,
         &mut rep,
     );
-    assert_eq!(out2.verdict, PacketVerdict::Forward);
+    assert_eq!(out2.verdict(), PacketVerdict::Forward);
 }
 
 fn udp_frame(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
@@ -531,11 +500,14 @@ fn non_quic_udp_enforced_drops_record_decision_and_offload_block() {
     wg_init[0] = 1;
     let wg_pkt = udp_frame(CLIENT, SERVER, 40001, 5353, &wg_init);
     let out = p.inspect_frame(&wg_pkt, 100, &mut rep);
-    assert_eq!(out.verdict, PacketVerdict::Drop);
-    assert_eq!(out.offload.expect("wg offload").action, RuleAction::Drop);
+    assert_eq!(out.verdict(), PacketVerdict::Drop);
+    assert_eq!(
+        out.offload().expect("wg offload").decision().action,
+        RuleAction::Drop
+    );
     let out_repeat = p.inspect_frame(&wg_pkt, 101, &mut rep);
-    assert_eq!(out_repeat.verdict, PacketVerdict::Drop);
-    assert!(out_repeat.offload.is_none());
+    assert_eq!(out_repeat.verdict(), PacketVerdict::Drop);
+    assert!(out_repeat.offload().is_none());
 
     // Real OpenVPN UDP P_CONTROL_HARD_RESET_CLIENT_V2 (14B).
     let ovpn_reset = [
@@ -546,9 +518,9 @@ fn non_quic_udp_enforced_drops_record_decision_and_offload_block() {
         100,
         &mut rep,
     );
-    assert_eq!(ovpn_out.verdict, PacketVerdict::Drop);
+    assert_eq!(ovpn_out.verdict(), PacketVerdict::Drop);
     assert_eq!(
-        ovpn_out.offload.expect("ovpn offload").action,
+        ovpn_out.offload().expect("ovpn offload").decision().action,
         RuleAction::Drop
     );
 
@@ -559,9 +531,9 @@ fn non_quic_udp_enforced_drops_record_decision_and_offload_block() {
         100,
         &mut rep,
     );
-    assert_eq!(fet_out.verdict, PacketVerdict::Drop);
+    assert_eq!(fet_out.verdict(), PacketVerdict::Drop);
     assert_eq!(
-        fet_out.offload.expect("fet offload").action,
+        fet_out.offload().expect("fet offload").decision().action,
         RuleAction::Drop
     );
 
@@ -571,8 +543,8 @@ fn non_quic_udp_enforced_drops_record_decision_and_offload_block() {
         100,
         &mut rep,
     );
-    assert_eq!(shadow_out.verdict, PacketVerdict::Forward);
-    assert!(shadow_out.offload.is_none());
+    assert_eq!(shadow_out.verdict(), PacketVerdict::Forward);
+    assert!(shadow_out.offload().is_none());
 
     // Benign non-matching UDP must forward without allocating/offloading unconfirmed ALLOW.
     let benign_out = p.inspect_frame(
@@ -580,8 +552,8 @@ fn non_quic_udp_enforced_drops_record_decision_and_offload_block() {
         100,
         &mut rep,
     );
-    assert_eq!(benign_out.verdict, PacketVerdict::Forward);
-    assert!(benign_out.offload.is_none());
+    assert_eq!(benign_out.verdict(), PacketVerdict::Forward);
+    assert!(benign_out.offload().is_none());
 }
 
 fn build_dns_query(txid: u16, qname: &str) -> Vec<u8> {
@@ -642,12 +614,12 @@ fn standalone_dns_mismatch_rule_extracts_tls_and_http_domains() {
     let r = build_dns_a_response(0x4242, "good.corp.test", SERVER, 60);
     assert_eq!(
         p.inspect_frame(&udp_frame(CLIENT, SERVER, 53000, 53, &q), 100, &mut rep)
-            .verdict,
+            .verdict(),
         PacketVerdict::Forward
     );
     assert_eq!(
         p.inspect_frame(&udp_frame(SERVER, CLIENT, 53, 53000, &r), 100, &mut rep)
-            .verdict,
+            .verdict(),
         PacketVerdict::Forward
     );
     assert_eq!(rep.dns_cache_inserts, 1);
@@ -659,7 +631,7 @@ fn standalone_dns_mismatch_rule_extracts_tls_and_http_domains() {
         101,
         &mut rep,
     );
-    assert_eq!(out_good.verdict, PacketVerdict::Forward);
+    assert_eq!(out_good.verdict(), PacketVerdict::Forward);
 
     // 2. Mismatched TLS ClientHello -> Drop + offload Drop.
     let bad_ch = client_hello_record("fronting.evil.test");
@@ -668,9 +640,9 @@ fn standalone_dns_mismatch_rule_extracts_tls_and_http_domains() {
         101,
         &mut rep,
     );
-    assert_eq!(out_bad.verdict, PacketVerdict::Drop);
+    assert_eq!(out_bad.verdict(), PacketVerdict::Drop);
     assert_eq!(
-        out_bad.offload.expect("tls offload").action,
+        out_bad.offload().expect("tls offload").decision().action,
         RuleAction::Drop
     );
 
@@ -681,8 +653,8 @@ fn standalone_dns_mismatch_rule_extracts_tls_and_http_domains() {
         101,
         &mut rep,
     );
-    assert_eq!(s1.verdict, PacketVerdict::Forward);
-    assert!(s1.offload.is_none());
+    assert_eq!(s1.verdict(), PacketVerdict::Forward);
+    assert!(s1.offload().is_none());
     let s2 = p.inspect_frame(
         &tcp_frame(
             CLIENT,
@@ -696,9 +668,9 @@ fn standalone_dns_mismatch_rule_extracts_tls_and_http_domains() {
         101,
         &mut rep,
     );
-    assert_eq!(s2.verdict, PacketVerdict::Drop);
+    assert_eq!(s2.verdict(), PacketVerdict::Drop);
     assert_eq!(
-        s2.offload.expect("split tls offload").action,
+        s2.offload().expect("split tls offload").decision().action,
         RuleAction::Drop
     );
 
@@ -709,9 +681,9 @@ fn standalone_dns_mismatch_rule_extracts_tls_and_http_domains() {
         101,
         &mut rep,
     );
-    assert_eq!(out_http.verdict, PacketVerdict::Drop);
+    assert_eq!(out_http.verdict(), PacketVerdict::Drop);
     assert_eq!(
-        out_http.offload.expect("http offload").action,
+        out_http.offload().expect("http offload").decision().action,
         RuleAction::Drop
     );
 
@@ -729,7 +701,7 @@ fn standalone_dns_mismatch_rule_extracts_tls_and_http_domains() {
         101,
         &mut rep,
     );
-    assert_eq!(out_ssh.verdict, PacketVerdict::Forward);
+    assert_eq!(out_ssh.verdict(), PacketVerdict::Forward);
 }
 
 fn push_dnssec_opt(buf: &mut Vec<u8>, do_bit: bool) {
@@ -843,13 +815,13 @@ fn dnssec_metadata_and_symbolic_qtypes_work_end_to_end_on_udp_and_tcp() {
     let q_cd = build_dnssec_query(0x1001, "sec.corp.test", 1, true, true);
     assert_eq!(
         p.inspect_frame(&udp_frame(CLIENT, SERVER, 53101, 53, &q_cd), 100, &mut rep)
-            .verdict,
+            .verdict(),
         PacketVerdict::Drop
     );
     let q_ok = build_dnssec_query(0x1002, "sec.corp.test", 1, false, true);
     assert_eq!(
         p.inspect_frame(&udp_frame(CLIENT, SERVER, 53102, 53, &q_ok), 100, &mut rep)
-            .verdict,
+            .verdict(),
         PacketVerdict::Forward
     );
 
@@ -861,7 +833,7 @@ fn dnssec_metadata_and_symbolic_qtypes_work_end_to_end_on_udp_and_tcp() {
             100,
             &mut rep
         )
-        .verdict,
+        .verdict(),
         PacketVerdict::Drop
     );
 
@@ -873,7 +845,7 @@ fn dnssec_metadata_and_symbolic_qtypes_work_end_to_end_on_udp_and_tcp() {
             100,
             &mut rep
         )
-        .verdict,
+        .verdict(),
         PacketVerdict::Drop
     );
     assert_eq!(rep.dns_cache_inserts, 1);
@@ -886,7 +858,7 @@ fn dnssec_metadata_and_symbolic_qtypes_work_end_to_end_on_udp_and_tcp() {
             100,
             &mut rep
         )
-        .verdict,
+        .verdict(),
         PacketVerdict::Forward
     );
 
@@ -900,8 +872,8 @@ fn dnssec_metadata_and_symbolic_qtypes_work_end_to_end_on_udp_and_tcp() {
         101,
         &mut rep,
     );
-    assert_eq!(q_tcp_signed.verdict, PacketVerdict::Forward);
-    assert!(q_tcp_signed.offload.is_none());
+    assert_eq!(q_tcp_signed.verdict(), PacketVerdict::Forward);
+    assert!(q_tcp_signed.offload().is_none());
 
     let mut tcp_signed = Vec::with_capacity(2 + r_signed.len());
     tcp_signed.extend_from_slice(&(r_signed.len() as u16).to_be_bytes());
@@ -911,11 +883,12 @@ fn dnssec_metadata_and_symbolic_qtypes_work_end_to_end_on_udp_and_tcp() {
         101,
         &mut rep,
     );
-    assert_eq!(r_tcp_signed.verdict, PacketVerdict::Drop);
+    assert_eq!(r_tcp_signed.verdict(), PacketVerdict::Drop);
     assert_eq!(
         r_tcp_signed
-            .offload
+            .offload()
             .expect("tcp signed drop offload")
+            .decision()
             .action,
         RuleAction::Drop
     );
@@ -926,8 +899,8 @@ fn dnssec_metadata_and_symbolic_qtypes_work_end_to_end_on_udp_and_tcp() {
         101,
         &mut rep,
     );
-    assert_eq!(q_tcp_unsigned.verdict, PacketVerdict::Forward);
-    assert!(q_tcp_unsigned.offload.is_none());
+    assert_eq!(q_tcp_unsigned.verdict(), PacketVerdict::Forward);
+    assert!(q_tcp_unsigned.offload().is_none());
 
     let mut tcp_unsigned = Vec::with_capacity(2 + r_unsigned.len());
     tcp_unsigned.extend_from_slice(&(r_unsigned.len() as u16).to_be_bytes());
@@ -937,8 +910,8 @@ fn dnssec_metadata_and_symbolic_qtypes_work_end_to_end_on_udp_and_tcp() {
         101,
         &mut rep,
     );
-    assert_eq!(r_tcp_unsigned.verdict, PacketVerdict::Forward);
-    assert!(r_tcp_unsigned.offload.is_none());
+    assert_eq!(r_tcp_unsigned.verdict(), PacketVerdict::Forward);
+    assert!(r_tcp_unsigned.offload().is_none());
 }
 
 #[test]
@@ -1053,9 +1026,13 @@ fn plugin_dispatcher_is_lazy_supports_udp_drop_tcp_need_more_and_reset_flow() {
         10,
         &mut rep,
     );
-    assert_eq!(out_udp.verdict, PacketVerdict::Drop);
+    assert_eq!(out_udp.verdict(), PacketVerdict::Drop);
     assert_eq!(
-        out_udp.offload.expect("udp plugin offload").action,
+        out_udp
+            .offload()
+            .expect("udp plugin offload")
+            .decision()
+            .action,
         RuleAction::Drop
     );
 
@@ -1064,16 +1041,19 @@ fn plugin_dispatcher_is_lazy_supports_udp_drop_tcp_need_more_and_reset_flow() {
         10,
         &mut rep,
     );
-    assert_eq!(seg1.verdict, PacketVerdict::Forward);
-    assert!(seg1.offload.is_none());
+    assert_eq!(seg1.verdict(), PacketVerdict::Forward);
+    assert!(seg1.offload().is_none());
     let seg2 = p.inspect_frame(
         &tcp_frame(CLIENT, SERVER, 52001, 9000, 5, b"2", false),
         10,
         &mut rep,
     );
-    assert_eq!(seg2.verdict, PacketVerdict::Drop);
+    assert_eq!(seg2.verdict(), PacketVerdict::Drop);
     assert_eq!(
-        seg2.offload.expect("tcp plugin offload").action,
+        seg2.offload()
+            .expect("tcp plugin offload")
+            .decision()
+            .action,
         RuleAction::Drop
     );
 
@@ -1090,9 +1070,13 @@ fn plugin_dispatcher_is_lazy_supports_udp_drop_tcp_need_more_and_reset_flow() {
         10,
         &mut rep,
     );
-    assert_eq!(seg2_bad.verdict, PacketVerdict::Drop);
+    assert_eq!(seg2_bad.verdict(), PacketVerdict::Drop);
     assert_eq!(
-        seg2_bad.offload.expect("tcp plugin offload").action,
+        seg2_bad
+            .offload()
+            .expect("tcp plugin offload")
+            .decision()
+            .action,
         RuleAction::Drop
     );
 }
@@ -1234,19 +1218,19 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
     let mut rep = PipelineReport::default();
     let syn_bad = tcp_syn_frame_with_opts(CLIENT, SERVER, 51001, 443, 1, 64240, &linux_opts, &[]);
     let out_bad = p.inspect_frame(&syn_bad, 10, &mut rep);
-    assert_eq!(out_bad.verdict, PacketVerdict::Drop);
-    let off = out_bad.offload.expect("SYN JA4T drop must offload");
-    assert_eq!(off.action, RuleAction::Drop);
-    assert_ne!(off.decision.ja4t_hash, 0);
+    assert_eq!(out_bad.verdict(), PacketVerdict::Drop);
+    let off = out_bad.offload().expect("SYN JA4T drop must offload");
+    assert_eq!(off.decision().action, RuleAction::Drop);
+    assert_ne!(off.decision().ja4t_hash, 0);
     assert_eq!(
         p.flow_entry(&key(51001, 443)).unwrap().meta.ja4t_hash,
-        off.decision.ja4t_hash
+        off.decision().ja4t_hash
     );
 
     let syn_good = tcp_syn_frame_with_opts(CLIENT, SERVER, 51002, 443, 1, 65535, &mac_opts, &[]);
     let out_good = p.inspect_frame(&syn_good, 10, &mut rep);
-    assert_eq!(out_good.verdict, PacketVerdict::Forward);
-    assert!(out_good.offload.is_none());
+    assert_eq!(out_good.verdict(), PacketVerdict::Forward);
+    assert!(out_good.offload().is_none());
 
     // 2. Priority inversion guard: p10 allows vip.test (FACT_TLS), p20 drops linux JA4T.
     // On bare SYN, p10 cannot be decided yet => MUST stay Pending instead of matching p20 DROP!
@@ -1280,8 +1264,8 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
     ]);
     let syn_vip = tcp_syn_frame_with_opts(CLIENT, SERVER, 51003, 443, 1, 64240, &linux_opts, &[]);
     let o_syn_vip = p_prio.inspect_frame(&syn_vip, 10, &mut rep);
-    assert_eq!(o_syn_vip.verdict, PacketVerdict::Forward);
-    assert!(o_syn_vip.offload.is_none());
+    assert_eq!(o_syn_vip.verdict(), PacketVerdict::Forward);
+    assert!(o_syn_vip.offload().is_none());
 
     let vip_ch = client_hello_record("vip.test");
     let o_vip_ch = p_prio.inspect_frame(
@@ -1289,7 +1273,7 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
         10,
         &mut rep,
     );
-    assert_eq!(o_vip_ch.verdict, PacketVerdict::Forward);
+    assert_eq!(o_vip_ch.verdict(), PacketVerdict::Forward);
     // Confirm ACK triggers ALLOW offload
     let o_vip_ack = p_prio.inspect_frame(
         &tcp_ack_frame(
@@ -1306,7 +1290,11 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
         &mut rep,
     );
     assert_eq!(
-        o_vip_ack.offload.expect("vip allow offload").action,
+        o_vip_ack
+            .offload()
+            .expect("vip allow offload")
+            .decision()
+            .action,
         RuleAction::Allow
     );
 
@@ -1314,7 +1302,7 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
     let syn_nonvip =
         tcp_syn_frame_with_opts(CLIENT, SERVER, 51004, 443, 1, 64240, &linux_opts, &[]);
     assert_eq!(
-        p_prio.inspect_frame(&syn_nonvip, 10, &mut rep).verdict,
+        p_prio.inspect_frame(&syn_nonvip, 10, &mut rep).verdict(),
         PacketVerdict::Forward
     );
     let other_ch = client_hello_record("other.test");
@@ -1325,7 +1313,7 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
                 10,
                 &mut rep
             )
-            .verdict,
+            .verdict(),
         PacketVerdict::Drop
     );
 
@@ -1360,7 +1348,7 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
     ]);
     let syn_mac = tcp_syn_frame_with_opts(CLIENT, SERVER, 51005, 443, 1, 65535, &mac_opts, &[]);
     assert_eq!(
-        p_neg.inspect_frame(&syn_mac, 10, &mut rep).verdict,
+        p_neg.inspect_frame(&syn_mac, 10, &mut rep).verdict(),
         PacketVerdict::Forward
     );
     let good_ch = client_hello_record("good.test");
@@ -1371,12 +1359,12 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
                 10,
                 &mut rep
             )
-            .verdict,
+            .verdict(),
         PacketVerdict::Forward
     );
     let syn_mac2 = tcp_syn_frame_with_opts(CLIENT, SERVER, 51006, 443, 1, 65535, &mac_opts, &[]);
     assert_eq!(
-        p_neg.inspect_frame(&syn_mac2, 10, &mut rep).verdict,
+        p_neg.inspect_frame(&syn_mac2, 10, &mut rep).verdict(),
         PacketVerdict::Forward
     );
     let evil_ch = client_hello_record("evil.test");
@@ -1387,7 +1375,7 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
                 10,
                 &mut rep
             )
-            .verdict,
+            .verdict(),
         PacketVerdict::Drop
     );
 
@@ -1409,13 +1397,16 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
             true,
         )
         .expect("insert ja4t dataset");
-    p_ds.replace_datasets(std::sync::Arc::new(store));
+    p_ds.install_snapshot(
+        p_ds.snapshot().with_datasets(store),
+        FlowInvalidation::PendingAllows,
+    );
     assert_eq!(
-        p_ds.inspect_frame(&syn_bad, 10, &mut rep).verdict,
+        p_ds.inspect_frame(&syn_bad, 10, &mut rep).verdict(),
         PacketVerdict::Drop
     );
     assert_eq!(
-        p_ds.inspect_frame(&syn_good, 10, &mut rep).verdict,
+        p_ds.inspect_frame(&syn_good, 10, &mut rep).verdict(),
         PacketVerdict::Forward
     );
 
@@ -1430,7 +1421,7 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
     for port in 52000u16..52100 {
         let syn = tcp_syn_frame_with_opts(CLIENT, SERVER, port, 443, 1, 64240, &linux_opts, &[]);
         assert_eq!(
-            p_no_ja4t.inspect_frame(&syn, 10, &mut rep).verdict,
+            p_no_ja4t.inspect_frame(&syn, 10, &mut rep).verdict(),
             PacketVerdict::Forward
         );
     }
@@ -1489,7 +1480,7 @@ fn ndp_rogue_ra_mac_spoof_slaac_rdnss_target_ip_and_redirect() {
             10,
             &mut rep
         )
-        .verdict,
+        .verdict(),
         PacketVerdict::Forward
     );
 
@@ -1504,7 +1495,7 @@ fn ndp_rogue_ra_mac_spoof_slaac_rdnss_target_ip_and_redirect() {
             10,
             &mut rep
         )
-        .verdict,
+        .verdict(),
         PacketVerdict::Drop
     );
 
@@ -1515,7 +1506,7 @@ fn ndp_rogue_ra_mac_spoof_slaac_rdnss_target_ip_and_redirect() {
             10,
             &mut rep
         )
-        .verdict,
+        .verdict(),
         PacketVerdict::Drop
     );
 
@@ -1526,7 +1517,7 @@ fn ndp_rogue_ra_mac_spoof_slaac_rdnss_target_ip_and_redirect() {
             10,
             &mut rep
         )
-        .verdict,
+        .verdict(),
         PacketVerdict::Drop
     );
 
@@ -1542,7 +1533,7 @@ fn ndp_rogue_ra_mac_spoof_slaac_rdnss_target_ip_and_redirect() {
             10,
             &mut rep
         )
-        .verdict,
+        .verdict(),
         PacketVerdict::Drop
     );
 
@@ -1567,7 +1558,7 @@ fn ndp_rogue_ra_mac_spoof_slaac_rdnss_target_ip_and_redirect() {
             10,
             &mut rep
         )
-        .verdict,
+        .verdict(),
         PacketVerdict::Drop
     );
 }
@@ -1630,14 +1621,14 @@ fn gre_ipip_decapsulation_suppresses_l0_offload_and_drops_three_layer_tunnels() 
     // Inner evil.test inside GRE dropped with offload == None
     let gre_evil = wrap_ipv4_tunnel(outer_a, outer_b, 47, &gre_wrap_ip(None, evil_ip));
     let o_evil = p.inspect_frame(&gre_evil, 10, &mut rep);
-    assert_eq!(o_evil.verdict, PacketVerdict::Drop);
-    assert!(o_evil.offload.is_none());
+    assert_eq!(o_evil.verdict(), PacketVerdict::Drop);
+    assert!(o_evil.offload().is_none());
 
     // Inner good.test inside same GRE passes with offload == None (even after peer ACK!)
     let gre_good = wrap_ipv4_tunnel(outer_a, outer_b, 47, &gre_wrap_ip(None, good_ip));
     let o_good = p.inspect_frame(&gre_good, 10, &mut rep);
-    assert_eq!(o_good.verdict, PacketVerdict::Forward);
-    assert!(o_good.offload.is_none());
+    assert_eq!(o_good.verdict(), PacketVerdict::Forward);
+    assert!(o_good.offload().is_none());
     let ack_eth = tcp_ack_frame(
         SERVER,
         CLIENT,
@@ -1650,20 +1641,20 @@ fn gre_ipip_decapsulation_suppresses_l0_offload_and_drops_three_layer_tunnels() 
     );
     let gre_ack = wrap_ipv4_tunnel(outer_b, outer_a, 47, &gre_wrap_ip(None, &ack_eth[14..]));
     let o_ack = p.inspect_frame(&gre_ack, 10, &mut rep);
-    assert_eq!(o_ack.verdict, PacketVerdict::Forward);
-    assert!(o_ack.offload.is_none());
+    assert_eq!(o_ack.verdict(), PacketVerdict::Forward);
+    assert!(o_ack.offload().is_none());
 
     // GRE with key == 42 dropped
     let gre_k42 = wrap_ipv4_tunnel(outer_a, outer_b, 47, &gre_wrap_ip(Some(42), good_ip));
     assert_eq!(
-        p.inspect_frame(&gre_k42, 10, &mut rep).verdict,
+        p.inspect_frame(&gre_k42, 10, &mut rep).verdict(),
         PacketVerdict::Drop
     );
 
     // Outer source CIDR match dropped
     let ipip_bad_src = wrap_ipv4_tunnel([198, 51, 100, 9], outer_b, 4, good_ip);
     assert_eq!(
-        p.inspect_frame(&ipip_bad_src, 10, &mut rep).verdict,
+        p.inspect_frame(&ipip_bad_src, 10, &mut rep).verdict(),
         PacketVerdict::Drop
     );
 
@@ -1672,7 +1663,7 @@ fn gre_ipip_decapsulation_suppresses_l0_offload_and_drops_three_layer_tunnels() 
     let mid = wrap_ipv4_tunnel([10, 9, 0, 1], [10, 9, 0, 2], 47, &inner_gre);
     let two_layer = wrap_ipv4_tunnel(outer_a, outer_b, 4, &mid[14..]);
     assert_eq!(
-        p.inspect_frame(&two_layer, 10, &mut rep).verdict,
+        p.inspect_frame(&two_layer, 10, &mut rep).verdict(),
         PacketVerdict::Drop
     );
 
@@ -1681,8 +1672,8 @@ fn gre_ipip_decapsulation_suppresses_l0_offload_and_drops_three_layer_tunnels() 
     let l2 = wrap_ipv4_tunnel([10, 8, 0, 1], [10, 8, 0, 2], 4, &mid[14..]);
     let l3 = wrap_ipv4_tunnel(outer_a, outer_b, 4, &l2[14..]);
     let o_l3 = p_allow.inspect_frame(&l3, 10, &mut rep);
-    assert_eq!(o_l3.verdict, PacketVerdict::Drop);
-    assert!(o_l3.offload.is_none());
+    assert_eq!(o_l3.verdict(), PacketVerdict::Drop);
+    assert!(o_l3.offload().is_none());
     assert_eq!(rep.dropped_malformed, 1);
 
     // Untunneled allowed flow must NOT let a colliding inner 5-tuple in GRE(key=42) bypass,
@@ -1697,7 +1688,7 @@ fn gre_ipip_decapsulation_suppresses_l0_offload_and_drops_three_layer_tunnels() 
         false,
     );
     let o_untun = p.inspect_frame(&untun_eth, 10, &mut rep);
-    assert_eq!(o_untun.verdict, PacketVerdict::Forward);
+    assert_eq!(o_untun.verdict(), PacketVerdict::Forward);
     let untun_ack = tcp_ack_frame(
         SERVER,
         CLIENT,
@@ -1711,8 +1702,9 @@ fn gre_ipip_decapsulation_suppresses_l0_offload_and_drops_three_layer_tunnels() 
     let o_untun_ack = p.inspect_frame(&untun_ack, 10, &mut rep);
     assert_eq!(
         o_untun_ack
-            .offload
+            .offload()
             .expect("untunneled allow offload")
+            .decision()
             .action,
         RuleAction::Allow
     );
@@ -1723,11 +1715,11 @@ fn gre_ipip_decapsulation_suppresses_l0_offload_and_drops_three_layer_tunnels() 
         &gre_wrap_ip(Some(42), &untun_eth[14..]),
     );
     let o_col = p.inspect_frame(&colliding_gre_k42, 10, &mut rep);
-    assert_eq!(o_col.verdict, PacketVerdict::Drop);
-    assert!(o_col.offload.is_none());
+    assert_eq!(o_col.verdict(), PacketVerdict::Drop);
+    assert!(o_col.offload().is_none());
     let o_untun_after = p.inspect_frame(&untun_eth, 10, &mut rep);
-    assert_eq!(o_untun_after.verdict, PacketVerdict::Forward);
-    assert!(o_untun_after.offload.is_none());
+    assert_eq!(o_untun_after.verdict(), PacketVerdict::Forward);
+    assert!(o_untun_after.offload().is_none());
 }
 
 #[test]
@@ -1744,7 +1736,7 @@ fn http_smuggling_signals_keepalive_req2_and_directional_endpoints() {
         "http.host_conflict || http.cl_te_conflict || http.invalid_ctl || http.path_traversal",
         RuleMode::Enforce,
     )]);
-    let mut rep = PipelineReport::default();
+    let mut rep = PipelineReport::recording();
 
     // 1. Benign /api/v1/../v2 passes without evasion signals.
     let benign = b"GET /api/v1/../v2 HTTP/1.1\r\nHost: app.test\r\n\r\n";
@@ -1753,9 +1745,9 @@ fn http_smuggling_signals_keepalive_req2_and_directional_endpoints() {
         10,
         &mut rep,
     );
-    assert_eq!(o_benign.verdict, PacketVerdict::Forward);
-    assert!(o_benign.offload.is_none());
-    let d_benign = rep.decisions.last().expect("benign decision");
+    assert_eq!(o_benign.verdict(), PacketVerdict::Forward);
+    assert!(o_benign.offload().is_none());
+    let d_benign = rep.decisions().last().expect("benign decision");
     assert_eq!(d_benign.evasion_signals, 0);
 
     // 2. HTTP/1.1 Keep-Alive Request #2 CL.TE smuggling is caught on the same TCP flow.
@@ -1773,8 +1765,8 @@ fn http_smuggling_signals_keepalive_req2_and_directional_endpoints() {
         10,
         &mut rep,
     );
-    assert_eq!(o_req2.verdict, PacketVerdict::Drop);
-    let d_req2 = rep.decisions.last().expect("req2 decision");
+    assert_eq!(o_req2.verdict(), PacketVerdict::Drop);
+    let d_req2 = rep.decisions().last().expect("req2 decision");
     assert_ne!(
         d_req2.evasion_signals & EVASION_SIGNAL_HTTP_CL_TE_CONFLICT,
         0
@@ -1804,8 +1796,8 @@ fn http_smuggling_signals_keepalive_req2_and_directional_endpoints() {
             10,
             &mut rep,
         );
-        assert_eq!(out.verdict, PacketVerdict::Drop);
-        let d = rep.decisions.last().expect("smuggle decision");
+        assert_eq!(out.verdict(), PacketVerdict::Drop);
+        let d = rep.decisions().last().expect("smuggle decision");
         assert_ne!(d.evasion_signals & expected_bit, 0);
     }
 
@@ -1818,8 +1810,8 @@ fn http_smuggling_signals_keepalive_req2_and_directional_endpoints() {
         10,
         &mut rep,
     );
-    assert_eq!(out_rev.verdict, PacketVerdict::Drop);
-    let d_rev = rep.decisions.last().expect("reverse decision");
+    assert_eq!(out_rev.verdict(), PacketVerdict::Drop);
+    let d_rev = rep.decisions().last().expect("reverse decision");
     assert!(!d_rev.src_is_ep0);
     let (s_ip, d_ip, s_port, d_port) = d_rev.directional_endpoints();
     assert_eq!(&s_ip[..4], &rev_src);
@@ -1903,37 +1895,37 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
     )
     .expect("compile default-deny");
     let mut p_drop = InspectionPipeline::new(drop_pol, &PipelineConfig::default());
-    let mut rep = PipelineReport::default();
+    let mut rep = PipelineReport::recording();
 
     // 1. Bare SYN to disallowed port 23 drops immediately with zero FlowSlab allocation or offload.
     let syn_23 = tcp_syn_frame_with_opts(CLIENT, SERVER, 50001, 23, 1, 64240, &[], &[]);
     let out_23 = p_drop.inspect_frame(&syn_23, 10, &mut rep);
-    assert_eq!(out_23.verdict, PacketVerdict::Drop);
-    assert!(out_23.offload.is_none());
+    assert_eq!(out_23.verdict(), PacketVerdict::Drop);
+    assert!(out_23.offload().is_none());
     assert_eq!(p_drop.active_flows(), 0);
-    let d_23 = rep.decisions.last().expect("syn 23 decision");
+    let d_23 = rep.decisions().last().expect("syn 23 decision");
     assert_eq!(d_23.action, RuleAction::Drop);
     assert_eq!(d_23.mode, RuleMode::Enforce);
-    assert_eq!(d_23.matched_rule_id, None);
+    assert_eq!(d_23.matched_rule_index, None);
 
     // 2. Bare SYN to port 80 from unauthorized src.ip drops immediately on pure L3/L4 evaluation.
     let syn_80_bad = tcp_syn_frame_with_opts([10, 0, 0, 99], SERVER, 50002, 80, 1, 64240, &[], &[]);
     let out_80_bad = p_drop.inspect_frame(&syn_80_bad, 10, &mut rep);
-    assert_eq!(out_80_bad.verdict, PacketVerdict::Drop);
-    assert!(out_80_bad.offload.is_none());
+    assert_eq!(out_80_bad.verdict(), PacketVerdict::Drop);
+    assert!(out_80_bad.offload().is_none());
     assert_eq!(p_drop.active_flows(), 0);
 
     // 3. Bare SYN to port 443 forwards without FlowSlab allocation; ClientHello decides allow/drop.
     let syn_443 = tcp_syn_frame_with_opts(CLIENT, SERVER, 50003, 443, 1, 64240, &[], &[]);
     let out_syn_443 = p_drop.inspect_frame(&syn_443, 10, &mut rep);
-    assert_eq!(out_syn_443.verdict, PacketVerdict::Forward);
+    assert_eq!(out_syn_443.verdict(), PacketVerdict::Forward);
     assert_eq!(p_drop.active_flows(), 0);
 
     let good_ch = client_hello_record("good.example");
     let ch_good_f = tcp_frame(CLIENT, SERVER, 50003, 443, 2, &good_ch, false);
     let o_good = p_drop.inspect_frame(&ch_good_f, 10, &mut rep);
-    assert_eq!(o_good.verdict, PacketVerdict::Forward);
-    assert!(o_good.offload.is_none()); // deferred until peer confirms
+    assert_eq!(o_good.verdict(), PacketVerdict::Forward);
+    assert!(o_good.offload().is_none()); // deferred until peer confirms
     let confirm = tcp_ack_frame(
         SERVER,
         CLIENT,
@@ -1945,26 +1937,29 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
         &[],
     );
     let o_confirm = p_drop.inspect_frame(&confirm, 10, &mut rep);
-    assert_eq!(o_confirm.verdict, PacketVerdict::Forward);
-    assert_eq!(o_confirm.offload.unwrap().action, RuleAction::Allow);
+    assert_eq!(o_confirm.verdict(), PacketVerdict::Forward);
+    assert_eq!(
+        o_confirm.offload().unwrap().decision().action,
+        RuleAction::Allow
+    );
 
     let bad_ch = client_hello_record("bad.example");
     let ch_bad_f = tcp_frame(CLIENT, SERVER, 50004, 443, 2, &bad_ch, false);
     let o_bad = p_drop.inspect_frame(&ch_bad_f, 10, &mut rep);
-    assert_eq!(o_bad.verdict, PacketVerdict::Drop);
-    assert_eq!(o_bad.offload.unwrap().action, RuleAction::Drop);
+    assert_eq!(o_bad.verdict(), PacketVerdict::Drop);
+    assert_eq!(o_bad.offload().unwrap().decision().action, RuleAction::Drop);
 
     // 4. Disallowed UDP/9999 and ICMP drop; valid UDP/53 DNS and ARP forward.
     assert_eq!(
         p_drop
             .inspect_frame(&udp_frame(CLIENT, SERVER, 50005, 9999, b"hi"), 10, &mut rep)
-            .verdict,
+            .verdict(),
         PacketVerdict::Drop
     );
     assert_eq!(
         p_drop
             .inspect_frame(&icmpv4_echo_frame(CLIENT, SERVER), 10, &mut rep)
-            .verdict,
+            .verdict(),
         PacketVerdict::Drop
     );
     let dns_q = build_dns_query(0x1234, "example.com");
@@ -1975,11 +1970,11 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
                 10,
                 &mut rep
             )
-            .verdict,
+            .verdict(),
         PacketVerdict::Forward
     );
     assert_eq!(
-        p_drop.inspect_frame(&arp_frame(), 10, &mut rep).verdict,
+        p_drop.inspect_frame(&arp_frame(), 10, &mut rep).verdict(),
         PacketVerdict::Forward
     );
 
@@ -1987,25 +1982,25 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
     let shadow_pol = PolicyCompiler::compile(&[allow_sni, allow_dns], RuleAction::ShadowLog)
         .expect("compile default-shadow");
     let mut p_shadow = InspectionPipeline::new(shadow_pol, &PipelineConfig::default());
-    rep.decisions.clear();
+    rep.clear_decisions();
     let o_sh_tcp = p_shadow.inspect_frame(
         &tcp_frame(CLIENT, SERVER, 51001, 23, 1, b"USER root\r\n", false),
         10,
         &mut rep,
     );
-    assert_eq!(o_sh_tcp.verdict, PacketVerdict::Forward);
-    assert!(o_sh_tcp.offload.is_none());
-    let d_sh = rep.decisions.last().expect("shadow decision");
+    assert_eq!(o_sh_tcp.verdict(), PacketVerdict::Forward);
+    assert!(o_sh_tcp.offload().is_none());
+    let d_sh = rep.decisions().last().expect("shadow decision");
     assert_eq!(d_sh.action, RuleAction::ShadowLog);
     assert_eq!(d_sh.mode, RuleMode::Shadow);
-    assert_eq!(d_sh.matched_rule_id, None);
+    assert_eq!(d_sh.matched_rule_index, None);
 
-    rep.decisions.clear();
+    rep.clear_decisions();
     let o_sh_udp =
         p_shadow.inspect_frame(&udp_frame(CLIENT, SERVER, 51002, 9999, b"hi"), 10, &mut rep);
-    assert_eq!(o_sh_udp.verdict, PacketVerdict::Forward);
-    assert!(o_sh_udp.offload.is_none());
-    let d_sh_u = rep.decisions.last().expect("shadow udp decision");
+    assert_eq!(o_sh_udp.verdict(), PacketVerdict::Forward);
+    assert!(o_sh_udp.offload().is_none());
+    let d_sh_u = rep.decisions().last().expect("shadow udp decision");
     assert_eq!(d_sh_u.action, RuleAction::ShadowLog);
     assert_eq!(d_sh_u.mode, RuleMode::Shadow);
 
@@ -2015,7 +2010,7 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
         10,
         &mut rep,
     );
-    assert_eq!(o_sh_good.verdict, PacketVerdict::Forward);
+    assert_eq!(o_sh_good.verdict(), PacketVerdict::Forward);
     let o_sh_conf = p_shadow.inspect_frame(
         &tcp_ack_frame(
             SERVER,
@@ -2030,7 +2025,10 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
         10,
         &mut rep,
     );
-    assert_eq!(o_sh_conf.offload.unwrap().action, RuleAction::Allow);
+    assert_eq!(
+        o_sh_conf.offload().unwrap().decision().action,
+        RuleAction::Allow
+    );
 }
 
 #[test]
@@ -2051,15 +2049,15 @@ fn inspect_ip_packet_mirrors_frame_verdicts_and_partial_l4_csum() {
     let bad_ch = client_hello_record("blocked.example");
     let bad_ip = &tcp_frame(CLIENT, SERVER, 52001, 443, 1, &bad_ch, false)[14..];
     let o_bad = p.inspect_ip_packet(bad_ip, false, 10, &mut rep);
-    assert_eq!(o_bad.verdict, PacketVerdict::Drop);
-    assert_eq!(o_bad.offload.unwrap().action, RuleAction::Drop);
+    assert_eq!(o_bad.verdict(), PacketVerdict::Drop);
+    assert_eq!(o_bad.offload().unwrap().decision().action, RuleAction::Drop);
 
     // 2. Allowed TLS SNI forwards and offloads Allow after peer confirmation ACK.
     let good_ch = client_hello_record("allowed.example");
     let good_ip = &tcp_frame(CLIENT, SERVER, 52002, 443, 1, &good_ch, false)[14..];
     let o_good = p.inspect_ip_packet(good_ip, false, 10, &mut rep);
-    assert_eq!(o_good.verdict, PacketVerdict::Forward);
-    assert!(o_good.offload.is_none());
+    assert_eq!(o_good.verdict(), PacketVerdict::Forward);
+    assert!(o_good.offload().is_none());
     let ack_ip = &tcp_ack_frame(
         SERVER,
         CLIENT,
@@ -2071,8 +2069,11 @@ fn inspect_ip_packet_mirrors_frame_verdicts_and_partial_l4_csum() {
         &[],
     )[14..];
     let o_conf = p.inspect_ip_packet(ack_ip, false, 10, &mut rep);
-    assert_eq!(o_conf.verdict, PacketVerdict::Forward);
-    assert_eq!(o_conf.offload.unwrap().action, RuleAction::Allow);
+    assert_eq!(o_conf.verdict(), PacketVerdict::Forward);
+    assert_eq!(
+        o_conf.offload().unwrap().decision().action,
+        RuleAction::Allow
+    );
 
     // 3. SSH on non-standard port drops via raw L3 path.
     let ssh_ip = &tcp_frame(
@@ -2085,19 +2086,19 @@ fn inspect_ip_packet_mirrors_frame_verdicts_and_partial_l4_csum() {
         false,
     )[14..];
     let o_ssh = p.inspect_ip_packet(ssh_ip, false, 10, &mut rep);
-    assert_eq!(o_ssh.verdict, PacketVerdict::Drop);
-    assert_eq!(o_ssh.offload.unwrap().action, RuleAction::Drop);
+    assert_eq!(o_ssh.verdict(), PacketVerdict::Drop);
+    assert_eq!(o_ssh.offload().unwrap().decision().action, RuleAction::Drop);
 
     // 4. Partial L4 checksum (NFQA_SKB_CSUMNOTREADY) rejected if trust_l4_csum=false, allowed if true.
     let mut bad_l4 = tcp_frame(CLIENT, SERVER, 52004, 443, 1, &good_ch, true)[14..].to_vec();
     let dropped_before = rep.dropped_bad_csum;
     assert_eq!(
-        p.inspect_ip_packet(&bad_l4, false, 10, &mut rep).verdict,
+        p.inspect_ip_packet(&bad_l4, false, 10, &mut rep).verdict(),
         PacketVerdict::Drop
     );
     assert_eq!(rep.dropped_bad_csum, dropped_before + 1);
     assert_eq!(
-        p.inspect_ip_packet(&bad_l4, true, 10, &mut rep).verdict,
+        p.inspect_ip_packet(&bad_l4, true, 10, &mut rep).verdict(),
         PacketVerdict::Forward
     );
 
@@ -2105,7 +2106,7 @@ fn inspect_ip_packet_mirrors_frame_verdicts_and_partial_l4_csum() {
     bad_l4[10] ^= 0xff;
     let dropped_hdr = rep.dropped_bad_csum;
     assert_eq!(
-        p.inspect_ip_packet(&bad_l4, true, 10, &mut rep).verdict,
+        p.inspect_ip_packet(&bad_l4, true, 10, &mut rep).verdict(),
         PacketVerdict::Drop
     );
     assert_eq!(rep.dropped_bad_csum, dropped_hdr + 1);
@@ -2197,20 +2198,23 @@ fn strict_normalization_blocks_low_ttl_decoy_and_anomalies_without_poisoning_sla
         &client_hello_record("blocked.example"),
     );
     assert_eq!(
-        p.inspect_frame(&decoy, 10, &mut rep).verdict,
+        p.inspect_frame(&decoy, 10, &mut rep).verdict(),
         PacketVerdict::Drop
     );
     assert_eq!(rep.dropped_normalized, 1);
     assert_eq!(p.active_flows(), 0);
     assert_eq!(p.active_stage2_slots(), 0);
     let real_out = p.inspect_frame(&real, 10, &mut rep);
-    assert_eq!(real_out.verdict, PacketVerdict::Drop);
-    assert_eq!(real_out.offload.unwrap().action, RuleAction::Drop);
+    assert_eq!(real_out.verdict(), PacketVerdict::Drop);
+    assert_eq!(
+        real_out.offload().unwrap().decision().action,
+        RuleAction::Drop
+    );
 
     // 2. Bare TTL=1 TCP SYN (empty payload, e.g., tcptraceroute) is NOT dropped.
     let syn_ttl1 = custom_tcp_frame((CLIENT, SERVER), (53002, 443), 1, &[], (0, 0x02, &[]), &[]);
     assert_eq!(
-        p.inspect_frame(&syn_ttl1, 10, &mut rep).verdict,
+        p.inspect_frame(&syn_ttl1, 10, &mut rep).verdict(),
         PacketVerdict::Forward
     );
     assert_eq!(rep.dropped_normalized, 1);
@@ -2247,7 +2251,7 @@ fn strict_normalization_blocks_low_ttl_decoy_and_anomalies_without_poisoning_sla
     let flows_before = p.active_flows();
     for (idx, frame) in anomalies.iter().enumerate() {
         assert_eq!(
-            p.inspect_frame(frame, 10, &mut rep).verdict,
+            p.inspect_frame(frame, 10, &mut rep).verdict(),
             PacketVerdict::Drop,
             "anomaly idx={idx}"
         );
@@ -2265,7 +2269,7 @@ fn strict_normalization_blocks_low_ttl_decoy_and_anomalies_without_poisoning_sla
         &[],
     );
     assert_eq!(
-        p.inspect_frame(&accecn, 10, &mut rep).verdict,
+        p.inspect_frame(&accecn, 10, &mut rep).verdict(),
         PacketVerdict::Forward
     );
     assert_eq!(rep.dropped_normalized, 1 + anomalies.len() as u64);
@@ -2287,7 +2291,9 @@ fn strict_normalization_tfo_and_disable_knobs() {
     let mut p_default = InspectionPipeline::new(allow_all.clone(), &PipelineConfig::default());
     let mut rep_default = PipelineReport::default();
     assert_eq!(
-        p_default.inspect_frame(&tfo, 10, &mut rep_default).verdict,
+        p_default
+            .inspect_frame(&tfo, 10, &mut rep_default)
+            .verdict(),
         PacketVerdict::Forward
     );
     assert_eq!(rep_default.dropped_normalized, 0);
@@ -2305,7 +2311,7 @@ fn strict_normalization_tfo_and_disable_knobs() {
     );
     let mut rep_tfo = PipelineReport::default();
     assert_eq!(
-        p_drop_tfo.inspect_frame(&tfo, 10, &mut rep_tfo).verdict,
+        p_drop_tfo.inspect_frame(&tfo, 10, &mut rep_tfo).verdict(),
         PacketVerdict::Drop
     );
     assert_eq!(rep_tfo.dropped_normalized, 1);
@@ -2325,7 +2331,7 @@ fn strict_normalization_tfo_and_disable_knobs() {
     );
     let mut rep_off = PipelineReport::default();
     assert_eq!(
-        p_off.inspect_frame(&syn_fin, 10, &mut rep_off).verdict,
+        p_off.inspect_frame(&syn_fin, 10, &mut rep_off).verdict(),
         PacketVerdict::Forward
     );
     assert_eq!(rep_off.dropped_normalized, 0);

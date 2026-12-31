@@ -4,27 +4,23 @@
 //! `InspectionPipeline` with zero cross-worker locks on the packet hot path, and commits offload
 //! verdicts via `NFQA_MARK` for `nftables` `ct mark` fast-path bypass.
 
+use std::io;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, mpsc};
-use std::thread;
 use std::time::Instant;
 
 use thunderwall_common::FailMode;
-use thunderwall_engine::{
-    FlowOffload, InspectionPipeline, PacketOutcome, PacketVerdict, PipelineReport,
-};
+use thunderwall_engine::{InspectionPipeline, PacketOutcome, PacketVerdict, PipelineReport};
 use thunderwall_io::afxdp_linux::clock_monotonic_ns;
-use thunderwall_io::nfqueue_abi::{
-    NetlinkEvent, NfqueueConfig, NfqueuePacket, parse_netlink_messages,
-};
+use thunderwall_io::nfqueue_abi::{NetlinkEvent, NfqueueConfig, parse_netlink_messages};
 use thunderwall_io::nfqueue_linux::NfqueueSocket;
 use thunderwall_io::parse::IP_PROTO_TCP;
 
 use crate::nft::{AllowGen, AtomicAllowGen, NFQ_MARK_BLOCK, NFQ_MARK_BLOCK_RST};
-use crate::worker::{CommonWorkerConfig, WorkerControlMsg, WorkerCounters, WorkerHandle};
+use crate::worker::{CommonWorkerConfig, ReadySignal, StartingWorker, WorkerCounters, WorkerInbox};
 use crate::worker_common::{
-    drain_worker_control, emit_allow_verdict_if_enabled, emit_verdict_if_enabled,
-    init_worker_pipeline, reap_worker_pipeline,
+    emit_allow_verdict_if_enabled, emit_verdict_if_enabled, init_worker_pipeline,
+    reap_worker_pipeline,
 };
 
 const NFQ_RECV_BUF_LEN: usize = 65_536;
@@ -51,32 +47,28 @@ impl std::fmt::Debug for NfqWorkerParams {
 
 /// Spawns one lock-free `NFQUEUE` worker thread owning its netlink socket and `InspectionPipeline`.
 ///
-/// The queue is bound synchronously before returning so callers can safely install `nftables`
-/// rules immediately after all workers spawn without dropping early packets.
+/// The queue is bound synchronously. Wait for the pipeline and first heartbeat
+/// with [`StartingWorker::wait_all`] before installing nftables rules.
 ///
 /// # Errors
 /// Returns an error if binding the netlink queue or spawning the OS thread fails.
-pub fn spawn_nfq_worker(params: NfqWorkerParams) -> Result<WorkerHandle, String> {
+pub fn spawn_nfq_worker(
+    params: NfqWorkerParams,
+    initial: thunderwall_engine::InspectionSnapshot,
+) -> Result<StartingWorker, String> {
     let worker_id = params.common.worker_id;
     let queue_num = params.queue_num;
     let fail_open = params.fail_mode == FailMode::Open;
     let sock = NfqueueSocket::open(NfqueueConfig::new(queue_num, fail_open))
         .map_err(|e| format!("open NFQUEUE queue {queue_num}: {e}"))?;
 
-    let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(64);
-    let counters = Arc::new(WorkerCounters::default());
-    let counters_worker = Arc::clone(&counters);
-    let name = format!("tw-nfq{worker_id}");
-    let join = thread::Builder::new()
-        .name(name)
-        .spawn(move || run_nfq_worker(&params, sock, &ctrl_rx, &counters_worker))
-        .map_err(|e| format!("spawn nfq worker {worker_id}: {e}"))?;
-    Ok(WorkerHandle {
+    StartingWorker::spawn(
+        &format!("tw-nfq{worker_id}"),
         worker_id,
-        ctrl_tx,
-        counters,
-        join,
-    })
+        move |inbox, counters, ready| {
+            run_nfq_worker(&params, sock, initial, inbox, counters, ready)
+        },
+    )
 }
 
 fn resolve_nfq_verdict(
@@ -84,17 +76,9 @@ fn resolve_nfq_verdict(
     send_rst: bool,
     allow_gen: AllowGen,
 ) -> (bool, Option<u32>) {
-    match (outcome.verdict, outcome.offload.as_ref()) {
-        (
-            PacketVerdict::Drop,
-            Some(
-                off @ FlowOffload {
-                    action: thunderwall_policy::RuleAction::Drop,
-                    ..
-                },
-            ),
-        ) => {
-            let mark = if send_rst && off.flow_key.ip_proto == IP_PROTO_TCP {
+    match (outcome.verdict(), outcome.offload()) {
+        (PacketVerdict::Drop, Some(off)) => {
+            let mark = if send_rst && off.decision().flow_key.ip_proto == IP_PROTO_TCP {
                 NFQ_MARK_BLOCK_RST
             } else {
                 NFQ_MARK_BLOCK
@@ -108,79 +92,78 @@ fn resolve_nfq_verdict(
     }
 }
 
-fn record_nfq_counters(counters: &WorkerCounters, verdict: PacketVerdict, mark: Option<u32>) {
+/// A successful send is the NFQUEUE commit boundary. Netlink submission does
+/// not guarantee that nftables has delivered the packet or generated a reset.
+fn submit_nfq_verdict(
+    pipeline: &mut InspectionPipeline,
+    outcome: &PacketOutcome,
+    params: &NfqWorkerParams,
+    counters: &WorkerCounters,
+    send: impl FnOnce(bool, Option<u32>) -> io::Result<()>,
+) -> io::Result<()> {
     counters.rx_packets.fetch_add(1, Ordering::Relaxed);
-    if matches!(verdict, PacketVerdict::Drop | PacketVerdict::Hold) {
+    let (accept, mark) =
+        resolve_nfq_verdict(outcome, params.common.send_rst, params.allow_gen.load());
+    if let Err(err) = send(accept, mark) {
+        counters.verdict_errors.fetch_add(1, Ordering::Relaxed);
+        pipeline.abort_delivery(outcome);
+        return Err(err);
+    }
+    if outcome.verdict() == PacketVerdict::Forward {
+        counters.tx_packets.fetch_add(1, Ordering::Relaxed);
+    } else {
         counters.drop_packets.fetch_add(1, Ordering::Relaxed);
         if mark == Some(NFQ_MARK_BLOCK_RST) {
-            counters.rst_sent.fetch_add(1, Ordering::Relaxed);
+            counters.rst_requested.fetch_add(1, Ordering::Relaxed);
         }
-    } else {
-        counters.tx_packets.fetch_add(1, Ordering::Relaxed);
     }
-}
-
-fn handle_nfq_packet(
-    pkt: &NfqueuePacket<'_>,
-    params: &NfqWorkerParams,
-    pipeline: &mut InspectionPipeline,
-    report: &mut PipelineReport,
-    now_sec: u32,
-    counters: &WorkerCounters,
-) -> (bool, Option<u32>) {
-    // Keep report.decisions bounded in long-running workers; verdict emission reads outcome.decision.
-    report.decisions.clear();
-    let outcome = pipeline.inspect_ip_packet(pkt.payload, pkt.csum_not_ready(), now_sec, report);
-    let decision = outcome.decision.as_ref();
-    let allow_pending = decision.is_some_and(|d| pipeline.is_flow_allow_pending(&d.flow_key));
     emit_verdict_if_enabled(
-        &outcome,
-        decision,
-        allow_pending,
+        pipeline,
+        outcome,
         #[cfg(feature = "rpc")]
         params.common.telemetry_ring.as_deref(),
     );
-    if outcome.verdict == PacketVerdict::Forward
-        && let Some(off) = outcome.offload.as_ref()
+    if outcome.verdict() == PacketVerdict::Forward
+        && let Some(off) = outcome.offload()
     {
         emit_allow_verdict_if_enabled(
+            pipeline,
             off,
             #[cfg(feature = "rpc")]
             params.common.telemetry_ring.as_deref(),
         );
     }
 
-    let (accept, mark) =
-        resolve_nfq_verdict(&outcome, params.common.send_rst, params.allow_gen.load());
-    record_nfq_counters(counters, outcome.verdict, mark);
-    (accept, mark)
+    Ok(())
 }
 
 fn run_nfq_worker(
     params: &NfqWorkerParams,
     mut sock: NfqueueSocket,
-    ctrl_rx: &mpsc::Receiver<WorkerControlMsg>,
+    initial: thunderwall_engine::InspectionSnapshot,
+    mut inbox: WorkerInbox,
     counters: &WorkerCounters,
+    ready: ReadySignal<'_>,
 ) -> Result<(), String> {
-    let (mut pipeline, _flow_capacity) = init_worker_pipeline(&params.common, "pin nfq worker")?;
+    let mut pipeline = init_worker_pipeline(&params.common, initial, "pin nfq worker")?;
 
     let mut report = PipelineReport::default();
     let mut recv_buf = vec![0u8; NFQ_RECV_BUF_LEN];
     let mut last_reap = Instant::now();
+    let started_ns = clock_monotonic_ns().map_err(|e| format!("clock_monotonic_ns: {e}"))?;
+    counters
+        .last_heartbeat_ns
+        .store(started_ns, Ordering::Relaxed);
+    ready.send()?;
 
     while !params.common.shutdown.load(Ordering::Relaxed) {
-        drain_worker_control(&mut pipeline, ctrl_rx, |_| 0);
+        inbox.drain(&mut pipeline, counters, |_| {});
         let tick_ns = clock_monotonic_ns().map_err(|e| format!("clock_monotonic_ns: {e}"))?;
         let now_sec = (tick_ns / 1_000_000_000) as u32;
         counters.last_heartbeat_ns.store(tick_ns, Ordering::Relaxed);
 
         reap_worker_pipeline(&mut pipeline, &mut last_reap, now_sec);
-        counters
-            .active_flows
-            .store(pipeline.active_flows() as u64, Ordering::Relaxed);
-        counters
-            .stage2_flows
-            .store(pipeline.active_stage2_slots() as u64, Ordering::Relaxed);
+        counters.record_pipeline(&pipeline);
 
         if !sock
             .poll_readable(NFQ_POLL_TIMEOUT_MS)
@@ -197,20 +180,23 @@ fn run_nfq_worker(
             };
             let mut verdict_err = None;
             parse_netlink_messages(data, |ev| {
-                if verdict_err.is_some() {
-                    return;
-                }
                 if let NetlinkEvent::Packet(pkt) = ev {
-                    let (accept, mark) = handle_nfq_packet(
-                        &pkt,
-                        params,
-                        &mut pipeline,
-                        &mut report,
+                    let outcome = pipeline.inspect_ip_packet(
+                        pkt.payload,
+                        pkt.csum_not_ready(),
                         now_sec,
-                        counters,
+                        &mut report,
                     );
-                    if let Err(err) = sock.send_verdict(pkt.packet_id, accept, mark) {
-                        verdict_err = Some(err);
+                    if let Err(err) = submit_nfq_verdict(
+                        &mut pipeline,
+                        &outcome,
+                        params,
+                        counters,
+                        |accept, mark| sock.send_verdict(pkt.packet_id, accept, mark),
+                    ) {
+                        // Each message needs its own verdict even when another
+                        // message in the same datagram could not be submitted.
+                        verdict_err.get_or_insert(err);
                     }
                 }
             });
@@ -233,85 +219,50 @@ mod tests {
             ip_proto,
             ..thunderwall_common::CanonicalFlowKey::default()
         };
-        FlowOffload {
+        FlowOffload::new(FlowDecision {
             flow_key,
             action,
-            decision: FlowDecision {
-                flow_key,
-                action,
-                mode: RuleMode::Enforce,
-                matched_rule_id: Some(1),
-                facts_requested: 0,
-                flags: thunderwall_engine::DecisionFlags::EMPTY,
-                sni_hash: 0,
-                etld1_hash: 0,
-                dns_qname_hash: 0,
-                dns_etld1_hash: 0,
-                ja4_hash: 0,
-                ja4t_hash: 0,
-                app_proto_id: 0,
-                dns_qtype: 0,
-                dns_label_max_len: 0,
-                dns_rcode: 0,
-                src_is_ep0: true,
-                evasion_signals: 0,
-            },
-        }
+            mode: RuleMode::Enforce,
+            matched_rule_index: Some(1),
+            facts_requested: 0,
+            flags: thunderwall_engine::DecisionFlags::EMPTY,
+            sni_hash: 0,
+            etld1_hash: 0,
+            dns_qname_hash: 0,
+            dns_etld1_hash: 0,
+            ja4_hash: 0,
+            ja4t_hash: 0,
+            app_proto_id: 0,
+            dns_qtype: 0,
+            dns_label_max_len: 0,
+            dns_rcode: 0,
+            src_is_ep0: true,
+            evasion_signals: 0,
+        })
+        .unwrap()
     }
 
     #[test]
     fn resolve_nfq_verdict_maps_all_outcomes() {
         let gen5 = AllowGen::new(5).unwrap();
         assert_eq!(
-            resolve_nfq_verdict(
-                &PacketOutcome {
-                    verdict: PacketVerdict::Forward,
-                    offload: None,
-                    decision: None,
-                },
-                true,
-                gen5
-            ),
+            resolve_nfq_verdict(&PacketOutcome::Forward, true, gen5),
             (true, None)
         );
         assert_eq!(
-            resolve_nfq_verdict(
-                &PacketOutcome {
-                    verdict: PacketVerdict::Drop,
-                    offload: None,
-                    decision: None,
-                },
-                true,
-                gen5
-            ),
+            resolve_nfq_verdict(&PacketOutcome::Drop, true, gen5),
             (false, None)
         );
         assert_eq!(
-            resolve_nfq_verdict(
-                &PacketOutcome {
-                    verdict: PacketVerdict::Hold,
-                    offload: None,
-                    decision: None,
-                },
-                true,
-                gen5
-            ),
+            resolve_nfq_verdict(&PacketOutcome::Hold, true, gen5),
             (false, None)
         );
-        let allow_out = PacketOutcome {
-            verdict: PacketVerdict::Forward,
-            offload: Some(dummy_offload(RuleAction::Allow, IP_PROTO_TCP)),
-            decision: None,
-        };
+        let allow_out = PacketOutcome::Offload(dummy_offload(RuleAction::Allow, IP_PROTO_TCP));
         assert_eq!(
             resolve_nfq_verdict(&allow_out, true, gen5),
             (true, Some(0xA000_0005))
         );
-        let block_out = PacketOutcome {
-            verdict: PacketVerdict::Drop,
-            offload: Some(dummy_offload(RuleAction::Drop, IP_PROTO_TCP)),
-            decision: None,
-        };
+        let block_out = PacketOutcome::Offload(dummy_offload(RuleAction::Drop, IP_PROTO_TCP));
         assert_eq!(
             resolve_nfq_verdict(&block_out, false, gen5),
             (true, Some(NFQ_MARK_BLOCK))
@@ -322,11 +273,7 @@ mod tests {
         );
 
         // Non-TCP drops with NFQ_MARK_BLOCK even when send_rst=true.
-        let udp_block_out = PacketOutcome {
-            verdict: PacketVerdict::Drop,
-            offload: Some(dummy_offload(RuleAction::Drop, 17)),
-            decision: None,
-        };
+        let udp_block_out = PacketOutcome::Offload(dummy_offload(RuleAction::Drop, 17));
         assert_eq!(
             resolve_nfq_verdict(&udp_block_out, true, gen5),
             (true, Some(NFQ_MARK_BLOCK))
@@ -336,21 +283,13 @@ mod tests {
     #[test]
     fn resolve_nfq_verdict_trusts_offload_flow_key_without_parsing_payload() {
         let gen5 = AllowGen::new(5).unwrap();
-        let tcp_block = PacketOutcome {
-            verdict: PacketVerdict::Drop,
-            offload: Some(dummy_offload(RuleAction::Drop, IP_PROTO_TCP)),
-            decision: None,
-        };
+        let tcp_block = PacketOutcome::Offload(dummy_offload(RuleAction::Drop, IP_PROTO_TCP));
         assert_eq!(
             resolve_nfq_verdict(&tcp_block, true, gen5),
             (true, Some(NFQ_MARK_BLOCK_RST))
         );
 
-        let udp_block = PacketOutcome {
-            verdict: PacketVerdict::Drop,
-            offload: Some(dummy_offload(RuleAction::Drop, 17)),
-            decision: None,
-        };
+        let udp_block = PacketOutcome::Offload(dummy_offload(RuleAction::Drop, 17));
         assert_eq!(
             resolve_nfq_verdict(&udp_block, true, gen5),
             (true, Some(NFQ_MARK_BLOCK))
@@ -358,24 +297,69 @@ mod tests {
     }
 
     #[test]
-    fn hold_verdict_increments_drop_not_tx() {
+    fn only_submitted_verdicts_update_delivery_counters_and_events() {
         let counters = WorkerCounters::default();
-        record_nfq_counters(&counters, PacketVerdict::Hold, None);
-        assert_eq!(counters.rx_packets.load(Ordering::Relaxed), 1);
-        assert_eq!(counters.drop_packets.load(Ordering::Relaxed), 1);
-        assert_eq!(counters.tx_packets.load(Ordering::Relaxed), 0);
-        assert_eq!(counters.rst_sent.load(Ordering::Relaxed), 0);
-
-        record_nfq_counters(&counters, PacketVerdict::Drop, Some(NFQ_MARK_BLOCK_RST));
-        assert_eq!(counters.rx_packets.load(Ordering::Relaxed), 2);
-        assert_eq!(counters.drop_packets.load(Ordering::Relaxed), 2);
-        assert_eq!(counters.tx_packets.load(Ordering::Relaxed), 0);
-        assert_eq!(counters.rst_sent.load(Ordering::Relaxed), 1);
-
-        record_nfq_counters(&counters, PacketVerdict::Forward, Some(0xA000_0001));
+        let params = NfqWorkerParams {
+            queue_num: 1,
+            fail_mode: FailMode::Closed,
+            allow_gen: Arc::new(AtomicAllowGen::new(AllowGen::INITIAL)),
+            common: CommonWorkerConfig {
+                worker_id: 0,
+                cpu_id: None,
+                send_rst: true,
+                eager_tls_fingerprints: false,
+                shutdown: Arc::default(),
+                #[cfg(feature = "rpc")]
+                telemetry_ring: Some(Arc::new(thunderwall_api::DualTelemetryRing::new(8, 8))),
+                #[cfg(feature = "wasm-aot")]
+                wasm_plugins: None,
+            },
+        };
+        let policy = thunderwall_policy::PolicyCompiler::compile(&[], RuleAction::Allow).unwrap();
+        let mut pipeline =
+            InspectionPipeline::new(policy, &thunderwall_engine::PipelineConfig::default());
+        let drop = PacketOutcome::Offload(dummy_offload(RuleAction::Drop, IP_PROTO_TCP));
+        let allow = PacketOutcome::Offload(dummy_offload(RuleAction::Allow, IP_PROTO_TCP));
+        let hold = PacketOutcome::Hold;
+        for outcome in [&drop, &allow, &hold] {
+            submit_nfq_verdict(&mut pipeline, outcome, &params, &counters, |_, _| {
+                Err(io::ErrorKind::BrokenPipe.into())
+            })
+            .unwrap_err();
+        }
         assert_eq!(counters.rx_packets.load(Ordering::Relaxed), 3);
+        assert_eq!(counters.verdict_errors.load(Ordering::Relaxed), 3);
+        assert_eq!(counters.tx_packets.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.drop_packets.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.rst_requested.load(Ordering::Relaxed), 0);
+        #[cfg(feature = "rpc")]
+        let ring = params.common.telemetry_ring.as_ref().unwrap();
+        #[cfg(feature = "rpc")]
+        assert_eq!(ring.low_len() + ring.high_len(), 0);
+        for (outcome, expected) in [
+            (&hold, (false, None)),
+            (&drop, (true, Some(NFQ_MARK_BLOCK_RST))),
+            (&allow, (true, Some(AllowGen::INITIAL.mark()))),
+        ] {
+            submit_nfq_verdict(
+                &mut pipeline,
+                outcome,
+                &params,
+                &counters,
+                |accept, mark| {
+                    assert_eq!((accept, mark), expected);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(counters.rx_packets.load(Ordering::Relaxed), 6);
+        assert_eq!(counters.verdict_errors.load(Ordering::Relaxed), 3);
         assert_eq!(counters.drop_packets.load(Ordering::Relaxed), 2);
         assert_eq!(counters.tx_packets.load(Ordering::Relaxed), 1);
-        assert_eq!(counters.rst_sent.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.rst_requested.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.rst_submitted.load(Ordering::Relaxed), 0);
+        #[cfg(feature = "rpc")]
+        assert_eq!(ring.low_len() + ring.high_len(), 2);
     }
 }

@@ -10,41 +10,19 @@ use thunderwall_common::{
     AppProtoId, DomainHash, Etld1Hash, FACT_DPI_TRUNCATED, FACT_TCP_OVERLAP, Ja4Hash, MonotonicSec,
 };
 use thunderwall_dpi::flow::FlowEntry;
-use thunderwall_dpi::flow_slab::Stage2Slab;
 use thunderwall_dpi::hash::fnv1a_64;
 use thunderwall_dpi::parsers::ja4t::Ja4tFacts;
 use thunderwall_dpi::parsers::quic::QuicCryptoReasm;
 use thunderwall_dpi::parsers::tls::TlsScratch;
 use thunderwall_dpi::quic_cid::QuicCidEntry;
-use thunderwall_dpi::reasm::ReasmSlab;
 use thunderwall_dpi::{AppPluginDispatcher, DnsCache, FlowIdx, Stage2Idx};
 use thunderwall_io::parse::{L4Header, ParsedIp, TunnelMeta};
-use thunderwall_policy::{LiveDataSetStore, PacketMeta, PolicySnapshot, RuleAction, RuleMode};
+use thunderwall_policy::{LiveDataSetStore, PacketMeta, PolicySnapshot};
 
 use super::fact_view::DnsView;
 use super::quic::{QuicEvalMeta, UdpQuicCtx};
-use super::types::{
-    EvalResult, FlowDecision, FlowFlags, FlowOffload, NO_MATCHED_RULE, PacketOutcome,
-    PacketVerdict, PendingTcpAllow, PipelineReport, Stage2Owner, Stage2Slot, TrackOutcome,
-};
+use super::types::{EvalResult, FlowDecision, FlowFlags, PendingTcpAllow, PipelineReport};
 use decision::init_eval_view;
-
-pub fn release_stage2_slot_parts(
-    stage2_idx: Stage2Idx,
-    stage2: &mut Stage2Slab,
-    stage2_slots: &mut [Stage2Slot],
-    reasm: &mut ReasmSlab,
-) {
-    if let Some(slot) = stage2_slots.get_mut(stage2_idx.as_usize()) {
-        match slot.state {
-            Stage2Owner::Free => {}
-            Stage2Owner::Tcp { .. } => reasm.release(&mut slot.reasm_stream),
-            Stage2Owner::Quic { .. } => slot.quic_reasm.reset(),
-        }
-        slot.state = Stage2Owner::Free;
-    }
-    let _ = stage2.release(stage2_idx);
-}
 
 #[inline]
 pub fn expected_ack_for(pkt: &ParsedIp<'_>) -> u32 {
@@ -73,84 +51,11 @@ pub const fn peer_confirms_allow(pkt: &ParsedIp<'_>, pending: &PendingTcpAllow) 
     ack_covers || !pkt.l4_payload.is_empty()
 }
 
-pub const fn tracked_outcome(
-    before: FlowFlags,
-    after: FlowFlags,
-    outcome: &TrackOutcome,
-) -> PacketOutcome {
-    if outcome.stateless_drop {
-        return PacketOutcome {
-            verdict: PacketVerdict::Drop,
-            offload: None,
-            decision: outcome.decision,
-        };
-    }
-    if !after.is_decided() {
-        if let Some(decision) = outcome.decision
-            && matches!(decision.mode, RuleMode::Enforce)
-            && matches!(decision.action, RuleAction::Drop)
-        {
-            return PacketOutcome {
-                verdict: PacketVerdict::Drop,
-                offload: Some(FlowOffload {
-                    flow_key: decision.flow_key,
-                    action: RuleAction::Drop,
-                    decision,
-                }),
-                decision: Some(decision),
-            };
-        }
-        let verdict = if outcome.held_0rtt {
-            PacketVerdict::Hold
-        } else {
-            PacketVerdict::Forward
-        };
-        return PacketOutcome {
-            verdict,
-            offload: None,
-            decision: outcome.decision,
-        };
-    }
-    let enforce = after.is_enforce();
-    let drop = enforce && after.is_drop();
-    // TCP and QUIC Initial ALLOW decisions set FLOW_ALLOW_PENDING until confirmed by the peer;
-    // migrated QUIC short headers (whose CID was previously confirmed) offload immediately.
-    let offload = if let Some(off) = outcome.confirmed_allow {
-        Some(off)
-    } else if enforce && !before.is_decided() && !after.is_allow_pending() {
-        match outcome.decision {
-            Some(decision) => Some(FlowOffload {
-                flow_key: decision.flow_key,
-                action: if drop {
-                    RuleAction::Drop
-                } else {
-                    RuleAction::Allow
-                },
-                decision,
-            }),
-            None => None,
-        }
-    } else {
-        None
-    };
-    PacketOutcome {
-        verdict: if drop {
-            PacketVerdict::Drop
-        } else {
-            PacketVerdict::Forward
-        },
-        offload,
-        decision: outcome.decision,
-    }
-}
-
 pub fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecision) {
-    entry.hot.stage2_idx = None;
+    debug_assert!(entry.hot.stage2_idx.is_none());
     entry.hot.flags = FlowFlags::from_decision(decision).raw();
-    entry.hot.matched_rule_id = decision
-        .matched_rule_id
-        .and_then(|id| u32::try_from(id).ok())
-        .unwrap_or(NO_MATCHED_RULE);
+    entry.hot.app_proto_id = decision.app_proto_id;
+    entry.hot.matched_rule_index = decision.matched_rule_index;
     entry.meta.sni_hash = DomainHash::new(decision.sni_hash);
     entry.meta.etld1_hash = Etld1Hash::new(decision.etld1_hash);
     entry.meta.ja4_hash = Ja4Hash::new(decision.ja4_hash);
@@ -422,7 +327,7 @@ pub fn evaluate_packet(
         report,
     };
 
-    let (mut outcome, mut need_more) = loop {
+    let (outcome, need_more) = loop {
         let mut pass = PassFlags::default();
         let outcome = ctx
             .policy
@@ -450,16 +355,9 @@ pub fn evaluate_packet(
         break (outcome, pass.need_more);
     };
 
-    runner.apply_datasets_and_eager_tls(
-        ctx.eager_tls_fingerprints,
-        &mut view,
-        &mut outcome.action,
-        &mut outcome.mode,
-        &mut outcome.matched_rule_id,
-        &mut need_more,
-    );
     runner.finish(
         ctx.policy,
+        ctx.eager_tls_fingerprints,
         ctx.eager_fet_telemetry,
         &mut view,
         outcome,

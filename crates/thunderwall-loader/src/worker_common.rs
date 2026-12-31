@@ -1,14 +1,12 @@
 //! Helpers shared between `worker` (`AF_XDP` / fragment) and `nfq_worker` (`NFQUEUE`).
 
 use std::io::Write;
-use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
-use thunderwall_api::OverrideTarget;
 use thunderwall_engine::{
-    FlowDecision, FlowOffload, InspectionPipeline, PacketOutcome, PipelineConfig,
+    FlowOffload, InspectionPipeline, InspectionSnapshot, PacketOutcome, PipelineConfig,
 };
 use thunderwall_io::afxdp_linux::pin_current_thread;
 #[cfg(feature = "rpc")]
@@ -16,11 +14,12 @@ use thunderwall_policy::{RuleAction, RuleMode};
 
 #[cfg(feature = "rpc")]
 use crate::live_control;
-use crate::worker::{CommonWorkerConfig, WorkerControlMsg};
+use crate::worker::CommonWorkerConfig;
 
 pub const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
 const FLOW_REAP_INTERVAL: Duration = Duration::from_secs(1);
 const FLOW_REAP_MAX_STEPS: usize = 32;
+const STAGE2_REAP_MAX_STEPS: usize = 320;
 
 fn pipeline_config(eager_tls_fingerprints: bool, eager_fet_telemetry: bool) -> PipelineConfig {
     PipelineConfig {
@@ -32,8 +31,9 @@ fn pipeline_config(eager_tls_fingerprints: bool, eager_fet_telemetry: bool) -> P
 
 pub fn init_worker_pipeline(
     common: &CommonWorkerConfig,
+    initial: InspectionSnapshot,
     pin_err_prefix: &str,
-) -> Result<(InspectionPipeline, usize), String> {
+) -> Result<InspectionPipeline, String> {
     if let Some(cpu_id) = common.cpu_id {
         pin_current_thread(cpu_id)
             .map_err(|e| format!("{pin_err_prefix} {}: {e}", common.worker_id))?;
@@ -46,8 +46,9 @@ pub fn init_worker_pipeline(
     #[cfg(not(feature = "rpc"))]
     let eager_fet = false;
     let pipe_cfg = pipeline_config(common.eager_tls_fingerprints, eager_fet);
-    let mut pipeline = InspectionPipeline::new((*common.initial_policy).clone(), &pipe_cfg);
-    pipeline.replace_datasets(Arc::clone(&common.initial_datasets));
+    let pipeline = InspectionPipeline::new(initial, &pipe_cfg);
+    #[cfg(feature = "wasm-aot")]
+    let mut pipeline = pipeline;
     #[cfg(feature = "wasm-aot")]
     if let Some(bundle) = &common.wasm_plugins {
         let dispatcher = bundle.instantiate_for_worker(pipe_cfg.flow_capacity)?;
@@ -56,32 +57,7 @@ pub fn init_worker_pipeline(
         println!("WASM_PLUGINS loaded={count} worker={}", common.worker_id);
         let _ = std::io::stdout().flush();
     }
-    Ok((pipeline, pipe_cfg.flow_capacity))
-}
-
-pub fn drain_worker_control<F>(
-    pipeline: &mut InspectionPipeline,
-    ctrl_rx: &mpsc::Receiver<WorkerControlMsg>,
-    mut on_inject_rst: F,
-) where
-    F: FnMut(OverrideTarget) -> usize,
-{
-    while let Ok(msg) = ctrl_rx.try_recv() {
-        match msg {
-            WorkerControlMsg::SwapPolicy { snapshot, ack } => {
-                let _ = pipeline.replace_policy((*snapshot).clone());
-                let _ = ack.send(());
-            }
-            WorkerControlMsg::SwapDataSets { datasets, ack } => {
-                pipeline.replace_datasets(datasets);
-                let _ = ack.send(());
-            }
-            WorkerControlMsg::InjectRst { target, ack } => {
-                let sent = on_inject_rst(target);
-                let _ = ack.send(sent);
-            }
-        }
-    }
+    Ok(pipeline)
 }
 
 pub fn reap_worker_pipeline(
@@ -91,44 +67,39 @@ pub fn reap_worker_pipeline(
 ) {
     if last_reap.elapsed() >= FLOW_REAP_INTERVAL {
         let _ = pipeline.reap_expired_flows(now_sec, FLOW_IDLE_TIMEOUT_SEC, FLOW_REAP_MAX_STEPS);
-        let _ = pipeline.reap_stale_stage2(now_sec, 256);
+        let _ = pipeline.reap_stale_stage2(now_sec, STAGE2_REAP_MAX_STEPS);
         *last_reap = Instant::now();
     }
 }
 
 pub fn emit_verdict_if_enabled(
+    pipeline: &InspectionPipeline,
     outcome: &PacketOutcome,
-    last_decision: Option<&FlowDecision>,
-    allow_pending: bool,
     #[cfg(feature = "rpc")] telemetry_ring: Option<&DualTelemetryRing>,
 ) {
     #[cfg(feature = "rpc")]
-    if let Some(ring) = telemetry_ring {
-        if let Some(off) = outcome.offload
-            && off.action == RuleAction::Drop
-        {
-            live_control::emit_decision_verdict(ring, &off.decision);
-        } else if let Some(decision) = last_decision
-            && (decision.action == RuleAction::Drop
-                || decision.mode == RuleMode::Shadow
-                || decision.evasion_signals != 0
-                || (!allow_pending && outcome.offload.is_none()))
-        {
-            live_control::emit_decision_verdict(ring, decision);
-        }
+    if let Some(ring) = telemetry_ring
+        && let Some(decision) = outcome.decision()
+        && (decision.action == RuleAction::Drop
+            || decision.mode == RuleMode::Shadow
+            || decision.evasion_signals != 0
+            || (outcome.offload().is_none() && !pipeline.is_flow_allow_pending(&decision.flow_key)))
+    {
+        live_control::emit_decision_verdict(ring, decision, pipeline.snapshot());
     }
     #[cfg(not(feature = "rpc"))]
-    let _ = (outcome, last_decision, allow_pending);
+    let _ = (pipeline, outcome);
 }
 
 pub fn emit_allow_verdict_if_enabled(
+    pipeline: &InspectionPipeline,
     off: &FlowOffload,
     #[cfg(feature = "rpc")] telemetry_ring: Option<&DualTelemetryRing>,
 ) {
     #[cfg(feature = "rpc")]
     if let Some(ring) = telemetry_ring {
-        live_control::emit_offload_verdict(ring, off);
+        live_control::emit_decision_verdict(ring, off.decision(), pipeline.snapshot());
     }
     #[cfg(not(feature = "rpc"))]
-    let _ = off;
+    let _ = (pipeline, off);
 }

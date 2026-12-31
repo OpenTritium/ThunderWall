@@ -462,15 +462,6 @@ impl Parser<'_> {
                 ),
             ));
         }
-        if is_dataset && !field.supports_dataset() {
-            return Err(ParseError::new(
-                ParseErrorKind::TypeMismatch,
-                format!(
-                    "method '{method}' is not supported on field '{}'",
-                    field.name()
-                ),
-            ));
-        }
         self.expect(&Token::LParen)?;
         let arg = match self.next() {
             Some(Token::Str(s)) => s.clone(),
@@ -489,12 +480,17 @@ impl Parser<'_> {
         };
         self.expect(&Token::RParen)?;
         if is_dataset {
-            if arg.is_empty() {
-                return Err(ParseError::new(
-                    ParseErrorKind::InvalidLiteral,
-                    "inDataSet dataset name must not be empty",
-                ));
-            }
+            let kind = field.dataset_kind().ok_or_else(|| {
+                ParseError::new(
+                    ParseErrorKind::TypeMismatch,
+                    format!(
+                        "method '{method}' is not supported on field '{}'",
+                        field.name()
+                    ),
+                )
+            })?;
+            kind.validate_id(&arg)
+                .map_err(|detail| ParseError::new(ParseErrorKind::InvalidLiteral, detail))?;
             self.needed_facts |= field.required_fact_bit();
             let set_range = ir::push_str(self.arena, &arg);
             return self.push_node(ExprNode::InDataSet { field, set_range });
@@ -930,6 +926,33 @@ mod tests {
                 ParseErrorKind::TypeMismatch,
                 "expected TypeMismatch for '{expr}', got {err}"
             );
+        }
+    }
+
+    #[test]
+    fn dataset_methods_respect_reserved_names_and_field_types() {
+        for (field, id) in [
+            ("tls.sni", "ja4_deny"),
+            ("tcp.ja4t", "domain_deny"),
+            ("http.host", "stage0_deny"),
+            ("dns.qname", "ip_tag_v4"),
+            ("tls.ja4", "stage0_bypass"),
+            ("tls.sni", " domain_deny"),
+        ] {
+            let error = parse_expr(&format!("{field}.inDataSet('{id}')")).unwrap_err();
+            assert_eq!(error.kind, ParseErrorKind::InvalidLiteral);
+        }
+        for field in [
+            "tls.sni",
+            "tls.etld1",
+            "http.host",
+            "dns.qname",
+            "dns.etld1",
+        ] {
+            parse_expr(&format!("{field}.inDataSet('domain_deny')")).unwrap();
+        }
+        for field in ["tls.ja4", "tcp.ja4t"] {
+            parse_expr(&format!("{field}.inDataSet('ja4_deny')")).unwrap();
         }
     }
 }

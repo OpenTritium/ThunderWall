@@ -25,17 +25,28 @@ fn domain_dataset_matches_exact_wildcard_case_and_rejects_boundaries() {
     assert!(!store.matches_domain("domain_deny", "ok.example"));
 
     // Invalid entry rejects atomically without altering existing set.
-    assert!(
-        store
-            .apply_patch(
-                "domain_deny",
-                LiveDataSetKind::Domain,
-                &["good.org".to_owned(), "*bad.org".to_owned()],
-                &[],
-                false,
-            )
-            .is_err()
-    );
+    for bad in [
+        "*bad.org",
+        "a..org",
+        ".bad.org",
+        "bad.org..",
+        "*..org",
+        "*.bad*.org",
+        "*.",
+    ] {
+        assert!(
+            store
+                .apply_patch(
+                    "domain_deny",
+                    LiveDataSetKind::Domain,
+                    &["good.org".to_owned(), bad.to_owned()],
+                    &[],
+                    false,
+                )
+                .is_err(),
+            "accepted {bad:?}"
+        );
+    }
     assert!(store.matches_domain("domain_deny", "evil.example"));
     assert!(!store.matches_domain("domain_deny", "good.org"));
 
@@ -198,6 +209,7 @@ fn capacity_cap_hash_matching_and_wildcard_rule_count() {
     assert!(store.matches_domain_hash("d1", evil_h, evil_etld1_h));
     assert!(store.matches_domain_hash("d1", sub_h, bad_etld1_h));
     assert!(!store.matches_domain_hash("d1", bad_sni_h, bad_etld1_h));
+    assert!(!store.matches_domain_hash("d1", DomainHash::ZERO, bad_etld1_h));
     assert!(store.matches_etld1_hash("d1", bad_etld1_h));
     assert!(!store.matches_domain_hash("d1", DomainHash::ZERO, Etld1Hash::ZERO));
     assert!(!store.matches_etld1_hash("d1", Etld1Hash::ZERO));
@@ -421,4 +433,153 @@ fn incremental_patch_overlapping_upsert_and_delete_preserves_delete_wins() {
     assert!(!ja4.matches_ja4("j1", &fp4));
     assert!(!ja4.matches_ja4_hash("j1", Ja4Hash::from_ja4_bytes(fp2.as_bytes())));
     assert!(!ja4.matches_ja4_hash("j1", Ja4Hash::from_ja4_bytes(fp4.as_bytes())));
+}
+
+#[test]
+fn cloned_directory_detaches_only_after_validation_and_only_for_the_edited_set() {
+    use std::sync::Arc;
+    let mut store = LiveDataSetStore::with_max_entries(3);
+    for set in ["a", "b"] {
+        store
+            .apply_patch(
+                set,
+                LiveDataSetKind::Domain,
+                &["old.test".into()],
+                &[],
+                true,
+            )
+            .unwrap();
+    }
+    let old = store.clone();
+    let old_encoding = crate::encode_datasets_lkg(&old).unwrap();
+    assert!(Arc::ptr_eq(&old.sets, &store.sets));
+    for invalid in [vec![String::new()], vec!["x.test".into(), "y.test".into()]] {
+        assert!(
+            store
+                .apply_patch("a", LiveDataSetKind::Domain, &invalid, &[], false)
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&old.sets, &store.sets));
+    }
+    assert_eq!(
+        store.apply_patch(
+            "a",
+            LiveDataSetKind::Domain,
+            &["new.test".into()],
+            &["old.test".into()],
+            false
+        ),
+        Ok((1, 1))
+    );
+    assert!(!Arc::ptr_eq(&old.sets, &store.sets));
+    assert!(!Arc::ptr_eq(&old.sets["a"], &store.sets["a"]));
+    assert!(Arc::ptr_eq(&old.sets["b"], &store.sets["b"]));
+    assert!(old.matches_domain("a", "old.test"));
+    assert!(!old.matches_domain("a", "new.test"));
+    assert!(!store.matches_domain("a", "old.test"));
+    assert!(store.matches_domain("a", "new.test"));
+    assert_eq!(crate::encode_datasets_lkg(&old).unwrap(), old_encoding);
+}
+
+#[test]
+fn normalized_updates_keep_old_partitions_and_all_lookup_forms_consistent() {
+    let mut store = LiveDataSetStore::new();
+    let kind = LiveDataSetKind::Domain;
+    let keys: Vec<_> = (0..5000).map(|i| format!("Host-{i}.Test.")).collect();
+    assert_eq!(
+        store.apply_patch("d", kind, &keys, &[], true),
+        Ok((5000, 0))
+    );
+    let original = store.clone();
+    let unchanged = ["host-1.test".to_owned(), "HOST-1.TEST.".to_owned()];
+    assert_eq!(
+        store.apply_patch("d", kind, &unchanged, &[], false),
+        Ok((2, 0))
+    );
+    assert!(Arc::ptr_eq(&original.sets, &store.sets));
+    let names = [
+        "*.a.test".to_owned(),
+        "*.sub.a.test".to_owned(),
+        "exact.test".to_owned(),
+    ];
+    assert_eq!(
+        store.apply_patch("d", kind, &names, &unchanged, false),
+        Ok((3, 1))
+    );
+    assert_eq!(store.set_len("d"), 5002);
+    assert!(original.matches_domain("d", "HOST-1.TEST"));
+    assert!(!store.matches_domain("d", "HOST-1.TEST"));
+    assert!(store.matches_domain("d", "z.y.x.a.test"));
+    assert!(store.matches_domain_hash(
+        "d",
+        DomainHash::from_domain("z.a.test"),
+        Etld1Hash::from_etld1("a.test")
+    ));
+    assert!(store.matches_domain_hash("d", DomainHash::from_domain("exact.test"), Etld1Hash::ZERO));
+    assert_eq!(
+        store.apply_patch("d", kind, &[], &names[..1], false),
+        Ok((0, 1))
+    );
+    assert!(!store.matches_domain_hash(
+        "d",
+        DomainHash::from_domain("z.a.test"),
+        Etld1Hash::from_etld1("a.test")
+    ));
+    assert!(!store.matches_domain("d", "x.a.test"));
+    assert!(store.matches_domain("d", "x.sub.a.test"));
+    assert_eq!(
+        store.apply_patch("d", kind, &[], &keys[..4900], false),
+        Ok((0, 4899))
+    );
+    assert_eq!(store.set_len("d"), 102);
+    assert_eq!(store.total_entries(), 102);
+    let encoded = crate::encode_datasets_lkg(&store).unwrap();
+    assert_eq!(store, crate::decode_datasets_lkg(&encoded).unwrap());
+    assert!(store.matches_domain("d", "HOST-4999.TEST"));
+    assert!(!store.matches_domain("d", "HOST-3999.TEST"));
+    assert_eq!(
+        store.apply_patch("d", kind, &keys, &[], false),
+        Ok((5000, 0))
+    );
+    assert_eq!(store.total_entries(), 5002);
+    assert_eq!(
+        store.apply_patch("d", kind, &keys, &keys[2..4], true),
+        Ok((5000, 4))
+    );
+    assert_eq!(store.total_entries(), 4998);
+    assert_eq!(original.total_entries(), 5000);
+}
+
+#[test]
+fn replacement_kind_switch_retires_the_previous_namespace() {
+    let mut store = LiveDataSetStore::default();
+    let items = ["one.test".into(), "*.one.test".into()];
+    assert_eq!(
+        store.apply_patch("test", LiveDataSetKind::Domain, &items, &[], true),
+        Ok((2, 0))
+    );
+    assert_eq!(
+        store.apply_patch("test", LiveDataSetKind::Ja4, &items[..1], &[], true),
+        Ok((1, 2))
+    );
+    assert!(!store.matches_domain("test", "one.test"));
+    assert!(store.matches_ja4("test", "one.test"));
+    assert_eq!(store.total_entries(), 1);
+}
+
+#[test]
+fn wildcard_limit_includes_the_required_subdomain_and_dot() {
+    let mut store = LiveDataSetStore::new();
+    let domain = LiveDataSetKind::Domain;
+    let suffix = "a".repeat(MAX_DOMAIN_LEN - 2);
+    store
+        .apply_patch("hosts", domain, &[format!("*.{suffix}.")], &[], true)
+        .unwrap();
+    assert!(store.matches_domain("hosts", &format!("x.{suffix}")));
+    assert!(
+        store
+            .apply_patch("hosts", domain, &[format!("*.z{suffix}")], &[], true)
+            .is_err()
+    );
+    assert!(store.matches_domain("hosts", &format!("x.{suffix}")));
 }

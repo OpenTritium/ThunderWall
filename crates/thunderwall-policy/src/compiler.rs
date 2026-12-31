@@ -79,11 +79,15 @@ impl std::error::Error for CompileError {}
 /// Warn threshold for rules left completely wildcard across L3/L4 bit-vector dimensions.
 pub const WILDCARD_RULE_WARN_THRESHOLD: usize = 64;
 
-/// Immutable compiled policy snapshot shared read-only across L1 workers.
+/// Immutable, shared handle to a compiled policy. Cloning is O(1) and does
+/// not copy the rules, expression arena, packet index or eviction index.
 #[derive(Clone, Debug)]
-pub struct PolicySnapshot {
+pub struct PolicySnapshot(Arc<CompiledPolicy>);
+
+#[derive(Debug)]
+struct CompiledPolicy {
     rules: Vec<CompiledRule>,
-    source_rules: Arc<[RuleSpec]>,
+    source_rules: Box<[RuleSpec]>,
     index: BitVectorIndex,
     arena: ExprArena,
     eviction: EvictionIndex,
@@ -94,47 +98,47 @@ pub struct PolicySnapshot {
 impl PolicySnapshot {
     /// Returns the priority-sorted compiled rules.
     pub fn rules(&self) -> &[CompiledRule] {
-        &self.rules
+        &self.0.rules
     }
 
     /// Returns the original declarative [`RuleSpec`] list compiled into this snapshot.
     pub fn source_rules(&self) -> &[RuleSpec] {
-        &self.source_rules
+        &self.0.source_rules
     }
 
     /// Returns the pre-built L3/L4 bit-vector index.
     pub fn index(&self) -> &BitVectorIndex {
-        &self.index
+        &self.0.index
     }
 
     /// Returns the backing predicate expression arena.
     pub fn arena(&self) -> &ExprArena {
-        &self.arena
+        &self.0.arena
     }
 
     /// Returns the default action when no rule matches.
-    pub const fn default_action(&self) -> RuleAction {
-        self.default_action
+    pub fn default_action(&self) -> RuleAction {
+        self.0.default_action
     }
 
     /// Returns the union of all `FACT_*` bits referenced by any rule in this snapshot.
-    pub const fn all_needed_facts(&self) -> u32 {
-        self.all_needed_facts
+    pub fn all_needed_facts(&self) -> u32 {
+        self.0.all_needed_facts
     }
 
     /// Returns the pre-compiled [`EvictionIndex`] used to scan established L0 flows.
-    pub const fn eviction_index(&self) -> &EvictionIndex {
-        &self.eviction
+    pub fn eviction_index(&self) -> &EvictionIndex {
+        &self.0.eviction
     }
 
     /// Returns the number of compiled rules in this snapshot.
     pub fn rule_count(&self) -> usize {
-        self.rules.len()
+        self.0.rules.len()
     }
 
     /// Returns the number of rules that are wildcard across all four L3/L4 bit-vector dimensions.
     pub fn wildcard_l3_l4_rule_count(&self) -> usize {
-        self.index.wildcard_l3_l4_rule_count()
+        self.0.index.wildcard_l3_l4_rule_count()
     }
 }
 
@@ -216,15 +220,15 @@ impl PolicyCompiler {
         index.finalize();
         let eviction = build_eviction_index(&compiled_rules, &arena);
 
-        Ok(PolicySnapshot {
+        Ok(PolicySnapshot(Arc::new(CompiledPolicy {
             rules: compiled_rules,
-            source_rules: Arc::from(rules),
+            source_rules: Box::from(rules),
             index,
             arena,
             eviction,
             default_action,
             all_needed_facts,
-        })
+        })))
     }
 }
 

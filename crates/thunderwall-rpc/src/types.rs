@@ -3,12 +3,11 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use thunderwall_api::ValidatedOverride;
 use thunderwall_policy::PolicySnapshot;
 
-use crate::DataSetDelta;
+use crate::DataSetPatch;
 use crate::tls;
 
 #[cfg(doc)]
@@ -171,19 +170,28 @@ impl fmt::Display for HookError {
 
 impl std::error::Error for HookError {}
 
-/// Result returned by [`ControlPlaneHook::on_patch_dataset_ex`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A committed update. Post-commit warnings must not turn into a rejection
+/// that would incorrectly advertise the previous active version.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApplyHookResult {
+    pub evicted_flows: u64,
+    pub warnings: Vec<String>,
+}
+
+/// Counts applied by the backing store, including implicit replacement deletes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PatchHookResult {
+    /// Exact size after normalization, or unknown for a non-enumerated kernel map.
+    pub set_len: Option<usize>,
     pub applied_upserts: u32,
     pub applied_deletes: u32,
     pub evicted_flows: u64,
+    pub warnings: Vec<String>,
 }
 
 /// Synchronous hook invoked when [`EngineState`] applies control-plane mutations.
 ///
-/// The internal state mutex is never held while a hook method runs, so hooks may safely call
-/// [`EngineState`] getters and status setters (such as [`EngineState::set_rss_bytes`],
-/// [`EngineState::set_workers`], or [`EngineState::set_degraded`]) without deadlocking.
+/// Hooks run outside the state mutex and may read state or publish runtime metrics.
 ///
 /// Hooks must **not** re-entrantly call mutating control-plane RPCs on the same [`EngineState`],
 /// because mutations are serialized behind an internal operation lock to preserve monotonic
@@ -191,7 +199,7 @@ pub struct PatchHookResult {
 pub trait ControlPlaneHook: Send + Sync + fmt::Debug {
     /// Propagates a newly compiled policy snapshot to the backing data plane.
     ///
-    /// Returns the number of existing flows evicted during activation. Values exceeding
+    /// Reports evictions and warnings from the committed update. Counts exceeding
     /// `u32::MAX` are saturatingly clamped when written to `ApplyReceipt::evicted_flows`.
     ///
     /// # Errors
@@ -200,9 +208,9 @@ pub trait ControlPlaneHook: Send + Sync + fmt::Debug {
         &self,
         version: &str,
         generation: u32,
-        snapshot: &Arc<PolicySnapshot>,
+        snapshot: &PolicySnapshot,
         evict_existing: bool,
-    ) -> Result<u64, HookError>;
+    ) -> Result<ApplyHookResult, HookError>;
 
     /// Propagates a validated emergency flow override to the backing data plane.
     ///
@@ -214,34 +222,16 @@ pub trait ControlPlaneHook: Send + Sync + fmt::Debug {
         req: &ValidatedOverride,
     ) -> Result<(), HookError>;
 
-    /// Propagates a dataset delta to the backing data plane.
+    /// Transfers a validated update to the backing data plane, including its owned keys.
     ///
-    /// Returns `(applied_upserts, applied_deletes)` reported by the data plane.
+    /// Reports applied counts, evictions and post-commit warnings.
     ///
     /// # Errors
-    /// Returns [`HookError`] to reject the patch without modifying stored datasets or revision.
+    /// Returns [`HookError`] without advancing the revision. Individual Stage 0
+    /// map writes may have succeeded before a backend error.
     fn on_patch_dataset(
         &self,
-        req: &DataSetDelta,
+        patch: DataSetPatch,
         next_revision: u64,
-    ) -> Result<(u32, u32), HookError>;
-
-    /// Extended dataset patch hook reporting evicted established flows as well as patch counts.
-    ///
-    /// Defaults to delegating to [`Self::on_patch_dataset`] with `evicted_flows = 0`.
-    ///
-    /// # Errors
-    /// Returns [`HookError`] to reject the patch without modifying stored datasets or revision.
-    fn on_patch_dataset_ex(
-        &self,
-        req: &DataSetDelta,
-        next_revision: u64,
-    ) -> Result<PatchHookResult, HookError> {
-        self.on_patch_dataset(req, next_revision)
-            .map(|(applied_upserts, applied_deletes)| PatchHookResult {
-                applied_upserts,
-                applied_deletes,
-                evicted_flows: 0,
-            })
-    }
+    ) -> Result<PatchHookResult, HookError>;
 }

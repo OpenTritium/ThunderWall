@@ -4,10 +4,13 @@
 //! one exact seed locally). Verifies slab bounds, zero-leak expiry drain, hot-swap stability, and
 //! differential equivalence between whole-packet inspection and arbitrary TCP splitting/reordering.
 
-use std::sync::Arc;
+pub mod support;
 
+use support::internet_checksum;
 use thunderwall_common::PortRange;
-use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
+use thunderwall_engine::{
+    FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport,
+};
 use thunderwall_policy::{
     LiveDataSetKind, LiveDataSetStore, PolicyCompiler, PolicySnapshot, RuleAction, RuleMode,
     RuleSpec,
@@ -54,22 +57,6 @@ impl SplitMix64 {
             slice.swap(i, j);
         }
     }
-}
-
-fn internet_checksum(bytes: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        sum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
-        i += 2;
-    }
-    if i < bytes.len() {
-        sum += u32::from(bytes[i]) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
 }
 
 fn build_tcp_frame(
@@ -481,7 +468,7 @@ fn inject_normalization_decoy(
         f
     };
     let out = p.inspect_frame(&decoy, now_sec, report);
-    assert_eq!(out.verdict, PacketVerdict::Drop);
+    assert_eq!(out.verdict(), PacketVerdict::Drop);
 }
 
 fn inject_chaos_event(
@@ -552,7 +539,11 @@ fn inject_chaos_event(
             let _ = p.inspect_frame(&f, *now_sec, report);
         }
         7 => {
-            let _ = p.replace_policy(policies[rng.range(policies.len())].clone());
+            p.install_snapshot(
+                p.snapshot()
+                    .with_policy(policies[rng.range(policies.len())].clone()),
+                FlowInvalidation::PendingAllows,
+            );
         }
         8 => {
             let mut ds = LiveDataSetStore::new();
@@ -563,11 +554,15 @@ fn inject_chaos_event(
             };
             ds.apply_patch("c2", LiveDataSetKind::Domain, &list, &[], true)
                 .expect("patch dataset");
-            p.replace_datasets(Arc::new(ds));
+            p.install_snapshot(
+                p.snapshot().with_datasets(ds),
+                FlowInvalidation::PendingAllows,
+            );
         }
         9 => inject_normalization_decoy(rng, p, client, server, sport, *now_sec, report),
         _ => {
             let _ = p.reap_expired_flows(*now_sec, 10, 8);
+            let _ = p.reap_stale_stage2(*now_sec, 64);
         }
     }
 
@@ -599,7 +594,6 @@ fn dst_chaos_invariants_under_slab_pressure_hot_swaps_and_reaping() {
         let mut now_sec = 100u32;
 
         for step in 0..1_500 {
-            report.decisions.clear();
             inject_chaos_event(&mut rng, &mut p, &policies, &mut now_sec, &mut report);
             assert_slab_invariants(&p, &cfg, seed, step);
         }
@@ -709,12 +703,12 @@ fn check_differential_case(
         &mut ref_rep,
     );
     if *expect_drop {
-        assert_eq!(ref_out.verdict, PacketVerdict::Drop, "iter={iter}");
+        assert_eq!(ref_out.verdict(), PacketVerdict::Drop, "iter={iter}");
     } else {
-        assert_eq!(ref_out.verdict, PacketVerdict::Forward, "iter={iter}");
+        assert_eq!(ref_out.verdict(), PacketVerdict::Forward, "iter={iter}");
         if *expect_allow_offload {
             assert_eq!(
-                ref_ack.offload.map(|o| o.action),
+                ref_ack.offload().map(|o| o.decision().action),
                 Some(RuleAction::Allow),
                 "iter={iter}"
             );
@@ -731,8 +725,10 @@ fn check_differential_case(
             100,
             &mut test_rep,
         );
-        saw_drop |= out.verdict == PacketVerdict::Drop;
-        saw_allow_offload |= out.offload.is_some_and(|o| o.action == RuleAction::Allow);
+        saw_drop |= out.verdict() == PacketVerdict::Drop;
+        saw_allow_offload |= out
+            .offload()
+            .is_some_and(|o| o.decision().action == RuleAction::Allow);
     }
     let ack_out = test_p.inspect_frame(
         &build_tcp_frame(
@@ -748,8 +744,8 @@ fn check_differential_case(
         &mut test_rep,
     );
     saw_allow_offload |= ack_out
-        .offload
-        .is_some_and(|o| o.action == RuleAction::Allow);
+        .offload()
+        .is_some_and(|o| o.decision().action == RuleAction::Allow);
 
     assert_eq!(
         saw_drop, *expect_drop,
@@ -844,11 +840,11 @@ fn split_ssh_banner_one_byte_prefix_is_dropped() {
             &banner[cut..],
         );
         let out1 = p.inspect_frame(&first, 100, &mut rep);
-        assert_eq!(out1.verdict, PacketVerdict::Forward, "cut={cut}");
+        assert_eq!(out1.verdict(), PacketVerdict::Forward, "cut={cut}");
         let out2 = p.inspect_frame(&second, 100, &mut rep);
-        assert_eq!(out2.verdict, PacketVerdict::Drop, "cut={cut}");
+        assert_eq!(out2.verdict(), PacketVerdict::Drop, "cut={cut}");
         assert_eq!(
-            out2.offload.map(|o| o.action),
+            out2.offload().map(|o| o.decision().action),
             Some(RuleAction::Drop),
             "cut={cut}"
         );

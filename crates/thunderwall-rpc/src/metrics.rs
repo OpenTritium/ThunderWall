@@ -19,7 +19,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 
-use crate::EngineState;
+use crate::{EngineState, WorkerStatus};
 
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -77,7 +77,7 @@ pub fn render_prometheus_metrics(state: &EngineState) -> String {
     );
     let _ = writeln!(
         out,
-        "# HELP thunderwall_policy_generation Current active policy snapshot generation.\n\
+        "# HELP thunderwall_policy_generation Accepted RPC policy publications since startup.\n\
          # TYPE thunderwall_policy_generation gauge\n\
          thunderwall_policy_generation {}",
         st.policy_generation
@@ -155,95 +155,194 @@ pub fn render_prometheus_metrics(state: &EngineState) -> String {
 
     let _ = writeln!(
         out,
-        "# HELP thunderwall_worker_heartbeat_age_ms Milliseconds since last worker heartbeat.\n\
-         # TYPE thunderwall_worker_heartbeat_age_ms gauge"
+        "# HELP thunderwall_snapshot_generation Last committed inspection generation.\n# TYPE thunderwall_snapshot_generation gauge\nthunderwall_snapshot_generation {}",
+        st.snapshot_generation
     );
-    for w in &st.workers {
-        let _ = writeln!(
-            out,
-            "thunderwall_worker_heartbeat_age_ms{{worker_id=\"{}\"}} {}",
-            w.worker_id, w.last_heartbeat_age_ms
-        );
+    if let Some(stats) = st.flow_stats.as_option() {
+        for (metric, kind, help, value) in [
+            (
+                "tracked",
+                "gauge",
+                "Tracked XDP flow counters.",
+                stats.tracked,
+            ),
+            (
+                "overflow_total",
+                "counter",
+                "Samples skipped at capacity.",
+                stats.overflow,
+            ),
+            (
+                "scan_errors_total",
+                "counter",
+                "Failed or incomplete statistics scans.",
+                stats.scan_errors,
+            ),
+            (
+                "reaped_total",
+                "counter",
+                "Tracking slots reclaimed after complete scans.",
+                stats.reaped,
+            ),
+            (
+                "last_scan_microseconds",
+                "gauge",
+                "Time spent on the last statistics scan.",
+                stats.last_scan_us,
+            ),
+            (
+                "dropped_events_total",
+                "counter",
+                "Dropped statistics events.",
+                stats.dropped_events,
+            ),
+        ] {
+            let _ = writeln!(
+                out,
+                "# HELP thunderwall_stats_{metric} {help}\n# TYPE thunderwall_stats_{metric} {kind}\nthunderwall_stats_{metric} {value}"
+            );
+        }
     }
 
-    let _ = writeln!(
-        out,
-        "# HELP thunderwall_worker_overloaded Whether worker backpressure flag is set.\n\
-         # TYPE thunderwall_worker_overloaded gauge"
-    );
-    for w in &st.workers {
-        let _ = writeln!(
-            out,
-            "thunderwall_worker_overloaded{{worker_id=\"{}\"}} {}",
-            w.worker_id,
-            u8::from(w.overloaded)
-        );
+    macro_rules! worker_metric {
+        ($name:literal,$kind:literal,$help:literal,$value:expr) => {{
+            let _ = writeln!(
+                out,
+                concat!(
+                    "# HELP thunderwall_worker_",
+                    $name,
+                    " ",
+                    $help,
+                    "\n# TYPE thunderwall_worker_",
+                    $name,
+                    " ",
+                    $kind
+                )
+            );
+            for w in &st.workers {
+                let _ = writeln!(
+                    out,
+                    concat!("thunderwall_worker_", $name, "{{worker_id=\"{}\"}} {}"),
+                    w.worker_id,
+                    ($value)(w)
+                );
+            }
+        }};
     }
-
-    let _ = writeln!(
-        out,
-        "# HELP thunderwall_worker_rx_packets_total Total packets received by worker.\n\
-         # TYPE thunderwall_worker_rx_packets_total counter"
+    worker_metric!(
+        "heartbeat_age_ms",
+        "gauge",
+        "Milliseconds since last heartbeat.",
+        |w: &WorkerStatus| w.last_heartbeat_age_ms
     );
-    for w in &st.workers {
-        let _ = writeln!(
-            out,
-            "thunderwall_worker_rx_packets_total{{worker_id=\"{}\"}} {}",
-            w.worker_id, w.rx_packets
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "# HELP thunderwall_worker_active_flows Live flows tracked in worker FlowSlab.\n\
-         # TYPE thunderwall_worker_active_flows gauge"
+    worker_metric!(
+        "overloaded",
+        "gauge",
+        "Worker overload state.",
+        |w: &WorkerStatus| u8::from(w.overloaded)
     );
-    for w in &st.workers {
-        let _ = writeln!(
-            out,
-            "thunderwall_worker_active_flows{{worker_id=\"{}\"}} {}",
-            w.worker_id, w.active_flows
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "# HELP thunderwall_worker_stage2_flows Stage-2 deep inspection slots in use.\n\
-         # TYPE thunderwall_worker_stage2_flows gauge"
+    worker_metric!(
+        "rx_packets_total",
+        "counter",
+        "Received packets.",
+        |w: &WorkerStatus| w.rx_packets
     );
-    for w in &st.workers {
-        let _ = writeln!(
-            out,
-            "thunderwall_worker_stage2_flows{{worker_id=\"{}\"}} {}",
-            w.worker_id, w.stage2_flows
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "# HELP thunderwall_worker_dropped_low_prio_events_total Dropped low-priority telemetry events.\n\
-         # TYPE thunderwall_worker_dropped_low_prio_events_total counter"
+    worker_metric!(
+        "tx_packets_total",
+        "counter",
+        "Submitted forwarded frames or accepted NFQUEUE packets.",
+        |w: &WorkerStatus| w.tx_packets
     );
-    for w in &st.workers {
-        let _ = writeln!(
-            out,
-            "thunderwall_worker_dropped_low_prio_events_total{{worker_id=\"{}\"}} {}",
-            w.worker_id, w.dropped_low_prio_events
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "# HELP thunderwall_worker_dropped_high_prio_events_total Dropped high-priority telemetry events.\n\
-         # TYPE thunderwall_worker_dropped_high_prio_events_total counter"
+    worker_metric!(
+        "drop_packets_total",
+        "counter",
+        "Discarded packets including unsuccessful inline submissions.",
+        |w: &WorkerStatus| w.drop_packets
     );
-    for w in &st.workers {
-        let _ = writeln!(
-            out,
-            "thunderwall_worker_dropped_high_prio_events_total{{worker_id=\"{}\"}} {}",
-            w.worker_id, w.dropped_high_prio_events
-        );
-    }
+    worker_metric!(
+        "verdict_errors_total",
+        "counter",
+        "Failed NFQUEUE verdict submissions.",
+        |w: &WorkerStatus| w.verdict_errors
+    );
+    worker_metric!(
+        "tx_errors_total",
+        "counter",
+        "Failed AF_XDP data submissions or invalid completions.",
+        |w: &WorkerStatus| w.tx_errors
+    );
+    worker_metric!(
+        "offload_errors_total",
+        "counter",
+        "Failed writes of newly decided fast-path entries.",
+        |w: &WorkerStatus| w.offload_errors
+    );
+    worker_metric!(
+        "rst_requested_total",
+        "counter",
+        "NFQUEUE reset requests submitted to nftables.",
+        |w: &WorkerStatus| w.rst_requested
+    );
+    worker_metric!(
+        "rst_submitted_total",
+        "counter",
+        "Reset frames submitted to AF_XDP.",
+        |w: &WorkerStatus| w.rst_submitted
+    );
+    worker_metric!(
+        "fragments_buffered_total",
+        "counter",
+        "Input fragments retained for additional reassembly.",
+        |w: &WorkerStatus| w.fragments_buffered
+    );
+    worker_metric!(
+        "fragment_drops_total",
+        "counter",
+        "Fragment queue errors, rejections and expired datagrams.",
+        |w: &WorkerStatus| w.fragment_drops
+    );
+    worker_metric!(
+        "active_flows",
+        "gauge",
+        "LRU entries including cached decisions.",
+        |w: &WorkerStatus| w.active_flows
+    );
+    worker_metric!(
+        "stage2_flows",
+        "gauge",
+        "Deep inspection slots in use.",
+        |w: &WorkerStatus| w.stage2_flows
+    );
+    worker_metric!(
+        "snapshot_generation",
+        "gauge",
+        "Installed inspection generation.",
+        |w: &WorkerStatus| w.snapshot_generation
+    );
+    worker_metric!(
+        "pending_allows",
+        "gauge",
+        "Allows awaiting peer confirmation or TX completion.",
+        |w: &WorkerStatus| w.pending_allows
+    );
+    worker_metric!(
+        "reassembly_pages",
+        "gauge",
+        "TCP reassembly pages in use.",
+        |w: &WorkerStatus| w.reassembly_pages
+    );
+    worker_metric!(
+        "dropped_low_prio_events_total",
+        "counter",
+        "Dropped low-priority events.",
+        |w: &WorkerStatus| w.dropped_low_prio_events
+    );
+    worker_metric!(
+        "dropped_high_prio_events_total",
+        "counter",
+        "Dropped high-priority events.",
+        |w: &WorkerStatus| w.dropped_high_prio_events
+    );
 
     out
 }

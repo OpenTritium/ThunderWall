@@ -656,3 +656,34 @@ fn ports_to_ranges_merges_validated_port_ranges_and_rejects_inverted_constructio
         other => panic!("expected gap counterexample at port 8005, got {other:?}"),
     }
 }
+
+#[test]
+fn compound_mismatch_does_not_affect_the_next_comparison() {
+    let rule = |priority, id, cel| {
+        make_rule(
+            priority,
+            id,
+            (&[], &[]),
+            (&[6], &[PortRange::single(443)]),
+            cel,
+            RuleAction::Drop,
+            RuleMode::Enforce,
+        )
+    };
+    let snap = PolicyCompiler::compile(
+        &[
+            rule(10, "a", "tls.sni == 'a.test' && tls.sni != 'a.invalid'"),
+            rule(20, "b", "tls.sni == 'b.test' && tls.sni != 'b.invalid'"),
+            rule(30, "b-dup", "tls.sni == 'b.test' && tls.sni != 'b.invalid'"),
+        ],
+        RuleAction::Allow,
+    )
+    .expect("compile");
+    let shadowed = snap.find_shadowed_rules();
+    assert_eq!(shadowed.len(), 1);
+    assert_eq!(shadowed[0].rule_id, "b-dup");
+    assert_eq!(
+        shadowed[0].reason,
+        UnreachableReason::ShadowedBy(vec!["b".to_owned()])
+    );
+}

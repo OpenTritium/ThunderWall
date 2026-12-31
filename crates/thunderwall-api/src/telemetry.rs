@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::control::Action;
 
@@ -68,12 +68,13 @@ pub struct TelemetryFlowKey {
 }
 
 /// Compact, zero-allocation flow lifecycle payload matching `FlowEvent.payload`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FlowEventKind {
     Verdict {
+        policy_version: Option<Arc<str>>,
         key: Option<TelemetryFlowKey>,
         action: Action,
-        rule_id: u32,
+        rule_index: Option<u32>,
         app_proto_id: u16,
         sni_hash: u64,
         etld1_hash: u64,
@@ -103,7 +104,7 @@ pub enum FlowEventKind {
 }
 
 /// Compact telemetry event matching `thunderwall.engine.v1.FlowEvent`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FlowEventRecord {
     pub flow_id: u64,
     pub timestamp_unix_ms: u64,
@@ -117,6 +118,90 @@ pub struct FlowEventBatch {
     pub events: Vec<FlowEventRecord>,
     pub dropped_low_prio_since_last: u64,
     pub dropped_high_prio_since_last: u64,
+}
+
+impl FlowEventBatch {
+    const fn empty() -> Self {
+        Self {
+            sequence: 0,
+            events: Vec::new(),
+            dropped_high_prio_since_last: 0,
+            dropped_low_prio_since_last: 0,
+        }
+    }
+}
+
+fn drain_queue<T>(queue: &Mutex<FixedRing<T>>, events: &mut Vec<T>, max_batch: usize) {
+    if events.len() >= max_batch {
+        return;
+    }
+    let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+    let count = queue.len().min(max_batch - events.len());
+    events.reserve(count);
+    for _ in 0..count {
+        if let Some(evt) = queue.pop() {
+            events.push(evt);
+        }
+    }
+}
+
+/// Each worker is the sole producer for its own pair of rings. Core 0 owns
+/// a separate ring for map statistics. Only the RPC consumer merges them.
+#[derive(Debug)]
+pub struct TelemetryHub {
+    workers: Box<[Arc<DualTelemetryRing>]>,
+    control: DualTelemetryRing,
+    cursor: AtomicU64,
+}
+
+impl TelemetryHub {
+    /// The capacity is per priority and per producer. The control ring
+    /// carries only low-priority statistics.
+    pub fn new(worker_count: usize, capacity: usize) -> Self {
+        let workers = (0..worker_count)
+            .map(|_| Arc::new(DualTelemetryRing::new(capacity, capacity)))
+            .collect();
+        Self {
+            workers,
+            control: DualTelemetryRing::new(0, capacity),
+            cursor: AtomicU64::new(0),
+        }
+    }
+
+    pub fn workers(&self) -> &[Arc<DualTelemetryRing>] {
+        &self.workers
+    }
+
+    pub const fn control(&self) -> &DualTelemetryRing {
+        &self.control
+    }
+
+    /// Drain high priority across all sources before low priority. Rotate
+    /// the first source each batch and leave sequence assignment to the
+    /// single RPC publisher, including for drop-only batches.
+    pub fn drain_batch(&self, max_batch: usize) -> FlowEventBatch {
+        let mut batch = FlowEventBatch::empty();
+        let count = self.workers.len() + 1;
+        let start = (self.cursor.fetch_add(1, Ordering::Relaxed) % count as u64) as usize;
+        let sources = || {
+            (0..count).map(|offset| {
+                self.workers
+                    .get((start + offset) % count)
+                    .map_or(&self.control, Arc::as_ref)
+            })
+        };
+        for ring in sources() {
+            ring.drain_high(&mut batch, max_batch);
+            ring.take_drops(&mut batch);
+        }
+        for ring in sources() {
+            if batch.events.len() == max_batch {
+                break;
+            }
+            ring.drain_low(&mut batch, max_batch);
+        }
+        batch
+    }
 }
 
 /// Pre-allocated bounded ring buffer with zero `unsafe` and zero heap growth after creation.
@@ -257,38 +342,29 @@ impl DualTelemetryRing {
     /// Drains up to `max_batch` events, prioritizing the high-priority ring before the
     /// low-priority ring, and resets per-batch drop deltas while preserving cumulative totals.
     pub fn drain_batch(&self, max_batch: usize) -> FlowEventBatch {
-        let mut events = Vec::with_capacity(max_batch);
+        let mut batch = FlowEventBatch::empty();
+        self.drain_high(&mut batch, max_batch);
+        self.drain_low(&mut batch, max_batch);
+        self.take_drops(&mut batch);
+        batch.sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
+        batch
+    }
 
-        {
-            let mut high = self.high.lock().unwrap_or_else(PoisonError::into_inner);
-            while events.len() < max_batch {
-                let Some(evt) = high.pop() else {
-                    break;
-                };
-                events.push(evt);
-            }
-        }
+    fn drain_high(&self, batch: &mut FlowEventBatch, max_batch: usize) {
+        drain_queue(&self.high, &mut batch.events, max_batch);
+    }
 
-        if events.len() < max_batch {
-            let mut low = self.low.lock().unwrap_or_else(PoisonError::into_inner);
-            while events.len() < max_batch {
-                let Some(evt) = low.pop() else {
-                    break;
-                };
-                events.push(evt);
-            }
-        }
+    fn drain_low(&self, batch: &mut FlowEventBatch, max_batch: usize) {
+        drain_queue(&self.low, &mut batch.events, max_batch);
+    }
 
-        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
-        let dropped_high_since_last = self.dropped_high_pending.swap(0, Ordering::AcqRel);
-        let dropped_low_since_last = self.dropped_low_pending.swap(0, Ordering::AcqRel);
-
-        FlowEventBatch {
-            sequence,
-            events,
-            dropped_low_prio_since_last: dropped_low_since_last,
-            dropped_high_prio_since_last: dropped_high_since_last,
-        }
+    fn take_drops(&self, batch: &mut FlowEventBatch) {
+        batch.dropped_high_prio_since_last = batch
+            .dropped_high_prio_since_last
+            .saturating_add(self.dropped_high_pending.swap(0, Ordering::AcqRel));
+        batch.dropped_low_prio_since_last = batch
+            .dropped_low_prio_since_last
+            .saturating_add(self.dropped_low_pending.swap(0, Ordering::AcqRel));
     }
 
     /// Returns the fixed capacity of the high-priority ring.
@@ -340,13 +416,16 @@ impl DualTelemetryRing {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TrackedFlow {
-    last_bytes: u64,
+    observed_packets: u64,
+    observed_bytes: u64,
+    seen_scan: u64,
+    last_emit_bytes: u64,
     last_emit_sec: u64,
     first_seen_sec: u64,
 }
 
 /// Fixed-capacity tracker emitting `InterimUpdate` and `Summary` records from periodic
-/// `FLOW_STATS_MAP` scans on Core 0.
+/// `FLOW_STATS_MAP` scans. State grows on demand up to the configured bound.
 #[derive(Debug)]
 pub struct StatsDeltaTracker {
     flows: HashMap<u64, TrackedFlow>,
@@ -354,6 +433,7 @@ pub struct StatsDeltaTracker {
     bytes_threshold: u64,
     interval_sec: u64,
     overflow_drops: u64,
+    scan: u64,
 }
 
 impl StatsDeltaTracker {
@@ -365,11 +445,12 @@ impl StatsDeltaTracker {
     /// Creates a tracker with explicit interim-update thresholds.
     pub fn with_thresholds(max_flows: usize, bytes_threshold: u64, interval_sec: u64) -> Self {
         Self {
-            flows: HashMap::with_capacity(max_flows),
+            flows: HashMap::new(),
             max_flows,
             bytes_threshold,
             interval_sec,
             overflow_drops: 0,
+            scan: 0,
         }
     }
 
@@ -383,29 +464,38 @@ impl StatsDeltaTracker {
         total_bytes: u64,
         now_sec: u64,
     ) -> Option<FlowEventRecord> {
+        let baseline = TrackedFlow {
+            observed_packets: total_packets,
+            observed_bytes: total_bytes,
+            seen_scan: self.scan,
+            last_emit_bytes: total_bytes,
+            last_emit_sec: now_sec,
+            first_seen_sec: now_sec,
+        };
         let Some(state) = self.flows.get_mut(&flow_id) else {
             if self.flows.len() >= self.max_flows {
                 self.overflow_drops = self.overflow_drops.saturating_add(1);
                 return None;
             }
-            self.flows.insert(
-                flow_id,
-                TrackedFlow {
-                    last_bytes: total_bytes,
-                    last_emit_sec: now_sec,
-                    first_seen_sec: now_sec,
-                },
-            );
+            self.flows.insert(flow_id, baseline);
             return None;
         };
-
-        let byte_delta = total_bytes.saturating_sub(state.last_bytes);
+        if total_packets < state.observed_packets || total_bytes < state.observed_bytes {
+            // A reused map key starts a new lifetime. Counters can regress
+            // even when they are still above the previous emission baseline.
+            *state = baseline;
+            return None;
+        }
+        state.observed_packets = total_packets;
+        state.observed_bytes = total_bytes;
+        state.seen_scan = self.scan;
+        let byte_delta = total_bytes.saturating_sub(state.last_emit_bytes);
         let elapsed_sec = now_sec.saturating_sub(state.last_emit_sec);
         if byte_delta < self.bytes_threshold && elapsed_sec < self.interval_sec {
             return None;
         }
 
-        state.last_bytes = total_bytes;
+        state.last_emit_bytes = total_bytes;
         state.last_emit_sec = now_sec;
         let duration_sec = saturating_duration_u32(now_sec, state.first_seen_sec);
 
@@ -418,6 +508,17 @@ impl StatsDeltaTracker {
                 duration_sec,
             },
         })
+    }
+
+    /// Retire keys absent from two consecutive full scans. Never call on a
+    /// failed or partial scan. Missing statistics are not flow close events.
+    pub fn finish_complete_scan(&mut self) -> usize {
+        let before = self.flows.len();
+        let scan = self.scan;
+        self.flows
+            .retain(|_, flow| scan.wrapping_sub(flow.seen_scan) < 2);
+        self.scan = self.scan.wrapping_add(1);
+        before - self.flows.len()
     }
 
     /// Removes `flow_id` from active tracking and emits its final `Summary` record.
@@ -483,9 +584,10 @@ mod tests {
             flow_id,
             timestamp_unix_ms: flow_id * 10,
             kind: FlowEventKind::Verdict {
+                policy_version: None,
                 key: None,
                 action,
-                rule_id: 7,
+                rule_index: Some(7),
                 app_proto_id: 443,
                 sni_hash: 0x1234,
                 etld1_hash: 0x5678,
@@ -702,9 +804,10 @@ mod tests {
             flow_id: 99,
             timestamp_unix_ms: 1_234,
             kind: FlowEventKind::Verdict {
+                policy_version: None,
                 key: Some(key),
                 action: Action::Drop,
-                rule_id: 3,
+                rule_index: Some(3),
                 app_proto_id: 0,
                 sni_hash: 0,
                 etld1_hash: 0,
@@ -739,7 +842,91 @@ mod tests {
                 assert_eq!(dns_rcode, 3);
                 assert_eq!(evasion_signals, 0x10);
             }
-            other => panic!("expected Verdict, got {other:?}"),
+            ref other => panic!("expected Verdict, got {other:?}"),
         }
+    }
+    #[test]
+    fn hub_prioritizes_across_workers_and_attributes_drops_to_the_producer() {
+        let hub = TelemetryHub::new(2, 2);
+        let a = &hub.workers()[0];
+        let b = &hub.workers()[1];
+        assert!(a.push_low(sample_verdict(1, Action::Allow)));
+        assert!(hub.control().push_low(sample_verdict(2, Action::Allow)));
+        assert!(b.push_high(sample_verdict(3, Action::Drop)));
+        assert!(b.push_high(sample_verdict(4, Action::Drop)));
+        assert!(!b.push_high(sample_verdict(5, Action::Drop)));
+        let first = hub.drain_batch(1);
+        assert_eq!(first.events[0].flow_id, 3);
+        assert_eq!(first.dropped_high_prio_since_last, 1);
+        assert_eq!(a.dropped_high_total(), 0);
+        assert_eq!(b.dropped_high_total(), 1);
+        let second = hub.drain_batch(3);
+        assert_eq!(
+            second.events.iter().map(|e| e.flow_id).collect::<Vec<_>>(),
+            [4, 2, 1]
+        );
+        assert_eq!(second.dropped_high_prio_since_last, 0);
+        assert_eq!(hub.drain_batch(8).events.len(), 0);
+    }
+
+    #[test]
+    fn hub_rotates_busy_producers_and_keeps_one_consumer_sequence() {
+        let hub = TelemetryHub::new(3, 4);
+        std::thread::scope(|scope| {
+            for (source, ring) in hub.workers().iter().enumerate() {
+                scope.spawn(move || {
+                    for n in 0..4 {
+                        assert!(
+                            ring.push_high(sample_verdict(source as u64 * 10 + n, Action::Drop))
+                        );
+                    }
+                });
+            }
+        });
+        for expected in [0, 10, 20] {
+            let batch = hub.drain_batch(1);
+            assert_eq!(batch.events[0].flow_id, expected);
+            assert_eq!(batch.sequence, 0);
+            assert_eq!(batch.dropped_high_prio_since_last, 0);
+        }
+        assert_eq!(hub.drain_batch(16).events.len(), 9);
+    }
+    #[test]
+    fn missing_stats_need_two_completed_scans_and_capacity_recovers() {
+        let mut tracker = StatsDeltaTracker::new(4);
+        for id in 0..4 {
+            assert_eq!(tracker.observe(id, 1, 1, 0), None);
+        }
+        assert_eq!(tracker.finish_complete_scan(), 0);
+        for id in 4..8 {
+            assert_eq!(tracker.observe(id, 1, 1, 10), None);
+        }
+        assert_eq!(tracker.finish_complete_scan(), 0);
+        assert_eq!(tracker.overflow_drops(), 4);
+        assert_eq!(tracker.finish_complete_scan(), 4);
+        for id in 4..8 {
+            assert_eq!(tracker.observe(id, 1, 1, 20), None);
+        }
+        assert_eq!(tracker.finish_complete_scan(), 0);
+        for id in 4..8 {
+            assert!(tracker.observe(id, 2, 2, 81).is_some());
+        }
+        assert_eq!(tracker.len(), 4);
+    }
+
+    #[test]
+    fn counter_regression_before_first_emission_restarts_the_lifetime() {
+        let mut tracker = StatsDeltaTracker::new(1);
+        assert_eq!(tracker.observe(5, 1, 10, 1), None);
+        assert_eq!(tracker.observe(5, 10, 100, 2), None);
+        assert_eq!(tracker.observe(5, 2, 50, 61), None);
+        assert_eq!(tracker.observe(5, 3, 51, 120), None);
+        assert!(matches!(
+            tracker.observe(5, 4, 52, 121).unwrap().kind,
+            FlowEventKind::InterimUpdate {
+                duration_sec: 60,
+                ..
+            }
+        ));
     }
 }

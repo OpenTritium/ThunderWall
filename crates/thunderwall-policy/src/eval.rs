@@ -12,11 +12,22 @@ use crate::logic::{self, BoolStep};
 pub struct EvalOutcome {
     pub action: RuleAction,
     pub mode: RuleMode,
-    pub matched_rule_id: Option<usize>,
-    pub matched_rule_priority: Option<u32>,
+    /// Position in the originating snapshot's priority-ordered rules.
+    /// Look up the rule there for its string ID and priority.
+    pub matched_rule_index: Option<usize>,
     pub candidates_checked: usize,
     pub facts_requested: u32,
     pub pending_facts: u32,
+}
+
+impl EvalOutcome {
+    /// A shadow rule records its action without imposing a wire verdict.
+    pub const fn is_enforced_drop(&self) -> bool {
+        matches!(
+            (self.mode, self.action),
+            (RuleMode::Enforce, RuleAction::Drop)
+        )
+    }
 }
 
 /// Result of lazily extracting missing DPI facts for a candidate rule.
@@ -61,7 +72,7 @@ impl PolicySnapshot {
     ///
     /// When `ensure_facts` reports any bit in `res.pending` that overlaps the current rule's
     /// `needed_facts`, evaluation stops immediately and returns the default outcome with
-    /// `matched_rule_id: None` and accumulated `pending_facts` so no lower-priority rule can
+    /// `matched_rule_index: None` and accumulated `pending_facts` so no lower-priority rule can
     /// preempt the incomplete higher-priority rule.
     pub fn eval_lazy_checked<V, F>(
         &self,
@@ -101,8 +112,7 @@ impl PolicySnapshot {
                 return EvalOutcome {
                     action: self.default_action(),
                     mode: default_mode,
-                    matched_rule_id: None,
-                    matched_rule_priority: None,
+                    matched_rule_index: None,
                     candidates_checked,
                     facts_requested,
                     pending_facts,
@@ -116,8 +126,7 @@ impl PolicySnapshot {
                 return EvalOutcome {
                     action: rule.action,
                     mode: rule.mode,
-                    matched_rule_id: Some(rule.index),
-                    matched_rule_priority: Some(rule.priority),
+                    matched_rule_index: Some(rule.index),
                     candidates_checked,
                     facts_requested,
                     pending_facts,
@@ -128,8 +137,7 @@ impl PolicySnapshot {
         EvalOutcome {
             action: self.default_action(),
             mode: default_mode,
-            matched_rule_id: None,
-            matched_rule_priority: None,
+            matched_rule_index: None,
             candidates_checked,
             facts_requested,
             pending_facts,

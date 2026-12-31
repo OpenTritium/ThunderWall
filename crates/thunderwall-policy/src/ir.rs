@@ -8,10 +8,10 @@ use thunderwall_common::{
     FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL, FACT_WIREGUARD, IpCidr, PortRange,
 };
 
-use crate::RuleAction;
 use crate::RuleMode;
 use crate::compiler::RuleSpec;
 use crate::index::PacketMeta;
+use crate::{LiveDataSetKind, RuleAction};
 
 /// Static type of a policy field used for compile-time CEL type checking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -23,7 +23,7 @@ pub enum FieldType {
 }
 
 macro_rules! define_fields {
-    ($( $variant:ident => $name:literal, $ty:ident, $fact:ident, ci = $ci:expr, ds = $ds:expr; )+) => {
+    ($( $variant:ident => $name:literal, $ty:ident, $fact:ident, ci = $ci:expr $(, ds = $ds:ident)?; )+) => {
         /// Strongly typed identifier for every field exposed to the policy engine.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum FieldId {
@@ -73,11 +73,12 @@ macro_rules! define_fields {
                 }
             }
 
-            /// Returns `true` for string fields supported by live Stage 1 `.inDataSet(...)` lookups.
+            /// Kind of live set accepted by this field in `.inDataSet(...)`.
             #[allow(clippy::match_same_arms)]
-            pub const fn supports_dataset(self) -> bool {
+            pub const fn dataset_kind(self) -> Option<LiveDataSetKind> {
                 match self {
-                    $( Self::$variant => $ds, )+
+                    $( $( Self::$variant => Some(LiveDataSetKind::$ds), )? )+
+                    _ => None,
                 }
             }
         }
@@ -85,83 +86,83 @@ macro_rules! define_fields {
 }
 
 define_fields! {
-    SrcIp             => "src.ip",                 Ip,   FACT_L3_L4,         ci = false, ds = false;
-    DstIp             => "dst.ip",                 Ip,   FACT_L3_L4,         ci = false, ds = false;
-    IpProto           => "ip.proto",               U64,  FACT_L3_L4,         ci = false, ds = false;
-    DstPort           => "dst.port",               U64,  FACT_L3_L4,         ci = false, ds = false;
-    SrcPort           => "src.port",               U64,  FACT_L3_L4,         ci = false, ds = false;
-    VlanId            => "vlan.id",                U64,  FACT_L3_L4,         ci = false, ds = false;
-    DnsValidProto     => "dns.valid_proto",        Bool, FACT_DNS,           ci = false, ds = false;
-    DnsAd             => "dns.ad",                 Bool, FACT_DNS,           ci = false, ds = false;
-    DnsCd             => "dns.cd",                 Bool, FACT_DNS,           ci = false, ds = false;
-    DnsDo             => "dns.do",                 Bool, FACT_DNS,           ci = false, ds = false;
-    DnsHasRrsig       => "dns.has_rrsig",          Bool, FACT_DNS,           ci = false, ds = false;
-    DnsQname          => "dns.qname",              Str,  FACT_DNS,           ci = true,  ds = true;
-    DnsEtld1          => "dns.etld1",              Str,  FACT_DNS,           ci = true,  ds = true;
-    DnsQtype          => "dns.qtype",              U64,  FACT_DNS,           ci = false, ds = false;
-    DnsRcode          => "dns.rcode",              U64,  FACT_DNS,           ci = false, ds = false;
-    DnsLabelMaxLen    => "dns.label_max_len",      U64,  FACT_DNS,           ci = false, ds = false;
-    DnsQnameLen       => "dns.qname_len",          U64,  FACT_DNS,           ci = false, ds = false;
-    HttpMethod        => "http.method",            Str,  FACT_HTTP,          ci = false, ds = false;
-    HttpHost          => "http.host",              Str,  FACT_HTTP,          ci = true,  ds = true;
-    HttpUri           => "http.uri",               Str,  FACT_HTTP,          ci = false, ds = false;
-    HttpHostConflict  => "http.host_conflict",     Bool, FACT_HTTP,          ci = false, ds = false;
-    HttpClTeConflict  => "http.cl_te_conflict",    Bool, FACT_HTTP,          ci = false, ds = false;
-    HttpInvalidCtl    => "http.invalid_ctl",       Bool, FACT_HTTP,          ci = false, ds = false;
-    HttpPathTraversal => "http.path_traversal",    Bool, FACT_HTTP,          ci = false, ds = false;
-    TlsSni            => "tls.sni",                Str,  FACT_TLS,           ci = true,  ds = true;
-    TlsEtld1          => "tls.etld1",              Str,  FACT_TLS,           ci = true,  ds = true;
-    TlsAlpn           => "tls.alpn",               Str,  FACT_TLS,           ci = false, ds = false;
-    TlsJa4            => "tls.ja4",                Str,  FACT_TLS,           ci = false, ds = true;
-    TlsHasSni         => "tls.has_sni",            Bool, FACT_TLS,           ci = false, ds = false;
-    TlsHasEch         => "tls.has_ech",            Bool, FACT_TLS,           ci = false, ds = false;
-    FetYes            => "fet.yes",                Bool, FACT_FET,           ci = false, ds = false;
-    TcpOverlap        => "evasion.tcp_overlap",    Bool, FACT_TCP_OVERLAP,   ci = false, ds = false;
-    DpiTruncated      => "dpi.truncated",          Bool, FACT_DPI_TRUNCATED, ci = false, ds = false;
-    DnsCacheHit       => "dns.cache_hit",          Bool, FACT_DNS_CACHE_HIT, ci = false, ds = false;
-    DnsMismatch       => "dns.mismatch",           Bool, FACT_DNS_MISMATCH,  ci = false, ds = false;
-    QuicIsQuic        => "quic.is_quic",           Bool, FACT_QUIC,          ci = false, ds = false;
-    QuicVersion       => "quic.version",           U64,  FACT_QUIC,          ci = false, ds = false;
-    QuicIs0Rtt        => "quic.is_0rtt",           Bool, FACT_QUIC,          ci = false, ds = false;
-    QuicIsShortHeader => "quic.is_short_header",   Bool, FACT_QUIC,          ci = false, ds = false;
-    QuicMigrated      => "quic.migrated",          Bool, FACT_QUIC,          ci = false, ds = false;
-    SshPresent        => "ssh.present",            Bool, FACT_SSH,           ci = false, ds = false;
-    SshVersion        => "ssh.version",            Str,  FACT_SSH,           ci = false, ds = false;
-    SshSoftware       => "ssh.software",           Str,  FACT_SSH,           ci = false, ds = false;
-    WgPresent         => "wg.present",             Bool, FACT_WIREGUARD,     ci = false, ds = false;
-    WgKind            => "wg.kind",                U64,  FACT_WIREGUARD,     ci = false, ds = false;
-    OvpnPresent       => "ovpn.present",           Bool, FACT_OPENVPN,       ci = false, ds = false;
-    OvpnOpcode        => "ovpn.opcode",            U64,  FACT_OPENVPN,       ci = false, ds = false;
-    OvpnIsControlReset => "ovpn.is_control_reset", Bool, FACT_OPENVPN,       ci = false, ds = false;
-    PluginMatched     => "plugin.matched",         Bool, FACT_PLUGIN,        ci = false, ds = false;
-    PluginProto       => "plugin.proto",           Str,  FACT_PLUGIN,        ci = true,  ds = false;
-    PluginDetail      => "plugin.detail",          Str,  FACT_PLUGIN,        ci = false, ds = false;
-    PluginTag         => "plugin.tag",             U64,  FACT_PLUGIN,        ci = false, ds = false;
-    PluginAux         => "plugin.aux",             U64,  FACT_PLUGIN,        ci = false, ds = false;
-    TcpJa4t           => "tcp.ja4t",               Str,  FACT_JA4T,          ci = false, ds = true;
-    TcpWindow         => "tcp.window",             U64,  FACT_JA4T,          ci = false, ds = false;
-    TcpMss            => "tcp.mss",                U64,  FACT_JA4T,          ci = false, ds = false;
-    TcpWscale         => "tcp.wscale",             U64,  FACT_JA4T,          ci = false, ds = false;
-    NdpPresent        => "ndp.present",            Bool, FACT_NDP,           ci = false, ds = false;
-    NdpValidProto     => "ndp.valid_proto",        Bool, FACT_NDP,           ci = false, ds = false;
-    NdpType           => "ndp.type",               U64,  FACT_NDP,           ci = false, ds = false;
-    NdpRouterLifetime => "ndp.router_lifetime",    U64,  FACT_NDP,           ci = false, ds = false;
-    NdpRaManaged      => "ndp.ra_managed",         Bool, FACT_NDP,           ci = false, ds = false;
-    NdpRaOther        => "ndp.ra_other",           Bool, FACT_NDP,           ci = false, ds = false;
-    NdpNaRouter       => "ndp.na_router",          Bool, FACT_NDP,           ci = false, ds = false;
-    NdpNaOverride     => "ndp.na_override",        Bool, FACT_NDP,           ci = false, ds = false;
-    NdpHasSlaac       => "ndp.has_slaac",          Bool, FACT_NDP,           ci = false, ds = false;
-    NdpHasRdnss       => "ndp.has_rdnss",          Bool, FACT_NDP,           ci = false, ds = false;
-    NdpMacMismatch    => "ndp.mac_mismatch",       Bool, FACT_NDP,           ci = false, ds = false;
-    NdpLinkMac        => "ndp.link_mac",           Str,  FACT_NDP,           ci = true,  ds = false;
-    NdpTargetIp       => "ndp.target_ip",          Ip,   FACT_NDP,           ci = false, ds = false;
-    TunnelPresent     => "tunnel.present",         Bool, FACT_TUNNEL,        ci = false, ds = false;
-    TunnelDepth       => "tunnel.depth",           U64,  FACT_TUNNEL,        ci = false, ds = false;
-    TunnelProto       => "tunnel.proto",           U64,  FACT_TUNNEL,        ci = false, ds = false;
-    TunnelGreKey      => "tunnel.gre_key",         U64,  FACT_TUNNEL,        ci = false, ds = false;
-    TunnelHasGreKey   => "tunnel.has_gre_key",     Bool, FACT_TUNNEL,        ci = false, ds = false;
-    TunnelOuterSrcIp  => "tunnel.outer_src_ip",    Ip,   FACT_TUNNEL,        ci = false, ds = false;
-    TunnelOuterDstIp  => "tunnel.outer_dst_ip",    Ip,   FACT_TUNNEL,        ci = false, ds = false;
+    SrcIp             => "src.ip",                 Ip,   FACT_L3_L4,         ci = false;
+    DstIp             => "dst.ip",                 Ip,   FACT_L3_L4,         ci = false;
+    IpProto           => "ip.proto",               U64,  FACT_L3_L4,         ci = false;
+    DstPort           => "dst.port",               U64,  FACT_L3_L4,         ci = false;
+    SrcPort           => "src.port",               U64,  FACT_L3_L4,         ci = false;
+    VlanId            => "vlan.id",                U64,  FACT_L3_L4,         ci = false;
+    DnsValidProto     => "dns.valid_proto",        Bool, FACT_DNS,           ci = false;
+    DnsAd             => "dns.ad",                 Bool, FACT_DNS,           ci = false;
+    DnsCd             => "dns.cd",                 Bool, FACT_DNS,           ci = false;
+    DnsDo             => "dns.do",                 Bool, FACT_DNS,           ci = false;
+    DnsHasRrsig       => "dns.has_rrsig",          Bool, FACT_DNS,           ci = false;
+    DnsQname          => "dns.qname",              Str,  FACT_DNS,           ci = true,  ds = Domain;
+    DnsEtld1          => "dns.etld1",              Str,  FACT_DNS,           ci = true,  ds = Domain;
+    DnsQtype          => "dns.qtype",              U64,  FACT_DNS,           ci = false;
+    DnsRcode          => "dns.rcode",              U64,  FACT_DNS,           ci = false;
+    DnsLabelMaxLen    => "dns.label_max_len",      U64,  FACT_DNS,           ci = false;
+    DnsQnameLen       => "dns.qname_len",          U64,  FACT_DNS,           ci = false;
+    HttpMethod        => "http.method",            Str,  FACT_HTTP,          ci = false;
+    HttpHost          => "http.host",              Str,  FACT_HTTP,          ci = true,  ds = Domain;
+    HttpUri           => "http.uri",               Str,  FACT_HTTP,          ci = false;
+    HttpHostConflict  => "http.host_conflict",     Bool, FACT_HTTP,          ci = false;
+    HttpClTeConflict  => "http.cl_te_conflict",    Bool, FACT_HTTP,          ci = false;
+    HttpInvalidCtl    => "http.invalid_ctl",       Bool, FACT_HTTP,          ci = false;
+    HttpPathTraversal => "http.path_traversal",    Bool, FACT_HTTP,          ci = false;
+    TlsSni            => "tls.sni",                Str,  FACT_TLS,           ci = true,  ds = Domain;
+    TlsEtld1          => "tls.etld1",              Str,  FACT_TLS,           ci = true,  ds = Domain;
+    TlsAlpn           => "tls.alpn",               Str,  FACT_TLS,           ci = false;
+    TlsJa4            => "tls.ja4",                Str,  FACT_TLS,           ci = false, ds = Ja4;
+    TlsHasSni         => "tls.has_sni",            Bool, FACT_TLS,           ci = false;
+    TlsHasEch         => "tls.has_ech",            Bool, FACT_TLS,           ci = false;
+    FetYes            => "fet.yes",                Bool, FACT_FET,           ci = false;
+    TcpOverlap        => "evasion.tcp_overlap",    Bool, FACT_TCP_OVERLAP,   ci = false;
+    DpiTruncated      => "dpi.truncated",          Bool, FACT_DPI_TRUNCATED, ci = false;
+    DnsCacheHit       => "dns.cache_hit",          Bool, FACT_DNS_CACHE_HIT, ci = false;
+    DnsMismatch       => "dns.mismatch",           Bool, FACT_DNS_MISMATCH,  ci = false;
+    QuicIsQuic        => "quic.is_quic",           Bool, FACT_QUIC,          ci = false;
+    QuicVersion       => "quic.version",           U64,  FACT_QUIC,          ci = false;
+    QuicIs0Rtt        => "quic.is_0rtt",           Bool, FACT_QUIC,          ci = false;
+    QuicIsShortHeader => "quic.is_short_header",   Bool, FACT_QUIC,          ci = false;
+    QuicMigrated      => "quic.migrated",          Bool, FACT_QUIC,          ci = false;
+    SshPresent        => "ssh.present",            Bool, FACT_SSH,           ci = false;
+    SshVersion        => "ssh.version",            Str,  FACT_SSH,           ci = false;
+    SshSoftware       => "ssh.software",           Str,  FACT_SSH,           ci = false;
+    WgPresent         => "wg.present",             Bool, FACT_WIREGUARD,     ci = false;
+    WgKind            => "wg.kind",                U64,  FACT_WIREGUARD,     ci = false;
+    OvpnPresent       => "ovpn.present",           Bool, FACT_OPENVPN,       ci = false;
+    OvpnOpcode        => "ovpn.opcode",            U64,  FACT_OPENVPN,       ci = false;
+    OvpnIsControlReset => "ovpn.is_control_reset", Bool, FACT_OPENVPN,       ci = false;
+    PluginMatched     => "plugin.matched",         Bool, FACT_PLUGIN,        ci = false;
+    PluginProto       => "plugin.proto",           Str,  FACT_PLUGIN,        ci = true;
+    PluginDetail      => "plugin.detail",          Str,  FACT_PLUGIN,        ci = false;
+    PluginTag         => "plugin.tag",             U64,  FACT_PLUGIN,        ci = false;
+    PluginAux         => "plugin.aux",             U64,  FACT_PLUGIN,        ci = false;
+    TcpJa4t           => "tcp.ja4t",               Str,  FACT_JA4T,          ci = false, ds = Ja4;
+    TcpWindow         => "tcp.window",             U64,  FACT_JA4T,          ci = false;
+    TcpMss            => "tcp.mss",                U64,  FACT_JA4T,          ci = false;
+    TcpWscale         => "tcp.wscale",             U64,  FACT_JA4T,          ci = false;
+    NdpPresent        => "ndp.present",            Bool, FACT_NDP,           ci = false;
+    NdpValidProto     => "ndp.valid_proto",        Bool, FACT_NDP,           ci = false;
+    NdpType           => "ndp.type",               U64,  FACT_NDP,           ci = false;
+    NdpRouterLifetime => "ndp.router_lifetime",    U64,  FACT_NDP,           ci = false;
+    NdpRaManaged      => "ndp.ra_managed",         Bool, FACT_NDP,           ci = false;
+    NdpRaOther        => "ndp.ra_other",           Bool, FACT_NDP,           ci = false;
+    NdpNaRouter       => "ndp.na_router",          Bool, FACT_NDP,           ci = false;
+    NdpNaOverride     => "ndp.na_override",        Bool, FACT_NDP,           ci = false;
+    NdpHasSlaac       => "ndp.has_slaac",          Bool, FACT_NDP,           ci = false;
+    NdpHasRdnss       => "ndp.has_rdnss",          Bool, FACT_NDP,           ci = false;
+    NdpMacMismatch    => "ndp.mac_mismatch",       Bool, FACT_NDP,           ci = false;
+    NdpLinkMac        => "ndp.link_mac",           Str,  FACT_NDP,           ci = true;
+    NdpTargetIp       => "ndp.target_ip",          Ip,   FACT_NDP,           ci = false;
+    TunnelPresent     => "tunnel.present",         Bool, FACT_TUNNEL,        ci = false;
+    TunnelDepth       => "tunnel.depth",           U64,  FACT_TUNNEL,        ci = false;
+    TunnelProto       => "tunnel.proto",           U64,  FACT_TUNNEL,        ci = false;
+    TunnelGreKey      => "tunnel.gre_key",         U64,  FACT_TUNNEL,        ci = false;
+    TunnelHasGreKey   => "tunnel.has_gre_key",     Bool, FACT_TUNNEL,        ci = false;
+    TunnelOuterSrcIp  => "tunnel.outer_src_ip",    Ip,   FACT_TUNNEL,        ci = false;
+    TunnelOuterDstIp  => "tunnel.outer_dst_ip",    Ip,   FACT_TUNNEL,        ci = false;
 }
 
 /// Zero-boxing view over extracted packet/flow facts implemented by callers.

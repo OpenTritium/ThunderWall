@@ -5,19 +5,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "rpc")]
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "rpc")]
-use thunderwall_api::{DualTelemetryRing, StatsDeltaTracker};
+use thunderwall_api::TelemetryHub;
+use thunderwall_engine::InspectionSnapshot;
 use thunderwall_io::afxdp_linux::clock_monotonic_ns;
 use thunderwall_io::parse::{IP_PROTO_TCP, IP_PROTO_UDP};
 use thunderwall_loader::cli::Config;
-#[cfg(feature = "rpc")]
-use thunderwall_loader::control_bridge::OverrideTracker;
 use thunderwall_loader::file_reload::DirReloader;
+use thunderwall_loader::live_control::{self, ControlBackend, Coordinator};
 #[cfg(feature = "rpc")]
-use thunderwall_loader::live_control::LiveControlMaps;
-use thunderwall_loader::live_control::{self, Core0ControlCtx};
+use thunderwall_loader::live_control::{LiveControlMaps, StatsSampler};
 use thunderwall_loader::map_pin;
 use thunderwall_loader::nft::{NftTableName, delete_nft_table};
 #[cfg(feature = "rpc")]
@@ -34,19 +33,15 @@ use thunderwall_policy::{
     RuleSpec, load_datasets_lkg_file, load_lkg_file,
 };
 #[cfg(feature = "rpc")]
-use thunderwall_rpc::{BindMode, EngineState, WorkerStatus};
+use thunderwall_rpc::{BindMode, EngineState, FlowStatsStatus, RuntimeStatus, WorkerStatus};
 
 pub const RING_DEPTH: u32 = 256;
 pub const UMEM_FRAMES: u32 = 2048; // 4 * 2 * 256
 pub const CONTROL_TICK_INTERVAL: Duration = Duration::from_millis(250);
 pub const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub const COORDINATOR_SLEEP: Duration = Duration::from_millis(10);
-pub const FRAG_JOB_CAPACITY: usize = 512;
-pub const TX_INJECT_CAPACITY: usize = 256;
 #[cfg(feature = "rpc")]
 const TELEMETRY_RING_CAPACITY: usize = 1024;
-#[cfg(feature = "rpc")]
-const STATS_TRACKER_CAPACITY: usize = 16_384;
 pub const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
 
 pub fn init_tracing() {
@@ -189,29 +184,39 @@ fn compile_policy(
 
 #[cfg(feature = "rpc")]
 pub struct RpcSession {
-    pub handle: RpcRuntimeHandle,
-    pub state: Arc<EngineState>,
-    pub ring: Arc<DualTelemetryRing>,
+    // Rust drops fields in declaration order. Disconnect command senders
+    // before joining the RPC runtime, including on early startup failures.
     pub cmd_rx: mpsc::Receiver<ControlCmd>,
-    stats_tracker: StatsDeltaTracker,
+    _handle: RpcRuntimeHandle,
+    pub state: Arc<EngineState>,
+    pub ring: Arc<TelemetryHub>,
+    stats: Option<StatsSampler>,
+    last_sample: Option<(Instant, u64, bool)>,
 }
 
 #[cfg(feature = "rpc")]
 fn start_rpc_session(
     rpc_cfg: RpcRuntimeConfig,
     default_action: RuleAction,
+    worker_count: usize,
+    initial: &InspectionSnapshot,
+    maps: Option<&LiveControlMaps>,
 ) -> Result<RpcSession, Box<dyn std::error::Error>> {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel(DEFAULT_CMD_QUEUE_CAPACITY);
     let hook = Arc::new(ChannelControlHook::new(cmd_tx, DEFAULT_CMD_TIMEOUT));
-    let ring = Arc::new(DualTelemetryRing::new(
-        TELEMETRY_RING_CAPACITY,
-        TELEMETRY_RING_CAPACITY,
-    ));
+    let ring = Arc::new(TelemetryHub::new(worker_count, TELEMETRY_RING_CAPACITY));
     let state = Arc::new(
         EngineState::default()
             .with_default_action(default_action)
             .with_hook(hook),
     );
+    state.set_external_policy(
+        initial.policy_version.as_deref().unwrap_or_default(),
+        &initial.policy,
+    );
+    let sampler = maps
+        .map(|maps| StatsSampler::spawn(maps, Arc::clone(&ring)))
+        .transpose()?;
     let bind_label = rpc_cfg.bind_mode.as_ref().map(|bm| match bm {
         BindMode::Uds { socket_path } => format!("unix://{}", socket_path.display()),
         BindMode::TcpPlaintext { bind, .. } => format!("http://{bind}"),
@@ -241,11 +246,12 @@ fn start_rpc_session(
     }
     let _ = std::io::Write::flush(&mut std::io::stdout());
     Ok(RpcSession {
-        handle,
+        _handle: handle,
         state,
         ring,
         cmd_rx,
-        stats_tracker: StatsDeltaTracker::new(STATS_TRACKER_CAPACITY),
+        stats: sampler,
+        last_sample: None,
     })
 }
 
@@ -253,15 +259,14 @@ fn start_rpc_session(
 pub fn maybe_start_rpc_session(
     rpc_cfg: Option<RpcRuntimeConfig>,
     default_action: RuleAction,
-    lkg_version: Option<&str>,
+    initial: &InspectionSnapshot,
+    worker_count: usize,
+    maps: Option<&LiveControlMaps>,
 ) -> Result<Option<RpcSession>, Box<dyn std::error::Error>> {
     let Some(rpc_cfg) = rpc_cfg else {
         return Ok(None);
     };
-    let session = start_rpc_session(rpc_cfg, default_action)?;
-    if let Some(ver) = lkg_version {
-        session.state.set_initial_policy_version(ver);
-    }
+    let session = start_rpc_session(rpc_cfg, default_action, worker_count, initial, maps)?;
     Ok(Some(session))
 }
 
@@ -279,26 +284,37 @@ pub fn load_wasm_bundle(
 }
 
 #[cfg(feature = "rpc")]
-pub fn build_worker_statuses(
+fn build_worker_statuses(
     session: &RpcSession,
     workers: &[WorkerHandle],
     tick_ns: u64,
 ) -> Vec<WorkerStatus> {
-    let drop_low = session.ring.dropped_low_total();
-    let drop_high = session.ring.dropped_high_total();
     workers
         .iter()
         .map(|w| {
+            let ring = &session.ring.workers()[w.worker_id as usize];
             let hb = w.counters.last_heartbeat_ns.load(Ordering::Relaxed);
             WorkerStatus {
                 worker_id: w.worker_id,
+                snapshot_generation: w.counters.snapshot_generation.load(Ordering::Acquire),
                 last_heartbeat_age_ms: tick_ns.saturating_sub(hb) / 1_000_000,
                 overloaded: w.counters.overloaded.load(Ordering::Relaxed),
                 rx_packets: w.counters.rx_packets.load(Ordering::Relaxed),
+                tx_packets: w.counters.tx_packets.load(Ordering::Relaxed),
+                drop_packets: w.counters.drop_packets.load(Ordering::Relaxed),
+                verdict_errors: w.counters.verdict_errors.load(Ordering::Relaxed),
+                tx_errors: w.counters.tx_errors.load(Ordering::Relaxed),
+                offload_errors: w.counters.offload_errors.load(Ordering::Relaxed),
+                rst_requested: w.counters.rst_requested.load(Ordering::Relaxed),
+                rst_submitted: w.counters.rst_submitted.load(Ordering::Relaxed),
+                fragments_buffered: w.counters.fragments_buffered.load(Ordering::Relaxed),
+                fragment_drops: w.counters.fragment_drops.load(Ordering::Relaxed),
                 active_flows: w.counters.active_flows.load(Ordering::Relaxed),
                 stage2_flows: w.counters.stage2_flows.load(Ordering::Relaxed),
-                dropped_low_prio_events: drop_low,
-                dropped_high_prio_events: drop_high,
+                pending_allows: w.counters.pending_allows.load(Ordering::Relaxed),
+                reassembly_pages: w.counters.reassembly_pages.load(Ordering::Relaxed),
+                dropped_low_prio_events: ring.dropped_low_total(),
+                dropped_high_prio_events: ring.dropped_high_total(),
                 ..WorkerStatus::default()
             }
         })
@@ -306,49 +322,134 @@ pub fn build_worker_statuses(
 }
 
 #[cfg(feature = "rpc")]
-pub fn update_rpc_metrics(
-    rpc_session: &mut RpcSession,
-    control_maps: &mut LiveControlMaps,
-    override_tracker: &OverrideTracker,
-    workers: &[WorkerHandle],
-    tick_ns: u64,
-    now_sec: u32,
-) {
-    let _ = control_maps.poll_stats(&mut rpc_session.stats_tracker, &rpc_session.ring, now_sec);
-    rpc_session
-        .state
-        .set_rss_bytes(live_control::read_rss_bytes());
-    rpc_session
-        .state
-        .set_active_overrides(u32::try_from(override_tracker.len()).unwrap_or(u32::MAX));
-    let statuses = build_worker_statuses(rpc_session, workers, tick_ns);
-    rpc_session.state.set_workers(statuses);
+impl RpcSession {
+    fn publish_runtime(
+        &mut self,
+        control: &Coordinator<impl ControlBackend>,
+        watch: Option<&WatchLoop>,
+        tick_ns: u64,
+    ) {
+        let generation = control.generation();
+        let degraded = control.is_degraded()
+            || watch.is_some_and(|watch| watch.failed)
+            || control.workers.iter().any(|w| w.join.is_finished());
+        if let Some((last, previous, was_degraded)) = self.last_sample
+            && previous == generation
+            && was_degraded == degraded
+            && last.elapsed() < CONTROL_TICK_INTERVAL
+        {
+            return;
+        }
+        if watch.is_some()
+            && self
+                .last_sample
+                .is_none_or(|(_, previous, _)| previous != generation)
+        {
+            let current = control.current();
+            self.state.set_external_policy(
+                current.policy_version.as_deref().unwrap_or_default(),
+                &current.policy,
+            );
+        }
+        let flow_stats = self.stats.as_ref().map(|sampler| {
+            let stats = sampler.health();
+            FlowStatsStatus {
+                tracked: stats.tracked,
+                overflow: stats.overflow,
+                scan_errors: stats.errors,
+                reaped: stats.reaped,
+                last_scan_us: stats.scan_us,
+                dropped_events: self.ring.control().dropped_low_total(),
+                ..FlowStatsStatus::default()
+            }
+        });
+        self.state.set_runtime_status(RuntimeStatus {
+            workers: build_worker_statuses(self, &control.workers, tick_ns),
+            active_overrides: control.backend.active_overrides(),
+            degraded,
+            snapshot_generation: generation,
+            rss_bytes: live_control::read_rss_bytes(),
+            flow_stats,
+        });
+        self.last_sample = Some((Instant::now(), generation, degraded));
+    }
+}
+
+pub struct WatchLoop {
+    reloader: DirReloader,
+    last_poll: Instant,
+    failed: bool,
+}
+
+impl WatchLoop {
+    fn apply(
+        &mut self,
+        control: &mut Coordinator<impl ControlBackend>,
+        now_sec: u32,
+    ) -> std::io::Result<()> {
+        let Some(pending) = self.reloader.poll()? else {
+            return Ok(());
+        };
+        let event = pending.event();
+        let ack = control.apply_file_reload_event(event, now_sec);
+        if !pending.acknowledge(ack) {
+            return Err(std::io::Error::other("watch changes not applied"));
+        }
+        Ok(())
+    }
 }
 
 pub fn init_dir_reloader(
     watch_dir: Option<PathBuf>,
-    ctrl: &mut Core0ControlCtx<'_>,
-    datasets: &LiveDataSetStore,
-) -> Result<Option<DirReloader>, Box<dyn std::error::Error>> {
+    control: &mut Coordinator<impl ControlBackend>,
+) -> Result<Option<WatchLoop>, Box<dyn std::error::Error>> {
     let Some(dir) = watch_dir else {
         return Ok(None);
     };
-    let mut reloader = DirReloader::new(dir, WATCH_POLL_INTERVAL)?;
-    if let Some(event) = reloader.poll()? {
-        let watch_sec = (clock_monotonic_ns()? / 1_000_000_000) as u32;
-        ctrl.apply_file_reload_event(event, Some(datasets), watch_sec);
+    let mut watch = WatchLoop {
+        reloader: DirReloader::new(dir, WATCH_POLL_INTERVAL)?,
+        last_poll: Instant::now(),
+        failed: false,
+    };
+    let now_sec = (clock_monotonic_ns()? / 1_000_000_000) as u32;
+    watch.apply(control, now_sec)?;
+    if control.installation_pending() {
+        return Err("initial file policy is still awaiting installation or eviction".into());
     }
-    Ok(Some(reloader))
+    Ok(Some(watch))
 }
 
-pub struct InitialState {
-    #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
-    pub lkg_version: Option<String>,
-    pub policy: PolicySnapshot,
-    pub datasets: LiveDataSetStore,
+pub fn drive_control(
+    control: &mut Coordinator<impl ControlBackend>,
+    watch: &mut Option<WatchLoop>,
+    #[cfg(feature = "rpc")] session: Option<&mut RpcSession>,
+    tick_ns: u64,
+) {
+    let now_sec = (tick_ns / 1_000_000_000) as u32;
+    control.reconcile(now_sec);
+    #[cfg(feature = "rpc")]
+    if let Some(session) = session.as_deref() {
+        control.drain_control_cmds(&session.cmd_rx, now_sec);
+    }
+    if let Some(watch) = watch
+        && watch.last_poll.elapsed() >= watch.reloader.poll_interval()
+    {
+        watch.failed = match watch.apply(control, now_sec) {
+            Ok(()) => false,
+            Err(err) => {
+                tracing::warn!(%err,"WARN WATCH_POLL");
+                true
+            }
+        };
+        watch.last_poll = Instant::now();
+    }
+    #[cfg(feature = "rpc")]
+    if let Some(session) = session {
+        session.publish_runtime(control, watch.as_ref(), tick_ns);
+    }
 }
 
-pub fn load_cold_start_lkg(cfg: &Config) -> Result<InitialState, Box<dyn std::error::Error>> {
+pub fn load_cold_start_lkg(cfg: &Config) -> Result<InspectionSnapshot, Box<dyn std::error::Error>> {
     let mut lkg_version = None;
     let mut lkg_policy = None;
     let mut loaded_datasets = LiveDataSetStore::new();
@@ -418,10 +519,10 @@ pub fn load_cold_start_lkg(cfg: &Config) -> Result<InitialState, Box<dyn std::er
         )?
     };
     live_control::warn_policy_diagnostics(&policy);
-    Ok(InitialState {
-        lkg_version,
+    Ok(InspectionSnapshot {
         policy,
         datasets: loaded_datasets,
+        policy_version: lkg_version.map(Arc::from),
     })
 }
 
@@ -588,7 +689,7 @@ mod tests {
             .map(|i| wildcard_rule(i as u32 + 1, &format!("r{i}"), RuleAction::Allow))
             .collect();
         let snap = PolicyCompiler::compile(&rules, RuleAction::Allow).unwrap();
-        let warnings = live_control::policy_diagnostic_warnings(&snap);
+        let warnings = snap.analyze().warnings();
         assert!(
             warnings
                 .iter()

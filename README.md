@@ -7,6 +7,7 @@ ThunderWall focuses strictly on **packet I/O, deep traffic identification, split
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md) — Architecture design, current implementation matrix, and honest boundaries
+- [Snapshot publication and API migration](docs/snapshot-publication.md) — worker installation, RPC receipts, delivery and recovery
 - [docs/deployment-runbook.md](docs/deployment-runbook.md) — PVE dedicated VM (preferred), Docker/Compose rolling upgrades, operations flags/log markers, and Debian 13 KVM verification notes
 - [docs/todo.md](docs/todo.md) — Remaining physical-hardware-gated backlog and explicit non-goals
 
@@ -20,8 +21,8 @@ thunderwall/
 │   ├── thunderwall-io/         # PacketIo, PcapIo, parse/{mod,ip,l4,tests}.rs, optional AfXdpIo (afxdp_linux/) & NfqueueSocket
 │   ├── thunderwall-dpi/        # 128B FlowEntry, Stage2Slab/ReasmSlab/IpFragReasm, DnsCache, FET, tls/, quic/, QuicCidTable
 │   ├── thunderwall-policy/     # Bit-Vector pre-index, CEL subset compiler, BoolLogic stack VM, Typed IR, verify/, dataset/, LKG
-│   ├── thunderwall-api/        # Transport/auth guards (subtle), DualTelemetryRing, stats deltas, FileWatch
-│   └── thunderwall-engine/     # InspectionPipeline (pipeline/ with eval/ & FlowFlags), eviction scanner, BackpressureMonitor
+│   ├── thunderwall-api/        # Transport/auth guards (subtle), Stage0Patch, TelemetryHub, stats deltas, FileWatch
+│   └── thunderwall-engine/     # InspectionSnapshot, InspectionPipeline, FlowStore, eviction scanner, BackpressureMonitor
 ├── crates/                     # 4 non-default host workspace crates (shared root Cargo.lock)
 │   ├── thunderwall-loader/     # Main daemon (lib+bin): Aya 0.16, cli/, worker/, control_bridge/, live_control/, frag_bridge/, optional rpc/wasm-aot/wasm
 │   ├── thunderwall-rpc/        # ConnectRPC 0.10 + buffa 0.9 (default = ["server"]), hyper /metrics, rustls+ring mTLS rotation, reverse NAT tunnel, tracing
@@ -53,7 +54,7 @@ The root workspace unifies all **10 host crates** (with `default-members` set to
   - Strong zero-cost newtypes (`FlowIdx`/`Stage2Idx`, `DomainHash`/`Etld1Hash`/`Ja4Hash`, `MonotonicSec`/`MonotonicNs`, and `FlowFlags` inside `pipeline/`), `foldhash`-backed zero-alloc `FixedLruMap<K, V>` (backing `QuicCidTable`, `PendingDnsTable`, `LifecycleTracker`, and `RstMetaCache`), and incremental LRU-tail TTL reaping on `FlowSlab`, `PendingDnsTable`, and `QuicCidTable`.
   - CEL-subset compiler -> L3/L4 Bit-Vector pre-index + shared `BoolLogic` iterative stack VM + zero-allocation Typed IR + `verify/` formal policy checker, configurable `@default_action` / `--default-action allow|drop|shadow` (with strict allowlist presets in `examples/presets/` and zero-`FlowSlab` stateless default-deny for unreachable pure TCP SYNs), `dataset/` (`LiveDataSetStore` with `DOMAIN`/`JA4` + `.inDataSet(...)` and in-place patching), active TCP `RST|ACK` disruption, and `BPF_PROG_TYPE_SYSCALL` (`BPF_F_SLEEPABLE`) atomic `flow_gen`-checked eviction (`syscall_evict.rs`, assembled directly because `aya-ebpf 0.3` / `aya 0.16` do not yet expose `BPF_PROG_TYPE_SYSCALL`).
 - **Control Plane & Operations (`thunderwall-loader`, `thunderwall-rpc`)**:
-  - Default `thunderwall-loader` (`cli/`, `worker/`, `control_bridge/` with `thiserror` `OverrideError`, `live_control/`, `frag_bridge/`) uses `clap`, `signal-hook`, `tracing` (stderr diagnostics vs preserved stdout runbook markers), `aya`, `libc`, and core crates while staying free of `tokio`/`connectrpc`/`buffa`/`thunderwall-rpc`/`wasmtime`/`thunderwall-wasm`/`rustls`/`aws-lc`/`openssl`. Supports atomic `--watch-dir` hot-reload (`rules.conf`, `ip_tag_v4.list`, `stage0_deny.list`, LKG preserved on invalid CEL).
+  - Default `thunderwall-loader` (`cli/`, `worker/`, `control_bridge/` with `thiserror` `OverrideError`, `live_control/`, `frag_bridge/`) uses `clap`, `signal-hook`, `tracing` (stderr diagnostics vs preserved stdout runbook markers), `aya`, `libc`, and core crates while staying free of `tokio`/`connectrpc`/`buffa`/`thunderwall-rpc`/`wasmtime`/`thunderwall-wasm`/`rustls`/`aws-lc`/`openssl`. File reloads acknowledge `rules.conf`, `ip_tag_v4.list` and `stage0_deny.list` independently and retry unacknowledged changes. Invalid rules leave the active policy intact.
   - Opt-in `--features rpc` adds ConnectRPC (`uds`, `tls_token`, `tls_mtls`, loopback-only `plaintext` unless opted in), `subtle`-backed constant-time Bearer RBAC, `hyper`-backed Prometheus `GET /metrics` & `GET /healthz`, `rustls` + `ring` mTLS hot-rotation (`SIGHUP` + periodic content fingerprint, LKG guarded, zero dropped live HTTP/2 streams), and outbound reverse ConnectRPC over NAT (`TW-REV-1`, `250ms -> 5s` backoff).
 - **Optional Protocol Extensions & Sidecar (`thunderwall-wasm`, `plugins/tier-b/`, `thunderwall-l2`)**:
   - 10 official zero-import ABI v1 Tier B Wasm plugins (`zerotier`, `socks5`, `socks4`, `h2c`, `ike`, `smb`, `rdp`, `dhcp`, `llmnr_nbns`, `modbus`) precompiled by `tw-wasm-pack` (`--features pack`, using `clap`/`sha2`/`tempfile` and emitting `0644` Unix permissions) and loaded Cranelift-free via `thunderwall-loader --features wasm-aot`.
@@ -80,4 +81,5 @@ cargo +nightly build --manifest-path crates/thunderwall-ebpf/Cargo.toml \
 - **Physical NIC hardware benchmarks pending**: multi-queue RSS TPC (`--queues 2 --cpus 1,2 --frag-worker`) is verified on 2-queue `veth` (`XDP_DRV` + `XDP_COPY`), not yet on physical `i226-V`/`X710` NICs or `XDP_ZEROCOPY`.
 - **Linux `AF_XDP` queue binding (`net/xdp/xsk.c:xsk_rcv_check`)**: cross-queue IP fragment convergence runs on userspace `tw-frag` (`--frag-worker`), keeping `GLOBAL_CFG.frag_xsk_slot = FRAG_SLOT_INGRESS`.
 - **Active `send_rst` scope**: best-effort TCP disruption (ineffective against QUIC/UDP); reliable blocking requires Tier 1B inline deployment or upstream ACL/FlowSpec.
-- **Stage 0 vs Stage 1 datasets**: `DOMAIN`/`JA4` live datasets execute on Stage 1 L1 workers; L0 enforces stateless IP/CIDR/tag maps.
+- **Dataset updates** share one validation path. Rules and live `DOMAIN` and `JA4` sets publish as an immutable inspection snapshot. XDP applies Stage 0 changes one map write at a time. A failed update can require replaying the same patch.
+- **Publication receipts** distinguish rejection from post-commit warnings. Compare the coordinator and worker `snapshot_generation` values in `GetEngineStatus` before relying on a completed rollout.

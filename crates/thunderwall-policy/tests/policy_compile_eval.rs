@@ -277,8 +277,8 @@ fn sample_rules() -> Vec<RuleSpec> {
 #[test]
 fn lkg_roundtrip_and_atomic_file_persistence() {
     let rules = sample_rules();
-    let encoded_a = encode_lkg("v42-2026-12-30", RuleAction::Allow, &rules);
-    let encoded_b = encode_lkg("v42-2026-12-30", RuleAction::Allow, &rules);
+    let encoded_a = encode_lkg("v42-2026-12-30", RuleAction::Allow, &rules).unwrap();
+    let encoded_b = encode_lkg("v42-2026-12-30", RuleAction::Allow, &rules).unwrap();
     assert_eq!(encoded_a, encoded_b, "encoding must be deterministic");
     assert_eq!(&encoded_a[..8], LKG_MAGIC);
     assert_eq!(
@@ -349,7 +349,7 @@ fn fnv1a_vectors_match_thunderwall_dpi() {
 #[test]
 fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_counts() {
     let rules = sample_rules();
-    let encoded = encode_lkg("v9", RuleAction::Allow, &rules);
+    let encoded = encode_lkg("v9", RuleAction::Allow, &rules).unwrap();
 
     // Every single byte flipped by 1 bit must be rejected.
     for byte_idx in 0..encoded.len() {
@@ -425,7 +425,7 @@ fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_count
     ));
 
     // Crafted non-zero reserved bytes WITH valid checksum must fail.
-    let mut reserved_bad = encode_lkg("v1", RuleAction::Allow, &[]);
+    let mut reserved_bad = encode_lkg("v1", RuleAction::Allow, &[]).unwrap();
     let end_without_csum = reserved_bad.len() - 8;
     reserved_bad[17] = 1;
     let new_csum = fnv1a_64(&reserved_bad[..end_without_csum]);

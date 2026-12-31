@@ -4,7 +4,10 @@
 //! - LKG binary encode/decode -> compile -> replay roundtrip
 //! - Cross-crate `EstablishedFingerprint` hash parity (`thunderwall-dpi` -> `thunderwall-policy`)
 
+pub mod support;
+
 use std::io::Cursor;
+use support::{build_eth_ipv4_tcp, udp_frame as build_eth_ipv4_udp};
 
 use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, Ja4Hash, PortRange};
 use thunderwall_engine::{InspectionPipeline, PipelineConfig};
@@ -12,103 +15,6 @@ use thunderwall_io::{PcapIo, write_pcap};
 use thunderwall_policy::{
     EstablishedFingerprint, PolicyCompiler, RuleAction, RuleMode, RuleSpec, decode_lkg, encode_lkg,
 };
-
-fn internet_checksum(bytes: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        sum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
-        i += 2;
-    }
-    if i < bytes.len() {
-        sum += u32::from(bytes[i]) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn build_eth_ipv4_tcp(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
-) -> Vec<u8> {
-    let ip_len = 20 + 20 + payload.len();
-    let mut frame = Vec::with_capacity(14 + ip_len);
-    frame.extend_from_slice(&[0xaa; 6]);
-    frame.extend_from_slice(&[0xbb; 6]);
-    frame.extend_from_slice(&0x0800u16.to_be_bytes());
-
-    let mut ip = [0u8; 20];
-    ip[0] = 0x45;
-    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
-    ip[8] = 64;
-    ip[9] = 6;
-    ip[12..16].copy_from_slice(&src_ip);
-    ip[16..20].copy_from_slice(&dst_ip);
-    let ip_csum = internet_checksum(&ip);
-    ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-    frame.extend_from_slice(&ip);
-
-    let tcp_len = 20 + payload.len();
-    let mut tcp = vec![0u8; tcp_len];
-    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
-    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-    tcp[4..8].copy_from_slice(&1u32.to_be_bytes());
-    tcp[12] = 0x50;
-    tcp[13] = 0x18;
-    tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
-    tcp[20..].copy_from_slice(payload);
-
-    let mut pseudo = Vec::with_capacity(12 + tcp_len);
-    pseudo.extend_from_slice(&src_ip);
-    pseudo.extend_from_slice(&dst_ip);
-    pseudo.push(0);
-    pseudo.push(6);
-    pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
-    pseudo.extend_from_slice(&tcp);
-    let csum = internet_checksum(&pseudo);
-    tcp[16..18].copy_from_slice(&csum.to_be_bytes());
-    frame.extend_from_slice(&tcp);
-    frame
-}
-
-fn build_eth_ipv4_udp(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
-) -> Vec<u8> {
-    let udp_len = 8 + payload.len();
-    let ip_len = 20 + udp_len;
-    let mut frame = Vec::with_capacity(14 + ip_len);
-    frame.extend_from_slice(&[0xaa; 6]);
-    frame.extend_from_slice(&[0xbb; 6]);
-    frame.extend_from_slice(&0x0800u16.to_be_bytes());
-
-    let mut ip = [0u8; 20];
-    ip[0] = 0x45;
-    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
-    ip[8] = 64;
-    ip[9] = 17;
-    ip[12..16].copy_from_slice(&src_ip);
-    ip[16..20].copy_from_slice(&dst_ip);
-    let ip_csum = internet_checksum(&ip);
-    ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-    frame.extend_from_slice(&ip);
-
-    let mut udp = vec![0u8; udp_len];
-    udp[0..2].copy_from_slice(&src_port.to_be_bytes());
-    udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-    udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
-    udp[8..].copy_from_slice(payload);
-    frame.extend_from_slice(&udp);
-    frame
-}
 
 fn build_split_sni_client_hello(sni: &str) -> Vec<u8> {
     let mut sni_body = Vec::new();
@@ -222,7 +128,7 @@ fn split_sni_symbolic_dns_lkg_and_eviction_hash_parity() {
     ];
 
     // Roundtrip rules through LKG encoding before compiling.
-    let encoded = encode_lkg("v2.0", RuleAction::Allow, &rules);
+    let encoded = encode_lkg("v2.0", RuleAction::Allow, &rules).unwrap();
     let decoded = decode_lkg(&encoded).expect("decode LKG");
     assert_eq!(decoded.version, "v2.0");
     let snapshot =
@@ -264,7 +170,7 @@ fn split_sni_symbolic_dns_lkg_and_eviction_hash_parity() {
 
     let by_port = |port: u16| {
         report
-            .decisions
+            .decisions()
             .iter()
             .find(|d| d.flow_key.ep0_port == port || d.flow_key.ep1_port == port)
             .expect("decision present")

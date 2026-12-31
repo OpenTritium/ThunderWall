@@ -11,6 +11,8 @@ pub mod reverse;
 pub mod tls;
 
 #[cfg(feature = "server")]
+mod dataset;
+#[cfg(feature = "server")]
 mod service;
 #[cfg(feature = "server")]
 mod state;
@@ -34,22 +36,24 @@ pub mod proto {
 }
 
 pub use proto::thunderwall::engine::v1::{
-    Action, ApplyReceipt, DataSetDelta, DataSetEntry, DataSetKind, EngineStatus, FailMode,
-    FirewallControl, FirewallControlClient, FirewallControlExt, FirewallTelemetry,
-    FirewallTelemetryClient, FirewallTelemetryExt, FlowEvent, FlowEventBatch, FlowInterimUpdate,
-    FlowKey, FlowOverrideRequest, FlowSummary, FlowVerdict, OverrideReceipt, PatchReceipt,
+    Action, ApplyReceipt, DataSetDelta, DataSetEntry, DataSetKind, EngineStatus, FirewallControl,
+    FirewallControlClient, FirewallControlExt, FirewallTelemetry, FirewallTelemetryClient,
+    FirewallTelemetryExt, FlowEvent, FlowEventBatch, FlowInterimUpdate, FlowKey,
+    FlowOverrideRequest, FlowStatsStatus, FlowSummary, FlowVerdict, OverrideReceipt, PatchReceipt,
     PortRange, Rule, RuleMode, RuleSetSnapshot, StatusRequest, TelemetrySubscribe, WorkerStatus,
 };
 
 #[cfg(feature = "server")]
+pub use dataset::{DataSetPatch, DataSetPatchPayload};
+#[cfg(feature = "server")]
 pub use service::ThunderwallRpcService;
 #[cfg(feature = "server")]
-pub use state::EngineState;
+pub use state::{EngineState, RuntimeStatus};
 #[cfg(feature = "server")]
 pub use transport::{build_router, build_router_for_service, serve_uds};
 #[cfg(feature = "server")]
 pub use types::{
-    BindMode, BindValidationError, ControlPlaneHook, DEFAULT_ENGINE_VERSION,
+    ApplyHookResult, BindMode, BindValidationError, ControlPlaneHook, DEFAULT_ENGINE_VERSION,
     DEFAULT_EVENT_CHANNEL_CAPACITY, HookError, HookErrorCode, MAX_OVERRIDE_TTL_SEC,
     PatchHookResult,
 };

@@ -19,7 +19,10 @@ pub use compiler::{
     CompileError, CompileErrorCode, PolicyCompiler, PolicySnapshot, RuleSpec,
     WILDCARD_RULE_WARN_THRESHOLD,
 };
-pub use dataset::{DEFAULT_MAX_DATASET_ENTRIES, DomainPattern, LiveDataSetKind, LiveDataSetStore};
+pub use dataset::{
+    DEFAULT_MAX_DATASET_ENTRIES, DenyLists, LiveDataSetKind, LiveDataSetPatch, LiveDataSetStore,
+    LivePatchSummary,
+};
 pub use eval::{EvalOutcome, FactEnsureOutcome};
 pub use evict::{EstablishedFingerprint, EvictionIndex};
 pub use index::{BitVectorIndex, PacketMeta};

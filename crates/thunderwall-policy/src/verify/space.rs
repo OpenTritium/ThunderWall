@@ -98,10 +98,15 @@ impl<A: IpSpaceAddr> RuleSpace<A> {
     }
 
     pub fn intersects(&self, other: &Self) -> bool {
-        mask_intersects(self.protos, other.protos)
-            && ranges_intersect(&self.ports, &other.ports)
-            && ranges_intersect(&self.src, &other.src)
-            && ranges_intersect(&self.dst, &other.dst)
+        self.intersects_l4(other) && self.intersects_l3(other)
+    }
+
+    pub(super) fn intersects_l4(&self, other: &Self) -> bool {
+        mask_intersects(self.protos, other.protos) && ranges_intersect(&self.ports, &other.ports)
+    }
+
+    pub(super) fn intersects_l3(&self, other: &Self) -> bool {
+        ranges_intersect(&self.src, &other.src) && ranges_intersect(&self.dst, &other.dst)
     }
 
     fn matches(&self, src: A, dst: A, proto: u8, port: u16) -> bool {

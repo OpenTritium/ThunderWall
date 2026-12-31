@@ -10,14 +10,13 @@ use crate::types::{FlowIdx, Stage2Idx};
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlowEntryHot {
-    pub key: CanonicalFlowKey,         // 40B
-    pub snapshot_gen: u32,             // 44B
-    pub matched_rule_id: u32,          // 48B
-    pub last_seen_tick: MonotonicSec,  // 52B
-    pub stage2_idx: Option<Stage2Idx>, // 56B (`None` when not allocated)
-    pub flags: u32,                    // 60B
-    pub pkt_count: u16,                // 62B
-    pub app_proto_id: u16,             // 64B
+    pub key: CanonicalFlowKey,           // 40B
+    pub matched_rule_index: Option<u32>, // 48B
+    pub last_seen_tick: MonotonicSec,    // 52B
+    pub stage2_idx: Option<Stage2Idx>,   // 56B (`None` when not allocated)
+    pub flags: u32,                      // 60B
+    pub pkt_count: u16,                  // 62B
+    pub app_proto_id: u16,               // 64B
 }
 
 /// Cache-line 1 (LRU links, candidate mask, and persisted cross-packet fact hashes): exact 64 bytes.

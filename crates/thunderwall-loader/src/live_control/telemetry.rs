@@ -3,13 +3,17 @@
 use thunderwall_api::{
     Action as ApiAction, DualTelemetryRing, FlowEventKind, FlowEventRecord, TelemetryFlowKey,
 };
-use thunderwall_engine::{FlowDecision, FlowOffload};
+use thunderwall_engine::{FlowDecision, InspectionSnapshot};
 use thunderwall_policy::{RuleAction, RuleMode};
 
 use super::{flow_key_to_id, now_unix_ms};
 
 /// Emits a compact `FlowEventKind::Verdict` event onto `ring` without blocking L1.
-pub fn emit_decision_verdict(ring: &DualTelemetryRing, decision: &FlowDecision) {
+pub fn emit_decision_verdict(
+    ring: &DualTelemetryRing,
+    decision: &FlowDecision,
+    snapshot: &InspectionSnapshot,
+) {
     let action = if decision.mode == RuleMode::Shadow {
         ApiAction::ShadowLog
     } else {
@@ -33,9 +37,10 @@ pub fn emit_decision_verdict(ring: &DualTelemetryRing, decision: &FlowDecision) 
         flow_id: flow_key_to_id(&decision.flow_key),
         timestamp_unix_ms: now_unix_ms(),
         kind: FlowEventKind::Verdict {
+            policy_version: snapshot.policy_version.clone(),
             key: Some(key),
             action,
-            rule_id: decision.matched_rule_id.map_or(0, |id| id as u32),
+            rule_index: decision.matched_rule_index,
             app_proto_id: decision.app_proto_id,
             sni_hash: decision.sni_hash,
             etld1_hash: if decision.dns_etld1_hash != 0 {
@@ -60,9 +65,4 @@ pub fn emit_decision_verdict(ring: &DualTelemetryRing, decision: &FlowDecision) 
     } else {
         let _ = ring.push_high(evt);
     }
-}
-
-/// Emits a compact `FlowEventKind::Verdict` event for an offloaded decision onto `ring`.
-pub fn emit_offload_verdict(ring: &DualTelemetryRing, off: &FlowOffload) {
-    emit_decision_verdict(ring, &off.decision);
 }

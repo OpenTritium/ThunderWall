@@ -199,7 +199,7 @@ async fn assert_patch_data_set(
 
     let patch_unspec = control
         .patch_data_set(DataSetDelta {
-            set_id: "block-cidrs".to_owned(),
+            set_id: "stage0_deny".to_owned(),
             kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_UNSPECIFIED),
             ..DataSetDelta::default()
         })
@@ -211,19 +211,15 @@ async fn assert_patch_data_set(
 
     let patch_ok = control
         .patch_data_set(DataSetDelta {
-            set_id: "block-cidrs".to_owned(),
+            set_id: "stage0_deny".to_owned(),
             kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR),
             upserts: vec![
                 DataSetEntry {
                     key: "198.51.100.0/24".to_owned(),
-                    tag_bits: 1,
-                    ttl_sec: 300,
                     ..DataSetEntry::default()
                 },
                 DataSetEntry {
                     key: "203.0.113.0/24".to_owned(),
-                    tag_bits: 2,
-                    ttl_sec: 300,
                     ..DataSetEntry::default()
                 },
             ],
@@ -239,9 +235,9 @@ async fn assert_patch_data_set(
 
     let patch_del = control
         .patch_data_set(DataSetDelta {
-            set_id: "block-cidrs".to_owned(),
+            set_id: "stage0_deny".to_owned(),
             kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR),
-            deletes: vec!["198.51.100.0/24".to_owned(), "missing".to_owned()],
+            deletes: vec!["198.51.100.0/24".to_owned(), "192.0.2.0/24".to_owned()],
             ..DataSetDelta::default()
         })
         .await
@@ -250,11 +246,11 @@ async fn assert_patch_data_set(
     assert!(patch_del.accepted);
     assert_eq!(patch_del.revision, 2);
     assert_eq!(patch_del.applied_deletes, 1);
-    assert_eq!(state.dataset_len("block-cidrs"), Some(1));
+    assert_eq!(state.dataset_len("stage0_deny"), Some(1));
 
     let patch_mismatch = control
         .patch_data_set(DataSetDelta {
-            set_id: "block-cidrs".to_owned(),
+            set_id: "stage0_deny".to_owned(),
             kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_DOMAIN),
             ..DataSetDelta::default()
         })
@@ -266,7 +262,7 @@ async fn assert_patch_data_set(
 
     let patch_replace = control
         .patch_data_set(DataSetDelta {
-            set_id: "block-cidrs".to_owned(),
+            set_id: "stage0_deny".to_owned(),
             kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR),
             replace_all: true,
             upserts: vec![DataSetEntry {
@@ -280,7 +276,7 @@ async fn assert_patch_data_set(
         .into_owned();
     assert!(patch_replace.accepted);
     assert_eq!(patch_replace.revision, 3);
-    assert_eq!(state.dataset_len("block-cidrs"), Some(1));
+    assert_eq!(state.dataset_len("stage0_deny"), Some(1));
 }
 
 async fn assert_upsert_flow_override(
@@ -425,7 +421,11 @@ async fn assert_engine_status(control: &SharedControlClient) {
     assert_eq!(status.active_policy_version, "2026.12.30-r1");
     assert_eq!(status.policy_generation, 1);
     assert!(!status.degraded);
-    assert_eq!(status.workers.len(), 1);
+    assert_eq!(
+        status.workers.len(),
+        0,
+        "no daemon published a worker sample"
+    );
 }
 
 async fn assert_stream_flow_events(
@@ -731,7 +731,7 @@ async fn apply_rule_set_compiles_cel_and_preserves_previous_snapshot_on_failure(
 async fn assert_invalid_cel_preserves_snapshot(
     control: &SharedControlClient,
     state: &thunderwall_rpc::EngineState,
-    initial_snapshot: &Arc<thunderwall_policy::PolicySnapshot>,
+    initial_snapshot: &thunderwall_policy::PolicySnapshot,
 ) {
     for (label, rule) in [
         ("type mismatch", valid_rule("bad-type", "tls.sni == 123")),
@@ -770,7 +770,7 @@ async fn assert_invalid_cel_preserves_snapshot(
             .active_policy()
             .expect("previous snapshot must stay active");
         assert!(
-            Arc::ptr_eq(initial_snapshot, &current),
+            std::ptr::eq(initial_snapshot.index(), current.index()),
             "snapshot replaced on failure for {label}"
         );
     }
@@ -830,7 +830,7 @@ fn sample_rule_req() -> RuleSetSnapshot {
 
 fn sample_dataset_req() -> DataSetDelta {
     DataSetDelta {
-        set_id: "intel-set".to_owned(),
+        set_id: "stage0_deny".to_owned(),
         kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR),
         upserts: vec![DataSetEntry {
             key: "203.0.113.0/24".to_owned(),

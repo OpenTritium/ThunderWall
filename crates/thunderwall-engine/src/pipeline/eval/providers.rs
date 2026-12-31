@@ -211,7 +211,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         match ctx.ensure_quic_slot(self.pkt.flow_key, self.now_sec, self.report) {
             Ok((flow_idx, stage2_idx)) => {
                 self.state.quic_slot = Some((flow_idx, Some(stage2_idx)));
-                let reasm = &mut ctx.stage2_slots[stage2_idx.as_usize()].quic_reasm;
+                let reasm = &mut ctx.store.stage2_slots[stage2_idx.as_usize()].quic_reasm;
                 match reasm.process_initial(payload, self.tls_scratch) {
                     QuicInitialOutcome::Complete(quic) => {
                         v.quic.version = quic.version.as_u32();

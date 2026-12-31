@@ -1,6 +1,6 @@
 //! Zero-thundering-herd established-flow fingerprint re-evaluation index.
 //!
-//! Designed for Core 0 background `BPF_MAP_LOOKUP_BATCH` scans of L0 `AllowFlowMap` entries
+//! Used by the control plane to re-evaluate batches of L0 `AllowFlowMap` entries
 //! when an urgent policy update (`evict_existing = true`) is applied.
 //!
 //! # Honest Scope & Semantics (`docs/architecture.md` §6.3)

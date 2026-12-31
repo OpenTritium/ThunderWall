@@ -14,14 +14,14 @@ use thunderwall_policy::{PacketMeta, RuleAction, RuleMode};
 
 use super::quic::QuicEvalMeta;
 
-pub const NO_MATCHED_RULE: u32 = u32::MAX;
 const FLOW_DECIDED: u32 = 1 << 0;
 const FLOW_ACTION_ALLOW: u32 = 1 << 1;
 const FLOW_ACTION_DROP: u32 = 1 << 2;
 const FLOW_MODE_SHADOW: u32 = 1 << 3;
 const FLOW_ALLOW_PENDING: u32 = 1 << 4;
 const FLOW_KEEPALIVE_HTTP: u32 = 1 << 5;
-const FLOW_HTTP_INIT_FWD: u32 = 1 << 6;
+const FLOW_INIT_FWD: u32 = 1 << 6;
+const FLOW_AWAIT_INITIATOR: u32 = 1 << 7;
 
 /// Typed wrapper over `FlowEntryHot::flags`, preserving the exact `u32` ABI bit positions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,7 +68,6 @@ impl FlowFlags {
         (self.0 & FLOW_ACTION_DROP) != 0
     }
 
-    #[cfg(test)]
     #[inline]
     pub const fn is_allow(self) -> bool {
         (self.0 & FLOW_ACTION_ALLOW) != 0
@@ -81,13 +80,13 @@ impl FlowFlags {
 
     #[inline]
     pub const fn keepalive_http(init_forward: bool) -> Self {
-        Self(FLOW_KEEPALIVE_HTTP | if init_forward { FLOW_HTTP_INIT_FWD } else { 0 })
+        Self(FLOW_KEEPALIVE_HTTP | if init_forward { FLOW_INIT_FWD } else { 0 })
     }
 
     #[inline]
     pub const fn keepalive_http_init_forward(self) -> Option<bool> {
         if (self.0 & FLOW_KEEPALIVE_HTTP) != 0 {
-            Some((self.0 & FLOW_HTTP_INIT_FWD) != 0)
+            Some((self.0 & FLOW_INIT_FWD) != 0)
         } else {
             None
         }
@@ -111,7 +110,25 @@ impl FlowFlags {
             RuleAction::Drop => bits |= FLOW_ACTION_DROP,
             RuleAction::ShadowLog => {}
         }
+        if matches!(decision.mode, RuleMode::Enforce)
+            && matches!(decision.action, RuleAction::Allow)
+            && decision.src_is_ep0
+        {
+            bits |= FLOW_INIT_FWD;
+        }
         Self(bits)
+    }
+
+    /// Preserve the client direction when retiring a bidirectional allow.
+    /// A peer packet may be evaluated, but cannot decide the client's flow.
+    #[inline]
+    pub const fn invalidate_allow(self) -> Self {
+        Self(self.clear_decision().0 | FLOW_AWAIT_INITIATOR)
+    }
+
+    #[inline]
+    pub const fn is_reverse_during_recheck(self, forward: bool) -> bool {
+        (self.0 & FLOW_AWAIT_INITIATOR) != 0 && forward != ((self.0 & FLOW_INIT_FWD) != 0)
     }
 
     #[inline]
@@ -359,7 +376,9 @@ pub struct FlowDecision {
     pub flow_key: CanonicalFlowKey,
     pub action: RuleAction,
     pub mode: RuleMode,
-    pub matched_rule_id: Option<usize>,
+    /// Zero-based position in the compiled policy. Default actions and
+    /// implicit deny lists have no associated rule.
+    pub matched_rule_index: Option<u32>,
     pub facts_requested: u32,
     pub flags: DecisionFlags,
     pub sni_hash: u64,
@@ -412,48 +431,115 @@ pub enum PacketVerdict {
     Hold,
 }
 
-/// Hint that a flow reached its final enforced decision on this frame and can be
-/// mirrored into the L0 `ALLOW_FLOW_MAP` / `BLOCK_FLOW_MAP`.
+/// A single enforced decision eligible for L0 installation. Key, action and
+/// policy metadata are always read from the same immutable decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlowOffload {
-    pub flow_key: CanonicalFlowKey,
-    /// Only [`RuleAction::Allow`] or [`RuleAction::Drop`].
-    pub action: RuleAction,
-    pub decision: FlowDecision,
+    decision: FlowDecision,
+    peer_confirmed: bool,
 }
 
-/// Result of [`crate::InspectionPipeline::inspect_frame`],
-/// [`crate::InspectionPipeline::inspect_ip_packet`], or
-/// [`crate::InspectionPipeline::inspect_parsed`].
+impl FlowOffload {
+    /// Build an immediate map update. Shadow and log-only decisions are ineligible.
+    pub const fn new(decision: FlowDecision) -> Option<Self> {
+        if matches!(decision.mode, RuleMode::Enforce)
+            && matches!(decision.action, RuleAction::Allow | RuleAction::Drop)
+        {
+            Some(Self {
+                decision,
+                peer_confirmed: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn confirmed(decision: FlowDecision) -> Self {
+        debug_assert_eq!(decision.mode, RuleMode::Enforce);
+        debug_assert_eq!(decision.action, RuleAction::Allow);
+        Self {
+            decision,
+            peer_confirmed: true,
+        }
+    }
+
+    /// The original decision, including its exact flow key and action.
+    pub const fn decision(&self) -> &FlowDecision {
+        &self.decision
+    }
+}
+
+/// The result of inspecting one packet. At most one decision is stored. A
+/// confirmation can carry a previous decision without producing a new one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PacketOutcome {
-    pub verdict: PacketVerdict,
-    /// `Some` only once per tracked flow: immediately on enforced `Drop` (except stateless
-    /// orphan QUIC 1-RTT drops) or migrated QUIC `Allow`, on the peer-confirming frame for
-    /// non-HTTP TCP and QUIC Initial `Allow`, and never on `Shadow` or HTTP/1.x keep-alive `Allow`
-    /// flows.
-    pub offload: Option<FlowOffload>,
-    /// Newly emitted [`FlowDecision`] committed for this packet, if any.
-    pub decision: Option<FlowDecision>,
+pub enum PacketOutcome {
+    /// Forward without a new decision or map update.
+    Forward,
+    /// Drop without a new decision or map update.
+    Drop,
+    /// Discard an undecided QUIC 0-RTT packet pending retransmission.
+    Hold,
+    /// A new decision that stays in userspace.
+    Decided(FlowDecision),
+    /// An enforced decision ready for installation after successful delivery.
+    Offload(FlowOffload),
 }
 
-pub const fn forward_outcome() -> PacketOutcome {
-    PacketOutcome {
-        verdict: PacketVerdict::Forward,
-        offload: None,
-        decision: None,
+impl PacketOutcome {
+    /// Determine the wire verdict from the decision, honoring shadow rules.
+    pub const fn verdict(&self) -> PacketVerdict {
+        let decision = match self {
+            Self::Forward => return PacketVerdict::Forward,
+            Self::Drop => return PacketVerdict::Drop,
+            Self::Hold => return PacketVerdict::Hold,
+            Self::Decided(decision) => decision,
+            Self::Offload(offload) => offload.decision(),
+        };
+        if matches!(decision.mode, RuleMode::Enforce) && matches!(decision.action, RuleAction::Drop)
+        {
+            PacketVerdict::Drop
+        } else {
+            PacketVerdict::Forward
+        }
+    }
+
+    /// Only decisions first made on this packet. A peer confirmation returns
+    /// `None` here, with its original decision available via [`Self::offload`].
+    pub const fn decision(&self) -> Option<&FlowDecision> {
+        match self {
+            Self::Decided(decision) => Some(decision),
+            Self::Offload(off) if !off.peer_confirmed => Some(off.decision()),
+            _ => None,
+        }
+    }
+
+    /// Enforced map update. ALLOW requires a verified peer or a migrated CID.
+    pub const fn offload(&self) -> Option<&FlowOffload> {
+        match self {
+            Self::Offload(offload) => Some(offload),
+            _ => None,
+        }
+    }
+
+    /// Ordinary tracked decisions can immediately offload only an enforced drop.
+    pub(super) fn tracked(decision: FlowDecision) -> Self {
+        if decision.action == RuleAction::Drop {
+            Self::eligible(decision)
+        } else {
+            Self::Decided(decision)
+        }
+    }
+
+    pub(super) fn eligible(decision: FlowDecision) -> Self {
+        match FlowOffload::new(decision) {
+            Some(off) => Self::Offload(off),
+            None => Self::Decided(decision),
+        }
     }
 }
 
-pub const fn drop_outcome() -> PacketOutcome {
-    PacketOutcome {
-        verdict: PacketVerdict::Drop,
-        offload: None,
-        decision: None,
-    }
-}
-
-/// Summary counters produced by [`crate::InspectionPipeline::run_io`].
+/// Packet counters. The default live path retains no decision history.
+/// Use [`Self::recording`] for bounded replays and tests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PipelineReport {
     pub total_packets: u64,
@@ -471,7 +557,39 @@ pub struct PipelineReport {
     /// Number of QUIC `0-RTT` datagrams intercepted before an Initial decision (held without
     /// emitting `Allow`, or explicitly dropped when a `FACT_QUIC` `Drop` rule matches).
     pub quic_0rtt_held: u64,
-    pub decisions: Vec<FlowDecision>,
+    decisions: Option<Vec<FlowDecision>>,
+}
+
+impl PipelineReport {
+    /// Record each new decision exactly once. History grows with the number
+    /// of decisions until cleared. Offline replay selects this mode.
+    pub fn recording() -> Self {
+        Self {
+            decisions: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+
+    /// Recorded decisions in packet order, empty for a counters-only report.
+    pub fn decisions(&self) -> &[FlowDecision] {
+        self.decisions.as_deref().unwrap_or_default()
+    }
+
+    /// Reset the recording window while reusing its storage.
+    pub fn clear_decisions(&mut self) {
+        if let Some(entries) = &mut self.decisions {
+            entries.clear();
+        }
+    }
+
+    #[inline]
+    pub(super) fn observe(&mut self, outcome: &PacketOutcome) {
+        if let Some(entries) = &mut self.decisions
+            && let Some(decision) = outcome.decision()
+        {
+            entries.push(*decision);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -482,6 +600,12 @@ pub struct PipelineReport {
 pub enum PendingAllow {
     Tcp(PendingTcpAllow),
     Quic(PendingQuicAllow),
+    /// Peer confirmation was received. Offload is waiting for local delivery.
+    Delivery {
+        id: u64,
+        outstanding: usize,
+        offload: FlowOffload,
+    },
 }
 
 impl PendingAllow {
@@ -489,6 +613,7 @@ impl PendingAllow {
         match self {
             Self::Tcp(pending) => &pending.decision,
             Self::Quic(pending) => &pending.decision,
+            Self::Delivery { offload, .. } => offload.decision(),
         }
     }
 }
@@ -541,25 +666,6 @@ pub fn server_endpoint_from_meta(meta: &PacketMeta) -> Option<ServerEndpoint> {
     })
 }
 
-#[derive(Clone, Copy)]
-pub struct TrackOutcome {
-    pub confirmed_allow: Option<FlowOffload>,
-    pub decision: Option<FlowDecision>,
-    pub stateless_drop: bool,
-    pub held_0rtt: bool,
-}
-
-impl TrackOutcome {
-    pub const fn none() -> Self {
-        Self {
-            confirmed_allow: None,
-            decision: None,
-            stateless_drop: false,
-            held_0rtt: false,
-        }
-    }
-}
-
 #[expect(
     clippy::large_enum_variant,
     reason = "stack-only return value avoids per-packet heap allocation on QUIC Initial completion"
@@ -582,12 +688,44 @@ pub enum EvalResult {
 mod tests {
     use super::*;
 
+    #[test]
+    fn packet_outcome_owns_one_decision_and_shadow_cannot_install() {
+        assert!(size_of::<PacketOutcome>() < 2 * size_of::<FlowDecision>());
+        for (mode, action) in [
+            (RuleMode::Shadow, RuleAction::Allow),
+            (RuleMode::Shadow, RuleAction::Drop),
+            (RuleMode::Enforce, RuleAction::ShadowLog),
+        ] {
+            let decision = sample_decision(mode, action);
+            assert!(FlowOffload::new(decision).is_none());
+            let out = PacketOutcome::eligible(decision);
+            assert_eq!(out.verdict(), PacketVerdict::Forward);
+            assert_eq!(out.decision(), Some(&decision));
+            assert!(out.offload().is_none());
+        }
+        let allow = sample_decision(RuleMode::Enforce, RuleAction::Allow);
+        let awaiting = PacketOutcome::tracked(allow);
+        assert!(awaiting.offload().is_none());
+        let confirmed = PacketOutcome::Offload(FlowOffload::confirmed(allow));
+        assert_eq!(confirmed.verdict(), PacketVerdict::Forward);
+        assert_eq!(confirmed.offload().unwrap().decision(), &allow);
+        assert!(confirmed.decision().is_none());
+        let drop = sample_decision(RuleMode::Enforce, RuleAction::Drop);
+        let out = PacketOutcome::tracked(drop);
+        assert_eq!(out.verdict(), PacketVerdict::Drop);
+        assert_eq!(out.decision(), Some(out.offload().unwrap().decision()));
+        assert!(std::ptr::eq(
+            out.decision().unwrap(),
+            out.offload().unwrap().decision()
+        ));
+    }
+
     fn sample_decision(mode: RuleMode, action: RuleAction) -> FlowDecision {
         FlowDecision {
             flow_key: CanonicalFlowKey::from_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 40000, 443, 6, 0).0,
             action,
             mode,
-            matched_rule_id: None,
+            matched_rule_index: None,
             facts_requested: 0,
             flags: DecisionFlags::EMPTY,
             sni_hash: 0,
@@ -613,7 +751,8 @@ mod tests {
         assert_eq!(FLOW_MODE_SHADOW, 1 << 3);
         assert_eq!(FLOW_ALLOW_PENDING, 1 << 4);
         assert_eq!(FLOW_KEEPALIVE_HTTP, 1 << 5);
-        assert_eq!(FLOW_HTTP_INIT_FWD, 1 << 6);
+        assert_eq!(FLOW_INIT_FWD, 1 << 6);
+        assert_eq!(FLOW_AWAIT_INITIATOR, 1 << 7);
 
         assert!(FlowFlags::EMPTY.is_empty());
         assert_eq!(FlowFlags::EMPTY.raw(), 0);
@@ -627,7 +766,10 @@ mod tests {
     fn flow_flags_from_decision_covers_all_modes_and_actions() {
         let enforce_allow =
             FlowFlags::from_decision(&sample_decision(RuleMode::Enforce, RuleAction::Allow));
-        assert_eq!(enforce_allow.raw(), FLOW_DECIDED | FLOW_ACTION_ALLOW);
+        assert_eq!(
+            enforce_allow.raw(),
+            FLOW_DECIDED | FLOW_ACTION_ALLOW | FLOW_INIT_FWD
+        );
         assert!(enforce_allow.is_decided());
         assert!(enforce_allow.is_enforce());
         assert!(!enforce_allow.is_shadow());
@@ -696,9 +838,8 @@ mod tests {
         assert_eq!(confirmed.without_allow_pending(), decided);
 
         // Preserves keep-alive and unknown upper bits while clearing all 5 decision bits.
-        let keepalive_and_upper = FlowFlags::from_raw(
-            pending.raw() | FLOW_KEEPALIVE_HTTP | FLOW_HTTP_INIT_FWD | (1 << 31),
-        );
+        let keepalive_and_upper =
+            FlowFlags::from_raw(pending.raw() | FLOW_KEEPALIVE_HTTP | FLOW_INIT_FWD | (1 << 31));
         let cleared = keepalive_and_upper.clear_decision();
         assert!(!cleared.is_decided());
         assert!(!cleared.is_allow());
@@ -708,7 +849,7 @@ mod tests {
         assert_eq!(cleared.keepalive_http_init_forward(), Some(true));
         assert_eq!(
             cleared.raw(),
-            FLOW_KEEPALIVE_HTTP | FLOW_HTTP_INIT_FWD | (1 << 31)
+            FLOW_KEEPALIVE_HTTP | FLOW_INIT_FWD | (1 << 31)
         );
     }
 
@@ -716,7 +857,7 @@ mod tests {
     fn flow_flags_keepalive_http_direction() {
         assert_eq!(FlowFlags::EMPTY.keepalive_http_init_forward(), None);
         assert_eq!(
-            FlowFlags::from_raw(FLOW_HTTP_INIT_FWD).keepalive_http_init_forward(),
+            FlowFlags::from_raw(FLOW_INIT_FWD).keepalive_http_init_forward(),
             None
         );
         assert_eq!(

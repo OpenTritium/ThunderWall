@@ -611,7 +611,7 @@ fn parser_precedence_methods_escapes_and_in_lists() {
         FACT_L3_L4 | FACT_FET | FACT_TLS,
         |_, _| 0,
     );
-    assert_eq!(out.matched_rule_id, Some(0));
+    assert_eq!(out.matched_rule_index, Some(0));
 
     // With parentheses `(fet.yes || tls.has_sni) && tls.has_ech`, same facts MUST NOT match.
     let snap_paren = PolicyCompiler::compile(
@@ -630,7 +630,7 @@ fn parser_precedence_methods_escapes_and_in_lists() {
         FACT_L3_L4 | FACT_FET | FACT_TLS,
         |_, _| 0,
     );
-    assert_eq!(out_paren.matched_rule_id, None);
+    assert_eq!(out_paren.matched_rule_index, None);
     assert_eq!(out_paren.action, RuleAction::Allow);
 }
 
@@ -761,7 +761,7 @@ fn string_matching_handles_case_sensitivity_and_escapes() {
     };
     assert_eq!(
         snap.eval_lazy(&meta, &mut f1, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
-            .matched_rule_id,
+            .matched_rule_index,
         Some(0)
     );
 
@@ -775,7 +775,7 @@ fn string_matching_handles_case_sensitivity_and_escapes() {
     };
     assert_eq!(
         snap.eval_lazy(&meta, &mut f2, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
-            .matched_rule_id,
+            .matched_rule_index,
         None
     );
 
@@ -783,7 +783,7 @@ fn string_matching_handles_case_sensitivity_and_escapes() {
     f2.http_method = "POST";
     assert_eq!(
         snap.eval_lazy(&meta, &mut f2, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
-            .matched_rule_id,
+            .matched_rule_index,
         Some(1)
     );
 
@@ -792,7 +792,7 @@ fn string_matching_handles_case_sensitivity_and_escapes() {
     f2.tls_alpn = "h2";
     assert_eq!(
         snap.eval_lazy(&meta, &mut f2, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
-            .matched_rule_id,
+            .matched_rule_index,
         Some(2)
     );
 
@@ -803,7 +803,7 @@ fn string_matching_handles_case_sensitivity_and_escapes() {
     };
     assert_eq!(
         snap.eval_lazy(&meta, &mut f3, FACT_L3_L4 | FACT_TLS | FACT_HTTP, |_, _| 0)
-            .matched_rule_id,
+            .matched_rule_index,
         Some(3)
     );
 }
@@ -852,8 +852,8 @@ fn lazy_dpi_skips_callback_on_l3_l4_hit_and_requests_exact_missing_bits() {
         calls += 1;
         0
     });
-    assert_eq!(out.matched_rule_id, Some(0));
-    assert_eq!(out.matched_rule_priority, Some(10));
+    assert_eq!(out.matched_rule_index, Some(0));
+    assert_eq!(snap.rules()[out.matched_rule_index.unwrap()].priority, 10);
     assert_eq!(out.action, RuleAction::Drop);
     assert_eq!(calls, 0);
     assert_eq!(out.facts_requested, 0);
@@ -870,7 +870,7 @@ fn lazy_dpi_skips_callback_on_l3_l4_hit_and_requests_exact_missing_bits() {
         0
     });
     assert_eq!(requested_history, vec![FACT_TLS]);
-    assert_eq!(out2.matched_rule_id, Some(1));
+    assert_eq!(out2.matched_rule_index, Some(1));
     assert_eq!(out2.mode, RuleMode::Shadow);
     assert_eq!(out2.action, RuleAction::Drop);
     assert_eq!(out2.facts_requested, FACT_TLS);
@@ -882,7 +882,7 @@ fn lazy_dpi_skips_callback_on_l3_l4_hit_and_requests_exact_missing_bits() {
         hist3.push(missing);
         0
     });
-    assert_eq!(out3.matched_rule_id, None);
+    assert_eq!(out3.matched_rule_index, None);
     assert_eq!(hist3, vec![FACT_TLS, FACT_DNS | FACT_FET, FACT_HTTP]);
 
     // 4. Priority tie-breaking preserves original input order.
@@ -892,7 +892,7 @@ fn lazy_dpi_skips_callback_on_l3_l4_hit_and_requests_exact_missing_bits() {
     ];
     let tie_snap = PolicyCompiler::compile(&ties, RuleAction::ShadowLog).expect("compile");
     let tie_out = tie_snap.eval_lazy(&other_meta, &mut view3, FACT_L3_L4, |_, _| 0);
-    assert_eq!(tie_out.matched_rule_id, Some(0));
+    assert_eq!(tie_out.matched_rule_index, Some(0));
     assert_eq!(tie_out.action, RuleAction::Allow);
     assert_eq!(tie_snap.rules()[0].id, "first_input");
     assert_eq!(tie_snap.rules()[1].id, "second_input");
@@ -1066,7 +1066,7 @@ fn differential_500_overlapping_rules_2000_random_packets_matches_linear_100_per
         let expected = snap.eval_linear_reference(&meta, &view);
         let actual = snap.eval_lazy(&meta, &mut view, FACT_L3_L4, |missing, _| missing);
         assert_eq!(
-            actual.matched_rule_id, expected,
+            actual.matched_rule_index, expected,
             "mismatch on pkt {pkt_idx}: meta={meta:?}, view={view:?}"
         );
     }
@@ -1134,11 +1134,11 @@ fn scale_sanity_50_vs_2000_rules_keeps_candidates_checked_single_digit() {
         let o50 = snap_50.eval_lazy(&meta, &mut view, FACT_L3_L4 | FACT_TLS, |_, _| 0);
         let o2000 = snap_2000.eval_lazy(&meta, &mut view, FACT_L3_L4 | FACT_TLS, |_, _| 0);
         assert_eq!(
-            o50.matched_rule_id,
+            o50.matched_rule_index,
             snap_50.eval_linear_reference(&meta, &view)
         );
         assert_eq!(
-            o2000.matched_rule_id,
+            o2000.matched_rule_index,
             snap_2000.eval_linear_reference(&meta, &view)
         );
         total_50 += o50.candidates_checked;
@@ -1198,18 +1198,18 @@ fn edge_cases_flipped_literals_ip_equality_empty_in_rollback_and_long_chains() {
     let mut view = MockFacts::default();
     let hit_ip = PacketMeta::from_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 6, 8000, 443, 0);
     let o_ip = snap.eval_lazy(&hit_ip, &mut view, FACT_L3_L4, |_, _| 0);
-    assert_eq!(o_ip.matched_rule_id, Some(1));
+    assert_eq!(o_ip.matched_rule_index, Some(1));
     assert_eq!(snap.eval_linear_reference(&hit_ip, &view), Some(1));
 
     let hit_long_or = PacketMeta::from_ipv4([10, 0, 0, 9], [1, 1, 1, 1], 6, 8000, 1049, 0);
     let o_or = snap.eval_lazy(&hit_long_or, &mut view, FACT_L3_L4, |_, _| 0);
-    assert_eq!(o_or.matched_rule_id, Some(2));
+    assert_eq!(o_or.matched_rule_index, Some(2));
     assert_eq!(snap.eval_linear_reference(&hit_long_or, &view), Some(2));
 
     // Overlapping port ranges: port 250 misses (100, 200) but still matches (10, 50000).
     let hit_overlap = PacketMeta::from_ipv4([10, 0, 0, 9], [1, 1, 1, 1], 6, 8000, 250, 0);
     let o_overlap = snap.eval_lazy(&hit_overlap, &mut view, FACT_L3_L4, |_, _| 0);
-    assert_eq!(o_overlap.matched_rule_id, Some(3));
+    assert_eq!(o_overlap.matched_rule_index, Some(3));
     assert_eq!(snap.eval_linear_reference(&hit_overlap, &view), Some(3));
 
     // Invalid ip_version (0) must skip 0.0.0.0/0 and hit wildcard rule 4.
@@ -1219,7 +1219,7 @@ fn edge_cases_flipped_literals_ip_equality_empty_in_rollback_and_long_chains() {
         ..PacketMeta::default()
     };
     let o_bad = snap.eval_lazy(&bad_ver, &mut view, FACT_L3_L4, |_, _| 0);
-    assert_eq!(o_bad.matched_rule_id, Some(4));
+    assert_eq!(o_bad.matched_rule_index, Some(4));
     assert_eq!(snap.eval_linear_reference(&bad_ver, &view), Some(4));
 
     // Exact MAX_RULES (2,048) compiles cleanly and matches bit 2047.
@@ -1233,7 +1233,7 @@ fn edge_cases_flipped_literals_ip_equality_empty_in_rollback_and_long_chains() {
     let max_snap = PolicyCompiler::compile(&max_rules, RuleAction::Drop).expect("2048 rules");
     let last_meta = PacketMeta::from_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 6, 1, 12_047, 0);
     let o_last = max_snap.eval_lazy(&last_meta, &mut view, FACT_L3_L4, |_, _| 0);
-    assert_eq!(o_last.matched_rule_id, Some(2047));
+    assert_eq!(o_last.matched_rule_index, Some(2047));
     assert_eq!(o_last.candidates_checked, 1);
 }
 
@@ -1264,7 +1264,7 @@ fn dnssec_bool_fields_parse_typecheck_and_eval() {
         ..MockFacts::default()
     };
     let o_cd = policy.eval_lazy(&meta, &mut cd_view, FACT_L3_L4, |m, _| m);
-    assert_eq!(o_cd.matched_rule_id, Some(0));
+    assert_eq!(o_cd.matched_rule_index, Some(0));
     assert_eq!(o_cd.action, RuleAction::Drop);
     assert_eq!(o_cd.facts_requested, FACT_DNS);
 
@@ -1275,7 +1275,7 @@ fn dnssec_bool_fields_parse_typecheck_and_eval() {
         ..MockFacts::default()
     };
     let o_val = policy.eval_lazy(&meta, &mut val_view, FACT_L3_L4, |m, _| m);
-    assert_eq!(o_val.matched_rule_id, Some(1));
+    assert_eq!(o_val.matched_rule_index, Some(1));
     assert_eq!(o_val.action, RuleAction::Allow);
 
     let mut unval_view = MockFacts {
@@ -1283,7 +1283,7 @@ fn dnssec_bool_fields_parse_typecheck_and_eval() {
         ..MockFacts::default()
     };
     let o_unval = policy.eval_lazy(&meta, &mut unval_view, FACT_L3_L4, |m, _| m);
-    assert_eq!(o_unval.matched_rule_id, Some(2));
+    assert_eq!(o_unval.matched_rule_index, Some(2));
     assert_eq!(o_unval.action, RuleAction::Drop);
 
     for bad in [
@@ -1328,7 +1328,7 @@ fn plugin_fields_parse_typecheck_and_eval_case_insensitively() {
         ..MockFacts::default()
     };
     let out_zt = policy.eval_lazy(&meta, &mut zt, FACT_L3_L4, |m, _| m);
-    assert_eq!(out_zt.matched_rule_id, Some(0));
+    assert_eq!(out_zt.matched_rule_index, Some(0));
     assert_eq!(out_zt.action, RuleAction::Drop);
     assert_eq!(out_zt.facts_requested, FACT_PLUGIN);
 
@@ -1338,7 +1338,7 @@ fn plugin_fields_parse_typecheck_and_eval_case_insensitively() {
         ..MockFacts::default()
     };
     let out_socks = policy.eval_lazy(&meta, &mut socks, FACT_L3_L4, |m, _| m);
-    assert_eq!(out_socks.matched_rule_id, Some(1));
+    assert_eq!(out_socks.matched_rule_index, Some(1));
     assert_eq!(out_socks.action, RuleAction::Drop);
 
     for bad in [
@@ -1401,7 +1401,7 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
         ..MockFacts::default()
     };
     let o_ra = policy.eval_lazy(&meta, &mut rogue_ra, FACT_L3_L4, |m, _| m);
-    assert_eq!(o_ra.matched_rule_id, Some(0));
+    assert_eq!(o_ra.matched_rule_index, Some(0));
 
     let mut auth_ra = MockFacts {
         ndp_type: 134,
@@ -1410,7 +1410,7 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
         ..MockFacts::default()
     };
     let o_ra_list = policy.eval_lazy(&meta, &mut auth_ra, FACT_L3_L4, |m, _| m);
-    assert_eq!(o_ra_list.matched_rule_id, Some(1));
+    assert_eq!(o_ra_list.matched_rule_index, Some(1));
 
     // Absent IP (ip_version == 0) must never match == or in [...]
     let mut absent_ip = MockFacts {
@@ -1420,7 +1420,7 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
     assert_eq!(
         policy
             .eval_lazy(&meta, &mut absent_ip, FACT_L3_L4, |m, _| m)
-            .matched_rule_id,
+            .matched_rule_index,
         None
     );
 
@@ -1435,7 +1435,7 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
     assert_eq!(
         policy
             .eval_lazy(&meta, &mut gre, FACT_L3_L4, |m, _| m)
-            .matched_rule_id,
+            .matched_rule_index,
         Some(2)
     );
 
@@ -1446,7 +1446,7 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
     assert_eq!(
         policy
             .eval_lazy(&meta, &mut ip6ip, FACT_L3_L4, |m, _| m)
-            .matched_rule_id,
+            .matched_rule_index,
         Some(3)
     );
 
@@ -1461,7 +1461,7 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
     assert_eq!(
         policy
             .eval_lazy(&meta, &mut syn, FACT_L3_L4, |m, _| m)
-            .matched_rule_id,
+            .matched_rule_index,
         Some(4)
     );
 
@@ -1548,7 +1548,7 @@ fn http_smuggling_fields_compile_evaluate_and_never_evict_established_flows() {
     assert_eq!(
         policy
             .eval_lazy(&meta, &mut clean, FACT_L3_L4, |m, _| m)
-            .matched_rule_id,
+            .matched_rule_index,
         None
     );
 
@@ -1562,7 +1562,7 @@ fn http_smuggling_fields_compile_evaluate_and_never_evict_established_flows() {
         assert_eq!(
             policy
                 .eval_lazy(&meta, &mut f, FACT_L3_L4, |m, _| m)
-                .matched_rule_id,
+                .matched_rule_index,
             Some(0)
         );
     }
@@ -1636,7 +1636,7 @@ fn quic_short_header_and_migrated_fields_compile_eval_and_never_evict() {
     assert_eq!(
         policy
             .eval_lazy(&meta, &mut orphan, FACT_L3_L4, |m, _| m)
-            .matched_rule_id,
+            .matched_rule_index,
         Some(0)
     );
 
@@ -1647,7 +1647,7 @@ fn quic_short_header_and_migrated_fields_compile_eval_and_never_evict() {
     assert_eq!(
         policy
             .eval_lazy(&meta, &mut migrated, FACT_L3_L4, |m, _| m)
-            .matched_rule_id,
+            .matched_rule_index,
         None
     );
 
@@ -1655,7 +1655,7 @@ fn quic_short_header_and_migrated_fields_compile_eval_and_never_evict() {
     assert_eq!(
         policy
             .eval_lazy(&meta, &mut non_short, FACT_L3_L4, |m, _| m)
-            .matched_rule_id,
+            .matched_rule_index,
         None
     );
 
@@ -1683,7 +1683,7 @@ fn eval_lazy_default_action_shadow_log_uses_shadow_mode() {
     let shadow_out = shadow_policy.eval_lazy(&meta, &mut view, FACT_L3_L4, |_, _| 0);
     assert_eq!(shadow_out.action, RuleAction::ShadowLog);
     assert_eq!(shadow_out.mode, RuleMode::Shadow);
-    assert_eq!(shadow_out.matched_rule_id, None);
+    assert_eq!(shadow_out.matched_rule_index, None);
 
     for (default_action, expected_mode) in [
         (RuleAction::Allow, RuleMode::Enforce),
@@ -1693,6 +1693,6 @@ fn eval_lazy_default_action_shadow_log_uses_shadow_mode() {
         let out = pol.eval_lazy(&meta, &mut view, FACT_L3_L4, |_, _| 0);
         assert_eq!(out.action, default_action);
         assert_eq!(out.mode, expected_mode);
-        assert_eq!(out.matched_rule_id, None);
+        assert_eq!(out.matched_rule_index, None);
     }
 }

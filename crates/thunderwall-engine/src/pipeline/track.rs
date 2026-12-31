@@ -1,14 +1,11 @@
 //! Per-protocol packet tracking, reassembly, DNS caching, and allow-confirmation lifecycle.
 
-use thunderwall_common::{
-    DomainHash, Etld1Hash, FACT_DNS, FACT_HTTP, FACT_JA4T, InlineVec, MonotonicSec,
-};
-use thunderwall_dpi::hash::fnv1a_64_ascii_lower;
+use thunderwall_common::{DomainHash, Etld1Hash, FACT_DNS, FACT_HTTP, FACT_JA4T, MonotonicSec};
 use thunderwall_dpi::parsers::dns::{DnsFacts, parse_dns};
 use thunderwall_dpi::parsers::ja4t::parse_ja4t;
 use thunderwall_dpi::parsers::quic::{is_quic_short_header, parse_quic_long_header};
 use thunderwall_dpi::quic_cid::QuicCidKey;
-use thunderwall_dpi::reasm::{ReasmError, ReasmStream};
+use thunderwall_dpi::reasm::ReasmError;
 use thunderwall_dpi::{DnsEntry, FlowIdx, Stage2Idx};
 use thunderwall_io::parse::{L4Header, ParsedIp};
 use thunderwall_policy::{PacketMeta, RuleAction, RuleMode};
@@ -22,9 +19,8 @@ use super::fact_view::DnsView;
 use super::pending_dns::PendingDnsKey;
 use super::quic::{UdpQuicCtx, peer_confirms_quic_allow};
 use super::types::{
-    DecisionFlags, EvalResult, FlowDecision, FlowFlags, FlowOffload, NO_MATCHED_RULE, PendingAllow,
-    PendingTcpAllow, PipelineReport, Stage2Owner, TrackOutcome, ip_addr_to_wire,
-    server_endpoint_from_meta,
+    DecisionFlags, EvalResult, FlowDecision, FlowFlags, FlowOffload, PacketOutcome, PendingAllow,
+    PendingTcpAllow, PipelineReport, ip_addr_from_wire, ip_addr_to_wire, server_endpoint_from_meta,
 };
 
 enum Stage2Acquire {
@@ -38,7 +34,7 @@ pub fn track_other(
     meta: &PacketMeta,
     now_sec: MonotonicSec,
     report: &mut PipelineReport,
-) -> TrackOutcome {
+) -> PacketOutcome {
     let mut ctx = eval_ctx!(pipeline, now_sec);
     let decision = match evaluate_packet(
         &mut ctx,
@@ -49,16 +45,10 @@ pub fn track_other(
         },
         report,
     ) {
-        EvalResult::Decided { decision, .. } => {
-            report.decisions.push(decision);
-            Some(decision)
-        }
+        EvalResult::Decided { decision, .. } => Some(decision),
         EvalResult::Pending { .. } => None,
     };
-    TrackOutcome {
-        decision,
-        ..TrackOutcome::none()
-    }
+    decision.map_or(PacketOutcome::Forward, PacketOutcome::Decided)
 }
 
 pub fn track_udp(
@@ -68,40 +58,17 @@ pub fn track_udp(
     cur_tunnel_hash: u64,
     now_sec: MonotonicSec,
     report: &mut PipelineReport,
-) -> TrackOutcome {
+) -> PacketOutcome {
     if pkt.dst_port() == 53 || pkt.src_port() == 53 {
         let decision = pipeline.process_udp_dns(pkt, meta, now_sec, report);
-        return TrackOutcome {
-            decision,
-            ..TrackOutcome::none()
-        };
-    }
-
-    if let Some(flow_idx) = pipeline.flows.index_of(&pkt.flow_key) {
-        pipeline.flows.touch(flow_idx, now_sec);
-        let flags = FlowFlags::from_raw(
-            pipeline
-                .flows
-                .get_by_idx(flow_idx)
-                .expect("indexed flow slot must remain live")
-                .hot
-                .flags,
-        );
-        if flags.is_allow_pending() {
-            return TrackOutcome {
-                confirmed_allow: pipeline.try_confirm_pending_quic_allow(flow_idx, pkt, now_sec),
-                ..TrackOutcome::none()
-            };
-        }
-        if flags.is_decided() {
-            return TrackOutcome::none();
-        }
+        return decision.map_or(PacketOutcome::Forward, PacketOutcome::Decided);
     }
 
     let short_hdr = is_quic_short_header(pkt.l4_payload);
     let migrated_entry = if short_hdr && pkt.tunnel.is_none() {
         server_endpoint_from_meta(meta).and_then(|server| {
             pipeline
+                .store
                 .quic_cids
                 .lookup_short_header(server, pkt.l4_payload, now_sec)
         })
@@ -110,19 +77,12 @@ pub fn track_udp(
     };
 
     let mut quic_ctx = UdpQuicCtx {
-        flows: &mut pipeline.flows,
-        pending_allows: &mut pipeline.pending_allows,
-        flow_ja4t: &mut pipeline.flow_ja4t,
-        flow_tunnel_hash: &mut pipeline.flow_tunnel_hash,
-        quic_cids: &mut pipeline.quic_cids,
+        store: &mut pipeline.store,
         meta: *meta,
         tunnel_depth: pkt.tunnel.map_or(0, |t| t.depth),
         initiator_is_forward: pkt.is_forward,
         cur_tunnel_hash,
-        stage2: &mut pipeline.stage2,
-        stage2_slots: &mut pipeline.stage2_slots,
-        reasm: &mut pipeline.reasm,
-        evicted_slots: InlineVec::new(),
+        evicted_slot: None,
     };
     let mut ctx = eval_ctx!(pipeline, now_sec);
     let eval = evaluate_packet(
@@ -137,26 +97,11 @@ pub fn track_udp(
         },
         report,
     );
-    let stateless_drop = quic_ctx.apply_eval(pkt.flow_key, now_sec, &eval, report);
-    let evicted_slots = quic_ctx.evicted_slots;
-    if let Some(dispatcher) = pipeline.plugin_dispatcher.as_deref_mut() {
-        for slot in evicted_slots.as_slice().iter().flatten() {
-            dispatcher.reset_flow(slot.as_usize());
-        }
+    let outcome = quic_ctx.apply_eval(pkt.flow_key, now_sec, &eval, report);
+    if let Some(idx) = quic_ctx.evicted_slot {
+        pipeline.reset_plugin(idx);
     }
-    let (decision, held_0rtt) = match eval {
-        EvalResult::Decided { decision, .. } => {
-            report.decisions.push(decision);
-            (Some(decision), false)
-        }
-        EvalResult::Pending { held_0rtt, .. } => (None, held_0rtt),
-    };
-    TrackOutcome {
-        confirmed_allow: None,
-        decision,
-        stateless_drop,
-        held_0rtt,
-    }
+    outcome
 }
 
 #[expect(clippy::too_many_lines)]
@@ -167,7 +112,7 @@ pub fn track_tcp(
     cur_tunnel_hash: u64,
     now_sec: MonotonicSec,
     report: &mut PipelineReport,
-) -> TrackOutcome {
+) -> PacketOutcome {
     let L4Header::Tcp {
         flags: tcp_flags,
         window: tcp_window,
@@ -176,123 +121,58 @@ pub fn track_tcp(
         ..
     } = pkt.l4
     else {
-        return TrackOutcome::none();
+        return PacketOutcome::Forward;
     };
     let is_pure_syn = tcp_flags.is_syn() && !tcp_flags.is_ack() && !tcp_flags.is_rst();
-    let wants_ja4t = (pipeline.policy.all_needed_facts() & FACT_JA4T) != 0;
+    let wants_ja4t = (pipeline.snapshot.policy.all_needed_facts() & FACT_JA4T) != 0;
 
-    if pkt.l4_payload.is_empty() {
-        // Empty ACKs may confirm an already-tracked pending ALLOW flow, but unknown empty
-        // segments (e.g., bare SYNs) must not allocate or evict FlowSlab entries unless the
-        // active policy references FACT_JA4T.
-        let is_pending_allow = pipeline
-            .flows
-            .get(&pkt.flow_key)
-            .is_some_and(|e| FlowFlags::from_raw(e.hot.flags).is_allow_pending());
-        if !is_pending_allow {
-            if !is_pure_syn || !wants_ja4t {
-                if is_pure_syn
-                    && !wants_ja4t
-                    && pipeline.policy.default_action() == RuleAction::Drop
-                {
-                    return pipeline.eval_syn_default_deny(pkt, meta, now_sec, report);
-                }
-                return TrackOutcome::none();
-            }
-            let ja4t = parse_ja4t(tcp_flags.bits(), tcp_window, tcp_options);
-            let (flow_idx, evicted) = pipeline.flows.insert_or_evict(pkt.flow_key, now_sec);
-            if let Some(evicted) = evicted {
-                report.flow_evictions += 1;
-                pipeline.cleanup_evicted_flow(flow_idx, evicted);
-            }
-            let existing_flags = FlowFlags::from_raw(
-                pipeline
-                    .flows
-                    .get_by_idx(flow_idx)
-                    .expect("inserted flow slot must be live")
-                    .hot
-                    .flags,
-            );
-            if existing_flags.is_empty() && pipeline.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
-                pipeline.flow_tunnel_hash[flow_idx.as_usize()] = cur_tunnel_hash;
-            }
-            if existing_flags.is_allow_pending() {
-                return TrackOutcome {
-                    confirmed_allow: pipeline.try_confirm_pending_allow(flow_idx, pkt),
-                    ..TrackOutcome::none()
-                };
-            }
-            if existing_flags.is_decided() {
-                return TrackOutcome::none();
-            }
-            pipeline.flow_ja4t[flow_idx.as_usize()] = ja4t;
-            if let Some(entry) = pipeline.flows.get_by_idx_mut(flow_idx) {
-                entry.meta.ja4t_hash = ja4t.map_or(0, |j| j.hash);
-            }
-            let mut ctx = eval_ctx!(pipeline, now_sec);
-            let outcome = evaluate_packet(
-                &mut ctx,
-                pkt,
-                meta,
-                EvalInput::TcpNoPayload {
-                    flow_slot: Some(flow_idx.as_usize()),
-                    ja4t,
-                },
-                report,
-            );
-            if let EvalResult::Decided { decision, .. } = outcome {
-                report.decisions.push(decision);
-                pipeline.apply_tcp_decision(flow_idx, pkt, &decision);
-                return TrackOutcome {
-                    decision: Some(decision),
-                    ..TrackOutcome::none()
-                };
-            }
-            return TrackOutcome::none();
+    // Existing decisions (including peer confirmations) were handled by
+    // reuse_decision. Never allocate for an empty segment unless JA4T needs a SYN.
+    let empty = pkt.l4_payload.is_empty();
+    if empty && !(is_pure_syn && wants_ja4t) {
+        if is_pure_syn && pipeline.snapshot.policy.default_action() == RuleAction::Drop {
+            return pipeline.eval_syn_default_deny(pkt, meta, now_sec, report);
         }
+        return PacketOutcome::Forward;
     }
 
-    let (flow_idx, evicted) = pipeline.flows.insert_or_evict(pkt.flow_key, now_sec);
-    if let Some(evicted) = evicted {
-        report.flow_evictions += 1;
-        pipeline.cleanup_evicted_flow(flow_idx, evicted);
-    }
-
-    let (existing_flags, existing_stage2_idx) = {
-        let existing = pipeline
-            .flows
-            .get_by_idx(flow_idx)
-            .expect("inserted flow slot must be live");
-        (
-            FlowFlags::from_raw(existing.hot.flags),
-            existing.hot.stage2_idx,
-        )
-    };
-    if existing_flags.is_empty() && pipeline.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
-        pipeline.flow_tunnel_hash[flow_idx.as_usize()] = cur_tunnel_hash;
-    }
-    if existing_flags.is_allow_pending() {
-        return TrackOutcome {
-            confirmed_allow: pipeline.try_confirm_pending_allow(flow_idx, pkt),
-            ..TrackOutcome::none()
-        };
-    }
-    if existing_flags.is_decided() {
-        return TrackOutcome::none();
-    }
+    let flow = pipeline.track_flow(pkt.flow_key, now_sec, cur_tunnel_hash, report);
+    let flow_idx = flow.idx;
+    let existing_flags = flow.flags;
+    let existing_stage2_idx = flow.stage2_idx;
+    debug_assert!(!existing_flags.is_decided());
     if let Some(init_fwd) = existing_flags.keepalive_http_init_forward()
         && pkt.is_forward != init_fwd
     {
         // Skip reverse-direction server responses on HTTP keep-alive flows so they do
         // not corrupt the client reassembly stream or trigger a non-HTTP ALLOW offload.
-        return TrackOutcome::none();
+        return PacketOutcome::Forward;
     }
-    if is_pure_syn && wants_ja4t && pipeline.flow_ja4t[flow_idx.as_usize()].is_none() {
+    if is_pure_syn && wants_ja4t && pipeline.store.flow_ja4t[flow_idx.as_usize()].is_none() {
         let ja4t = parse_ja4t(tcp_flags.bits(), tcp_window, tcp_options);
-        pipeline.flow_ja4t[flow_idx.as_usize()] = ja4t;
-        if let Some(entry) = pipeline.flows.get_by_idx_mut(flow_idx) {
+        pipeline.store.flow_ja4t[flow_idx.as_usize()] = ja4t;
+        if let Some(entry) = pipeline.store.flows.get_by_idx_mut(flow_idx) {
             entry.meta.ja4t_hash = ja4t.map_or(0, |j| j.hash);
         }
+    }
+
+    if empty {
+        let mut ctx = eval_ctx!(pipeline, now_sec);
+        let outcome = evaluate_packet(
+            &mut ctx,
+            pkt,
+            meta,
+            EvalInput::TcpNoPayload {
+                flow_slot: Some(flow_idx.as_usize()),
+                ja4t: pipeline.store.flow_ja4t[flow_idx.as_usize()],
+            },
+            report,
+        );
+        if let EvalResult::Decided { decision, .. } = outcome {
+            pipeline.apply_tcp_decision(flow_idx, pkt, &decision);
+            return PacketOutcome::tracked(decision);
+        }
+        return PacketOutcome::Forward;
     }
 
     let stage2_idx = match pipeline.ensure_tcp_stage2_slot(
@@ -305,10 +185,7 @@ pub fn track_tcp(
     ) {
         Stage2Acquire::Ready(idx) => idx,
         Stage2Acquire::Exhausted(decision) => {
-            return TrackOutcome {
-                decision: Some(decision),
-                ..TrackOutcome::none()
-            };
+            return PacketOutcome::tracked(decision);
         }
     };
 
@@ -316,8 +193,8 @@ pub fn track_tcp(
     let mut truncated = false;
     let mut pool_failed = false;
     let copied = {
-        let stream = &mut pipeline.stage2_slots[stage2_idx.as_usize()].reasm_stream;
-        match pipeline.reasm.push(stream, tcp_seq, pkt.l4_payload) {
+        let stream = &mut pipeline.store.stage2_slots[stage2_idx.as_usize()].reasm_stream;
+        match pipeline.store.reasm.push(stream, tcp_seq, pkt.l4_payload) {
             Ok(_) => {}
             Err(ReasmError::OverlapDetected) => overlap = true,
             Err(ReasmError::Truncated) => truncated = true,
@@ -328,6 +205,7 @@ pub fn track_tcp(
             }
         }
         pipeline
+            .store
             .reasm
             .copy_contiguous(stream, &mut pipeline.scratch)
     };
@@ -348,22 +226,17 @@ pub fn track_tcp(
             flow_slot: Some(flow_idx.as_usize()),
             overlap,
             truncated,
-            ja4t: pipeline.flow_ja4t[flow_idx.as_usize()],
+            ja4t: pipeline.store.flow_ja4t[flow_idx.as_usize()],
         },
         report,
     );
 
     if let EvalResult::Decided { decision, .. } = outcome {
-        report.decisions.push(decision);
-        pipeline.release_stage2_slot(stage2_idx);
         pipeline.apply_tcp_decision(flow_idx, pkt, &decision);
-        TrackOutcome {
-            decision: Some(decision),
-            ..TrackOutcome::none()
-        }
+        PacketOutcome::tracked(decision)
     } else {
         report.pending_segments += 1;
-        TrackOutcome::none()
+        PacketOutcome::Forward
     }
 }
 
@@ -402,10 +275,7 @@ impl InspectionPipeline {
             },
             report,
         ) {
-            EvalResult::Decided { decision, .. } => {
-                report.decisions.push(decision);
-                Some(decision)
-            }
+            EvalResult::Decided { decision, .. } => Some(decision),
             EvalResult::Pending { .. } => None,
         }
     }
@@ -459,138 +329,98 @@ impl InspectionPipeline {
         pkt: &ParsedIp<'_>,
         decision: &FlowDecision,
     ) {
-        let keepalive_http = decision.mode == RuleMode::Enforce
-            && decision.action == RuleAction::Allow
-            && (decision.facts_requested & FACT_HTTP) != 0;
-        if keepalive_http {
-            // Keep plaintext HTTP/1.x flows in L1 with FLOW_DECIDED cleared and stage2 released
-            // so Request #2 begins a fresh head parse instead of smuggling past ALLOW_FLOW_MAP.
-            // Limitation: Content-Length / Transfer-Encoding body framing and pipelined requests
-            // sharing one TCP segment are not parsed; non-HTTP body segments yield NotHttp and
-            // pass without dropping or offloading.
-            self.pending_allows[flow_idx.as_usize()] = None;
-            let entry = self
-                .flows
-                .get_by_idx_mut(flow_idx)
-                .expect("flow slot must remain live");
-            entry.hot.stage2_idx = None;
-            entry.hot.flags = FlowFlags::keepalive_http(pkt.is_forward).raw();
-            entry.hot.matched_rule_id = decision
-                .matched_rule_id
-                .and_then(|id| u32::try_from(id).ok())
-                .unwrap_or(NO_MATCHED_RULE);
-            return;
-        }
-
-        let keepalive_tcp_dns = decision.mode == RuleMode::Enforce
-            && decision.action == RuleAction::Allow
-            && (pkt.dst_port() == 53 || pkt.src_port() == 53)
-            && (self.policy.all_needed_facts() & FACT_DNS) != 0;
-        if keepalive_tcp_dns {
-            // Keep TCP/53 DNS flows in L1 with FLOW_DECIDED cleared and stage2 released so
-            // server->client responses (e.g., DNSSEC TC=1 TCP fallback) and follow-up queries
-            // are each inspected rather than bypassed by bidirectional ALLOW_FLOW_MAP.
-            self.pending_allows[flow_idx.as_usize()] = None;
-            let entry = self
-                .flows
-                .get_by_idx_mut(flow_idx)
-                .expect("flow slot must remain live");
-            entry.hot.stage2_idx = None;
-            entry.hot.flags = FlowFlags::EMPTY.raw();
-            entry.hot.matched_rule_id = decision
-                .matched_rule_id
-                .and_then(|id| u32::try_from(id).ok())
-                .unwrap_or(NO_MATCHED_RULE);
-            return;
-        }
-
+        self.store.finish_reassembly(flow_idx);
         let entry = self
+            .store
             .flows
             .get_by_idx_mut(flow_idx)
             .expect("flow slot must remain live");
-        record_flow_decision(entry, decision);
+        let allow = decision.mode == RuleMode::Enforce && decision.action == RuleAction::Allow;
+        let keepalive_http = decision.facts_requested & FACT_HTTP != 0;
+        let keepalive_dns = (pkt.dst_port() == 53 || pkt.src_port() == 53)
+            && self.snapshot.policy.all_needed_facts() & FACT_DNS != 0;
+        if allow && (keepalive_http || keepalive_dns) {
+            // Inspect subsequent requests in L1. HTTP/1.x inspects only the
+            // initiator, TCP DNS also needs responses. Pipelined HTTP requests
+            // within a segment and body framing remain outside the head parser.
+            self.store.pending_allows.clear(flow_idx);
+            entry.hot.flags = if keepalive_http {
+                FlowFlags::keepalive_http(pkt.is_forward)
+            } else {
+                FlowFlags::EMPTY
+            }
+            .raw();
+            entry.hot.matched_rule_index = decision.matched_rule_index;
+            return;
+        }
 
-        if decision.mode == RuleMode::Enforce
-            && decision.action == RuleAction::Allow
-            && pkt.tunnel.is_none()
-        {
+        record_flow_decision(entry, decision);
+        if allow && pkt.tunnel.is_none() {
             // Iron rule #1: defer TCP ALLOW offload until a valid opposite-direction segment
             // acknowledges this deciding packet (or sends reverse payload) without RST.
             entry.hot.flags = FlowFlags::from_raw(entry.hot.flags)
                 .with_allow_pending()
                 .raw();
-            self.pending_allows[flow_idx.as_usize()] = Some(PendingAllow::Tcp(PendingTcpAllow {
-                decision: *decision,
-                expected_ack: expected_ack_for(pkt),
-                initiator_is_forward: pkt.is_forward,
-            }));
+            self.store.pending_allows.set(
+                flow_idx,
+                &PendingAllow::Tcp(PendingTcpAllow {
+                    decision: *decision,
+                    expected_ack: expected_ack_for(pkt),
+                    initiator_is_forward: pkt.is_forward,
+                }),
+            );
         } else {
-            self.pending_allows[flow_idx.as_usize()] = None;
+            self.store.pending_allows.clear(flow_idx);
         }
     }
 
-    fn try_confirm_pending_allow(
+    /// Reuse a resolved flow by slot. The matching tunnel and direction
+    /// were checked before dispatch. Only a pending grant can emit a new hint.
+    pub(super) fn reuse_decision(
         &mut self,
-        flow_idx: FlowIdx,
+        idx: FlowIdx,
+        flags: FlowFlags,
         pkt: &ParsedIp<'_>,
-    ) -> Option<FlowOffload> {
-        let Some(PendingAllow::Tcp(pending)) = self.pending_allows[flow_idx.as_usize()] else {
-            return None;
+        now: MonotonicSec,
+    ) -> PacketOutcome {
+        self.store.flows.touch(idx, now);
+        if flags.is_enforce() && flags.is_drop() {
+            return PacketOutcome::Drop;
+        }
+        if !flags.is_allow_pending() {
+            return PacketOutcome::Forward;
+        }
+        let Some(pending) = self.store.pending_allows.get(idx) else {
+            return PacketOutcome::Forward;
         };
-        debug_assert_eq!(pending.decision.flow_key, pkt.flow_key);
-        if pending.decision.flow_key != pkt.flow_key || !peer_confirms_allow(pkt, &pending) {
-            return None;
+        debug_assert_eq!(pending.decision().flow_key, pkt.flow_key);
+        if pending.decision().flow_key != pkt.flow_key {
+            return PacketOutcome::Forward;
         }
-        self.pending_allows[flow_idx.as_usize()] = None;
+        match pending {
+            PendingAllow::Tcp(tcp) if peer_confirms_allow(pkt, tcp) => {}
+            PendingAllow::Quic(quic) if peer_confirms_quic_allow(pkt, quic) => {
+                if let Some(hdr) = parse_quic_long_header(pkt.l4_payload)
+                    && let Some(cid) = hdr.scid.try_into_tracked()
+                {
+                    let key = QuicCidKey::new(quic.server, cid);
+                    let mut saved = quic.saved;
+                    saved.blocked = false;
+                    saved.last_seen_sec = now;
+                    let _ = self.store.quic_cids.insert(key, saved);
+                }
+            }
+            _ => return PacketOutcome::Forward,
+        }
+        let decision = *pending.decision();
+        self.store.pending_allows.clear(idx);
         let entry = self
+            .store
             .flows
-            .get_by_idx_mut(flow_idx)
-            .expect("pending allow flow slot must remain live");
-        entry.hot.flags = FlowFlags::from_raw(entry.hot.flags)
-            .without_allow_pending()
-            .raw();
-        Some(FlowOffload {
-            flow_key: pending.decision.flow_key,
-            action: RuleAction::Allow,
-            decision: pending.decision,
-        })
-    }
-
-    fn try_confirm_pending_quic_allow(
-        &mut self,
-        flow_idx: FlowIdx,
-        pkt: &ParsedIp<'_>,
-        now_sec: MonotonicSec,
-    ) -> Option<FlowOffload> {
-        let Some(PendingAllow::Quic(pending)) = self.pending_allows[flow_idx.as_usize()] else {
-            return None;
-        };
-        debug_assert_eq!(pending.decision.flow_key, pkt.flow_key);
-        if pending.decision.flow_key != pkt.flow_key || !peer_confirms_quic_allow(pkt, &pending) {
-            return None;
-        }
-        self.pending_allows[flow_idx.as_usize()] = None;
-        let entry = self
-            .flows
-            .get_by_idx_mut(flow_idx)
-            .expect("pending QUIC allow flow slot must remain live");
-        entry.hot.flags = FlowFlags::from_raw(entry.hot.flags)
-            .without_allow_pending()
-            .raw();
-        if let Some(hdr) = parse_quic_long_header(pkt.l4_payload)
-            && let Some(cid) = hdr.scid.try_into_tracked()
-        {
-            let key = QuicCidKey::new(pending.server, cid);
-            let mut saved = pending.saved;
-            saved.blocked = false;
-            saved.last_seen_sec = now_sec;
-            let _ = self.quic_cids.insert(key, saved);
-        }
-        Some(FlowOffload {
-            flow_key: pending.decision.flow_key,
-            action: RuleAction::Allow,
-            decision: pending.decision,
-        })
+            .get_by_idx_mut(idx)
+            .expect("pending flow must remain live");
+        entry.hot.flags = flags.without_allow_pending().raw();
+        PacketOutcome::Offload(FlowOffload::confirmed(decision))
     }
 
     fn ensure_tcp_stage2_slot(
@@ -605,7 +435,9 @@ impl InspectionPipeline {
         if let Some(s2_idx) = existing_stage2_idx {
             return Stage2Acquire::Ready(s2_idx);
         }
-        let Some(new_idx) = self.stage2.alloc() else {
+        let source = ip_addr_from_wire(meta.src_ip, meta.ip_version)
+            .expect("parsed IP version is IPv4 or IPv6");
+        let Some(new_idx) = self.store.alloc_tcp(flow_idx, now_sec, source) else {
             // Stage2Slab exhausted: fail-closed immediately without buffering.
             report.reasm_pool_exhausted += 1;
             let mut ctx = eval_ctx!(self, now_sec);
@@ -618,28 +450,15 @@ impl InspectionPipeline {
                     flow_slot: Some(flow_idx.as_usize()),
                     overlap: false,
                     truncated: true,
-                    ja4t: self.flow_ja4t[flow_idx.as_usize()],
+                    ja4t: self.store.flow_ja4t[flow_idx.as_usize()],
                 },
                 report,
             ) else {
                 panic!("truncated evaluation must always emit a decision");
             };
-            report.decisions.push(decision);
             self.apply_tcp_decision(flow_idx, pkt, &decision);
             return Stage2Acquire::Exhausted(decision);
         };
-        let src_id = fnv1a_64_ascii_lower(&meta.src_ip);
-        let slot = &mut self.stage2_slots[new_idx.as_usize()];
-        slot.reasm_stream = ReasmStream::for_source(src_id);
-        slot.state = Stage2Owner::Tcp {
-            flow_idx,
-            alloc_sec: now_sec,
-        };
-        let entry = self
-            .flows
-            .get_by_idx_mut(flow_idx)
-            .expect("flow slot must remain live");
-        entry.hot.stage2_idx = Some(new_idx);
         Stage2Acquire::Ready(new_idx)
     }
 
@@ -649,11 +468,11 @@ impl InspectionPipeline {
         meta: &PacketMeta,
         now_sec: MonotonicSec,
         report: &mut PipelineReport,
-    ) -> TrackOutcome {
-        let mut candidates = self.policy.index().candidates(meta);
+    ) -> PacketOutcome {
+        let mut candidates = self.snapshot.policy.index().candidates(meta);
         let mut can_pass = false;
         while let Some(idx) = candidates.pop_next() {
-            let rule = &self.policy.rules()[idx];
+            let rule = &self.snapshot.policy.rules()[idx];
             if rule.action != RuleAction::Drop || rule.mode == RuleMode::Shadow {
                 can_pass = true;
                 break;
@@ -664,7 +483,7 @@ impl InspectionPipeline {
                 flow_key: pkt.flow_key,
                 action: RuleAction::Drop,
                 mode: RuleMode::Enforce,
-                matched_rule_id: None,
+                matched_rule_index: None,
                 facts_requested: 0,
                 flags: DecisionFlags::EMPTY,
                 sni_hash: 0,
@@ -680,12 +499,7 @@ impl InspectionPipeline {
                 src_is_ep0: pkt.is_forward,
                 evasion_signals: 0,
             };
-            report.decisions.push(decision);
-            return TrackOutcome {
-                decision: Some(decision),
-                stateless_drop: true,
-                ..TrackOutcome::none()
-            };
+            return PacketOutcome::Decided(decision);
         }
         let mut ctx = eval_ctx!(self, now_sec);
         let eval = evaluate_packet(
@@ -702,13 +516,8 @@ impl InspectionPipeline {
             && decision.mode == RuleMode::Enforce
             && decision.action == RuleAction::Drop
         {
-            report.decisions.push(decision);
-            return TrackOutcome {
-                decision: Some(decision),
-                stateless_drop: true,
-                ..TrackOutcome::none()
-            };
+            return PacketOutcome::Decided(decision);
         }
-        TrackOutcome::none()
+        PacketOutcome::Forward
     }
 }

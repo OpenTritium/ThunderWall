@@ -18,8 +18,9 @@ use thunderwall_l2::{
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::{
-    Action, ControlPlaneHook, DataSetDelta, EngineState, FlowEvent, FlowEventBatch, FlowKey,
-    FlowVerdict, HookError, ThunderwallRpcService, build_router_for_service, serve_uds,
+    Action, ApplyHookResult, ControlPlaneHook, DataSetPatch, EngineState, FlowEvent,
+    FlowEventBatch, FlowKey, FlowVerdict, HookError, PatchHookResult, ThunderwallRpcService,
+    build_router_for_service, serve_uds,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -41,10 +42,10 @@ impl ControlPlaneHook for RecordingHook {
         &self,
         _version: &str,
         _generation: u32,
-        _snapshot: &Arc<PolicySnapshot>,
+        _snapshot: &PolicySnapshot,
         _evict_existing: bool,
-    ) -> Result<u64, HookError> {
-        Ok(0)
+    ) -> Result<ApplyHookResult, HookError> {
+        Ok(ApplyHookResult::default())
     }
 
     fn on_upsert_override(
@@ -58,10 +59,10 @@ impl ControlPlaneHook for RecordingHook {
 
     fn on_patch_dataset(
         &self,
-        _req: &DataSetDelta,
+        _req: DataSetPatch,
         _next_revision: u64,
-    ) -> Result<(u32, u32), HookError> {
-        Ok((0, 0))
+    ) -> Result<PatchHookResult, HookError> {
+        Ok(PatchHookResult::default())
     }
 }
 

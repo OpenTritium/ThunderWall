@@ -113,6 +113,10 @@ pub const CFG_FLAG_RATE_LIMIT_ACTIVE: u32 = 1 << 6;
 /// Sentinel value for `GlobalCfg::frag_xsk_slot` routing fragments via the ingress queue slot.
 pub const FRAG_SLOT_INGRESS: u32 = u32::MAX;
 
+/// Rule index for default or implicit decisions in the fixed-size flow ABI.
+/// Rule zero is a real match. Override records have their own ID space.
+pub const NO_MATCHED_RULE: u32 = u32::MAX;
+
 /// `AllowFlowVal::state` values.
 pub const FLOW_STATE_PROBING: u8 = 0;
 pub const FLOW_STATE_ALLOW: u8 = 1;

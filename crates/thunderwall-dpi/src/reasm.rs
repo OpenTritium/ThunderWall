@@ -2,6 +2,7 @@
 
 use core::fmt;
 use core::hash::BuildHasher;
+use core::net::IpAddr;
 
 use foldhash::fast::RandomState;
 
@@ -46,7 +47,7 @@ impl std::error::Error for ReasmError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReasmStream {
     pages: [u32; MAX_PAGES_PER_FLOW],
-    src_id: u64,
+    source: Option<IpAddr>,
     base_seq: u32,
     contiguous_len: u32,
     highest_end: u32,
@@ -67,7 +68,7 @@ impl ReasmStream {
     pub const fn new() -> Self {
         Self {
             pages: [NONE_PAGE; MAX_PAGES_PER_FLOW],
-            src_id: 0,
+            source: None,
             base_seq: 0,
             contiguous_len: 0,
             highest_end: 0,
@@ -78,11 +79,12 @@ impl ReasmStream {
         }
     }
 
-    /// Creates an empty stream associated with `src_id` for per-source quota accounting.
-    pub const fn for_source(src_id: u64) -> Self {
-        let mut stream = Self::new();
-        stream.src_id = src_id;
-        stream
+    /// Creates an empty stream associated with `source` for per-source quota accounting.
+    pub const fn for_source(source: IpAddr) -> Self {
+        Self {
+            source: Some(source),
+            ..Self::new()
+        }
     }
 
     /// Creates an empty stream anchored at an explicit initial sequence number.
@@ -123,10 +125,10 @@ impl ReasmStream {
         self.truncated
     }
 
-    /// Returns the source identifier used for per-source quota accounting.
+    /// Unattributed streams share one quota, separate from every IP address.
     #[inline]
-    pub const fn src_id(&self) -> u64 {
-        self.src_id
+    pub const fn source(&self) -> Option<IpAddr> {
+        self.source
     }
 }
 
@@ -167,7 +169,7 @@ impl ReasmPage {
 
 #[derive(Clone, Copy, Default)]
 struct SrcQuotaEntry {
-    src_id: u64,
+    source: Option<IpAddr>,
     pages_used: u32,
 }
 
@@ -329,7 +331,10 @@ impl ReasmSlab {
         };
 
         let check_end = end.min(self.max_flow_bytes);
-        if start < check_end
+        // Only an in-order append can skip both old-byte checks and hole detection.
+        let append = start == stream.highest_end() && start == stream.contiguous_len();
+        if !append
+            && start < check_end
             && self.has_conflicting_overlap(stream, start, &slice[..check_end - start])
         {
             stream.overlap_detected = true;
@@ -351,16 +356,18 @@ impl ReasmSlab {
         if needed_pages > self.free_top {
             return Err(ReasmError::PoolExhausted);
         }
-        if needed_pages > 0
-            && let Some(limit) = self.max_pages_per_source
-        {
-            let used = self.source_pages_used(stream.src_id);
-            if used.saturating_add(needed_pages) > limit {
-                return Err(ReasmError::SourceQuotaExceeded);
-            }
-        }
-
         if needed_pages > 0 {
+            // No allocations can fail after the free-list check. Check and
+            // reserve quota using a single lookup before assigning pages.
+            if let Some(limit) = self.max_pages_per_source {
+                let idx = self.quota_slot(stream.source);
+                let entry = &mut self.src_quotas[idx];
+                if (entry.pages_used as usize).saturating_add(needed_pages) > limit {
+                    return Err(ReasmError::SourceQuotaExceeded);
+                }
+                entry.source = stream.source;
+                entry.pages_used += needed_pages as u32;
+            }
             for slot in &mut stream.pages[first_page..=last_page] {
                 if *slot == NONE_PAGE {
                     self.free_top -= 1;
@@ -368,11 +375,14 @@ impl ReasmSlab {
                     stream.page_count += 1;
                 }
             }
-            if self.max_pages_per_source.is_some() {
-                self.add_source_pages(stream.src_id, needed_pages as u32);
-            }
         }
 
+        if append {
+            self.append_segment(stream, start, slice);
+            stream.highest_end = end as u32;
+            stream.contiguous_len = end as u32;
+            return Ok(end);
+        }
         self.write_segment(stream, start, slice);
         let new_highest = stream.highest_end().max(end);
         stream.highest_end = new_highest as u32;
@@ -414,10 +424,12 @@ impl ReasmSlab {
             }
         }
         if freed > 0 && self.max_pages_per_source.is_some() {
-            self.sub_source_pages(stream.src_id, freed);
+            self.sub_source_pages(stream.source, freed);
         }
-        let src_id = stream.src_id;
-        *stream = ReasmStream::for_source(src_id);
+        *stream = ReasmStream {
+            source: stream.source,
+            ..ReasmStream::new()
+        };
     }
 
     fn has_conflicting_overlap(&self, stream: &ReasmStream, start: usize, slice: &[u8]) -> bool {
@@ -434,6 +446,23 @@ impl ReasmSlab {
             }
         }
         false
+    }
+
+    fn append_segment(&mut self, stream: &ReasmStream, mut pos: usize, mut remaining: &[u8]) {
+        // Precondition: [0, pos) is fully present and no bytes at or after pos exist.
+        while !remaining.is_empty() {
+            let page = &mut self.pages[stream.pages[pos / PAGE_SIZE] as usize];
+            let off = pos % PAGE_SIZE;
+            let n = remaining.len().min(PAGE_SIZE - off);
+            let end = off + n;
+            page.data[off..end].copy_from_slice(&remaining[..n]);
+            page.present[off / 64..end / 64].fill(u64::MAX);
+            if !end.is_multiple_of(64) {
+                page.present[end / 64] = (1u64 << (end % 64)) - 1;
+            }
+            pos += n;
+            remaining = &remaining[n..];
+        }
     }
 
     fn write_segment(&mut self, stream: &ReasmStream, start: usize, slice: &[u8]) {
@@ -473,64 +502,35 @@ impl ReasmSlab {
     }
 
     #[inline]
-    fn src_hash(&self, src_id: u64) -> usize {
+    fn src_hash(&self, source: Option<IpAddr>) -> usize {
         #[expect(clippy::cast_possible_truncation)]
-        let bucket = (self.src_hasher.hash_one(src_id) as usize) & self.src_mask;
+        let bucket = (self.src_hasher.hash_one(source) as usize) & self.src_mask;
         bucket
     }
 
-    fn source_pages_used(&self, src_id: u64) -> usize {
-        let start = self.src_hash(src_id);
-        for step in 0..self.src_quotas.len() {
-            let entry = self.src_quotas[(start + step) & self.src_mask];
-            if !entry.is_active() {
-                return 0;
+    // At most one active source per allocated page and at least twice
+    // as many slots as pages. A free slot is therefore always reachable.
+    fn quota_slot(&self, source: Option<IpAddr>) -> usize {
+        let mut idx = self.src_hash(source);
+        loop {
+            let entry = &self.src_quotas[idx];
+            if !entry.is_active() || entry.source == source {
+                return idx;
             }
-            if entry.src_id == src_id {
-                return entry.pages_used as usize;
-            }
-        }
-        0
-    }
-
-    fn add_source_pages(&mut self, src_id: u64, delta: u32) {
-        let start = self.src_hash(src_id);
-        for step in 0..self.src_quotas.len() {
-            let idx = (start + step) & self.src_mask;
-            let entry = &mut self.src_quotas[idx];
-            if entry.is_active() && entry.src_id == src_id {
-                entry.pages_used += delta;
-                return;
-            }
-            if !entry.is_active() {
-                *entry = SrcQuotaEntry {
-                    src_id,
-                    pages_used: delta,
-                };
-                return;
-            }
+            idx = (idx + 1) & self.src_mask;
         }
     }
 
-    fn sub_source_pages(&mut self, src_id: u64, delta: u32) {
-        let start = self.src_hash(src_id);
-        for step in 0..self.src_quotas.len() {
-            let idx = (start + step) & self.src_mask;
-            let entry = &mut self.src_quotas[idx];
-            if !entry.is_active() {
-                return;
-            }
-            if entry.src_id == src_id {
-                entry.pages_used = entry.pages_used.saturating_sub(delta);
-                if entry.pages_used == 0 {
-                    self.remove_source_quota_at(idx);
-                }
-                return;
-            }
+    fn sub_source_pages(&mut self, source: Option<IpAddr>, delta: u32) {
+        let idx = self.quota_slot(source);
+        let entry = &mut self.src_quotas[idx];
+        debug_assert!(entry.pages_used >= delta);
+        entry.pages_used = entry.pages_used.saturating_sub(delta);
+        if entry.pages_used == 0 {
+            self.remove_source_quota_at(idx);
         }
     }
 
-    // Backward-shift deletion avoids tombstones so probe chains stay short under endless churn.
     fn remove_source_quota_at(&mut self, mut hole: usize) {
         let mask = self.src_mask;
         let mut next = (hole + 1) & mask;
@@ -540,7 +540,7 @@ impl ReasmSlab {
                 self.src_quotas[hole] = SrcQuotaEntry::default();
                 return;
             }
-            let ideal = self.src_hash(entry.src_id);
+            let ideal = self.src_hash(entry.source);
             let dist_next = next.wrapping_sub(ideal) & mask;
             let dist_hole = hole.wrapping_sub(ideal) & mask;
             if dist_hole < dist_next {
@@ -555,6 +555,30 @@ impl ReasmSlab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ip(value: u32) -> IpAddr {
+        IpAddr::V4(core::net::Ipv4Addr::from(value))
+    }
+
+    #[test]
+    fn source_quota_compares_all_octets_and_the_address_family() {
+        let mut slab = ReasmSlab::with_limits(8, DEFAULT_MAX_FLOW_BYTES, Some(1));
+        let v4 = IpAddr::from([10, 0, 0, 65]);
+        let mut bytes = [0u8; 16];
+        bytes[..4].copy_from_slice(&[10, 0, 0, 65]);
+        let mut first = ReasmStream::for_source(v4);
+        let mut second = ReasmStream::for_source(IpAddr::from(bytes));
+        let mut third = ReasmStream::for_source(v4);
+        assert_eq!(slab.push(&mut first, 1, b"a"), Ok(1));
+        assert_eq!(slab.push(&mut second, 1, b"b"), Ok(1));
+        assert_eq!(
+            slab.push(&mut third, 1, b"c"),
+            Err(ReasmError::SourceQuotaExceeded)
+        );
+        slab.release(&mut first);
+        assert_eq!(first.source(), Some(v4));
+        assert_eq!(slab.push(&mut third, 1, b"c"), Ok(1));
+    }
 
     #[test]
     fn in_order_and_out_of_order_merge() {
@@ -654,9 +678,9 @@ mod tests {
     #[test]
     fn pool_exhaustion_source_quota_and_release_reuse() {
         let mut slab = ReasmSlab::with_limits(4, DEFAULT_MAX_FLOW_BYTES, Some(2));
-        let mut s1 = ReasmStream::for_source(7);
-        let mut s2 = ReasmStream::for_source(7);
-        let mut s3 = ReasmStream::for_source(9);
+        let mut s1 = ReasmStream::for_source(ip(7));
+        let mut s2 = ReasmStream::for_source(ip(7));
+        let mut s3 = ReasmStream::for_source(ip(9));
         let page = [b'x'; PAGE_SIZE];
 
         assert_eq!(slab.push(&mut s1, 0, &page).unwrap(), PAGE_SIZE);
@@ -671,7 +695,7 @@ mod tests {
         assert_eq!(slab.push(&mut s3, 0, &two_pages).unwrap(), PAGE_SIZE * 2);
         assert_eq!(slab.free_pages(), 0);
         // Pool exhausted even for a fresh source.
-        let mut s4 = ReasmStream::for_source(11);
+        let mut s4 = ReasmStream::for_source(ip(11));
         assert_eq!(slab.push(&mut s4, 0, b"a"), Err(ReasmError::PoolExhausted));
 
         // Release frees pages and source quota; idempotent on second release.
@@ -715,8 +739,8 @@ mod tests {
         let cap = slab.src_quotas.len();
         let page = [b'q'; PAGE_SIZE];
 
-        for src_id in 1..=(4 * cap as u64) {
-            let mut stream = ReasmStream::for_source(src_id);
+        for source in 1..=(4 * cap as u32) {
+            let mut stream = ReasmStream::for_source(ip(source));
             assert_eq!(slab.push(&mut stream, 0, &page).unwrap(), PAGE_SIZE);
             slab.release(&mut stream);
         }
@@ -724,16 +748,16 @@ mod tests {
         assert!(
             slab.src_quotas
                 .iter()
-                .all(|e| !e.is_active() && e.src_id == 0)
+                .all(|e| !e.is_active() && e.source.is_none())
         );
 
-        // Verify fresh insertions still enforce quota properly, including hash-colliding src_ids.
+        // Verify fresh insertions still enforce quota properly, including hash-colliding sources.
         let mut colliding = Vec::new();
-        let target_bucket = slab.src_hash(1);
-        let mut cand = 2u64;
+        let target_bucket = slab.src_hash(Some(ip(1)));
+        let mut cand = 2u32;
         while colliding.len() < 3 {
-            if slab.src_hash(cand) == target_bucket {
-                colliding.push(cand);
+            if slab.src_hash(Some(ip(cand))) == target_bucket {
+                colliding.push(ip(cand));
             }
             cand += 1;
         }
@@ -745,14 +769,20 @@ mod tests {
         assert_eq!(slab.push(&mut s2, 0, &page).unwrap(), PAGE_SIZE);
         slab.release(&mut s0);
         // s1 and s2 must remain findable across the shifted probe chain.
-        assert_eq!(slab.source_pages_used(colliding[1]), 1);
-        assert_eq!(slab.source_pages_used(colliding[2]), 1);
+        assert_eq!(
+            slab.src_quotas[slab.quota_slot(Some(colliding[1]))].pages_used,
+            1
+        );
+        assert_eq!(
+            slab.src_quotas[slab.quota_slot(Some(colliding[2]))].pages_used,
+            1
+        );
         slab.release(&mut s1);
         slab.release(&mut s2);
         assert!(
             slab.src_quotas
                 .iter()
-                .all(|e| !e.is_active() && e.src_id == 0)
+                .all(|e| !e.is_active() && e.source.is_none())
         );
     }
 }

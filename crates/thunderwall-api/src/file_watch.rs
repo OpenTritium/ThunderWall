@@ -58,12 +58,24 @@ impl DirSnapshot {
     /// Returns an [`io::Error`] if a configured directory cannot be read or a tracked
     /// file fails to stat/open/read for a reason other than [`io::ErrorKind::NotFound`].
     pub fn capture(config: &FileWatchConfig) -> io::Result<Self> {
+        Self::capture_matching(config, |_| true)
+    }
+
+    /// Captures only matching regular files. Filtering happens before opening
+    /// files so unrelated data does not add hashing work to each poll.
+    ///
+    /// # Errors
+    /// Returns an I/O error if a directory or selected file cannot be read.
+    pub fn capture_matching(
+        config: &FileWatchConfig,
+        include: impl Fn(&OsStr) -> bool,
+    ) -> io::Result<Self> {
         let mut entries = BTreeMap::new();
         for dir in &config.dirs {
             for entry_res in fs::read_dir(dir)? {
                 let entry = entry_res?;
                 let file_name = entry.file_name();
-                if is_ignored_file_name(&file_name) {
+                if is_ignored_file_name(&file_name) || !include(&file_name) {
                     continue;
                 }
                 let path = entry.path();

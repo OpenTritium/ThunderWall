@@ -2,23 +2,17 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroU32;
 
 use aya::Ebpf;
 use aya::maps::lpm_trie::Key as LpmKey;
 use aya::maps::{Array, HashMap, LpmTrie, MapData, MapError, PerCpuHashMap};
-use thunderwall_api::OverrideTarget;
-#[cfg(feature = "rpc")]
-use thunderwall_api::{DualTelemetryRing, StatsDeltaTracker};
+use thunderwall_api::{OverrideTarget, Stage0Map, Stage0Maps};
 use thunderwall_common::{BlockFlowVal, IpCidr, Ipv4Cidr, Ipv6Cidr};
 
-#[cfg(feature = "rpc")]
-use crate::control_bridge::poll_flow_stats_batch;
 use crate::control_bridge::{
-    DataSetMapOps, OverrideOps, OverrideTracker, PodBlock, PodFlowStats, PodGlobalCfg, PodKey,
+    OverrideOps, OverrideTracker, PodBlock, PodFlowStats, PodGlobalCfg, PodKey,
 };
-
-#[cfg(feature = "rpc")]
-use super::{flow_key_to_id, now_unix_ms};
 
 fn is_enoent(err: &MapError) -> bool {
     matches!(
@@ -39,17 +33,10 @@ pub struct LiveControlMaps {
     override_ipv6: HashMap<MapData, [u8; 16], PodBlock>,
     override_cidr_v4: LpmTrie<MapData, [u8; 4], PodBlock>,
     override_cidr_v6: LpmTrie<MapData, [u8; 16], PodBlock>,
-    ip_tag_v4: HashMap<MapData, [u8; 4], u32>,
-    deny_v4: LpmTrie<MapData, [u8; 4], u32>,
-    deny_v6: LpmTrie<MapData, [u8; 16], u32>,
-    bypass_v4: LpmTrie<MapData, [u8; 4], u32>,
-    bypass_v6: LpmTrie<MapData, [u8; 16], u32>,
+    tags: IpTagMap,
+    deny: CidrMaps,
+    bypass: CidrMaps,
     flow_stats: PerCpuHashMap<MapData, PodKey, PodFlowStats>,
-    ip_tag_v4_keys: HashSet<[u8; 4]>,
-    deny_v4_keys: HashSet<(u8, [u8; 4])>,
-    deny_v6_keys: HashSet<(u8, [u8; 16])>,
-    bypass_v4_keys: HashSet<(u8, [u8; 4])>,
-    bypass_v6_keys: HashSet<(u8, [u8; 16])>,
 }
 
 /// Returns a mutable reference to the owned per-CPU flow stats map.
@@ -62,11 +49,9 @@ pub fn flow_stats_mut(
 impl std::fmt::Debug for LiveControlMaps {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveControlMaps")
-            .field("ip_tag_v4_keys", &self.ip_tag_v4_keys.len())
-            .field("deny_v4_keys", &self.deny_v4_keys.len())
-            .field("deny_v6_keys", &self.deny_v6_keys.len())
-            .field("bypass_v4_keys", &self.bypass_v4_keys.len())
-            .field("bypass_v6_keys", &self.bypass_v6_keys.len())
+            .field("ip_tag_v4_keys", &self.tags.keys.len())
+            .field("deny_keys", &self.deny.keys.len())
+            .field("bypass_keys", &self.bypass.keys.len())
             .finish_non_exhaustive()
     }
 }
@@ -81,39 +66,7 @@ impl LiveControlMaps {
     pub fn take_from(bpf: &mut Ebpf) -> Result<Self, Box<dyn std::error::Error>> {
         let ip_tag_v4: HashMap<MapData, [u8; 4], u32> =
             HashMap::try_from(crate::map_pin::take_required_map(bpf, "IP_TAG_V4_MAP")?)?;
-        let deny_v4: LpmTrie<MapData, [u8; 4], u32> =
-            LpmTrie::try_from(crate::map_pin::take_required_map(bpf, "STAGE0_DENY_V4")?)?;
-        let deny_v6: LpmTrie<MapData, [u8; 16], u32> =
-            LpmTrie::try_from(crate::map_pin::take_required_map(bpf, "STAGE0_DENY_V6")?)?;
-        let bypass_v4: LpmTrie<MapData, [u8; 4], u32> =
-            LpmTrie::try_from(crate::map_pin::take_required_map(bpf, "STAGE0_BYPASS_V4")?)?;
-        let bypass_v6: LpmTrie<MapData, [u8; 16], u32> =
-            LpmTrie::try_from(crate::map_pin::take_required_map(bpf, "STAGE0_BYPASS_V6")?)?;
-
-        let mut ip_tag_v4_keys = HashSet::new();
-        for key in ip_tag_v4.keys() {
-            ip_tag_v4_keys.insert(key?);
-        }
-        let mut deny_v4_keys = HashSet::new();
-        for key in deny_v4.keys() {
-            let k = key?;
-            deny_v4_keys.insert((u8::try_from(k.prefix_len())?, k.data()));
-        }
-        let mut deny_v6_keys = HashSet::new();
-        for key in deny_v6.keys() {
-            let k = key?;
-            deny_v6_keys.insert((u8::try_from(k.prefix_len())?, k.data()));
-        }
-        let mut bypass_v4_keys = HashSet::new();
-        for key in bypass_v4.keys() {
-            let k = key?;
-            bypass_v4_keys.insert((u8::try_from(k.prefix_len())?, k.data()));
-        }
-        let mut bypass_v6_keys = HashSet::new();
-        for key in bypass_v6.keys() {
-            let k = key?;
-            bypass_v6_keys.insert((u8::try_from(k.prefix_len())?, k.data()));
-        }
+        let keys = ip_tag_v4.keys().collect::<Result<_, _>>()?;
 
         Ok(Self {
             global_cfg: Array::try_from(crate::map_pin::take_required_map(bpf, "GLOBAL_CFG")?)?,
@@ -137,31 +90,27 @@ impl LiveControlMaps {
                 bpf,
                 "OVERRIDE_CIDR_V6",
             )?)?,
-            ip_tag_v4,
-            deny_v4,
-            deny_v6,
-            bypass_v4,
-            bypass_v6,
+            tags: IpTagMap {
+                map: ip_tag_v4,
+                keys,
+            },
+            deny: CidrMaps::take(bpf, "STAGE0_DENY_V4", "STAGE0_DENY_V6")?,
+            bypass: CidrMaps::take(bpf, "STAGE0_BYPASS_V4", "STAGE0_BYPASS_V6")?,
             flow_stats: PerCpuHashMap::try_from(crate::map_pin::take_required_map(
                 bpf,
                 "FLOW_STATS_MAP",
             )?)?,
-            ip_tag_v4_keys,
-            deny_v4_keys,
-            deny_v6_keys,
-            bypass_v4_keys,
-            bypass_v6_keys,
         })
     }
 
     /// Returns `true` when `IP_TAG_V4_MAP` currently holds at least one entry.
     pub fn has_ip_tag_v4(&self) -> bool {
-        !self.ip_tag_v4_keys.is_empty()
+        !self.tags.keys.is_empty()
     }
 
     /// Returns `true` when `STAGE0_BYPASS_V4` or `STAGE0_BYPASS_V6` holds at least one entry.
     pub fn has_bypass_cidrs(&self) -> bool {
-        !(self.bypass_v4_keys.is_empty() && self.bypass_v6_keys.is_empty())
+        !self.bypass.keys.is_empty()
     }
 
     /// Populates `tracker` from all existing `OVERRIDE_*` kernel map entries.
@@ -193,20 +142,16 @@ impl LiveControlMaps {
         }
         for item in &self.override_cidr_v4 {
             let (key, val) = item.map_err(|e| map_err_string("iter OVERRIDE_CIDR_V4", &e))?;
-            let prefix_len = u8::try_from(key.prefix_len())
-                .map_err(|_| format!("invalid OVERRIDE_CIDR_V4 prefix_len {}", key.prefix_len()))?;
-            let cidr = Ipv4Cidr::new(key.data(), prefix_len)
-                .map_err(|err| format!("invalid OVERRIDE_CIDR_V4 key: {err}"))?;
-            tracker.seed_existing(OverrideTarget::Cidr(IpCidr::V4(cidr)), val.0.expire_sec);
+            let cidr =
+                decode_v4(key).map_err(|err| format!("invalid OVERRIDE_CIDR_V4 key: {err}"))?;
+            tracker.seed_existing(OverrideTarget::Cidr(cidr), val.0.expire_sec);
             count += 1;
         }
         for item in &self.override_cidr_v6 {
             let (key, val) = item.map_err(|e| map_err_string("iter OVERRIDE_CIDR_V6", &e))?;
-            let prefix_len = u8::try_from(key.prefix_len())
-                .map_err(|_| format!("invalid OVERRIDE_CIDR_V6 prefix_len {}", key.prefix_len()))?;
-            let cidr = Ipv6Cidr::new(key.data(), prefix_len)
-                .map_err(|err| format!("invalid OVERRIDE_CIDR_V6 key: {err}"))?;
-            tracker.seed_existing(OverrideTarget::Cidr(IpCidr::V6(cidr)), val.0.expire_sec);
+            let cidr =
+                decode_v6(key).map_err(|err| format!("invalid OVERRIDE_CIDR_V6 key: {err}"))?;
+            tracker.seed_existing(OverrideTarget::Cidr(cidr), val.0.expire_sec);
             count += 1;
         }
         Ok(count)
@@ -232,22 +177,9 @@ impl LiveControlMaps {
             .map_err(|e| map_err_string("write GLOBAL_CFG", &e))
     }
 
-    /// Scans `FLOW_STATS_MAP` and enqueues any emitted `InterimUpdate` events onto `ring`.
     #[cfg(feature = "rpc")]
-    pub fn poll_stats(
-        &self,
-        tracker: &mut StatsDeltaTracker,
-        ring: &DualTelemetryRing,
-        now_sec: u32,
-    ) -> usize {
-        poll_flow_stats_batch(
-            &self.flow_stats,
-            tracker,
-            ring,
-            flow_key_to_id,
-            u64::from(now_sec),
-            now_unix_ms(),
-        )
+    pub(super) fn stats_map(&self) -> &PerCpuHashMap<MapData, PodKey, PodFlowStats> {
+        &self.flow_stats
     }
 }
 
@@ -257,18 +189,6 @@ fn remove_or_enoent(res: Result<(), MapError>, ctx: &str) -> Result<bool, String
         Err(ref e) if is_enoent(e) => Ok(false),
         Err(e) => Err(map_err_string(ctx, &e)),
     }
-}
-
-fn remove_lpm_tracked<K: aya::Pod + Copy + Eq + std::hash::Hash, V: aya::Pod>(
-    map: &mut LpmTrie<MapData, K, V>,
-    keys: &mut HashSet<(u8, K)>,
-    prefix_len: u8,
-    addr: &K,
-    ctx: &str,
-) -> Result<bool, String> {
-    let removed = remove_or_enoent(map.remove(&LpmKey::new(u32::from(prefix_len), *addr)), ctx)?;
-    keys.remove(&(prefix_len, *addr));
-    Ok(removed)
 }
 
 impl OverrideOps for LiveControlMaps {
@@ -344,138 +264,163 @@ impl OverrideOps for LiveControlMaps {
     }
 }
 
-impl DataSetMapOps for LiveControlMaps {
-    fn upsert_ip_tag_v4(&mut self, ip: &[u8; 4], tag: u32) -> Result<(), String> {
-        self.ip_tag_v4
-            .insert(ip, &tag, 0)
-            .map_err(|e| map_err_string("insert IP_TAG_V4_MAP", &e))?;
-        self.ip_tag_v4_keys.insert(*ip);
+impl Stage0Maps for LiveControlMaps {
+    fn ip_tags(&mut self) -> &mut impl Stage0Map<[u8; 4]> {
+        &mut self.tags
+    }
+    fn deny(&mut self) -> &mut impl Stage0Map<IpCidr> {
+        &mut self.deny
+    }
+    fn bypass(&mut self) -> &mut impl Stage0Map<IpCidr> {
+        &mut self.bypass
+    }
+    fn set_active(&mut self, flag: u32, active: bool) -> Result<(), String> {
+        let mut cfg = self.read_global_cfg()?;
+        let current = cfg.l2_flags;
+        cfg.l2_flags = if active {
+            current | flag
+        } else {
+            current & !flag
+        };
+        if cfg.l2_flags != current {
+            self.write_global_cfg(&cfg)?;
+        }
         Ok(())
     }
+}
 
-    fn delete_ip_tag_v4(&mut self, ip: &[u8; 4]) -> Result<bool, String> {
-        let removed = remove_or_enoent(self.ip_tag_v4.remove(ip), "remove IP_TAG_V4_MAP")?;
-        self.ip_tag_v4_keys.remove(ip);
+struct IpTagMap {
+    map: HashMap<MapData, [u8; 4], u32>,
+    keys: HashSet<[u8; 4]>,
+}
+
+impl Stage0Map<[u8; 4]> for IpTagMap {
+    fn keys(&self) -> impl ExactSizeIterator<Item = [u8; 4]> {
+        self.keys.iter().copied()
+    }
+    fn upsert(&mut self, key: [u8; 4], value: NonZeroU32) -> Result<(), String> {
+        self.map
+            .insert(&key, &value.get(), 0)
+            .map_err(|e| map_err_string("insert IP_TAG_V4_MAP", &e))?;
+        self.keys.insert(key);
+        Ok(())
+    }
+    fn delete(&mut self, key: [u8; 4]) -> Result<bool, String> {
+        let removed = remove_or_enoent(self.map.remove(&key), "remove IP_TAG_V4_MAP")?;
+        self.keys.remove(&key);
         Ok(removed)
     }
+}
 
-    fn ip_tag_v4_len(&self) -> usize {
-        self.ip_tag_v4_keys.len()
+/// One canonical key space for a pair of kernel tries. Rehydrate into
+/// validated prefixes once so replacements never have to decode raw keys.
+struct CidrMaps {
+    v4: LpmTrie<MapData, [u8; 4], u32>,
+    v6: LpmTrie<MapData, [u8; 16], u32>,
+    names: [&'static str; 2],
+    keys: HashSet<IpCidr>,
+}
+
+impl CidrMaps {
+    fn take(
+        bpf: &mut Ebpf,
+        name4: &'static str,
+        name6: &'static str,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let v4: LpmTrie<MapData, [u8; 4], u32> =
+            LpmTrie::try_from(crate::map_pin::take_required_map(bpf, name4)?)?;
+        let v6: LpmTrie<MapData, [u8; 16], u32> =
+            LpmTrie::try_from(crate::map_pin::take_required_map(bpf, name6)?)?;
+        let mut keys = HashSet::new();
+        for item in v4.keys() {
+            keys.insert(decode_v4(item?).map_err(|e| format!("invalid {name4} key: {e}"))?);
+        }
+        for item in v6.keys() {
+            keys.insert(decode_v6(item?).map_err(|e| format!("invalid {name6} key: {e}"))?);
+        }
+        Ok(Self {
+            v4,
+            v6,
+            names: [name4, name6],
+            keys,
+        })
     }
+}
 
-    fn ip_tag_v4_keys(&self) -> Vec<[u8; 4]> {
-        self.ip_tag_v4_keys.iter().copied().collect()
+fn decode_v4(key: LpmKey<[u8; 4]>) -> Result<IpCidr, String> {
+    let prefix = u8::try_from(key.prefix_len()).map_err(|e| e.to_string())?;
+    Ipv4Cidr::new(key.data(), prefix)
+        .map(IpCidr::V4)
+        .map_err(|e| e.to_string())
+}
+
+fn decode_v6(key: LpmKey<[u8; 16]>) -> Result<IpCidr, String> {
+    let prefix = u8::try_from(key.prefix_len()).map_err(|e| e.to_string())?;
+    Ipv6Cidr::new(key.data(), prefix)
+        .map(IpCidr::V6)
+        .map_err(|e| e.to_string())
+}
+
+impl Stage0Map<IpCidr> for CidrMaps {
+    fn keys(&self) -> impl ExactSizeIterator<Item = IpCidr> {
+        self.keys.iter().copied()
     }
-
-    fn deny_v4_keys(&self) -> Vec<(u8, [u8; 4])> {
-        self.deny_v4_keys.iter().copied().collect()
-    }
-
-    fn deny_v6_keys(&self) -> Vec<(u8, [u8; 16])> {
-        self.deny_v6_keys.iter().copied().collect()
-    }
-
-    fn bypass_v4_keys(&self) -> Vec<(u8, [u8; 4])> {
-        self.bypass_v4_keys.iter().copied().collect()
-    }
-
-    fn bypass_v6_keys(&self) -> Vec<(u8, [u8; 16])> {
-        self.bypass_v6_keys.iter().copied().collect()
-    }
-
-    fn upsert_deny_v4(&mut self, prefix_len: u8, addr: &[u8; 4]) -> Result<(), String> {
-        self.deny_v4
-            .insert(&LpmKey::new(u32::from(prefix_len), *addr), &1, 0)
-            .map_err(|e| map_err_string("insert STAGE0_DENY_V4", &e))?;
-        self.deny_v4_keys.insert((prefix_len, *addr));
+    fn upsert(&mut self, key: IpCidr, value: NonZeroU32) -> Result<(), String> {
+        match key {
+            IpCidr::V4(c) => self
+                .v4
+                .insert(
+                    &LpmKey::new(u32::from(c.prefix_len()), c.octets()),
+                    &value.get(),
+                    0,
+                )
+                .map_err(|e| map_err_string(self.names[0], &e))?,
+            IpCidr::V6(c) => self
+                .v6
+                .insert(
+                    &LpmKey::new(u32::from(c.prefix_len()), c.octets()),
+                    &value.get(),
+                    0,
+                )
+                .map_err(|e| map_err_string(self.names[1], &e))?,
+        }
+        self.keys.insert(key);
         Ok(())
     }
 
-    fn delete_deny_v4(&mut self, prefix_len: u8, addr: &[u8; 4]) -> Result<bool, String> {
-        remove_lpm_tracked(
-            &mut self.deny_v4,
-            &mut self.deny_v4_keys,
-            prefix_len,
-            addr,
-            "remove STAGE0_DENY_V4",
-        )
+    fn delete(&mut self, key: IpCidr) -> Result<bool, String> {
+        let removed = match key {
+            IpCidr::V4(c) => remove_or_enoent(
+                self.v4
+                    .remove(&LpmKey::new(u32::from(c.prefix_len()), c.octets())),
+                self.names[0],
+            )?,
+            IpCidr::V6(c) => remove_or_enoent(
+                self.v6
+                    .remove(&LpmKey::new(u32::from(c.prefix_len()), c.octets())),
+                self.names[1],
+            )?,
+        };
+        self.keys.remove(&key);
+        Ok(removed)
     }
+}
 
-    fn upsert_deny_v6(&mut self, prefix_len: u8, addr: &[u8; 16]) -> Result<(), String> {
-        self.deny_v6
-            .insert(&LpmKey::new(u32::from(prefix_len), *addr), &1, 0)
-            .map_err(|e| map_err_string("insert STAGE0_DENY_V6", &e))?;
-        self.deny_v6_keys.insert((prefix_len, *addr));
-        Ok(())
-    }
-
-    fn delete_deny_v6(&mut self, prefix_len: u8, addr: &[u8; 16]) -> Result<bool, String> {
-        remove_lpm_tracked(
-            &mut self.deny_v6,
-            &mut self.deny_v6_keys,
-            prefix_len,
-            addr,
-            "remove STAGE0_DENY_V6",
-        )
-    }
-
-    fn upsert_bypass_v4(
-        &mut self,
-        prefix_len: u8,
-        addr: &[u8; 4],
-        group_mask: u32,
-    ) -> Result<(), String> {
-        self.bypass_v4
-            .insert(&LpmKey::new(u32::from(prefix_len), *addr), &group_mask, 0)
-            .map_err(|e| map_err_string("insert STAGE0_BYPASS_V4", &e))?;
-        self.bypass_v4_keys.insert((prefix_len, *addr));
-        Ok(())
-    }
-
-    fn delete_bypass_v4(&mut self, prefix_len: u8, addr: &[u8; 4]) -> Result<bool, String> {
-        remove_lpm_tracked(
-            &mut self.bypass_v4,
-            &mut self.bypass_v4_keys,
-            prefix_len,
-            addr,
-            "remove STAGE0_BYPASS_V4",
-        )
-    }
-
-    fn upsert_bypass_v6(
-        &mut self,
-        prefix_len: u8,
-        addr: &[u8; 16],
-        group_mask: u32,
-    ) -> Result<(), String> {
-        self.bypass_v6
-            .insert(&LpmKey::new(u32::from(prefix_len), *addr), &group_mask, 0)
-            .map_err(|e| map_err_string("insert STAGE0_BYPASS_V6", &e))?;
-        self.bypass_v6_keys.insert((prefix_len, *addr));
-        Ok(())
-    }
-
-    fn delete_bypass_v6(&mut self, prefix_len: u8, addr: &[u8; 16]) -> Result<bool, String> {
-        remove_lpm_tracked(
-            &mut self.bypass_v6,
-            &mut self.bypass_v6_keys,
-            prefix_len,
-            addr,
-            "remove STAGE0_BYPASS_V6",
-        )
-    }
-
-    fn bypass_len(&self) -> usize {
-        self.bypass_v4_keys.len() + self.bypass_v6_keys.len()
-    }
-
-    fn get_l2_flags(&self) -> Result<u32, String> {
-        Ok(self.read_global_cfg()?.l2_flags)
-    }
-
-    fn set_l2_flags(&mut self, flags: u32) -> Result<(), String> {
-        let mut cfg = self.read_global_cfg()?;
-        cfg.l2_flags = flags;
-        self.write_global_cfg(&cfg)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pinned_keys_are_validated_and_canonicalized_on_rehydration() {
+        assert_eq!(
+            decode_v4(LpmKey::new(24, [192, 0, 2, 7])).unwrap(),
+            IpCidr::parse("192.0.2.0/24").unwrap()
+        );
+        assert_eq!(
+            decode_v6(LpmKey::new(0, [255; 16])).unwrap(),
+            IpCidr::parse("::/0").unwrap()
+        );
+        assert!(decode_v4(LpmKey::new(33, [0; 4])).is_err());
+        assert!(decode_v6(LpmKey::new(129, [0; 16])).is_err());
+        assert!(decode_v4(LpmKey::new(256, [0; 4])).is_err());
     }
 }

@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "pack")]
 use std::process::Command;
 
 use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
@@ -685,8 +686,8 @@ fn hostile_fuel_and_trap_plugins_never_crash_or_block_sibling_official_plugins()
         &[0x05, 0x02, 0x00, 0x02],
     );
     let o_s5 = pipeline.inspect_frame(&s5_pkt, 10, &mut rep);
-    assert_eq!(o_s5.verdict, PacketVerdict::Drop);
-    assert!(o_s5.offload.is_some());
+    assert_eq!(o_s5.verdict(), PacketVerdict::Drop);
+    assert!(o_s5.offload().is_some());
 
     // Subsequent benign HTTP continues forwarding cleanly.
     let http_pkt = tcp_frame(
@@ -697,7 +698,7 @@ fn hostile_fuel_and_trap_plugins_never_crash_or_block_sibling_official_plugins()
         b"GET /ok HTTP/1.1\r\nHost: ex\r\n\r\n",
     );
     assert_eq!(
-        pipeline.inspect_frame(&http_pkt, 10, &mut rep).verdict,
+        pipeline.inspect_frame(&http_pkt, 10, &mut rep).verdict(),
         PacketVerdict::Forward
     );
 }

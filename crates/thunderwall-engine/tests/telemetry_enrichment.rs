@@ -1,21 +1,13 @@
 //! Tests for Wave 18 L1 -> Core 0 telemetry enrichment (`app_proto_id`, DNS hashes/qtype/rcode,
 //! `is_flow_allow_pending`, and opt-in `eager_fet_telemetry`).
 
+pub mod support;
+
+use support::internet_checksum;
 use thunderwall_common::PortRange;
 use thunderwall_dpi::hash::fnv1a_64_ascii_lower;
 use thunderwall_engine::{InspectionPipeline, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
-
-fn ipv4_checksum(hdr: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    for &[hi, lo] in hdr.as_chunks::<2>().0 {
-        sum += u32::from(u16::from_be_bytes([hi, lo]));
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
 
 fn l4_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) -> u16 {
     let mut sum = 0u32;
@@ -52,7 +44,7 @@ fn build_eth_ipv4(src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) -> Vec<u8> {
     ip[9] = proto;
     ip[12..16].copy_from_slice(&src);
     ip[16..20].copy_from_slice(&dst);
-    let csum = ipv4_checksum(&ip);
+    let csum = internet_checksum(&ip);
     ip[10..12].copy_from_slice(&csum.to_be_bytes());
     frame.extend_from_slice(&ip);
     frame.extend_from_slice(l4);
@@ -147,7 +139,7 @@ fn dns_query_and_nxdomain_response_enrich_decision_telemetry() {
         ..PipelineConfig::default()
     };
     let mut pipe = InspectionPipeline::new(policy, &cfg);
-    let mut report = PipelineReport::default();
+    let mut report = PipelineReport::recording();
 
     let sub = "0123456789abcdef0123456789abcdef";
     let fqdn = format!("{sub}.tun.evil.test");
@@ -159,7 +151,7 @@ fn dns_query_and_nxdomain_response_enrich_decision_telemetry() {
         &build_dns_msg(0x1234, false, 0, &fqdn, 16),
     );
     let _ = pipe.inspect_frame(&q_pkt, 10, &mut report);
-    let q_dec = report.decisions.last().expect("DNS query decision");
+    let q_dec = report.decisions().last().expect("DNS query decision");
     assert_eq!(q_dec.app_proto_id, 4);
     assert!(q_dec.flags.dns_valid_proto());
     assert_eq!(q_dec.dns_qname_hash, fnv1a_64_ascii_lower(fqdn.as_bytes()));
@@ -170,7 +162,7 @@ fn dns_query_and_nxdomain_response_enrich_decision_telemetry() {
     assert_eq!(q_dec.dns_rcode, 0);
     assert!(!q_dec.flags.fet_yes());
 
-    report.decisions.clear();
+    report.clear_decisions();
     let r_pkt = build_udp_frame(
         [10, 1, 0, 2],
         [10, 1, 0, 20],
@@ -179,7 +171,7 @@ fn dns_query_and_nxdomain_response_enrich_decision_telemetry() {
         &build_dns_msg(0x1234, true, 3, &fqdn, 16),
     );
     let _ = pipe.inspect_frame(&r_pkt, 11, &mut report);
-    let r_dec = report.decisions.last().expect("DNS response decision");
+    let r_dec = report.decisions().last().expect("DNS response decision");
     assert_eq!(r_dec.app_proto_id, 5);
     assert!(r_dec.flags.dns_valid_proto());
     assert_eq!(r_dec.dns_qname_hash, fnv1a_64_ascii_lower(fqdn.as_bytes()));
@@ -199,22 +191,22 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
         },
     );
     let mut lazy_pipe = InspectionPipeline::new(policy, &PipelineConfig::default());
-    let mut report = PipelineReport::default();
+    let mut report = PipelineReport::recording();
 
     let rand_payload = pseudo_random(180);
     let udp_pkt = build_udp_frame([10, 1, 0, 21], [10, 1, 0, 2], 42_000, 20_001, &rand_payload);
     let _ = eager_pipe.inspect_frame(&udp_pkt, 20, &mut report);
-    let udp_dec = report.decisions.last().expect("UDP decision");
+    let udp_dec = report.decisions().last().expect("UDP decision");
     assert!(udp_dec.flags.fet_yes());
     assert_eq!(udp_dec.app_proto_id, 0);
 
-    report.decisions.clear();
+    report.clear_decisions();
     let _ = lazy_pipe.inspect_frame(&udp_pkt, 20, &mut report);
-    let lazy_dec = report.decisions.last().expect("lazy UDP decision");
+    let lazy_dec = report.decisions().last().expect("lazy UDP decision");
     assert!(!lazy_dec.flags.fet_yes());
 
     // Random encrypted TCP flow sets fet_yes=true and enters PendingAllow until peer ACK.
-    report.decisions.clear();
+    report.clear_decisions();
     let tcp_enc = build_tcp_frame(
         [10, 1, 0, 22],
         [10, 1, 0, 2],
@@ -226,13 +218,13 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
         &rand_payload,
     );
     let _ = eager_pipe.inspect_frame(&tcp_enc, 21, &mut report);
-    let tcp_dec = report.decisions.last().expect("TCP encrypted decision");
+    let tcp_dec = report.decisions().last().expect("TCP encrypted decision");
     assert!(tcp_dec.flags.fet_yes());
     assert_eq!(tcp_dec.app_proto_id, 0);
     assert!(eager_pipe.is_flow_allow_pending(&tcp_dec.flow_key));
 
     // Plain HTTP request on Stratum port 3333 tags app_proto_id=3 and fet_yes=false.
-    report.decisions.clear();
+    report.clear_decisions();
     let http_pkt = build_tcp_frame(
         [10, 1, 0, 34],
         [10, 1, 0, 2],
@@ -244,7 +236,7 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
         b"GET /status HTTP/1.1\r\nHost: pool.test\r\n\r\n",
     );
     let _ = eager_pipe.inspect_frame(&http_pkt, 22, &mut report);
-    let http_dec = report.decisions.last().expect("HTTP decision");
+    let http_dec = report.decisions().last().expect("HTTP decision");
     assert!(!http_dec.flags.fet_yes());
     assert_eq!(http_dec.app_proto_id, 3);
 
@@ -273,8 +265,8 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
             ..PipelineConfig::default()
         },
     );
-    report.decisions.clear();
+    report.clear_decisions();
     let udp2 = build_udp_frame([10, 1, 0, 21], [10, 1, 0, 2], 42_001, 20_002, &rand_payload);
     let _ = shadow_pipe.inspect_frame(&udp2, 23, &mut report);
-    assert!(report.decisions.last().unwrap().flags.fet_yes());
+    assert!(report.decisions().last().unwrap().flags.fet_yes());
 }

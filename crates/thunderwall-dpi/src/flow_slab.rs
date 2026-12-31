@@ -18,7 +18,7 @@ use crate::types::{FlowIdx, Stage2Idx};
 const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
 
 /// Metadata returned when [`FlowSlab::insert_or_evict`] evicts the least-recently-used flow
-/// or [`FlowSlab::pop_expired_tail`] reaps an idle flow.
+/// or a caller retires a slot via [`FlowSlab::remove`] or [`FlowSlab::pop_expired_tail`].
 ///
 /// Callers MUST release any `Some(stage2_idx)` back to [`Stage2Slab`] and enforce fail-closed
 /// eviction handling.
@@ -194,18 +194,10 @@ impl FlowSlab {
             let victim_idx = self
                 .lru_tail
                 .expect("full FlowSlab must have a non-empty LRU tail");
-            let victim = &self.entries[victim_idx.as_usize()];
-            let evicted = EvictedFlow {
-                key: victim.hot.key,
-                stage2_idx: victim.hot.stage2_idx,
-            };
             let victim_pos = self
-                .find_index_pos(&evicted.key)
+                .find_index_pos(&self.entries[victim_idx.as_usize()].hot.key)
                 .expect("evicted LRU slot missing from FlowSlab index");
-            self.remove_from_index(victim_pos);
-            self.lru_unlink(victim_idx);
-            self.in_use[victim_idx.as_usize()] = false;
-            self.len -= 1;
+            let evicted = self.unlink(victim_idx, victim_pos);
             (victim_idx, Some(evicted))
         };
 
@@ -228,19 +220,31 @@ impl FlowSlab {
         self.index_slots[pos]
     }
 
-    /// Removes `key` from the slab, returning its [`FlowEntry`] if it was present.
-    pub fn remove(&mut self, key: &CanonicalFlowKey) -> Option<FlowEntry> {
-        let pos = self.find_index_pos(key)?;
-        let idx = self.index_slots[pos]?;
-        let removed = self.entries[idx.as_usize()];
+    /// Unlinks a live slot. The caller either reuses it immediately or
+    /// returns it to the free list. The old entry is never exposed again.
+    fn unlink(&mut self, idx: FlowIdx, pos: usize) -> EvictedFlow {
+        debug_assert_eq!(self.index_slots[pos], Some(idx));
+        let hot = &self.entries[idx.as_usize()].hot;
+        let evicted = EvictedFlow {
+            key: hot.key,
+            stage2_idx: hot.stage2_idx,
+        };
         self.remove_from_index(pos);
         self.lru_unlink(idx);
-        self.entries[idx.as_usize()] = FlowEntry::default();
         self.in_use[idx.as_usize()] = false;
+        self.len -= 1;
+        evicted
+    }
+
+    /// Returns both the vacated slot and its cleanup metadata in one lookup.
+    pub fn remove(&mut self, key: &CanonicalFlowKey) -> Option<(FlowIdx, EvictedFlow)> {
+        let pos = self.find_index_pos(key)?;
+        let idx = self.index_slots[pos]?;
+        let evicted = self.unlink(idx, pos);
+        self.entries[idx.as_usize()] = FlowEntry::default();
         self.free_list[self.free_top] = idx;
         self.free_top += 1;
-        self.len -= 1;
-        Some(removed)
+        Some((idx, evicted))
     }
 
     /// Pops and frees the LRU tail entry when `now_sec.elapsed_since(last_seen_tick) > idle_ttl_sec`.
@@ -260,21 +264,12 @@ impl FlowSlab {
         if now_sec.elapsed_since(victim.hot.last_seen_tick) <= idle_ttl_sec {
             return None;
         }
-        let evicted = EvictedFlow {
-            key: victim.hot.key,
-            stage2_idx: victim.hot.stage2_idx,
-        };
-        let victim_pos = self
-            .find_index_pos(&evicted.key)
+        let key = victim.hot.key;
+        let removed = self
+            .remove(&key)
             .expect("expired LRU tail slot missing from FlowSlab index");
-        self.remove_from_index(victim_pos);
-        self.lru_unlink(victim_idx);
-        self.entries[victim_idx.as_usize()] = FlowEntry::default();
-        self.in_use[victim_idx.as_usize()] = false;
-        self.free_list[self.free_top] = victim_idx;
-        self.free_top += 1;
-        self.len -= 1;
-        Some((victim_idx, evicted))
+        debug_assert_eq!(removed.0, victim_idx);
+        Some(removed)
     }
 
     #[inline]
@@ -607,8 +602,10 @@ mod tests {
             live.push(k);
         }
         for id in (0..8).step_by(2) {
-            let removed = slab.remove(&key(id)).expect("even key must exist");
-            assert_eq!(removed.hot.key, key(id));
+            let idx = slab.index_of(&key(id)).unwrap();
+            let (slot, removed) = slab.remove(&key(id)).expect("even key must exist");
+            assert_eq!(slot, idx);
+            assert_eq!(removed.key, key(id));
             assert!(slab.remove(&key(id)).is_none());
         }
         for id in (1..8).step_by(2) {
@@ -687,11 +684,16 @@ mod tests {
                     }
                 }
                 _ => {
+                    let before = slab.get(&k).map(|entry| entry.hot.last_seen_tick);
+                    let idx = slab.index_of(&k);
                     let removed = slab.remove(&k);
                     if let Some((exp_tick, exp_s2)) = model.remove(&k) {
-                        let entry = removed.expect("key present in model must remove cleanly");
-                        assert_eq!(entry.hot.last_seen_tick, exp_tick);
-                        assert_eq!(entry.hot.stage2_idx, exp_s2);
+                        let (slot, entry) =
+                            removed.expect("key present in model must remove cleanly");
+                        assert_eq!(before, Some(exp_tick));
+                        assert_eq!(Some(slot), idx);
+                        assert_eq!(entry.key, k);
+                        assert_eq!(entry.stage2_idx, exp_s2);
                         let ord_pos = order.iter().position(|item| *item == k).unwrap();
                         order.remove(ord_pos);
                         assert!(slab.remove(&k).is_none());

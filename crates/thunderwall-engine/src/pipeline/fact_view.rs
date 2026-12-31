@@ -10,7 +10,7 @@ use thunderwall_dpi::parsers::ndp::{NdpFacts, NdpMessage};
 use thunderwall_dpi::parsers::tls::{Ja4Fingerprint, SniField};
 use thunderwall_dpi::parsers::tunnels::{OpenVpnFacts, SshFacts, WireGuardKind};
 use thunderwall_io::parse::TunnelMeta;
-use thunderwall_policy::{FactView, FieldId, LiveDataSetStore};
+use thunderwall_policy::{FactView, FieldId, LiveDataSetKind, LiveDataSetStore};
 
 /// Parsed DNS inspection state preserving the distinction between uninspected packets,
 /// malformed DNS wire payloads, and valid parsed facts.
@@ -411,14 +411,10 @@ impl FactView for LiveFactView<'_, '_> {
         let Some(datasets) = self.datasets else {
             return false;
         };
-        match field {
-            FieldId::TlsSni
-            | FieldId::TlsEtld1
-            | FieldId::DnsQname
-            | FieldId::DnsEtld1
-            | FieldId::HttpHost => datasets.matches_domain(set_id, value),
-            FieldId::TlsJa4 | FieldId::TcpJa4t => datasets.matches_ja4(set_id, value),
-            _ => false,
+        match field.dataset_kind() {
+            Some(LiveDataSetKind::Domain) => datasets.matches_domain(set_id, value),
+            Some(LiveDataSetKind::Ja4) => datasets.matches_ja4(set_id, value),
+            None => false,
         }
     }
 }

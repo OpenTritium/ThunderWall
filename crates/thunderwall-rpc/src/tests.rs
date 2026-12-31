@@ -236,3 +236,177 @@ fn flow_override_rejects_allow_with_send_rst() {
     let ack = upsert_flow_override(&state, &drop_rst);
     assert!(ack.accepted, "{}", ack.error_detail);
 }
+
+#[test]
+fn embedded_dataset_metadata_follows_the_normalized_store() {
+    use crate::{DataSetDelta, DataSetEntry, DataSetKind};
+    let state = EngineState::default();
+    let apply = |names: &[&str], replace_all, deletes: &[&str]| {
+        crate::state::patch_data_set(
+            &state,
+            DataSetDelta {
+                set_id: "allow".to_owned(),
+                kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_DOMAIN),
+                upserts: names
+                    .iter()
+                    .map(|s| DataSetEntry {
+                        key: (*s).to_owned(),
+                        ..DataSetEntry::default()
+                    })
+                    .collect(),
+                deletes: deletes.iter().map(|s| (*s).to_owned()).collect(),
+                replace_all,
+                ..DataSetDelta::default()
+            },
+        )
+    };
+    let first = apply(&["ABC.test.", "abc.test", "other.test"], false, &[]);
+    assert_eq!(first.applied_upserts, 3);
+    assert_eq!(state.dataset_len("allow"), Some(2));
+    assert!(!apply(&["*.bad*"], false, &[]).accepted);
+    assert_eq!(state.dataset_len("allow"), Some(2));
+    let replace = apply(&["abc.test", "next.test"], true, &["ABC.TEST."]);
+    assert_eq!(replace.revision, 2);
+    assert_eq!(replace.applied_deletes, 2);
+    assert_eq!(state.dataset_len("allow"), Some(1));
+}
+
+#[test]
+fn embedded_stage0_counts_canonical_keys_and_rejects_invalid_updates_atomically() {
+    use crate::{DataSetDelta, DataSetEntry, DataSetKind};
+    let state = EngineState::default();
+    let apply = |set_id: &str, kind: DataSetKind, rows: &[(&str, u64)], deletes: &[&str]| {
+        crate::state::patch_data_set(
+            &state,
+            DataSetDelta {
+                set_id: set_id.to_owned(),
+                kind: EnumValue::Known(kind),
+                upserts: rows
+                    .iter()
+                    .map(|(key, tag)| DataSetEntry {
+                        key: (*key).to_owned(),
+                        tag_bits: *tag,
+                        ..DataSetEntry::default()
+                    })
+                    .collect(),
+                deletes: deletes.iter().copied().map(str::to_owned).collect(),
+                ..DataSetDelta::default()
+            },
+        )
+    };
+    let kind = DataSetKind::DATA_SET_KIND_CIDR;
+    let first = apply(
+        "stage0_deny",
+        kind,
+        &[
+            ("192.0.2.1/24", 0),
+            ("192.0.2.7/24", 0),
+            ("2001:db8::2/64", 0),
+        ],
+        &[],
+    );
+    assert!(first.accepted);
+    assert_eq!(first.applied_upserts, 3);
+    assert_eq!(state.dataset_len("stage0_deny"), Some(2));
+    for bad in [
+        apply("stage0_deny", kind, &[("198.51.100.1/24", 0)], &["bad"]),
+        apply("stage0_deny", kind, &[("192.0.2.1/24", 1)], &[]),
+        apply(
+            "a",
+            DataSetKind::DATA_SET_KIND_DOMAIN,
+            &[("abc.test", 2)],
+            &[],
+        ),
+        apply("b", DataSetKind::DATA_SET_KIND_JA4, &[("xyz", 2)], &[]),
+        apply("stage0_bypass", kind, &[("198.51.100.1/24", 0)], &[]),
+        apply(
+            "ip_tag_v4",
+            DataSetKind::DATA_SET_KIND_ENTITY_TAG,
+            &[("192.0.2.1", 1 << 32)],
+            &[],
+        ),
+        apply("stage0_deny", DataSetKind::DATA_SET_KIND_DOMAIN, &[], &[]),
+        apply("domain_deny", DataSetKind::DATA_SET_KIND_JA4, &[], &[]),
+        apply("ja4_deny", DataSetKind::DATA_SET_KIND_DOMAIN, &[], &[]),
+    ] {
+        assert!(!bad.accepted);
+        assert_eq!(bad.revision, 1);
+        assert_ne!(bad.error_detail, "");
+    }
+    assert_eq!(state.dataset_len("stage0_deny"), Some(2));
+    let deleted = apply(
+        "stage0_deny",
+        kind,
+        &[],
+        &["192.0.2.255/24", "192.0.2.3/24"],
+    );
+    assert_eq!(deleted.revision, 2);
+    assert_eq!(deleted.applied_deletes, 1);
+    assert_eq!(state.dataset_len("stage0_deny"), Some(1));
+}
+
+#[test]
+fn dataset_patch_conversions_reject_unsupported_and_bad_tags() {
+    use crate::{DataSetDelta, DataSetEntry, DataSetKind, DataSetPatch, HookErrorCode};
+
+    for req in [
+        DataSetDelta {
+            set_id: "unknown_set".to_owned(),
+            kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR),
+            ..DataSetDelta::default()
+        },
+        DataSetDelta {
+            set_id: "stage0_deny".to_owned(),
+            kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_ENTITY_TAG),
+            ..DataSetDelta::default()
+        },
+        DataSetDelta {
+            set_id: String::new(),
+            kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_DOMAIN),
+            ..DataSetDelta::default()
+        },
+    ] {
+        let err = DataSetPatch::try_from(req.clone()).expect_err("unsupported patch must fail");
+        assert_eq!(
+            err.code,
+            HookErrorCode::InvalidArgument,
+            "req={req:?} err={err:?}"
+        );
+    }
+
+    for (set_id, kind, tag_bits) in [
+        ("ip_tag_v4", DataSetKind::DATA_SET_KIND_ENTITY_TAG, 0),
+        (
+            "ip_tag_v4",
+            DataSetKind::DATA_SET_KIND_ENTITY_TAG,
+            u64::from(u32::MAX) + 1,
+        ),
+        ("stage0_bypass", DataSetKind::DATA_SET_KIND_CIDR, 0),
+        (
+            "stage0_bypass",
+            DataSetKind::DATA_SET_KIND_CIDR,
+            u64::from(u32::MAX) + 1,
+        ),
+    ] {
+        let err = DataSetPatch::try_from(DataSetDelta {
+            set_id: set_id.to_owned(),
+            kind: EnumValue::Known(kind),
+            replace_all: true,
+            upserts: vec![
+                DataSetEntry {
+                    key: "10.0.0.1".to_owned(),
+                    tag_bits: 1,
+                    ..DataSetEntry::default()
+                },
+                DataSetEntry {
+                    key: "10.0.0.2".to_owned(),
+                    tag_bits,
+                    ..DataSetEntry::default()
+                },
+            ],
+            ..DataSetDelta::default()
+        })
+        .expect_err("invalid tag_bits must fail atomically");
+        assert_eq!(err.code, HookErrorCode::InvalidArgument);
+    }
+}

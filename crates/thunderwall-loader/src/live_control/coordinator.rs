@@ -1,182 +1,388 @@
-//! Core 0 live policy, override, dataset, and file-reload coordination.
+//! One publication path for RPC and file updates, independent of packet I/O.
 
-use std::num::NonZeroUsize;
-use std::path::Path;
-use std::sync::Arc;
-#[cfg(feature = "rpc")]
-use std::sync::mpsc;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use aya::maps::{HashMap, MapData};
+use thunderwall_engine::{EvictionError, FlowInvalidation, InspectionSnapshot};
 #[cfg(feature = "rpc")]
-use thunderwall_api::{OverrideOp, OverrideTarget};
+use thunderwall_policy::save_datasets_lkg_atomic;
+use thunderwall_policy::{PolicySnapshot, RuleAction, save_lkg_atomic};
 #[cfg(feature = "rpc")]
-use thunderwall_common::{Ipv4Cidr, Ipv6Cidr};
-use thunderwall_engine::run_eviction_scan_with_datasets;
-#[cfg(feature = "rpc")]
-use thunderwall_engine::run_stage0_dataset_eviction_scan;
-#[cfg(feature = "rpc")]
-use thunderwall_policy::{LiveDataSetKind, save_datasets_lkg_atomic};
-use thunderwall_policy::{LiveDataSetStore, PolicySnapshot, RuleAction, save_lkg_atomic};
-#[cfg(feature = "rpc")]
-use thunderwall_rpc::{HookError, HookErrorCode, PatchHookResult};
-
-use crate::control_bridge::{
-    EbpfEvictOps, PodAllow, PodBlock, PodKey, apply_ip_tag_v4_delta, apply_stage0_deny_cidr_delta,
+use thunderwall_rpc::{
+    ApplyHookResult, DataSetPatch, DataSetPatchPayload, HookError, HookErrorCode, PatchHookResult,
 };
+
+use crate::file_reload::{FileReloadEvent, ReloadAck};
 #[cfg(feature = "rpc")]
-use crate::control_bridge::{
-    OverrideError, OverrideTracker, apply_ip_tag_v4_replace, apply_stage0_bypass_parsed_delta,
-    apply_stage0_bypass_parsed_replace, apply_stage0_deny_parsed_delta,
-    apply_stage0_deny_parsed_replace,
-};
-use crate::file_reload::FileReloadEvent;
+use crate::rpc_runtime::ControlCmd;
+use crate::worker::{PublishError, SnapshotPublisher, UpdateGate, WorkerHandle};
 #[cfg(feature = "rpc")]
-use crate::rpc_runtime::{ControlCmd, DataSetPatchPayload};
-use crate::syscall_evict::SyscallEvictProg;
-use crate::worker::{self, WorkerHandle};
+use thunderwall_api::PatchMode;
+use thunderwall_api::{DeltaSummary, Stage0Patch};
+
+const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 #[cfg(feature = "rpc")]
-use super::PatchCmdArgs;
-use super::maps::LiveControlMaps;
-use super::warn_policy_diagnostics;
-
-const EVICT_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(64).unwrap();
-const WORKER_ACK_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Facade bundling Core 0 live map, policy, worker, and eviction handles.
-pub struct Core0ControlCtx<'a> {
-    pub maps: &'a mut LiveControlMaps,
-    pub evict_policy: &'a mut PolicySnapshot,
-    pub workers: &'a [WorkerHandle],
-    pub syscall_prog: Option<&'a SyscallEvictProg>,
-    pub allow_map: &'a mut HashMap<MapData, PodKey, PodAllow>,
-    pub block_map: &'a mut HashMap<MapData, PodKey, PodBlock>,
-    pub block_ttl_sec: u32,
-    #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
-    pub watch_dir_owns_policy: bool,
-    pub lkg_dir: Option<&'a Path>,
+#[derive(Debug)]
+pub struct OverrideCommand {
+    pub override_id: u64,
+    pub target: thunderwall_api::OverrideTarget,
+    pub op: thunderwall_api::OverrideOp,
+    pub rule_id: u32,
+    pub priority: u32,
 }
 
-impl std::fmt::Debug for Core0ControlCtx<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Core0ControlCtx")
-            .field("workers", &self.workers.len())
-            .field("syscall_prog", &self.syscall_prog.is_some())
-            .field("block_ttl_sec", &self.block_ttl_sec)
-            .finish_non_exhaustive()
+/// Packet backends supply their own offload invalidation and optional map
+/// operations. They never publish policies, update revisions or write LKG.
+pub trait ControlBackend {
+    const INVALIDATE_ON_EVICTION: FlowInvalidation;
+
+    /// # Errors
+    /// On error the coordinator retains the pending eviction for retry.
+    fn evict(
+        &mut self,
+        active: &InspectionSnapshot,
+        now_sec: u32,
+    ) -> Result<CommitReport, EvictionError>;
+
+    #[cfg(feature = "rpc")]
+    fn active_overrides(&self) -> Option<u32> {
+        None
+    }
+
+    /// Returns None for a backend without file-driven map support.
+    ///
+    /// # Errors
+    /// A failed map update remains unacknowledged and will be retried.
+    fn watch_dataset(&mut self, _change: &Stage0Patch) -> Result<Option<DeltaSummary>, String> {
+        Ok(None)
+    }
+
+    /// # Errors
+    /// Returns an unsupported operation or map error to the caller.
+    #[cfg(feature = "rpc")]
+    fn patch_stage0(
+        &mut self,
+        _patch: &Stage0Patch,
+        _mode: PatchMode,
+        _evict_existing: bool,
+        _now_sec: u32,
+    ) -> Result<PatchHookResult, HookError> {
+        Err(HookError::new(
+            HookErrorCode::Unimplemented,
+            "Stage 0 eBPF dataset patches are unavailable in this mode",
+        ))
+    }
+
+    /// # Errors
+    /// Returns an unsupported operation or override error to the caller.
+    #[cfg(feature = "rpc")]
+    fn apply_override(&mut self, _cmd: &OverrideCommand, _now_sec: u32) -> Result<(), HookError> {
+        Err(HookError::new(
+            HookErrorCode::Unimplemented,
+            "UpsertFlowOverride is unavailable in this mode",
+        ))
     }
 }
 
-impl Core0ControlCtx<'_> {
-    fn swap_policy_and_evict(
-        &mut self,
-        snapshot: &Arc<PolicySnapshot>,
-        datasets: Option<&LiveDataSetStore>,
-        evict_existing: bool,
-        now_sec: u32,
-    ) -> u64 {
-        warn_policy_diagnostics(snapshot);
-        *self.evict_policy = (**snapshot).clone();
-        worker::broadcast_policy(self.workers, snapshot, WORKER_ACK_TIMEOUT);
-        if evict_existing {
-            let mut evict_ops =
-                EbpfEvictOps::new(self.allow_map, self.block_map, self.syscall_prog)
-                    .with_flow_stats(super::maps::flow_stats_mut(self.maps));
-            run_eviction_scan_with_datasets(
-                self.evict_policy,
-                datasets,
-                &mut evict_ops,
-                EVICT_BATCH_SIZE,
-                now_sec,
-                self.block_ttl_sec,
-            )
-            .evicted
-        } else {
-            0
+#[derive(Clone, Copy, Debug)]
+enum Update {
+    Policy,
+    #[cfg(feature = "rpc")]
+    Datasets,
+}
+
+/// Effects observed before returning a committed update. Warnings can
+/// describe external work even after local reconciliation has finished.
+#[derive(Debug, Default)]
+pub struct CommitReport {
+    pub evicted_flows: u64,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug)]
+struct Pending {
+    evict: bool,
+}
+
+#[derive(Debug, Default)]
+struct DirtyFiles {
+    policy: bool,
+    #[cfg(feature = "rpc")]
+    datasets: bool,
+}
+
+impl DirtyFiles {
+    fn mark(&mut self, update: Update) {
+        match update {
+            Update::Policy => self.policy = true,
+            #[cfg(feature = "rpc")]
+            Update::Datasets => self.datasets = true,
         }
     }
 
-    /// Applies a validated [`FileReloadEvent`] on Core 0 and broadcasts policy updates to workers.
-    pub fn apply_file_reload_event(
+    fn any(&self) -> bool {
+        #[cfg(feature = "rpc")]
+        if self.datasets {
+            return true;
+        }
+        self.policy
+    }
+
+    fn flush(
         &mut self,
-        event: FileReloadEvent,
-        datasets: Option<&LiveDataSetStore>,
-        now_sec: u32,
+        dir: &std::path::Path,
+        snapshot: &InspectionSnapshot,
+        warnings: &mut Vec<String>,
     ) {
-        for warning in event.warnings {
+        if self.policy {
+            let version = snapshot.policy_version.as_deref().unwrap_or_default();
+            let policy = &snapshot.policy;
+            match save_lkg_atomic(
+                &dir.join("policy.lkg"),
+                version,
+                policy.default_action(),
+                policy.source_rules(),
+            ) {
+                Ok(()) => self.policy = false,
+                Err(err) => warnings.push(format!("policy LKG save pending: {err}")),
+            }
+        }
+        #[cfg(feature = "rpc")]
+        if self.datasets {
+            match save_datasets_lkg_atomic(&dir.join("datasets.lkg"), &snapshot.datasets) {
+                Ok(()) => self.datasets = false,
+                Err(err) => warnings.push(format!("dataset LKG save pending: {err}")),
+            }
+        }
+    }
+}
+
+/// A committed generation can still be waiting for installation, eviction or
+/// persistence. A failed LKG write is retried with the latest committed data
+/// and does not prevent a newer policy from replacing it.
+#[derive(Debug)]
+pub struct Coordinator<B> {
+    pub backend: B,
+    pub workers: Vec<WorkerHandle>,
+    publisher: SnapshotPublisher,
+    #[cfg(feature = "rpc")]
+    watch_dir_owns_policy: bool,
+    lkg_dir: Option<PathBuf>,
+    pending: Option<Pending>,
+    dirty: DirtyFiles,
+    retry_at: Instant,
+}
+
+impl<B: ControlBackend> Coordinator<B> {
+    pub fn new(
+        backend: B,
+        workers: Vec<WorkerHandle>,
+        initial: InspectionSnapshot,
+        watch_dir_owns_policy: bool,
+        lkg_dir: Option<PathBuf>,
+    ) -> Self {
+        #[cfg(not(feature = "rpc"))]
+        let _ = watch_dir_owns_policy;
+        Self {
+            backend,
+            workers,
+            publisher: SnapshotPublisher::new(initial),
+            #[cfg(feature = "rpc")]
+            watch_dir_owns_policy,
+            lkg_dir,
+            pending: None,
+            dirty: DirtyFiles::default(),
+            retry_at: Instant::now(),
+        }
+    }
+
+    pub const fn current(&self) -> &InspectionSnapshot {
+        self.publisher.current()
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.publisher.generation()
+    }
+
+    pub fn installation_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn is_degraded(&self) -> bool {
+        self.pending.is_some() || self.dirty.any()
+    }
+
+    /// Retry only post-commit work. A retry must never allocate a generation
+    /// or cause a successfully completed eviction to run again.
+    pub fn reconcile(&mut self, now_sec: u32) {
+        if !self.is_degraded() || Instant::now() < self.retry_at {
+            return;
+        }
+        let result = self.finish(now_sec);
+        if !self.is_degraded() {
+            tracing::info!(
+                generation = self.publisher.generation(),
+                evicted = result.evicted_flows,
+                "snapshot synchronized"
+            );
+        }
+    }
+
+    fn finish(&mut self, now_sec: u32) -> CommitReport {
+        let mut result = CommitReport::default();
+        let active = self.publisher.current();
+        if let Some(pending) = &self.pending {
+            let lagging = self.publisher.lagging(&self.workers);
+            if !lagging.is_empty() {
+                result.warnings.push(format!(
+                    "snapshot committed; waiting for workers {lagging:?}"
+                ));
+            } else if !pending.evict {
+                self.pending = None;
+            } else {
+                match self.backend.evict(active, now_sec) {
+                    Ok(report) => {
+                        self.pending = None;
+                        result = report;
+                    }
+                    Err(err) => {
+                        result.evicted_flows = err.progress.evicted;
+                        result
+                            .warnings
+                            .push(format!("snapshot committed; eviction pending: {err}"));
+                    }
+                }
+            }
+        }
+        if self.pending.is_none()
+            && let Some(dir) = &self.lkg_dir
+        {
+            self.dirty.flush(dir, active, &mut result.warnings);
+        }
+        if self.is_degraded() {
+            self.retry_at = Instant::now() + RETRY_INTERVAL;
+        }
+        for warning in &result.warnings {
+            tracing::warn!(generation = self.publisher.generation(), "{warning}");
+        }
+        result
+    }
+
+    fn publish(
+        &mut self,
+        next: InspectionSnapshot,
+        update: Update,
+        evict: bool,
+        gate: &UpdateGate,
+        now_sec: u32,
+    ) -> Result<CommitReport, PublishError> {
+        if self.pending.is_some() {
+            return Err(PublishError::Reconciling);
+        }
+        let invalidate = if evict {
+            B::INVALIDATE_ON_EVICTION
+        } else {
+            FlowInvalidation::PendingAllows
+        };
+        self.publisher
+            .publish(&self.workers, next, invalidate, gate)?;
+        self.pending = Some(Pending { evict });
+        if self.lkg_dir.is_some() {
+            self.dirty.mark(update);
+        }
+        Ok(self.finish(now_sec))
+    }
+
+    fn apply_policy(
+        &mut self,
+        policy: PolicySnapshot,
+        version: String,
+        evict: bool,
+        gate: &UpdateGate,
+        now_sec: u32,
+    ) -> Result<CommitReport, PublishError> {
+        let next = self
+            .publisher
+            .current()
+            .with_policy(policy)
+            .versioned(version);
+        self.publish(next, Update::Policy, evict, gate, now_sec)
+    }
+
+    /// Returns an acknowledgement per source. Errors before commit must
+    /// leave that source pending even when other files applied successfully.
+    pub fn apply_file_reload_event(&mut self, event: &FileReloadEvent, now_sec: u32) -> ReloadAck {
+        for warning in &event.warnings {
             tracing::warn!("WARN WATCH_RELOAD {warning}");
         }
-        if let Some(parsed) = event.rules {
-            let rule_count = parsed.snapshot.rule_count();
-            let snap_arc = Arc::new(parsed.snapshot);
-            let evicted =
-                self.swap_policy_and_evict(&snap_arc, datasets, parsed.evict_existing, now_sec);
-            let default_label = match self.evict_policy.default_action() {
-                RuleAction::Allow => "allow",
-                RuleAction::Drop => "drop",
-                RuleAction::ShadowLog => "shadow",
-            };
-            println!(
-                "WATCH_POLICY rules={rule_count} default={default_label} evict={} evicted={evicted}",
-                parsed.evict_existing
-            );
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-            if let Some(dir) = self.lkg_dir
-                && let Err(err) = save_lkg_atomic(
-                    &dir.join("policy.lkg"),
-                    "watch-dir",
-                    self.evict_policy.default_action(),
-                    self.evict_policy.source_rules(),
-                )
-            {
-                tracing::warn!(kind = "policy", %err, "WARN LKG_SAVE");
-            }
-        }
-        if let Some((upserts, deletes)) = event.ip_tag_v4 {
-            match apply_ip_tag_v4_delta(self.maps, &upserts, &deletes) {
-                Ok(summary) => {
+        let mut ack = ReloadAck::default();
+        if let Some(parsed) = &event.rules {
+            let gate = UpdateGate::new(Duration::from_secs(2));
+            match self.apply_policy(
+                parsed.snapshot.clone(),
+                "watch-dir".to_owned(),
+                parsed.evict_existing,
+                &gate,
+                now_sec,
+            ) {
+                Ok(status) => {
+                    super::warn_policy_diagnostics(&parsed.snapshot);
+                    ack.rules = true;
+                    let default_label = match parsed.snapshot.default_action() {
+                        RuleAction::Allow => "allow",
+                        RuleAction::Drop => "drop",
+                        RuleAction::ShadowLog => "shadow",
+                    };
                     println!(
-                        "WATCH_DATASET kind=IpTagV4 upserts={} deletes={}",
-                        summary.applied_upserts, summary.applied_deletes
+                        "WATCH_POLICY rules={} default={default_label} evict={} evicted={}",
+                        parsed.snapshot.rule_count(),
+                        parsed.evict_existing,
+                        status.evicted_flows
                     );
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
-                Err(err) => {
-                    tracing::warn!(kind = "IpTagV4", %err, "WARN WATCH_DATASET");
-                }
+                Err(err) => tracing::warn!(%err,"WARN WATCH_POLICY"),
             }
         }
-        if let Some((upserts, deletes)) = event.stage0_deny {
-            let u: Vec<&str> = upserts.iter().map(String::as_str).collect();
-            let d: Vec<&str> = deletes.iter().map(String::as_str).collect();
-            match apply_stage0_deny_cidr_delta(self.maps, &u, &d) {
-                Ok(summary) => {
-                    println!(
-                        "WATCH_DATASET kind=Stage0DenyCidr upserts={} deletes={}",
-                        summary.applied_upserts, summary.applied_deletes
-                    );
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
-                }
-                Err(err) => {
-                    tracing::warn!(kind = "Stage0DenyCidr", %err, "WARN WATCH_DATASET");
-                }
+        for patch in &event.datasets {
+            match patch {
+                Stage0Patch::IpTagV4 { .. } => ack.ip_tag_v4 = self.watch_dataset(patch),
+                Stage0Patch::Deny { .. } => ack.stage0_deny = self.watch_dataset(patch),
+                Stage0Patch::Bypass { .. } => tracing::warn!("bypass patches require RPC"),
             }
         }
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        ack
     }
 
-    /// Drains all queued Core 0 control commands, broadcasts updates to workers, and replies.
-    #[cfg(feature = "rpc")]
-    pub fn drain_control_cmds(
-        &mut self,
-        cmd_rx: &mpsc::Receiver<ControlCmd>,
-        override_tracker: &mut OverrideTracker,
-        datasets: &mut LiveDataSetStore,
-        now_sec: u32,
-    ) -> usize {
-        let mut processed = 0usize;
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            processed += 1;
+    fn watch_dataset(&mut self, change: &Stage0Patch) -> bool {
+        let kind = change.kind_label();
+        match self.backend.watch_dataset(change) {
+            Ok(Some(summary)) => println!(
+                "WATCH_DATASET kind={kind} upserts={} deletes={}",
+                summary.applied_upserts, summary.applied_deletes
+            ),
+            Ok(None) => tracing::warn!(
+                kind,
+                "WARN WATCH_DATASET unsupported; encode IP/CIDR rules in rules.conf"
+            ),
+            Err(err) => {
+                tracing::warn!(kind,%err,"WARN WATCH_DATASET");
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(feature = "rpc")]
+impl<B: ControlBackend> Coordinator<B> {
+    /// Bound each drain so a busy client cannot starve file reloads or heartbeats.
+    pub fn drain_control_cmds(&mut self, rx: &std::sync::mpsc::Receiver<ControlCmd>, now_sec: u32) {
+        for cmd in rx
+            .try_iter()
+            .take(crate::rpc_runtime::DEFAULT_CMD_QUEUE_CAPACITY)
+        {
             match cmd {
                 ControlCmd::ApplyPolicy {
                     version,
@@ -185,15 +391,47 @@ impl Core0ControlCtx<'_> {
                     evict_existing,
                     reply,
                 } => {
-                    let res = self.handle_apply_policy_cmd(
-                        &version,
-                        generation,
-                        &snapshot,
-                        datasets,
-                        evict_existing,
-                        now_sec,
-                    );
-                    let _ = reply.send(res);
+                    let result = if self.watch_dir_owns_policy {
+                        Err(HookError::new(
+                            HookErrorCode::FailedPrecondition,
+                            "ApplyRuleSet is disabled while --watch-dir owns policy",
+                        ))
+                    } else {
+                        self.apply_policy(snapshot, version, evict_existing, reply.gate(), now_sec)
+                            .map(|status| {
+                                tracing::info!(
+                                    generation,
+                                    evict = evict_existing,
+                                    evicted = status.evicted_flows,
+                                    "RPC_POLICY"
+                                );
+                                ApplyHookResult {
+                                    evicted_flows: status.evicted_flows,
+                                    warnings: status.warnings,
+                                }
+                            })
+                            .map_err(HookError::from)
+                    };
+                    let _ = reply.send(result);
+                }
+                ControlCmd::PatchDataSet {
+                    revision,
+                    patch,
+                    reply,
+                } => {
+                    let (kind, mode) = (patch.kind(), patch.mode);
+                    let result = self.patch(patch, reply.gate(), now_sec);
+                    if let Ok(status) = &result {
+                        tracing::info!(
+                            revision,
+                            ?kind,
+                            ?mode,
+                            upserts = status.applied_upserts,
+                            deletes = status.applied_deletes,
+                            "RPC_DATASET"
+                        );
+                    }
+                    let _ = reply.send(result);
                 }
                 ControlCmd::UpsertOverride {
                     override_id,
@@ -203,356 +441,62 @@ impl Core0ControlCtx<'_> {
                     priority,
                     reply,
                 } => {
-                    let res = self.handle_override_cmd(
-                        override_tracker,
-                        &OverrideCmdArgs {
-                            override_id,
-                            target,
-                            op,
-                            rule_id,
-                            priority,
-                        },
-                        now_sec,
-                    );
-                    let _ = reply.send(res);
-                }
-                ControlCmd::PatchDataSet {
-                    payload,
-                    replace_all,
-                    evict_existing,
-                    reply,
-                } => {
-                    let res = self.handle_patch_dataset_cmd(
-                        datasets,
-                        &PatchCmdArgs {
-                            payload,
-                            replace_all,
-                            evict_existing,
-                        },
-                        now_sec,
-                    );
-                    let _ = reply.send(res);
+                    let cmd = OverrideCommand {
+                        override_id,
+                        target,
+                        op,
+                        rule_id,
+                        priority,
+                    };
+                    let result = reply
+                        .gate()
+                        .commit()
+                        .map_err(HookError::from)
+                        .and_then(|()| self.backend.apply_override(&cmd, now_sec));
+                    if result.is_ok() && op.send_rst() {
+                        crate::worker::broadcast_inject_rst(&self.workers, target);
+                    }
+                    let _ = reply.send(result);
                 }
             }
         }
-        processed
     }
 
-    #[cfg(feature = "rpc")]
-    fn handle_apply_policy_cmd(
+    fn patch(
         &mut self,
-        version: &str,
-        generation: u32,
-        snapshot: &Arc<PolicySnapshot>,
-        datasets: &LiveDataSetStore,
-        evict_existing: bool,
-        now_sec: u32,
-    ) -> Result<u64, HookError> {
-        if self.watch_dir_owns_policy {
-            return Err(HookError::new(
-                HookErrorCode::FailedPrecondition,
-                "ApplyRuleSet is disabled while --watch-dir owns policy",
-            ));
-        }
-        let evicted = self.swap_policy_and_evict(snapshot, Some(datasets), evict_existing, now_sec);
-        if let Some(dir) = self.lkg_dir
-            && let Err(err) = save_lkg_atomic(
-                &dir.join("policy.lkg"),
-                version,
-                snapshot.default_action(),
-                snapshot.source_rules(),
-            )
-        {
-            tracing::warn!(kind = "policy", %err, "WARN LKG_SAVE");
-        }
-        tracing::info!(
-            version,
-            generation,
-            evict = evict_existing,
-            evicted,
-            "RPC_POLICY"
-        );
-        Ok(evicted)
-    }
-
-    #[cfg(feature = "rpc")]
-    fn handle_patch_dataset_cmd(
-        &mut self,
-        datasets: &mut LiveDataSetStore,
-        cmd: &PatchCmdArgs,
+        patch: DataSetPatch,
+        gate: &UpdateGate,
         now_sec: u32,
     ) -> Result<PatchHookResult, HookError> {
-        let (applied_upserts, applied_deletes, evict_target) = handle_patch_dataset(
-            self.maps,
-            datasets,
-            self.workers,
-            &cmd.payload,
-            cmd.replace_all,
-        )?;
-        let evicted_flows = if cmd.evict_existing {
-            self.evict_for_dataset_patch(datasets, &evict_target, now_sec)
-        } else {
-            0
-        };
-        if matches!(
-            cmd.payload,
-            DataSetPatchPayload::Domain { .. } | DataSetPatchPayload::Ja4 { .. }
-        ) && let Some(dir) = self.lkg_dir
-            && let Err(err) = save_datasets_lkg_atomic(&dir.join("datasets.lkg"), datasets)
-        {
-            tracing::warn!(kind = "datasets", %err, "WARN LKG_SAVE");
-        }
-        Ok(PatchHookResult {
-            applied_upserts,
-            applied_deletes,
-            evicted_flows,
-        })
-    }
-
-    #[cfg(feature = "rpc")]
-    fn handle_override_cmd(
-        &mut self,
-        override_tracker: &mut OverrideTracker,
-        cmd: &OverrideCmdArgs,
-        now_sec: u32,
-    ) -> Result<(), HookError> {
-        let map_err = |err: OverrideError| {
-            let code = match &err {
-                OverrideError::HigherPriorityProtected => HookErrorCode::PermissionDenied,
-                OverrideError::InvalidArgument(_) => HookErrorCode::InvalidArgument,
-                OverrideError::DataPlane(_) => HookErrorCode::DataPlaneError,
-            };
-            HookError::new(code, err.to_string())
-        };
-        match cmd.op {
-            OverrideOp::Revoke => {
-                let result = override_tracker.revoke_and_untrack(
-                    self.maps,
-                    cmd.target,
-                    cmd.priority,
-                    now_sec,
-                );
-                match &result {
-                    Ok((removed, mask)) => {
-                        tracing::info!(
-                            removed,
-                            priority = cmd.priority,
-                            mask = format_args!("0x{mask:x}"),
-                            "RPC_OVERRIDE_REVOKE"
-                        );
-                    }
-                    Err(err) => tracing::warn!(%err, "WARN RPC_OVERRIDE_REVOKE"),
-                }
-                result.map(|_| ()).map_err(map_err)
+        let DataSetPatch {
+            payload,
+            mode,
+            evict_existing,
+        } = patch;
+        match payload {
+            DataSetPatchPayload::Stage0(change) => {
+                gate.commit()?;
+                self.backend
+                    .patch_stage0(&change, mode, evict_existing, now_sec)
             }
-            op @ (OverrideOp::Allow { .. } | OverrideOp::Drop { .. }) => {
-                let result = override_tracker.apply_and_track_with_priority(
-                    self.maps,
-                    cmd.target,
-                    op,
-                    now_sec,
-                    cmd.rule_id,
-                    cmd.priority,
-                );
-                match &result {
-                    Ok(mask) => {
-                        if op.send_rst() {
-                            let _ = worker::broadcast_inject_rst(
-                                self.workers,
-                                cmd.target,
-                                WORKER_ACK_TIMEOUT,
-                            );
-                        }
-                        tracing::info!(
-                            id = cmd.override_id,
-                            bypass = op.is_bypass(),
-                            send_rst = op.send_rst(),
-                            ttl = op.ttl_sec(),
-                            priority = cmd.priority,
-                            mask = format_args!("0x{mask:x}"),
-                            "RPC_OVERRIDE"
-                        );
-                    }
-                    Err(err) => tracing::warn!(id = cmd.override_id, %err, "WARN RPC_OVERRIDE"),
-                }
-                result.map(|_| ()).map_err(map_err)
+            DataSetPatchPayload::Live(change) => {
+                let mut next = self.publisher.current().clone();
+                let summary = next
+                    .datasets
+                    .apply_prepared(change, mode == PatchMode::Replace)
+                    .map_err(|err| HookError::new(HookErrorCode::InvalidArgument, err))?;
+                let status = self.publish(next, Update::Datasets, evict_existing, gate, now_sec)?;
+                Ok(PatchHookResult {
+                    set_len: Some(summary.set_len),
+                    applied_upserts: summary.applied_upserts,
+                    applied_deletes: summary.applied_deletes,
+                    evicted_flows: status.evicted_flows,
+                    warnings: status.warnings,
+                })
             }
-        }
-    }
-
-    #[cfg(feature = "rpc")]
-    fn evict_for_dataset_patch(
-        &mut self,
-        datasets: &LiveDataSetStore,
-        target: &EvictPatchTarget,
-        now_sec: u32,
-    ) -> u64 {
-        let mut evict_ops = EbpfEvictOps::new(self.allow_map, self.block_map, self.syscall_prog)
-            .with_flow_stats(super::maps::flow_stats_mut(self.maps));
-        match target {
-            EvictPatchTarget::LiveDataSet => {
-                run_eviction_scan_with_datasets(
-                    self.evict_policy,
-                    Some(datasets),
-                    &mut evict_ops,
-                    EVICT_BATCH_SIZE,
-                    now_sec,
-                    self.block_ttl_sec,
-                )
-                .evicted
-            }
-            EvictPatchTarget::Stage0DenyCidrs { v4, v6 } => {
-                run_stage0_dataset_eviction_scan(
-                    v4,
-                    v6,
-                    &[],
-                    &mut evict_ops,
-                    EVICT_BATCH_SIZE,
-                    now_sec,
-                    self.block_ttl_sec,
-                )
-                .evicted
-            }
-            EvictPatchTarget::IpTagsV4(ips) => {
-                run_stage0_dataset_eviction_scan(
-                    &[],
-                    &[],
-                    ips,
-                    &mut evict_ops,
-                    EVICT_BATCH_SIZE,
-                    now_sec,
-                    self.block_ttl_sec,
-                )
-                .evicted
-            }
-            EvictPatchTarget::None => 0,
         }
     }
 }
 
-#[cfg(feature = "rpc")]
-struct OverrideCmdArgs {
-    override_id: u64,
-    target: OverrideTarget,
-    op: OverrideOp,
-    rule_id: u32,
-    priority: u32,
-}
-
-#[cfg(feature = "rpc")]
-enum EvictPatchTarget {
-    LiveDataSet,
-    Stage0DenyCidrs {
-        v4: Vec<Ipv4Cidr>,
-        v6: Vec<Ipv6Cidr>,
-    },
-    IpTagsV4(Vec<[u8; 4]>),
-    None,
-}
-
-#[cfg(feature = "rpc")]
-fn apply_dataset_patch_payload(
-    maps: &mut LiveControlMaps,
-    datasets: &mut LiveDataSetStore,
-    workers: &[WorkerHandle],
-    payload: &DataSetPatchPayload,
-    replace_all: bool,
-) -> Result<(crate::control_bridge::DeltaSummary, EvictPatchTarget), HookError> {
-    match payload {
-        DataSetPatchPayload::IpTagV4 { upserts, deletes } => {
-            let u: Vec<([u8; 4], u32)> = upserts.iter().map(|&(ip, tag)| (ip, tag.get())).collect();
-            let summary = if replace_all {
-                apply_ip_tag_v4_replace(maps, &u, deletes)
-            } else {
-                apply_ip_tag_v4_delta(maps, &u, deletes)
-            }
-            .map_err(|err| HookError::new(HookErrorCode::DataPlaneError, err))?;
-            let ips = u.into_iter().map(|(ip, _)| ip).collect();
-            Ok((summary, EvictPatchTarget::IpTagsV4(ips)))
-        }
-        DataSetPatchPayload::Stage0DenyCidr {
-            upserts_v4,
-            upserts_v6,
-            deletes_v4,
-            deletes_v6,
-        } => {
-            let summary = if replace_all {
-                apply_stage0_deny_parsed_replace(
-                    maps, upserts_v4, upserts_v6, deletes_v4, deletes_v6,
-                )
-            } else {
-                apply_stage0_deny_parsed_delta(maps, upserts_v4, upserts_v6, deletes_v4, deletes_v6)
-            }
-            .map_err(|err| HookError::new(HookErrorCode::DataPlaneError, err))?;
-            Ok((
-                summary,
-                EvictPatchTarget::Stage0DenyCidrs {
-                    v4: upserts_v4.clone(),
-                    v6: upserts_v6.clone(),
-                },
-            ))
-        }
-        DataSetPatchPayload::Stage0BypassCidr { upserts, deletes } => {
-            let summary = if replace_all {
-                apply_stage0_bypass_parsed_replace(maps, upserts, deletes)
-            } else {
-                apply_stage0_bypass_parsed_delta(maps, upserts, deletes)
-            }
-            .map_err(|err| HookError::new(HookErrorCode::DataPlaneError, err))?;
-            Ok((summary, EvictPatchTarget::None))
-        }
-        DataSetPatchPayload::Domain {
-            set_id,
-            upserts,
-            deletes,
-        }
-        | DataSetPatchPayload::Ja4 {
-            set_id,
-            upserts,
-            deletes,
-        } => {
-            let live_kind = if matches!(payload, DataSetPatchPayload::Domain { .. }) {
-                LiveDataSetKind::Domain
-            } else {
-                LiveDataSetKind::Ja4
-            };
-            let (applied_upserts, applied_deletes) = datasets
-                .apply_patch(set_id, live_kind, upserts, deletes, replace_all)
-                .map_err(|err| HookError::new(HookErrorCode::InvalidArgument, err))?;
-            let ds_arc = Arc::new(datasets.clone());
-            worker::broadcast_datasets(workers, &ds_arc, WORKER_ACK_TIMEOUT);
-            Ok((
-                crate::control_bridge::DeltaSummary {
-                    applied_upserts,
-                    applied_deletes,
-                },
-                EvictPatchTarget::LiveDataSet,
-            ))
-        }
-    }
-}
-
-#[cfg(feature = "rpc")]
-fn handle_patch_dataset(
-    maps: &mut LiveControlMaps,
-    datasets: &mut LiveDataSetStore,
-    workers: &[WorkerHandle],
-    payload: &DataSetPatchPayload,
-    replace_all: bool,
-) -> Result<(u32, u32, EvictPatchTarget), HookError> {
-    let kind_label = payload.kind_label();
-    let result = apply_dataset_patch_payload(maps, datasets, workers, payload, replace_all);
-    match &result {
-        Ok((summary, _)) => {
-            println!(
-                "RPC_DATASET kind={kind_label} replace_all={replace_all} upserts={} deletes={}",
-                summary.applied_upserts, summary.applied_deletes
-            );
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-        }
-        Err(err) => {
-            tracing::warn!(kind = kind_label, replace_all, %err, "WARN RPC_DATASET");
-        }
-    }
-    result.map(|(s, target)| (s.applied_upserts, s.applied_deletes, target))
-}
+#[cfg(test)]
+mod tests;

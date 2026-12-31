@@ -63,10 +63,10 @@ echo 'bpffs /sys/fs/bpf bpf defaults 0 0' | sudo tee -a /etc/fstab
 | `/var/lib/thunderwall/lkg/` | 可选 `--lkg-dir` 持久化目录，原子保存 `policy.lkg` 与 `datasets.lkg` 供冷启动恢复 |
 | `/run/thunderwall/` | 运行时目录，存放 `0o600` ConnectRPC Unix Domain Socket `control.sock` |
 | `/sys/fs/bpf/thunderwall/` | Pinned `bpf_link`s（`links/xdp_<ifname>`）与全部 23 张 eBPF Maps（`maps/<MAP_NAME>`） |
-
+文件格式和发布过程见 [DirReloader](../crates/thunderwall-loader/src/file_reload.rs) 与[检测快照和发布回执](snapshot-publication.md)。
 文件格式（源自 `crates/thunderwall-loader/src/file_reload.rs`）：
-- **单一策略真源（SSOT）**：`--watch-dir` 与 `--reverse-connect` 在 CLI 启动时强制互斥；同时启用 `--watch-dir` 与本地 `--rpc-uds`/`--rpc-bind`（例如供 `thunderwall-l2` sidecar 消费 `StreamFlowEvents` 与下发应急 `UpsertFlowOverride`）是允许的，但此时 RPC `ApplyRuleSet` 会返回 `FAILED_PRECONDITION`，防止覆盖本地静态策略。
-- **冷启动 LKG 持久化**：传入 `--lkg-dir` 后，热更新后的 `PolicySnapshot`（`policy.lkg`）和 `LiveDataSetStore`（`datasets.lkg`）会以临时文件 + `fsync` + `rename` 原子落盘；未通过 CLI/`--watch-dir` 覆盖策略时自动加载恢复。
+- 启用 `--watch-dir` 后，文件负责规则发布。它与 `--reverse-connect` 互斥，可以同时使用本地 `--rpc-uds` 或 `--rpc-bind`。RPC 规则预览仍可用，提交规则会返回 `FAILED_PRECONDITION`。避免用文件和 RPC 同时管理同一张 Stage 0 表。
+- 配置 `--lkg-dir` 后，规则与实时数据集分别写入 `policy.lkg` 和 `datasets.lkg`。单文件通过临时文件、同步和重命名发布。两个文件可能来自不同时间。CLI 与目录策略优先于冷启动的策略文件。
 - **MTU 一致性前置校验**：启动时通过 `SIOCGIFMTU` 强制校验 `NIC_A.mtu == NIC_B.mtu` 且在 `68..=1500` 范围内，并把实际 MTU 传入分片重组出口重分片逻辑。
 - `rules.conf`：支持注释 `#`、`@evict_existing true|false`、`@default_action allow|drop|shadow`（默认 `allow`；`drop` 为严格默认拒绝，`shadow` 仅记录告警且不下沉 L0 `ALLOW_FLOW_MAP`），规则行格式为 `<priority:u32> <id> <allow|drop|shadow> <enforce|shadow> <protos> <ports> [cel_expr...]`。开箱基线与严格白名单模板见 [examples/presets/](../examples/presets/)。
 - `ip_tag_v4.list`：每行 `<ipv4>`（默认 tag `1`）或 `<ipv4> <tag:u32>`（非零）。
@@ -205,7 +205,12 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 
 ## 4. 运维核查、故障恢复与 KVM 验证注意事项
 
-### 4.1 关键日志标记（`stdout` 契约标记 vs `tracing` `stderr` 诊断）
+### 4.1 发布核查与日志
+
+1. 更新后先检查回执的 `accepted`。拒绝时读取 `error_detail`。遇到 `NEED_FULL_SYNC` 时，用当前完整集合做替换。Stage 0 写表失败可能已经写入部分条目，先处理容量或权限问题，再重发一致的补丁。
+2. 接受后检查 `warnings`。通过 `GetEngineStatus` 比较各工作线程和协调器的 `snapshot_generation`。对应 Prometheus 指标为 `thunderwall_worker_snapshot_generation` 和 `thunderwall_snapshot_generation`。`policy_generation` 和 `dataset_revision` 分别跟踪 RPC 规则与数据集操作。
+3. 若持续 `degraded`，检查工作线程心跳、队列、安装进度、驱逐错误与 LKG 目录写入权限。协调器会重试安装后的必要操作。仅 Stage 0 的可选扫描失败时需要调用方处理警告。不要以一次 RPC 超时推断已回滚。
+4. 区分 `tx_errors`、`verdict_errors` 和 `offload_errors`，分别检查发送队列、NFQUEUE 裁决和内核流表写入。XDP 统计异常可查看 `flow_stats.scan_errors`、`overflow` 和 `dropped_events`。
 
 `thunderwall-loader` 与 `thunderwall-l2` 保留运维自动化依赖的 **`stdout` 标记**，其余非标记诊断统一经 `tracing` 写入 **`stderr`**（受 `RUST_LOG` 控制，默认 `info`）。
 
@@ -220,16 +225,15 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 | `CPU_PIN worker=<w> cpu=<n>` | L1 / 分片 worker 线程绑定核（在 Core 0 `tw-core0-rpc` 启动后执行） |
 | `FRAG_WORKER worker=<w> status=ready` | `--frag-worker` 独立跨队列分片收敛线程就绪 |
 | `WASM_PLUGINS loaded=<count> worker=<w>` | Tier B `.cwasm` 插件在 worker 线程加载完成 |
-| `EVICT_PROG mode=bpf_syscall` | `BPF_PROG_TYPE_SYSCALL`（`BPF_F_SLEEPABLE`）内核原子驱逐辅助程序加载成功 |
-| `RST_INJECT sent=<n> reason=<override\|policy>` | 主动发送校验和合法的双方向 `TCP RST\|ACK` 帧 |
+| `EVICT_PROG mode=bpf_syscall` | 加载了检查流代号的内核驱逐辅助程序 |
+| `RST_INJECT sent=<n> reason=<override\|policy>` | 已提交到 AF_XDP 的 TCP 重置帧数，无法由此推断对端是否收到 |
 | `RPC_READY addr=<unix://\|http://\|https://...>` | ConnectRPC 监听就绪 |
 | `METRICS_READY addr=http://<bind>` | Prometheus `/metrics` 与 `/healthz` 监听就绪 |
 | `REVERSE_READY addr=<addr> agent=<id> tls=<bool>` | 反向出站 ConnectRPC 纳管任务已启动 |
-| `WATCH_POLICY rules=<n> default=<allow\|drop\|shadow> evict=<bool> evicted=<m>` | `--watch-dir` 原子热加载 `rules.conf` 成功 |
+| `WATCH_POLICY rules=<n> default=<allow\|drop\|shadow> evict=<bool> evicted=<m>` | 已提交规则快照。安装、驱逐和持久化的待办项见警告 |
 | `WATCH_DATASET kind=<IpTagV4\|Stage0DenyCidr> upserts=<n> deletes=<m>` | `--watch-dir` 增量更新 Stage 0 map 成功 |
-| `RPC_DATASET kind=<...> replace_all=<bool> upserts=<n> deletes=<m>` | ConnectRPC `PatchDataSet` 增量或零盲区全量替换成功 |
 | `RPC_OVERRIDE_REAP count=<n> mask=0x<hex>` | `OverrideTracker` 回收过期急刹并更新/清零 `override_active_mask` |
-| `L1_FRAG status=reassembled_forward len=<n> frags=<k> ...` | 重组分片按出口 MTU 重分片并原子批量入队 TX |
+| `L1_FRAG dir=<dir> len=<n> verdict=<v> submitted=<bool>` | 启用报文跟踪时显示重组后的判决和实际提交结果 |
 | `STOP reason=<signal\|timeout> rx=<n> tx=<n> drop=<n> ...` | 正常退出统计摘要（XDP 模式另含 `arp=<n>`） |
 | `L2_READY telemetry=<bool> heuristics=<...> webhook=<...> ...` | `thunderwall-l2` 旁路进程就绪 |
 | `L2_WEBHOOK_BAN target=<ip> source=<...> reason=<...> ttl=<n> override_id=<id>` | Webhook `POST /v1/ban` 成功下发应急封禁 |
@@ -243,8 +247,10 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 | `REVERSE_TUNNEL connected` / `disconnected` / `connect failed; retrying` | `info` / `warn`（配置非法为 `error`）：反向出站隧道状态迁移与退避重连（含 `agent`、`addr`、`retry_ms` 字段） |
 | `L2_ESCALATE` / `L2_ESCALATE failed` | `info` / `warn`：`thunderwall-l2` 自动升级封禁结果（含 `ip`、`ttl`、`score`、`reason`、`override_id` 字段） |
 | `L2_HEURISTIC_ALERT`（`action=shadow`） / `L2_HEURISTIC_ESCALATE`（`action=escalate`） | `info` / `warn`：`thunderwall-l2` 跨流启发式命中（`--heuristics-shadow` 不写 `OVERRIDE_*`） |
-| `RPC_POLICY` / `RPC_OVERRIDE` / `RPC_OVERRIDE_REVOKE` / `ARP_EVENT` | `info`：RPC 策略/急刹变更与 ARP 摘要事件 |
-| `WARN WATCH_RELOAD` / `WARN WATCH_DATASET` / `WARN RPC_DATASET` / `WARN RPC_OVERRIDE` / `WARN RPC_OVERRIDE_REAP` / `WARN EVICT_PROG` / `WARN POLICY_SHADOWED` / `WARN SYSCTL` / `WARN LKG_SAVE` / `WARN NFT_DELETE` / `WARN XDP_LINK` | `warn`：各类可降级告警或策略保留 LKG 提示（按结构化字段输出至 `stderr`） |
+| `RPC_DATASET` | 已接受的集合操作，包含 `revision`、`kind`、`mode`、`upserts` 和 `deletes` |
+| `RPC_POLICY`、`RPC_OVERRIDE`、`RPC_OVERRIDE_REVOKE`、`ARP_EVENT` | RPC 操作与 ARP 摘要事件 |
+| `snapshot committed`、`snapshot synchronized` | 提交后仍有工作待处理，或重试已完成。结合当前代号定位 |
+| `WARN WATCH_RELOAD` / `WARN WATCH_DATASET` / `WARN RPC_OVERRIDE` / `WARN RPC_OVERRIDE_REAP` / `WARN EVICT_PROG` / `WARN POLICY_SHADOWED` / `WARN SYSCTL` / `WARN LKG_SAVE` / `WARN NFT_DELETE` / `WARN XDP_LINK` | `warn`：各类可降级告警或策略保留 LKG 提示（按结构化字段输出至 `stderr`） |
 
 ### 4.2 内核与 Map 状态检查
 
@@ -271,7 +277,7 @@ sudo ip link set eth1 promisc off && sudo ip link set eth2 promisc off
 ### 4.4 Debian 13 KVM 验证与 eBPF 工具注意事项
 
 - **推荐使用 Debian 13 (`trixie`) `nocloud` qcow2 镜像**（Linux `6.12` LTS，自带 BTF 与 `AF_XDP`），搭配 `virtio-net-pci`（支持 `XDP_DRV` + `AF_XDP XDP_COPY`）。
-- **一键实机快照回归脚本**：`./scripts/kvm-e2e.sh` 固定以 `-enable-kvm -snapshot` 启动镜像（不改动基础镜像），自动执行 6 个内核场景（`tw-wasm-pack` 10 插件与 `0644` 权限、`XDP_DRV` 挂载/卸载、`SIGKILL` Fail-Open 与 `reused=23`/`action=replaced` 热重启、`hyper`/Webhook `413` 与 `/v1/ban`、`--watch-dir` `@evict_existing true` 原子驱逐、以及 `socks5.cwasm` 实流拦截与 `NFQUEUE` 回环拦截校验）。
+- [KVM 快照回归脚本](../scripts/kvm-e2e.sh) 使用临时磁盘覆盖层。镜像需要内置 `tc` 和 `ping`。第二个场景用静态邻居表隔离 ARP，把同一 ICMP 数据报的首片和其余分片分配到不同的 XDP 队列，核对接收、重组和实际发送的计数。第二和第六个场景还会让一个队列绑核失败，检查服务是否拒绝启动。第三个场景通过虚拟机内的 Unix 套接字验证规则预览和发布、实时数据集、IPv4/IPv6 前缀替换、修订冲突与监控指标，并在强制终止和重启后核验 LKG 恢复。其他场景验证插件、XDP 挂载和接管、存量连接驱逐以及 NFQUEUE 绑定和外部规则同步提醒。镜像安装 `nft` 时，第六个场景还验证托管表创建、双队列 UDP 存量流复核与退出清理。它不测量物理网卡性能。
 - **`aya-ebpf 0.3` ELF 段限制**：产出旧式 `maps` ELF 段，`bpftool prog load`（libbpf v1.0+）会拒绝加载；加载与 pin 必须通过 `thunderwall-loader`（`aya 0.16`）。
 - **`aya 0.16` `BPF_PROG_TYPE_SYSCALL` 边界**：`aya-ebpf 0.3` 与 `aya 0.16` 尚未提供 `BPF_PROG_TYPE_SYSCALL` 程序类型封装，因此 `thunderwall-loader/src/syscall_evict.rs` 直接组装可休眠驱逐字节码并通过 `SYS_bpf`（`BPF_PROG_LOAD` + `BPF_PROG_TEST_RUN`）执行原子 `flow_gen`-checked 驱逐；加载失败时输出 `WARN EVICT_PROG` 至 `stderr` 并回退用户态驱逐。
 - **`./scripts/check-all.sh` eBPF 验证**：脚本会自动把 `$HOME/.cargo/bin` 前置到 `PATH`，实跑 `bpfel-unknown-none` 的 `cargo +nightly clippy -- -D warnings`、`--release` ELF 构建，并在存在 `llvm-objdump` 时校验 `xdp` 与 `maps` 段；仅在缺少 `bpf-linker`/nightly 的环境中才应设置 `SKIP_BPF_BUILD=1` 跳过。
@@ -293,6 +299,8 @@ sudo ip link set eth1 promisc off && sudo ip link set eth2 promisc off
 ### 5.1 为什么用 `ct mark` 而非 `tcx ingress` 查 5 元组
 
 在开启 `MASQUERADE` 的旁路由上，去程在 `tcx ingress` 看到的是终端真实源 IP/端口，而回程在反 NAT 之前看到的是旁路由自身 IP/映射端口，双向无法命中同一条 5 元组表。挂载在 Netfilter `inet forward`（或 `input`/`output`）并由 `ct mark` 承载大象流放行/阻断标记，天然对齐 `nf_conntrack` 双向流；已判定大象流在内核直接 `accept`/`drop`，不进入用户态 `NFQUEUE`。
+
+使用 `evict_existing` 时，托管模式先更新 nftables 表，成功后再推进工作线程使用的放行代号。外部管理模式会在回执 `warnings` 或日志中提示新的十六进制放行标记。请把检查链中匹配 `ct mark` 的放行条件和提交链中匹配 `meta mark`、写入 `ct mark` 的放行规则一起更新。切换前旧放行仍有可能绕过复核。进程重启会从初始代号重新开始，部署时还要处理遗留 conntrack 标记的生命周期。
 
 ### 5.2 `side-router` 前置 sysctl 强校验
 

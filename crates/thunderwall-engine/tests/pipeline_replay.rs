@@ -1,28 +1,15 @@
 //! End-to-end Phase 0 regression suite replaying synthesized PCAP frames through:
 //! `PcapIo` -> `parse_frame` -> `ReasmSlab` + `DnsCache` + lazy DPI -> `PolicySnapshot`.
 
+pub mod support;
+
 use std::io::Cursor;
+use support::internet_checksum;
 
 use thunderwall_common::{FACT_DNS, FACT_FET, FACT_TLS, PortRange};
 use thunderwall_engine::{InspectionPipeline, PipelineConfig};
 use thunderwall_io::{PcapIo, write_pcap};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
-
-fn internet_checksum(bytes: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        sum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
-        i += 2;
-    }
-    if i < bytes.len() {
-        sum += u32::from(bytes[i]) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
 
 #[expect(clippy::too_many_arguments)]
 fn build_eth_ipv4_tcp(
@@ -492,10 +479,10 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
 
     let by_port = |port: u16| {
         report
-            .decisions
+            .decisions()
             .iter()
             .find(|d| d.flow_key.ep0_port == port || d.flow_key.ep1_port == port)
-            .unwrap_or_else(|| panic!("missing decision for port {port}: {:?}", report.decisions))
+            .unwrap_or_else(|| panic!("missing decision for port {port}: {:?}", report.decisions()))
     };
 
     let d_benign = by_port(50002);
@@ -506,7 +493,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
 
     let d_pq = by_port(50003);
     assert_eq!(d_pq.action, RuleAction::Drop);
-    assert_eq!(d_pq.matched_rule_id, Some(3));
+    assert_eq!(d_pq.matched_rule_index, Some(3));
 
     let d_port53 = by_port(51000);
     assert_eq!(d_port53.action, RuleAction::Drop);
@@ -516,7 +503,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
 
     let d_mismatch = by_port(52001);
     assert_eq!(d_mismatch.action, RuleAction::Drop);
-    assert_eq!(d_mismatch.matched_rule_id, Some(4));
+    assert_eq!(d_mismatch.matched_rule_index, Some(4));
 
     let d_overlap = by_port(53000);
     assert_eq!(d_overlap.action, RuleAction::Drop);
@@ -524,7 +511,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
 
     let d_http = by_port(54000);
     assert_eq!(d_http.action, RuleAction::Drop);
-    assert_eq!(d_http.matched_rule_id, Some(5));
+    assert_eq!(d_http.matched_rule_index, Some(5));
 
     let d_trunc = by_port(55000);
     assert_eq!(d_trunc.action, RuleAction::Drop);
@@ -532,7 +519,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
 
     let d_l4 = by_port(56000);
     assert_eq!(d_l4.action, RuleAction::Drop);
-    assert_eq!(d_l4.matched_rule_id, Some(6));
+    assert_eq!(d_l4.matched_rule_index, Some(6));
     assert_eq!(d_l4.facts_requested, 0, "pure L3/L4 rule must skip all DPI");
 }
 

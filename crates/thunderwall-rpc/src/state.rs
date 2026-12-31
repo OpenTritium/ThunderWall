@@ -5,18 +5,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use buffa::EnumValue;
 use thunderwall_api::{OverrideTarget, ValidatedOverride};
-use thunderwall_policy::{
-    PolicyCompiler, PolicySnapshot, RuleAction, WILDCARD_RULE_WARN_THRESHOLD,
-};
+use thunderwall_policy::{PolicyCompiler, PolicySnapshot, RuleAction};
 use tokio::sync::broadcast;
 
+use crate::dataset::ControlWriter;
 use crate::service::{convert_rules, parse_override_request};
 use crate::types::{ControlPlaneHook, DEFAULT_ENGINE_VERSION, DEFAULT_EVENT_CHANNEL_CAPACITY};
 use crate::{
-    ApplyReceipt, DataSetDelta, DataSetEntry, DataSetKind, EngineStatus, FlowEventBatch,
-    FlowOverrideRequest, OverrideReceipt, PatchReceipt, RuleSetSnapshot, WorkerStatus,
+    ApplyReceipt, DataSetDelta, DataSetKind, DataSetPatch, EngineStatus, FlowEventBatch,
+    FlowOverrideRequest, FlowStatsStatus, OverrideReceipt, PatchReceipt, RuleSetSnapshot,
+    WorkerStatus,
 };
 
 const OVERRIDE_PRUNE_THRESHOLD: usize = 256;
@@ -25,7 +24,7 @@ const MAX_TRACKED_OVERRIDES: usize = 65_536;
 #[derive(Debug)]
 struct DataSetState {
     kind: DataSetKind,
-    entries: HashMap<String, DataSetEntry>,
+    len: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -34,27 +33,36 @@ pub struct StoredOverride {
     pub expire_unix_sec: u64,
 }
 
+/// One coherent status sample from the daemon. Process-level counters
+/// and per-worker counters have distinct owners.
+#[derive(Debug, Default)]
+pub struct RuntimeStatus {
+    pub workers: Vec<WorkerStatus>,
+    pub active_overrides: Option<u32>,
+    pub degraded: bool,
+    pub rss_bytes: u64,
+    pub snapshot_generation: u64,
+    pub flow_stats: Option<FlowStatsStatus>,
+}
+
 #[derive(Debug)]
 pub struct InnerState {
     engine_version: String,
     active_policy_version: String,
     policy_generation: u32,
-    active_policy: Option<Arc<PolicySnapshot>>,
-    degraded: bool,
-    rss_bytes: u64,
-    workers: Vec<WorkerStatus>,
+    active_policy: Option<PolicySnapshot>,
+    runtime: RuntimeStatus,
     datasets: HashMap<String, DataSetState>,
     dataset_revision: u64,
     next_override_id: u64,
     pub overrides: HashMap<OverrideTarget, StoredOverride>,
-    active_overrides_synced: Option<u32>,
 }
 
 /// Shared in-memory control-plane and telemetry state backing the RPC services.
 #[derive(Debug)]
 pub struct EngineState {
     /// Serializes mutating control RPCs across hook invocations without blocking readers.
-    control_op_lock: Mutex<()>,
+    writer: Mutex<ControlWriter>,
     inner: Mutex<InnerState>,
     hook: Option<Arc<dyn ControlPlaneHook>>,
     default_action: RuleAction,
@@ -79,32 +87,18 @@ impl EngineState {
     pub fn new(engine_version: impl Into<String>, event_channel_capacity: usize) -> Self {
         let capacity = event_channel_capacity.max(1);
         let (event_tx, _rx) = broadcast::channel(capacity);
-        let default_worker = WorkerStatus {
-            worker_id: 0,
-            last_heartbeat_age_ms: 0,
-            overloaded: false,
-            rx_packets: 0,
-            active_flows: 0,
-            stage2_flows: 0,
-            dropped_low_prio_events: 0,
-            dropped_high_prio_events: 0,
-            ..WorkerStatus::default()
-        };
         Self {
-            control_op_lock: Mutex::new(()),
+            writer: Mutex::default(),
             inner: Mutex::new(InnerState {
                 engine_version: engine_version.into(),
                 active_policy_version: String::new(),
                 policy_generation: 0,
                 active_policy: None,
-                degraded: false,
-                rss_bytes: 0,
-                workers: vec![default_worker],
+                runtime: RuntimeStatus::default(),
                 datasets: HashMap::new(),
                 dataset_revision: 0,
                 next_override_id: 1,
                 overrides: HashMap::new(),
-                active_overrides_synced: None,
             }),
             hook: None,
             default_action: RuleAction::Allow,
@@ -135,10 +129,8 @@ impl EngineState {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_control_op(&self) -> MutexGuard<'_, ()> {
-        self.control_op_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn lock_control_op(&self) -> MutexGuard<'_, ControlWriter> {
+        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Publishes a flow event batch to all active telemetry subscribers without blocking.
@@ -158,7 +150,7 @@ impl EngineState {
     }
 
     /// Returns the currently active compiled policy snapshot, if any.
-    pub fn active_policy(&self) -> Option<Arc<PolicySnapshot>> {
+    pub fn active_policy(&self) -> Option<PolicySnapshot> {
         self.lock().active_policy.clone()
     }
 
@@ -167,15 +159,15 @@ impl EngineState {
         self.lock()
             .active_policy
             .as_ref()
-            .map_or(0, |snapshot| snapshot.rule_count())
+            .map_or(0, PolicySnapshot::rule_count)
     }
 
-    /// Returns the number of entries stored in the given dataset, if present.
+    /// Exact normalized size after the latest RPC mutation, if the backend reported it.
     pub fn dataset_len(&self, set_id: &str) -> Option<usize> {
         self.lock()
             .datasets
             .get(set_id)
-            .map(|dataset| dataset.entries.len())
+            .and_then(|dataset| dataset.len)
     }
 
     /// Returns the number of active (unexpired) flow overrides stored in memory.
@@ -189,14 +181,17 @@ impl EngineState {
             .count()
     }
 
-    /// Overrides `EngineStatus.active_overrides` with the count synced from Core 0.
-    pub fn set_active_overrides(&self, count: u32) {
-        self.lock().active_overrides_synced = Some(count);
+    /// Publish all runtime metrics together so readers see a single generation.
+    pub fn set_runtime_status(&self, status: RuntimeStatus) {
+        self.lock().runtime = status;
     }
 
-    /// Sets the initial active policy version string (for example when loaded from LKG).
-    pub fn set_initial_policy_version(&self, version: impl Into<String>) {
-        self.lock().active_policy_version = version.into();
+    /// Mirrors a policy installed outside RPC at startup or by the file owner.
+    /// The RPC generation remains independent of the worker snapshot sequence.
+    pub fn set_external_policy(&self, version: &str, policy: &PolicySnapshot) {
+        let mut state = self.lock();
+        version.clone_into(&mut state.active_policy_version);
+        state.active_policy = Some(policy.clone());
     }
 
     /// Returns the currently active policy version string (empty before the first apply).
@@ -204,24 +199,9 @@ impl EngineState {
         self.lock().active_policy_version.clone()
     }
 
-    /// Returns the generation of the currently active policy snapshot (0 before the first apply).
+    /// Returns the number of committed RPC policy publications since startup.
     pub fn policy_generation(&self) -> u32 {
         self.lock().policy_generation
-    }
-
-    /// Replaces the worker status list reported by `GetEngineStatus`.
-    pub fn set_workers(&self, workers: Vec<WorkerStatus>) {
-        self.lock().workers = workers;
-    }
-
-    /// Updates the degraded health flag reported by `GetEngineStatus`.
-    pub fn set_degraded(&self, degraded: bool) {
-        self.lock().degraded = degraded;
-    }
-
-    /// Updates the resident set size (in bytes) reported by `GetEngineStatus`.
-    pub fn set_rss_bytes(&self, rss_bytes: u64) {
-        self.lock().rss_bytes = rss_bytes;
     }
 
     /// Records the active server TLS certificate generation and optionally increments reloads.
@@ -304,22 +284,6 @@ impl EngineState {
         }
     }
 
-    fn validate_dataset_kind(&self, req: &DataSetDelta) -> Result<DataSetKind, PatchReceipt> {
-        match req.kind {
-            EnumValue::Known(DataSetKind::DATA_SET_KIND_UNSPECIFIED) => {
-                Err(Self::patch_data_set_nack(
-                    self.lock().dataset_revision,
-                    "kind must be specified".to_owned(),
-                ))
-            }
-            EnumValue::Unknown(raw) => Err(Self::patch_data_set_nack(
-                self.lock().dataset_revision,
-                format!("unknown DataSetKind value {raw}"),
-            )),
-            EnumValue::Known(k) => Ok(k),
-        }
-    }
-
     fn prepare_override_slot(
         &self,
         req: &ValidatedOverride,
@@ -378,39 +342,21 @@ pub fn apply_rule_set(state: &EngineState, req: RuleSetSnapshot) -> ApplyReceipt
     };
 
     let compiled = match PolicyCompiler::compile(&specs, state.default_action) {
-        Ok(snapshot) => Arc::new(snapshot),
+        Ok(snapshot) => snapshot,
         Err(err) => return state.apply_rule_set_nack("INVALID_CEL", err.to_string()),
     };
 
+    // Analyze before serializing mutations. The hook only reports operational
+    // warnings, so preview and apply share exactly the same policy diagnostics.
+    let mut warnings = compiled.analyze().warnings();
     if req.dry_run {
-        let analysis = compiled.analyze();
-        let mut warnings = Vec::new();
-        if !analysis.shadowed.is_empty() {
-            let ids: Vec<&str> = analysis
-                .shadowed
-                .iter()
-                .take(8)
-                .map(|item| item.rule_id.as_str())
-                .collect();
-            warnings.push(format!(
-                "WARN shadowed_rules={}: {}",
-                analysis.shadowed.len(),
-                ids.join(",")
-            ));
-        }
-        if analysis.wildcard_l3_l4_rules > WILDCARD_RULE_WARN_THRESHOLD {
-            warnings.push(format!(
-                "WARN wildcard_rules={}",
-                analysis.wildcard_l3_l4_rules
-            ));
-        }
         let inner = state.lock();
         return ApplyReceipt {
             accepted: true,
             active_version: inner.active_policy_version.clone(),
             generation: inner.policy_generation,
             error_code: String::new(),
-            error_detail: warnings.join("; "),
+            warnings,
             evicted_flows: 0,
             ..ApplyReceipt::default()
         };
@@ -437,9 +383,9 @@ pub fn apply_rule_set(state: &EngineState, req: RuleSetSnapshot) -> ApplyReceipt
         )
     };
 
-    let evicted_flows = if let Some(hook) = &state.hook {
+    let result = if let Some(hook) = &state.hook {
         match hook.on_apply_policy(&req.version, next_generation, &compiled, req.evict_existing) {
-            Ok(evicted) => u32::try_from(evicted).unwrap_or(u32::MAX),
+            Ok(result) => result,
             Err(err) => {
                 return ApplyReceipt {
                     accepted: false,
@@ -453,9 +399,10 @@ pub fn apply_rule_set(state: &EngineState, req: RuleSetSnapshot) -> ApplyReceipt
             }
         }
     } else {
-        0
+        crate::ApplyHookResult::default()
     };
 
+    warnings.extend(result.warnings);
     let mut inner = state.lock();
     inner.policy_generation = next_generation;
     inner.active_policy_version = req.version;
@@ -467,46 +414,49 @@ pub fn apply_rule_set(state: &EngineState, req: RuleSetSnapshot) -> ApplyReceipt
         generation: inner.policy_generation,
         error_code: String::new(),
         error_detail: String::new(),
-        evicted_flows,
+        evicted_flows: u32::try_from(result.evicted_flows).unwrap_or(u32::MAX),
+        warnings,
         ..ApplyReceipt::default()
     }
 }
 
 pub fn patch_data_set(state: &EngineState, req: DataSetDelta) -> PatchReceipt {
-    if req.set_id.trim().is_empty() {
-        return EngineState::patch_data_set_nack(
-            state.lock().dataset_revision,
-            "set_id must not be empty".to_owned(),
-        );
-    }
-    let kind = match state.validate_dataset_kind(&req) {
-        Ok(k) => k,
-        Err(nack) => return nack,
+    let expected_base_revision = req.expected_base_revision;
+    let patch = match DataSetPatch::try_from(req) {
+        Ok(patch) => patch,
+        Err(err) => {
+            return EngineState::patch_data_set_nack(
+                state.lock().dataset_revision,
+                err.to_string(),
+            );
+        }
     };
+    let id = patch.set_id().to_owned();
+    let kind = patch.kind();
 
-    let _op_guard = state.lock_control_op();
+    let mut writer = state.lock_control_op();
     let (current_revision, next_revision) = {
         let inner = state.lock();
-        if !req.replace_all
-            && req.expected_base_revision != 0
-            && inner.dataset_revision != req.expected_base_revision
+        if patch.mode == thunderwall_api::PatchMode::Merge
+            && expected_base_revision != 0
+            && inner.dataset_revision != expected_base_revision
         {
             return EngineState::patch_data_set_nack(
                 inner.dataset_revision,
                 format!(
                     "NEED_FULL_SYNC: expected base revision {}, current revision is {}",
-                    req.expected_base_revision, inner.dataset_revision
+                    expected_base_revision, inner.dataset_revision
                 ),
             );
         }
-        if let Some(existing) = inner.datasets.get(&req.set_id)
+        if let Some(existing) = inner.datasets.get(&id)
             && existing.kind != kind
         {
             return EngineState::patch_data_set_nack(
                 inner.dataset_revision,
                 format!(
                     "dataset {:?} already exists with kind {:?}, cannot patch as {:?}",
-                    req.set_id, existing.kind, kind
+                    id, existing.kind, kind
                 ),
             );
         }
@@ -520,60 +470,33 @@ pub fn patch_data_set(state: &EngineState, req: DataSetDelta) -> PatchReceipt {
         (inner.dataset_revision, next_revision)
     };
 
-    let hook_result = if let Some(hook) = &state.hook {
-        match hook.on_patch_dataset_ex(&req, next_revision) {
-            Ok(res) => Some(res),
-            Err(err) => {
-                return EngineState::patch_data_set_nack(current_revision, err.to_string());
-            }
-        }
+    let result = if let Some(hook) = &state.hook {
+        hook.on_patch_dataset(patch, next_revision)
+            .map_err(|err| err.to_string())
     } else {
-        None
+        writer.patch(patch)
     };
-
+    let result = match result {
+        Ok(applied) => applied,
+        Err(err) => return EngineState::patch_data_set_nack(current_revision, err),
+    };
     let mut inner = state.lock();
-    let dataset = inner
-        .datasets
-        .entry(req.set_id)
-        .or_insert_with(|| DataSetState {
+    inner.datasets.insert(
+        id,
+        DataSetState {
             kind,
-            entries: HashMap::new(),
-        });
-
-    if req.replace_all {
-        dataset.entries.clear();
-    }
-
-    let mut in_memory_upserts: u32 = 0;
-    for entry in req.upserts {
-        dataset.entries.insert(entry.key.clone(), entry);
-        in_memory_upserts = in_memory_upserts.saturating_add(1);
-    }
-
-    let mut in_memory_deletes: u32 = 0;
-    for key in req.deletes {
-        if dataset.entries.remove(&key).is_some() {
-            in_memory_deletes = in_memory_deletes.saturating_add(1);
-        }
-    }
-
+            len: result.set_len,
+        },
+    );
     inner.dataset_revision = next_revision;
-    let (applied_upserts, applied_deletes, evicted_flows) =
-        hook_result.map_or((in_memory_upserts, in_memory_deletes, 0), |res| {
-            (
-                res.applied_upserts,
-                res.applied_deletes,
-                u32::try_from(res.evicted_flows).unwrap_or(u32::MAX),
-            )
-        });
 
     PatchReceipt {
         accepted: true,
         revision: next_revision,
-        applied_upserts,
-        applied_deletes,
-        error_detail: String::new(),
-        evicted_flows,
+        applied_upserts: result.applied_upserts,
+        applied_deletes: result.applied_deletes,
+        evicted_flows: u32::try_from(result.evicted_flows).unwrap_or(u32::MAX),
+        warnings: result.warnings,
         ..PatchReceipt::default()
     }
 }
@@ -630,7 +553,7 @@ pub fn upsert_flow_override(state: &EngineState, req: &FlowOverrideRequest) -> O
 pub fn engine_status(state: &EngineState) -> EngineStatus {
     let now = now_unix_sec();
     let inner = state.lock();
-    let active_overrides = inner.active_overrides_synced.unwrap_or_else(|| {
+    let active_overrides = inner.runtime.active_overrides.unwrap_or_else(|| {
         let count = inner
             .overrides
             .values()
@@ -642,9 +565,11 @@ pub fn engine_status(state: &EngineState) -> EngineStatus {
         engine_version: inner.engine_version.clone(),
         active_policy_version: inner.active_policy_version.clone(),
         policy_generation: inner.policy_generation,
-        degraded: inner.degraded,
-        rss_bytes: inner.rss_bytes,
-        workers: inner.workers.clone(),
+        degraded: inner.runtime.degraded,
+        rss_bytes: inner.runtime.rss_bytes,
+        workers: inner.runtime.workers.clone(),
+        snapshot_generation: inner.runtime.snapshot_generation,
+        flow_stats: inner.runtime.flow_stats.clone().into(),
         active_overrides,
         dataset_revision: inner.dataset_revision,
         ..EngineStatus::default()

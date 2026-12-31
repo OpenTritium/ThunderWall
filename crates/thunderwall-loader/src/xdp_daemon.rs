@@ -2,8 +2,8 @@
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use aya::Ebpf;
@@ -13,11 +13,12 @@ use aya::programs::links::{FdLink, PinnedLink};
 use aya::programs::xdp::XdpLink;
 use aya::programs::{Xdp, XdpMode};
 #[cfg(feature = "rpc")]
-use thunderwall_api::DualTelemetryRing;
+use thunderwall_api::TelemetryHub;
 use thunderwall_common::{
     FRAG_SLOT_INGRESS, GlobalCfg, IpCidr, L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B,
     L2_FLAG_ALLOW_STP_A, L2_FLAG_ALLOW_STP_B, L3Mtu, WorkerState, XdpDeployMode,
 };
+use thunderwall_engine::InspectionSnapshot;
 use thunderwall_io::afxdp_abi::{AfXdpConfig, MAX_MTU, ValidatedAfXdpConfig, XdpBindMode};
 use thunderwall_io::afxdp_linux::{
     AfXdpSocket, PromiscGuard, UmemRegion, clock_monotonic_ns, if_nametoindex, iface_mtu,
@@ -27,26 +28,25 @@ use thunderwall_loader::cli::{Config, MAX_QUEUES_PER_PORT, XdpConfig};
 use thunderwall_loader::control_bridge::{
     OverrideTracker, PodAllow, PodBlock, PodGlobalCfg, PodKey,
 };
-use thunderwall_loader::file_reload::DirReloader;
-use thunderwall_loader::live_control::{Core0ControlCtx, LiveControlMaps};
+use thunderwall_loader::live_control::{Coordinator, LiveControlMaps, XdpBackend};
 use thunderwall_loader::map_pin::{self, required_map, required_map_mut, take_required_map};
 #[cfg(feature = "rpc")]
 use thunderwall_loader::rpc_runtime::RpcRuntimeConfig;
 use thunderwall_loader::syscall_evict::SyscallEvictProg;
 use thunderwall_loader::worker::{
-    self, CommonWorkerConfig, FragWorkerParams, L1WorkerParams, PodWorkerState, WorkerHandle,
+    self, CommonWorkerConfig, FragmentPort, FragmentRouter, FragmentWorker, L1WorkerParams,
+    PodWorkerState, WorkerHandle,
 };
-use thunderwall_policy::{LiveDataSetStore, PolicySnapshot};
 
 #[cfg(feature = "wasm-aot")]
 use crate::daemon_common::load_wasm_bundle;
 use crate::daemon_common::{
-    BpfUnpinGuard, CONTROL_TICK_INTERVAL, COORDINATOR_SLEEP, FLOW_IDLE_TIMEOUT_SEC,
-    FRAG_JOB_CAPACITY, RING_DEPTH, TX_INJECT_CAPACITY, UMEM_FRAMES, WorkerShutdownGuard,
-    init_dir_reloader, load_cold_start_lkg,
+    BpfUnpinGuard, CONTROL_TICK_INTERVAL, COORDINATOR_SLEEP, FLOW_IDLE_TIMEOUT_SEC, RING_DEPTH,
+    UMEM_FRAMES, WatchLoop, WorkerShutdownGuard, drive_control, init_dir_reloader,
+    load_cold_start_lkg,
 };
 #[cfg(feature = "rpc")]
-use crate::daemon_common::{RpcSession, maybe_start_rpc_session, update_rpc_metrics};
+use crate::daemon_common::{RpcSession, maybe_start_rpc_session};
 
 const fn xdp_deploy_mode_str(mode: XdpDeployMode) -> &'static str {
     match mode {
@@ -235,9 +235,13 @@ fn build_cli_global_cfg(
 struct SharedWorkerCtx<'a> {
     maps_dir: &'a Path,
     egress_l3_mtu: L3Mtu,
-    policy_arc: &'a Arc<PolicySnapshot>,
-    datasets_arc: &'a Arc<LiveDataSetStore>,
+    initial: &'a InspectionSnapshot,
     shutdown: &'a Arc<AtomicBool>,
+}
+
+struct XdpWorkers {
+    inspection: Vec<WorkerHandle>,
+    reassembly: Option<FragmentWorker>,
 }
 
 fn spawn_all_workers(
@@ -245,99 +249,61 @@ fn spawn_all_workers(
     xdp: &XdpConfig,
     queue_pairs: Vec<QueuePair>,
     shared: &SharedWorkerCtx<'_>,
-    #[cfg(feature = "rpc")] telemetry_ring_shared: Option<&Arc<DualTelemetryRing>>,
-) -> Result<Vec<WorkerHandle>, Box<dyn std::error::Error>> {
+    #[cfg(feature = "rpc")] telemetry: Option<&TelemetryHub>,
+) -> Result<XdpWorkers, Box<dyn std::error::Error>> {
     let maps_dir = shared.maps_dir;
     let egress_l3_mtu = shared.egress_l3_mtu;
-    let policy_arc = shared.policy_arc;
-    let datasets_arc = shared.datasets_arc;
     let shutdown = shared.shutdown;
     let deploy_mode = xdp.deploy_mode;
     let queues = cfg.queues.get();
-    let total_workers = queues + u32::from(xdp.frag_worker);
-    let (frag_sender, frag_receiver, inject_sender, inject_receiver) = if xdp.frag_worker {
-        let (ftx, frx) = mpsc::sync_channel(FRAG_JOB_CAPACITY);
-        let (ttx, trx) = mpsc::sync_channel(TX_INJECT_CAPACITY);
-        (Some(ftx), Some(frx), Some(ttx), Some(trx))
-    } else {
-        (None, None, None, None)
-    };
+    let mut router = xdp.frag_worker.then(FragmentRouter::default);
 
     #[cfg(feature = "wasm-aot")]
     let wasm_bundle = load_wasm_bundle(cfg)?;
 
-    let mut workers = Vec::with_capacity(total_workers as usize);
-    let mut inject_receiver_slot = inject_receiver;
+    let mut workers = Vec::with_capacity(queues as usize);
     for (q, (sock_a, sock_b, pool)) in queue_pairs.into_iter().enumerate() {
         let cpu_id = cfg.cpus.as_ref().and_then(|list| list.get(q).copied());
-        workers.push(worker::spawn_l1_worker(L1WorkerParams {
-            common: CommonWorkerConfig {
-                worker_id: q as u32,
-                cpu_id,
-                send_rst: cfg.send_rst,
-                eager_tls_fingerprints: cfg.eager_tls_fingerprints,
-                initial_policy: Arc::clone(policy_arc),
-                initial_datasets: Arc::clone(datasets_arc),
-                shutdown: Arc::clone(shutdown),
-                #[cfg(feature = "rpc")]
-                telemetry_ring: telemetry_ring_shared.cloned(),
-                #[cfg(feature = "wasm-aot")]
-                wasm_plugins: wasm_bundle.clone(),
+        workers.push(worker::spawn_l1_worker(
+            L1WorkerParams {
+                common: CommonWorkerConfig {
+                    worker_id: q as u32,
+                    cpu_id,
+                    send_rst: cfg.send_rst,
+                    eager_tls_fingerprints: cfg.eager_tls_fingerprints,
+                    shutdown: Arc::clone(shutdown),
+                    #[cfg(feature = "rpc")]
+                    telemetry_ring: telemetry.map(|hub| Arc::clone(&hub.workers()[q])),
+                    #[cfg(feature = "wasm-aot")]
+                    wasm_plugins: wasm_bundle.clone(),
+                },
+                maps_dir: maps_dir.to_path_buf(),
+                deploy_mode,
+                egress_l3_mtu,
+                sock_a,
+                sock_b,
+                pool,
+                fragments: router
+                    .as_mut()
+                    .map_or_else(FragmentPort::local, FragmentRouter::port),
             },
-            maps_dir: maps_dir.to_path_buf(),
-            deploy_mode,
-            egress_l3_mtu,
-            sock_a,
-            sock_b,
-            pool,
-            frag_tx: frag_sender.clone(),
-            tx_inject_rx: (q == 0).then(|| inject_receiver_slot.take()).flatten(),
-        })?);
+            shared.initial.clone(),
+        )?);
     }
-    drop(frag_sender);
-
-    if let (Some(frag_rx), Some(tx_inject_tx)) = (frag_receiver, inject_sender) {
-        let frag_worker_id = queues;
+    let workers = worker::StartingWorker::wait_all(workers)?;
+    let reassembly = if let Some(router) = router {
         let cpu_id = cfg
             .cpus
             .as_ref()
-            .and_then(|list| list.get(frag_worker_id as usize).copied());
-        workers.push(worker::spawn_frag_worker(FragWorkerParams {
-            common: CommonWorkerConfig {
-                worker_id: frag_worker_id,
-                cpu_id,
-                send_rst: cfg.send_rst,
-                eager_tls_fingerprints: cfg.eager_tls_fingerprints,
-                initial_policy: Arc::clone(policy_arc),
-                initial_datasets: Arc::clone(datasets_arc),
-                shutdown: Arc::clone(shutdown),
-                #[cfg(feature = "rpc")]
-                telemetry_ring: telemetry_ring_shared.cloned(),
-                #[cfg(feature = "wasm-aot")]
-                wasm_plugins: wasm_bundle,
-            },
-            maps_dir: maps_dir.to_path_buf(),
-            deploy_mode,
-            egress_l3_mtu,
-            frag_rx,
-            tx_inject_tx,
-        })?);
-    }
-    Ok(workers)
-}
-
-fn attach_dir_reloader(
-    watch_dir: Option<PathBuf>,
-    ctx: &mut CoordinatorCtx,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let datasets_store = std::mem::take(&mut ctx.datasets_store);
-    let reloader_res = {
-        let mut ctrl = ctx.control_ctx();
-        init_dir_reloader(watch_dir, &mut ctrl, &datasets_store)
+            .and_then(|list| list.get(queues as usize).copied());
+        Some(router.spawn(queues, cpu_id, Arc::clone(&workers[0].counters))?)
+    } else {
+        None
     };
-    ctx.datasets_store = datasets_store;
-    ctx.dir_reloader = reloader_res?;
-    Ok(())
+    Ok(XdpWorkers {
+        inspection: workers,
+        reassembly,
+    })
 }
 
 struct LiveMaps {
@@ -383,12 +349,13 @@ fn prepare_live_maps(
 
     let mut ws_map: Array<_, PodWorkerState> =
         Array::try_from(required_map_mut(bpf, "WORKER_STATE_MAP")?)?;
-    let total_workers = cfg.queues.get() + u32::from(xdp.frag_worker);
-    for w in 0..total_workers {
+    for w in 0..cfg.queues.get() {
         ws_map.set(
             w,
             &PodWorkerState(WorkerState {
-                heartbeat_ns: init_ns,
+                // A reused map may still contain the previous daemon's heartbeat.
+                // Only the owner can make its queue live after filling both rings.
+                heartbeat_ns: 0,
                 overloaded: 0,
                 reserved: 0,
             }),
@@ -446,33 +413,12 @@ fn attach_xdp_program(
 
 struct CoordinatorCtx {
     max_seconds: Option<u64>,
-    live: LiveMaps,
-    override_tracker: OverrideTracker,
-    evict_policy: PolicySnapshot,
-    dir_reloader: Option<DirReloader>,
-    syscall_evict: Option<SyscallEvictProg>,
-    workers: Vec<WorkerHandle>,
-    watch_dir_owns_policy: bool,
-    lkg_dir: Option<PathBuf>,
-    datasets_store: LiveDataSetStore,
+    control: Coordinator<XdpBackend>,
+    reassembly: Option<FragmentWorker>,
+    arp_rb: RingBuf<aya::maps::MapData>,
+    dir_reloader: Option<WatchLoop>,
     #[cfg(feature = "rpc")]
     rpc_session: Option<RpcSession>,
-}
-
-impl CoordinatorCtx {
-    fn control_ctx(&mut self) -> Core0ControlCtx<'_> {
-        Core0ControlCtx {
-            maps: &mut self.live.control_maps,
-            evict_policy: &mut self.evict_policy,
-            workers: &self.workers,
-            syscall_prog: self.syscall_evict.as_ref(),
-            allow_map: &mut self.live.allow_map,
-            block_map: &mut self.live.block_map,
-            block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
-            watch_dir_owns_policy: self.watch_dir_owns_policy,
-            lkg_dir: self.lkg_dir.as_deref(),
-        }
-    }
 }
 
 fn run_coordinator_loop(
@@ -481,12 +427,18 @@ fn run_coordinator_loop(
 ) -> Result<(&'static str, u64), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut last_ctrl_tick = Instant::now();
-    let mut last_watch_poll = Instant::now();
     let mut arp_total = 0u64;
 
     let stop_reason = loop {
         if shutdown.load(Ordering::Relaxed) {
             break "signal";
+        }
+        if ctx
+            .reassembly
+            .as_ref()
+            .is_some_and(FragmentWorker::is_finished)
+        {
+            break "fragment_worker_failed";
         }
         if let Some(secs) = ctx.max_seconds
             && start.elapsed() >= Duration::from_secs(secs)
@@ -494,7 +446,7 @@ fn run_coordinator_loop(
             break "timeout";
         }
 
-        while let Some(item) = ctx.live.arp_rb.next() {
+        while let Some(item) = ctx.arp_rb.next() {
             arp_total += 1;
             tracing::info!(len = item.len(), "ARP_EVENT");
         }
@@ -502,45 +454,19 @@ fn run_coordinator_loop(
         let tick_ns = clock_monotonic_ns()?;
         let now_sec = (tick_ns / 1_000_000_000) as u32;
 
-        #[cfg(feature = "rpc")]
-        if let Some(session) = ctx.rpc_session.take() {
-            let mut override_tracker = std::mem::take(&mut ctx.override_tracker);
-            let mut datasets_store = std::mem::take(&mut ctx.datasets_store);
-            let _ = ctx.control_ctx().drain_control_cmds(
-                &session.cmd_rx,
-                &mut override_tracker,
-                &mut datasets_store,
-                now_sec,
-            );
-            ctx.override_tracker = override_tracker;
-            ctx.datasets_store = datasets_store;
-            ctx.rpc_session = Some(session);
-        }
-
-        if let Some(mut reloader) = ctx.dir_reloader.take() {
-            if last_watch_poll.elapsed() >= reloader.poll_interval() {
-                match reloader.poll() {
-                    Ok(Some(event)) => {
-                        let datasets_store = std::mem::take(&mut ctx.datasets_store);
-                        ctx.control_ctx().apply_file_reload_event(
-                            event,
-                            Some(&datasets_store),
-                            now_sec,
-                        );
-                        ctx.datasets_store = datasets_store;
-                    }
-                    Ok(None) => {}
-                    Err(err) => tracing::warn!(%err, "WARN WATCH_POLL"),
-                }
-                last_watch_poll = Instant::now();
-            }
-            ctx.dir_reloader = Some(reloader);
-        }
+        drive_control(
+            &mut ctx.control,
+            &mut ctx.dir_reloader,
+            #[cfg(feature = "rpc")]
+            ctx.rpc_session.as_mut(),
+            tick_ns,
+        );
 
         if last_ctrl_tick.elapsed() >= CONTROL_TICK_INTERVAL {
-            match ctx
+            let backend = &mut ctx.control.backend;
+            match backend
                 .override_tracker
-                .reap_expired(&mut ctx.live.control_maps, now_sec)
+                .reap_expired(&mut backend.maps, now_sec)
             {
                 Ok((reaped, mask)) if reaped > 0 => {
                     println!("RPC_OVERRIDE_REAP count={reaped} mask=0x{mask:x}");
@@ -548,17 +474,6 @@ fn run_coordinator_loop(
                 }
                 Ok(_) => {}
                 Err(err) => tracing::warn!(%err, "WARN RPC_OVERRIDE_REAP"),
-            }
-            #[cfg(feature = "rpc")]
-            if let Some(session) = ctx.rpc_session.as_mut() {
-                update_rpc_metrics(
-                    session,
-                    &mut ctx.live.control_maps,
-                    &ctx.override_tracker,
-                    &ctx.workers,
-                    tick_ns,
-                    now_sec,
-                );
             }
             last_ctrl_tick = Instant::now();
         }
@@ -588,30 +503,11 @@ fn shutdown_and_cleanup(
     targets: CleanupTargets<'_>,
 ) {
     shutdown.store(true, Ordering::Relaxed);
-    let mut rx_total = 0u64;
-    let mut tx_total = 0u64;
-    let mut drop_total = 0u64;
-    for w in ctx.workers {
-        rx_total += w.counters.rx_packets.load(Ordering::Relaxed);
-        tx_total += w.counters.tx_packets.load(Ordering::Relaxed);
-        drop_total += w.counters.drop_packets.load(Ordering::Relaxed);
-        match w.join.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                tracing::error!(worker = w.worker_id, exit_err = %err, "WARN worker exit error");
-            }
-            Err(_) => tracing::error!(worker = w.worker_id, "WARN worker panicked"),
-        }
-    }
-
+    drop(ctx.reassembly);
+    let totals = worker::join_workers(ctx.control.workers);
     #[cfg(feature = "rpc")]
-    if let Some(session) = ctx.rpc_session {
-        session.handle.shutdown();
-    }
-
-    println!(
-        "STOP reason={stop_reason} rx={rx_total} tx={tx_total} drop={drop_total} arp={arp_total}"
-    );
+    drop(ctx.rpc_session);
+    println!("STOP reason={stop_reason} {totals} arp={arp_total}");
     if targets.unpin_on_exit {
         let _ = std::fs::remove_file(targets.pin_a);
         let _ = std::fs::remove_file(targets.pin_b);
@@ -726,15 +622,7 @@ pub fn run_xdp_daemon(
     #[cfg(feature = "rpc")] rpc: Option<RpcRuntimeConfig>,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let init = load_cold_start_lkg(cfg)?;
-    #[cfg(feature = "rpc")]
-    let lkg_version = init.lkg_version;
-    let initial_policy = init.policy;
-    let initial_datasets = init.datasets;
-    let evict_policy = initial_policy.clone();
-    let policy_arc = Arc::new(initial_policy);
-    let datasets_store = initial_datasets.clone();
-    let datasets_arc = Arc::new(initial_datasets);
+    let initial = load_cold_start_lkg(cfg)?;
 
     let ifindex_a = if_nametoindex(xdp.iface_a.as_str())?;
     let ifindex_b = if_nametoindex(xdp.iface_b.as_str())?;
@@ -768,13 +656,21 @@ pub fn run_xdp_daemon(
     };
 
     #[cfg(feature = "rpc")]
-    let rpc_session = maybe_start_rpc_session(rpc, cfg.default_action, lkg_version.as_deref())?;
+    let rpc_session = maybe_start_rpc_session(
+        rpc,
+        cfg.default_action,
+        &initial,
+        cfg.queues.get() as usize,
+        Some(&live.control_maps),
+    )?;
     let shared = SharedWorkerCtx {
         maps_dir: &maps_dir,
         egress_l3_mtu: mtu,
-        policy_arc: &policy_arc,
-        datasets_arc: &datasets_arc,
+        initial: &initial,
         shutdown,
+    };
+    let _shutdown_guard = WorkerShutdownGuard {
+        shutdown: Arc::clone(shutdown),
     };
     let workers = spawn_all_workers(
         cfg,
@@ -782,31 +678,35 @@ pub fn run_xdp_daemon(
         queue_pairs,
         &shared,
         #[cfg(feature = "rpc")]
-        rpc_session.as_ref().map(|s| &s.ring),
+        rpc_session.as_ref().map(|s| s.ring.as_ref()),
     )?;
-    let _shutdown_guard = WorkerShutdownGuard {
-        shutdown: Arc::clone(shutdown),
+    let backend = XdpBackend {
+        maps: live.control_maps,
+        override_tracker,
+        syscall_prog: syscall_evict,
+        allow_map: live.allow_map,
+        block_map: live.block_map,
+        block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
     };
-
-    print_ready(cfg, xdp, ifindex_a, ifindex_b, &pin_a, &pin_b);
-
-    let watch_dir_owns_policy = cfg.watch_dir.is_some();
-    let lkg_dir = cfg.lkg_dir.clone();
+    let mut control = Coordinator::new(
+        backend,
+        workers.inspection,
+        initial,
+        cfg.watch_dir.is_some(),
+        cfg.lkg_dir.clone(),
+    );
+    let dir_reloader = init_dir_reloader(cfg.watch_dir.clone(), &mut control)?;
     let mut ctx = CoordinatorCtx {
         max_seconds: cfg.max_seconds,
-        live,
-        override_tracker,
-        evict_policy,
-        dir_reloader: None,
-        syscall_evict,
-        workers,
-        watch_dir_owns_policy,
-        lkg_dir,
-        datasets_store,
+        control,
+        reassembly: workers.reassembly,
+        arp_rb: live.arp_rb,
+        dir_reloader,
         #[cfg(feature = "rpc")]
         rpc_session,
     };
-    attach_dir_reloader(cfg.watch_dir.clone(), &mut ctx)?;
+    print_ready(cfg, xdp, ifindex_a, ifindex_b, &pin_a, &pin_b);
+
     let (stop_reason, arp_total) = run_coordinator_loop(&mut ctx, shutdown)?;
     bpf_unpin_guard.disarm();
     shutdown_and_cleanup(

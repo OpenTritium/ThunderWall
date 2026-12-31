@@ -14,6 +14,9 @@
 //! - Trailer (8 bytes):
 //!   - `checksum`: `u64` FNV-1a 64-bit digest over `header || body`
 
+mod encode;
+pub use encode::{encode_datasets_lkg, encode_lkg};
+
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -24,7 +27,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thunderwall_common::PortRange;
 use thunderwall_common::hash::fnv1a_64;
 
-use crate::dataset::{DEFAULT_MAX_DATASET_ENTRIES, LiveDataSetKind, LiveDataSetStore};
+use crate::dataset::{
+    DEFAULT_MAX_DATASET_ENTRIES, LiveDataSetKind, LiveDataSetPatch, LiveDataSetStore,
+};
 use crate::{CandidateMask2048, RuleAction, RuleMode, RuleSpec};
 
 /// Binary magic header identifying a Thunderwall LKG snapshot.
@@ -70,7 +75,7 @@ pub struct LkgRuleSet {
     pub rules: Vec<RuleSpec>,
 }
 
-/// Errors produced during LKG decoding or atomic file persistence.
+/// Errors produced during LKG encoding, decoding or file persistence.
 #[derive(Debug)]
 pub enum LkgError {
     Truncated { expected_min: usize, actual: usize },
@@ -131,44 +136,15 @@ impl From<io::Error> for LkgError {
     }
 }
 
-/// Deterministically encodes a policy version, default action, and rule list into an
-/// integrity-protected LKG binary snapshot.
-///
-/// # Panics
-/// Panics if any length or count exceeds `u32::MAX`.
-pub fn encode_lkg(version: &str, default_action: RuleAction, rules: &[RuleSpec]) -> Vec<u8> {
-    let mut body = Vec::new();
-    write_str(&mut body, version);
-    for rule in rules {
-        write_u32(&mut body, rule.priority);
-        write_str(&mut body, &rule.id);
-        write_str_list(&mut body, &rule.src_cidrs);
-        write_str_list(&mut body, &rule.dst_cidrs);
-        write_u32(
-            &mut body,
-            u32::try_from(rule.ip_protos.len()).expect("ip_protos len fits in u32"),
-        );
-        body.extend_from_slice(&rule.ip_protos);
-        write_u32(
-            &mut body,
-            u32::try_from(rule.dst_ports.len()).expect("dst_ports len fits in u32"),
-        );
-        for &range in &rule.dst_ports {
-            body.extend_from_slice(&range.start().to_le_bytes());
-            body.extend_from_slice(&range.end().to_le_bytes());
-        }
-        write_str(&mut body, &rule.cel_expr);
-        body.push(encode_action(rule.action));
-        body.push(encode_mode(rule.mode));
-        write_u32(&mut body, rule.max_packets);
-        write_u32(&mut body, rule.max_bytes);
+fn checked_len(label: &str, len: usize, limit: usize) -> Result<u32, LkgError> {
+    if len <= limit
+        && let Ok(value) = u32::try_from(len)
+    {
+        return Ok(value);
     }
-
-    let rule_count = u32::try_from(rules.len()).expect("LKG rule count fits in u32");
-    let mut header_tail = [0u8; 8];
-    header_tail[0] = encode_action(default_action);
-    header_tail[4..8].copy_from_slice(&rule_count.to_le_bytes());
-    encode_envelope(*LKG_MAGIC, LKG_FORMAT_VERSION, header_tail, &body)
+    Err(LkgError::LimitExceeded(format!(
+        "{label} {len} exceeds maximum {limit}"
+    )))
 }
 
 /// Decodes and strictly validates an LKG binary snapshot produced by [`encode_lkg`].
@@ -197,11 +173,7 @@ pub fn decode_lkg(bytes: &[u8]) -> Result<LkgRuleSet, LkgError> {
         ));
     }
     let rule_count = tail.read_u32()? as usize;
-    if rule_count > MAX_LKG_RULES {
-        return Err(LkgError::LimitExceeded(format!(
-            "rule count {rule_count} exceeds maximum {MAX_LKG_RULES}"
-        )));
-    }
+    checked_len("rule count", rule_count, MAX_LKG_RULES)?;
 
     let mut reader = Reader { buf: body, pos: 0 };
 
@@ -231,19 +203,6 @@ pub fn decode_lkg(bytes: &[u8]) -> Result<LkgRuleSet, LkgError> {
         default_action,
         rules,
     })
-}
-
-fn encode_envelope(magic: [u8; 8], version: u32, header_tail: [u8; 8], body: &[u8]) -> Vec<u8> {
-    let body_len = u32::try_from(body.len()).expect("LKG body length fits in u32");
-    let mut out = Vec::with_capacity(HEADER_LEN + body.len() + CHECKSUM_LEN);
-    out.extend_from_slice(&magic);
-    out.extend_from_slice(&version.to_le_bytes());
-    out.extend_from_slice(&body_len.to_le_bytes());
-    out.extend_from_slice(&header_tail);
-    out.extend_from_slice(body);
-    let checksum = fnv1a_64(&out);
-    out.extend_from_slice(&checksum.to_le_bytes());
-    out
 }
 
 fn validate_envelope<'a>(
@@ -339,19 +298,7 @@ pub fn save_lkg_atomic(
     default_action: RuleAction,
     rules: &[RuleSpec],
 ) -> Result<(), LkgError> {
-    if rules.len() > MAX_LKG_RULES {
-        return Err(LkgError::LimitExceeded(format!(
-            "rule count {} exceeds maximum {MAX_LKG_RULES}",
-            rules.len()
-        )));
-    }
-    let bytes = encode_lkg(version, default_action, rules);
-    if bytes.len() > MAX_LKG_FILE_BYTES {
-        return Err(LkgError::LimitExceeded(format!(
-            "snapshot size {} exceeds maximum {MAX_LKG_FILE_BYTES}",
-            bytes.len()
-        )));
-    }
+    let bytes = encode_lkg(version, default_action, rules)?;
     write_atomic(path, &bytes)
 }
 
@@ -419,74 +366,6 @@ pub fn load_lkg_file(path: &Path) -> Result<LkgRuleSet, LkgError> {
     decode_lkg(&bytes)
 }
 
-/// Deterministically encodes all `Domain` and `Ja4` datasets in `datasets` into an
-/// integrity-protected binary snapshot.
-///
-/// # Panics
-/// Panics if any length or count exceeds `u32::MAX`.
-pub fn encode_datasets_lkg(datasets: &LiveDataSetStore) -> Vec<u8> {
-    let mut domain_sets: Vec<(&str, Vec<String>)> = datasets
-        .iter_domain_sets()
-        .map(|(id, exact, wildcards)| {
-            let mut entries = Vec::with_capacity(exact.len() + wildcards.len());
-            for e in exact {
-                entries.push(e.clone());
-            }
-            for w in wildcards {
-                entries.push(format!("*.{w}"));
-            }
-            entries.sort_unstable();
-            (id, entries)
-        })
-        .collect();
-    domain_sets.sort_unstable_by(|a, b| a.0.cmp(b.0));
-
-    let mut ja4_sets: Vec<(&str, Vec<&str>)> = datasets
-        .iter_ja4_sets()
-        .map(|(id, entries)| {
-            let mut sorted: Vec<&str> = entries.iter().map(String::as_str).collect();
-            sorted.sort_unstable();
-            (id, sorted)
-        })
-        .collect();
-    ja4_sets.sort_unstable_by(|a, b| a.0.cmp(b.0));
-
-    let mut body = Vec::new();
-    for (id, entries) in &domain_sets {
-        body.push(0u8);
-        write_str(&mut body, id);
-        write_u32(
-            &mut body,
-            u32::try_from(entries.len()).expect("domain set len fits in u32"),
-        );
-        for entry in entries {
-            write_str(&mut body, entry);
-        }
-    }
-    for (id, entries) in &ja4_sets {
-        body.push(1u8);
-        write_str(&mut body, id);
-        write_u32(
-            &mut body,
-            u32::try_from(entries.len()).expect("ja4 set len fits in u32"),
-        );
-        for entry in entries {
-            write_str(&mut body, entry);
-        }
-    }
-
-    let set_count =
-        u32::try_from(domain_sets.len() + ja4_sets.len()).expect("dataset count fits in u32");
-    let mut header_tail = [0u8; 8];
-    header_tail[0..4].copy_from_slice(&set_count.to_le_bytes());
-    encode_envelope(
-        *LKG_DATASET_MAGIC,
-        LKG_DATASET_FORMAT_VERSION,
-        header_tail,
-        &body,
-    )
-}
-
 /// Decodes and strictly validates a companion dataset LKG snapshot produced by
 /// [`encode_datasets_lkg`].
 ///
@@ -510,11 +389,7 @@ pub fn decode_datasets_lkg(bytes: &[u8]) -> Result<LiveDataSetStore, LkgError> {
             "non-zero reserved dataset header bytes".to_string(),
         ));
     }
-    if set_count > DEFAULT_MAX_DATASET_ENTRIES {
-        return Err(LkgError::LimitExceeded(format!(
-            "dataset count {set_count} exceeds maximum {DEFAULT_MAX_DATASET_ENTRIES}"
-        )));
-    }
+    checked_len("dataset count", set_count, DEFAULT_MAX_DATASET_ENTRIES)?;
     let mut reader = Reader { buf: body, pos: 0 };
     let mut store = LiveDataSetStore::new();
     let mut total_seen = 0usize;
@@ -538,17 +413,19 @@ pub fn decode_datasets_lkg(bytes: &[u8]) -> Result<LiveDataSetStore, LkgError> {
             )));
         }
         total_seen = total_seen.saturating_add(entry_count);
-        if total_seen > DEFAULT_MAX_DATASET_ENTRIES {
-            return Err(LkgError::LimitExceeded(format!(
-                "dataset total entries {total_seen} exceeds maximum {DEFAULT_MAX_DATASET_ENTRIES}"
-            )));
-        }
+        checked_len(
+            "dataset total entries",
+            total_seen,
+            DEFAULT_MAX_DATASET_ENTRIES,
+        )?;
         let mut entries = Vec::with_capacity(entry_count);
         for _ in 0..entry_count {
             entries.push(reader.read_str()?);
         }
+        let patch =
+            LiveDataSetPatch::new(set_id, kind, entries, []).map_err(LkgError::InvalidFormat)?;
         store
-            .apply_patch(&set_id, kind, &entries, &[], true)
+            .apply_prepared(patch, true)
             .map_err(LkgError::InvalidFormat)?;
     }
     if reader.remaining() != 0 {
@@ -565,13 +442,7 @@ pub fn decode_datasets_lkg(bytes: &[u8]) -> Result<LiveDataSetStore, LkgError> {
 /// # Errors
 /// Returns [`LkgError`] if `path` lacks a file name, size limits are exceeded, or any I/O fails.
 pub fn save_datasets_lkg_atomic(path: &Path, datasets: &LiveDataSetStore) -> Result<(), LkgError> {
-    let bytes = encode_datasets_lkg(datasets);
-    if bytes.len() > MAX_LKG_DATASET_BYTES {
-        return Err(LkgError::LimitExceeded(format!(
-            "dataset snapshot size {} exceeds maximum {MAX_LKG_DATASET_BYTES}",
-            bytes.len()
-        )));
-    }
+    let bytes = encode_datasets_lkg(datasets)?;
     write_atomic(path, &bytes)
 }
 
@@ -636,24 +507,6 @@ fn decode_mode(tag: u8) -> Result<RuleMode, LkgError> {
         other => Err(LkgError::InvalidFormat(format!(
             "invalid RuleMode tag {other}"
         ))),
-    }
-}
-
-fn write_u32(out: &mut Vec<u8>, val: u32) {
-    out.extend_from_slice(&val.to_le_bytes());
-}
-
-fn write_str(out: &mut Vec<u8>, s: &str) {
-    let len = u32::try_from(s.len()).expect("string length fits in u32");
-    write_u32(out, len);
-    out.extend_from_slice(s.as_bytes());
-}
-
-fn write_str_list(out: &mut Vec<u8>, items: &[String]) {
-    let count = u32::try_from(items.len()).expect("list length fits in u32");
-    write_u32(out, count);
-    for item in items {
-        write_str(out, item);
     }
 }
 
@@ -730,11 +583,7 @@ impl<'a> Reader<'a> {
 
     fn read_str(&mut self) -> Result<String, LkgError> {
         let len = self.read_u32()? as usize;
-        if len > MAX_LKG_STRING_BYTES {
-            return Err(LkgError::LimitExceeded(format!(
-                "string length {len} exceeds maximum {MAX_LKG_STRING_BYTES}"
-            )));
-        }
+        checked_len("string length", len, MAX_LKG_STRING_BYTES)?;
         let raw = self.read_bytes(len)?;
         let s = std::str::from_utf8(raw).map_err(|_| LkgError::InvalidUtf8)?;
         Ok(s.to_owned())
@@ -742,11 +591,7 @@ impl<'a> Reader<'a> {
 
     fn read_list_len(&mut self, min_elem_bytes: usize, label: &str) -> Result<usize, LkgError> {
         let count = self.read_u32()? as usize;
-        if count > MAX_LKG_LIST_ITEMS {
-            return Err(LkgError::LimitExceeded(format!(
-                "{label} count {count} exceeds maximum {MAX_LKG_LIST_ITEMS}"
-            )));
-        }
+        checked_len(label, count, MAX_LKG_LIST_ITEMS)?;
         if count > self.remaining() / min_elem_bytes {
             return Err(LkgError::InvalidFormat(format!(
                 "{label} count {count} exceeds remaining payload bytes ({})",
@@ -792,7 +637,7 @@ mod tests {
     #[test]
     fn datasets_lkg_roundtrips_deterministically_and_rejects_corruption() {
         let empty = LiveDataSetStore::new();
-        let empty_bytes = encode_datasets_lkg(&empty);
+        let empty_bytes = encode_datasets_lkg(&empty).unwrap();
         assert_eq!(decode_datasets_lkg(&empty_bytes).unwrap(), empty);
 
         let mut store = LiveDataSetStore::new();
@@ -819,8 +664,8 @@ mod tests {
             )
             .unwrap();
 
-        let encoded1 = encode_datasets_lkg(&store);
-        let encoded2 = encode_datasets_lkg(&store);
+        let encoded1 = encode_datasets_lkg(&store).unwrap();
+        let encoded2 = encode_datasets_lkg(&store).unwrap();
         assert_eq!(encoded1, encoded2);
         let decoded = decode_datasets_lkg(&encoded1).unwrap();
         assert_eq!(decoded, store);
@@ -852,6 +697,46 @@ mod tests {
         let path = dir.path().join("datasets.lkg");
         save_datasets_lkg_atomic(&path, &store).unwrap();
         assert_eq!(load_datasets_lkg_file(&path).unwrap(), store);
+    }
+
+    #[test]
+    fn invalid_policy_fields_cannot_replace_a_readable_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.lkg");
+        let version = "v".repeat(MAX_LKG_STRING_BYTES);
+        save_lkg_atomic(&path, &version, RuleAction::Allow, &[]).unwrap();
+        let snapshot = load_lkg_file(&path).unwrap();
+        let too_long = "v".repeat(MAX_LKG_STRING_BYTES + 1);
+        assert!(matches!(
+            save_lkg_atomic(&path, &too_long, RuleAction::Drop, &[]),
+            Err(LkgError::LimitExceeded(_))
+        ));
+        assert_eq!(load_lkg_file(&path).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn invalid_dataset_fields_cannot_replace_a_readable_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("datasets.lkg");
+        let mut sets = LiveDataSetStore::new();
+        save_datasets_lkg_atomic(&path, &sets).unwrap();
+        let too_long = "s".repeat(MAX_LKG_STRING_BYTES + 1);
+        sets.apply_patch(
+            &too_long,
+            LiveDataSetKind::Domain,
+            &["a.test".to_owned()],
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            save_datasets_lkg_atomic(&path, &sets),
+            Err(LkgError::LimitExceeded(_))
+        ));
+        assert_eq!(
+            load_datasets_lkg_file(&path).unwrap(),
+            LiveDataSetStore::new()
+        );
     }
 
     #[test]
@@ -919,11 +804,10 @@ mod tests {
         assert!(!fresh_tmp.exists());
     }
 
-    #[test]
-    fn decode_lkg_rejects_inverted_port_range() {
-        let rule = RuleSpec {
+    fn test_rule() -> RuleSpec {
+        RuleSpec {
             priority: 10,
-            id: "inverted-port".to_owned(),
+            id: "test-rule".to_owned(),
             src_cidrs: Vec::new(),
             dst_cidrs: Vec::new(),
             ip_protos: vec![6],
@@ -933,8 +817,43 @@ mod tests {
             mode: RuleMode::Enforce,
             max_packets: 16,
             max_bytes: 16_384,
+        }
+    }
+
+    #[test]
+    fn writer_and_reader_agree_at_list_boundaries() {
+        let mut rule = test_rule();
+        rule.dst_ports = vec![PortRange::single(443); MAX_LKG_LIST_ITEMS];
+        rule.src_cidrs = vec!["192.0.2.0/24".to_owned(); MAX_LKG_LIST_ITEMS];
+        rule.ip_protos = vec![6; MAX_LKG_LIST_ITEMS];
+        let rules = std::slice::from_ref(&rule);
+        let bytes = encode_lkg("v1", RuleAction::Allow, rules).unwrap();
+        assert_eq!(decode_lkg(&bytes).unwrap().rules, rules);
+        let rejected = |r: &RuleSpec| {
+            assert!(matches!(
+                encode_lkg("v1", RuleAction::Allow, std::slice::from_ref(r)),
+                Err(LkgError::LimitExceeded(_))
+            ));
         };
-        let mut encoded = encode_lkg("v1", RuleAction::Allow, &[rule]);
+        rule.dst_ports.push(PortRange::single(444));
+        rejected(&rule);
+        rule.dst_ports.clear();
+        rule.src_cidrs.push("198.51.100.0/24".to_owned());
+        rejected(&rule);
+        rule.src_cidrs.clear();
+        rule.ip_protos.push(17);
+        rejected(&rule);
+        let too_many = vec![test_rule(); MAX_LKG_RULES + 1];
+        assert!(matches!(
+            encode_lkg("v1", RuleAction::Allow, &too_many),
+            Err(LkgError::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn decode_lkg_rejects_inverted_port_range() {
+        let rule = test_rule();
+        let mut encoded = encode_lkg("v1", RuleAction::Allow, &[rule]).unwrap();
         assert_eq!(
             decode_lkg(&encoded).expect("valid snapshot decodes").rules[0].dst_ports,
             vec![PortRange::new(80, 443).expect("valid range")]

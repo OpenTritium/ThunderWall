@@ -1,20 +1,23 @@
-//! Zero-thundering-herd Core 0 background scanner for L0 `ALLOW_FLOW_MAP` eviction.
+//! Coordinator-side scanner for L0 `ALLOW_FLOW_MAP` eviction.
 //!
 //! When an urgent policy update (`evict_existing = true`) is applied, Core 0 iterates
 //! `ALLOW_FLOW_MAP` in fixed-size batches, compares each established flow's compact L3/L4
 //! and fingerprint hashes (`sni_hash`, `etld1_hash`, `ja4_hash`, `app_proto_id`) against
-//! the new [`PolicySnapshot`], and atomically writes matching flows to `BLOCK_FLOW_MAP`
+//! the new [`InspectionSnapshot`], and writes matching flows to `BLOCK_FLOW_MAP`
 //! while deleting the stale `ALLOW_FLOW_MAP` entry only when `flow_gen` still matches.
 //!
 //! Non-matching flows are left completely untouched, avoiding global epoch churn and XSK
 //! thundering herds.
+//!
+//! Implicit deny lists use the same saved hashes regardless of direction.
+//! They override rule-based allows, exactly as in initial inspection.
 //!
 //! # Canonical Direction Semantics
 //!
 //! [`CanonicalFlowKey`] intentionally omits packet direction (`ep0` is simply the
 //! lexicographically smaller `(ip, port)` tuple), and [`AllowFlowVal`] does not store
 //! `is_forward`. Therefore [`run_eviction_scan`] evaluates
-//! [`PolicySnapshot::should_evict_established`] in **both** endpoint orientations
+//! [`thunderwall_policy::PolicySnapshot::should_evict_established`] in **both** endpoint orientations
 //! (`(ep0 -> ep1)` and `(ep1 -> ep0)`):
 //!
 //! - Within each orientation, `should_evict_established` enforces strict First-Match
@@ -30,11 +33,12 @@
 
 use std::num::NonZeroUsize;
 
+use crate::InspectionSnapshot;
 use thunderwall_common::{
     AllowFlowVal, AppProtoId, BlockFlowVal, CanonicalFlowKey, DomainHash, Etld1Hash,
-    FLOW_STATE_ALLOW, Ipv4Cidr, Ipv6Cidr, Ja4Hash, MonotonicSec,
+    FLOW_STATE_ALLOW, IpCidr, Ja4Hash, MonotonicSec, NO_MATCHED_RULE,
 };
-use thunderwall_policy::{EstablishedFingerprint, LiveDataSetStore, PolicySnapshot};
+use thunderwall_policy::{DenyLists, EstablishedFingerprint};
 
 /// `BlockFlowVal::reason` tag emitted for Core 0 policy-triggered established-flow evictions.
 const EVICT_BLOCK_REASON: u16 = 2;
@@ -53,7 +57,7 @@ pub struct EvictionReport {
     pub scanned: u64,
     /// Number of [`EvictMapOps::scan_allow_batch`] calls performed.
     pub batches: u64,
-    /// Entries in [`FLOW_STATE_ALLOW`] that matched an eviction-eligible `Drop` rule.
+    /// Entries in [`FLOW_STATE_ALLOW`] that matched a drop rule or reserved deny list.
     pub matched: u64,
     /// Matched entries successfully moved to `BLOCK_FLOW_MAP` and deleted from `ALLOW_FLOW_MAP`.
     pub evicted: u64,
@@ -61,28 +65,54 @@ pub struct EvictionReport {
     pub aba_skipped: u64,
 }
 
-/// Abstraction over L0 `ALLOW_FLOW_MAP` / `BLOCK_FLOW_MAP` batch operations.
-///
-/// Live Linux deployments back this with `BPF_MAP_LOOKUP_BATCH` and a `flow_gen`-checked
-/// `BPF_PROG_TYPE_SYSCALL` (or serialized) delete/block helper; unit tests supply an
-/// in-memory fake.
-pub trait EvictMapOps {
-    /// Scans up to `out.len()` entries starting at `cursor`.
-    ///
-    /// Returns `(next_cursor, count, done)`, where `count` is the number of populated
-    /// leading slots in `out` and `done == true` signals that iteration has finished.
-    fn scan_allow_batch(&mut self, cursor: u64, out: &mut [AllowEntry]) -> (u64, usize, bool);
+/// Filled prefix of the supplied buffer and the next strictly increasing
+/// cursor. None indicates end of traversal, including for an empty map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanBatch {
+    pub written: usize,
+    pub next: Option<u64>,
+}
 
-    /// Inserts `block` into `BLOCK_FLOW_MAP` and deletes `key` from `ALLOW_FLOW_MAP` only
-    /// if the current `ALLOW_FLOW_MAP` entry still has `flow_gen == expected_flow_gen`.
-    ///
-    /// Returns `false` when the entry is missing or its `flow_gen` no longer matches (ABA).
+/// Map failure after zero or more successful evictions. Previously completed
+/// operations are not rolled back.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EvictionError {
+    pub progress: EvictionReport,
+    pub reason: String,
+}
+
+impl std::fmt::Display for EvictionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "eviction stopped after {} entries ({} evicted): {}",
+            self.progress.scanned, self.progress.evicted, self.reason
+        )
+    }
+}
+
+impl std::error::Error for EvictionError {}
+
+/// Abstraction over a bounded traversal and a generation-checked conditional
+/// move. A failed operation must never be counted as an ABA skip.
+pub trait EvictMapOps {
+    /// # Errors
+    /// Returns the read failure instead of treating a partial walk as complete.
+    fn scan_allow_batch(
+        &mut self,
+        cursor: u64,
+        out: &mut [AllowEntry],
+    ) -> Result<ScanBatch, String>;
+
+    /// Returns false if the key disappeared or has a new generation.
+    /// # Errors
+    /// Returns a failure to read, insert or delete an entry.
     fn block_and_delete_if_gen_matches(
         &mut self,
         key: &CanonicalFlowKey,
         expected_flow_gen: u32,
         block: &BlockFlowVal,
-    ) -> bool;
+    ) -> Result<bool, String>;
 }
 
 /// Maps a canonical L0 [`AllowEntry`] to an [`EstablishedFingerprint`] with `ep0 -> ep1`.
@@ -90,18 +120,34 @@ pub trait EvictMapOps {
 /// Because [`CanonicalFlowKey`] does not encode initiator direction, [`run_eviction_scan`]
 /// checks both this orientation and the endpoint-swapped orientation `(ep1 -> ep0)`.
 pub const fn fingerprint_from_allow(entry: &AllowEntry) -> EstablishedFingerprint {
+    fingerprint(
+        &entry.key,
+        DomainHash::new(entry.val.sni_hash),
+        Etld1Hash::new(entry.val.etld1_hash),
+        Ja4Hash::new(entry.val.ja4_hash),
+        entry.val.app_proto_id,
+    )
+}
+
+pub(crate) const fn fingerprint(
+    key: &CanonicalFlowKey,
+    sni_hash: DomainHash,
+    etld1_hash: Etld1Hash,
+    ja4_hash: Ja4Hash,
+    app_proto_id: u16,
+) -> EstablishedFingerprint {
     EstablishedFingerprint {
-        src_ip: entry.key.ep0_ip,
-        dst_ip: entry.key.ep1_ip,
-        ip_version: entry.key.ip_version,
-        ip_proto: entry.key.ip_proto,
-        src_port: entry.key.ep0_port,
-        dst_port: entry.key.ep1_port,
-        vlan_id: entry.key.vlan_id,
-        sni_hash: DomainHash::new(entry.val.sni_hash),
-        etld1_hash: Etld1Hash::new(entry.val.etld1_hash),
-        ja4_hash: Ja4Hash::new(entry.val.ja4_hash),
-        app_proto_id: AppProtoId::from_u16(entry.val.app_proto_id),
+        src_ip: key.ep0_ip,
+        dst_ip: key.ep1_ip,
+        ip_version: key.ip_version,
+        ip_proto: key.ip_proto,
+        src_port: key.ep0_port,
+        dst_port: key.ep1_port,
+        vlan_id: key.vlan_id,
+        sni_hash,
+        etld1_hash,
+        ja4_hash,
+        app_proto_id: AppProtoId::from_u16(app_proto_id),
     }
 }
 
@@ -115,44 +161,79 @@ const fn swap_endpoints(fp: EstablishedFingerprint) -> EstablishedFingerprint {
     }
 }
 
-/// Scans `ALLOW_FLOW_MAP` in reused batches of `batch_size` entries and evicts
-/// established flows matching `snapshot`'s eviction-eligible `Enforce` `Drop` rules.
+/// Rechecks established flows against one coherent snapshot. No scan occurs
+/// for an empty eviction index unless a reserved deny list has entries.
+/// A zero block TTL sets no expiry.
 ///
-/// Note: `thunderwall-policy` exposes `should_evict_established` on [`PolicySnapshot`]
-/// (combining its `BitVectorIndex`, rule priorities, and compiled `EvictionIndex`), so
-/// this scanner accepts `&PolicySnapshot` directly.
-///
-/// When `snapshot.eviction_index().is_empty()`, returns [`EvictionReport::default`]
-/// without issuing any map scan calls. If `ops.scan_allow_batch` returns
-/// `count == 0 && !done`, the loop terminates immediately rather than spinning.
-///
-/// Setting `block_ttl_sec == 0` writes `expire_sec = 0` (no TTL expiry); otherwise
-/// `expire_sec = now_sec.saturating_add(block_ttl_sec)`.
+/// # Errors
+/// Returns partial progress on a backend failure or a stalled cursor.
 pub fn run_eviction_scan(
-    snapshot: &PolicySnapshot,
+    snapshot: &InspectionSnapshot,
     ops: &mut impl EvictMapOps,
     batch_size: NonZeroUsize,
     now_sec: u32,
     block_ttl_sec: u32,
-) -> EvictionReport {
-    run_eviction_scan_with_datasets(snapshot, None, ops, batch_size, now_sec, block_ttl_sec)
+) -> Result<EvictionReport, EvictionError> {
+    let Some(matcher) = EvictionMatcher::new(snapshot) else {
+        return Ok(EvictionReport::default());
+    };
+    scan(ops, batch_size, now_sec, block_ttl_sec, |entry| {
+        matcher.matching_drop(fingerprint_from_allow(entry))
+    })
 }
 
-/// Scans `ALLOW_FLOW_MAP` in reused batches and evicts established flows matching `snapshot`
-/// with live `DOMAIN`/`JA4` dataset resolution via `datasets`.
-pub fn run_eviction_scan_with_datasets(
-    snapshot: &PolicySnapshot,
-    datasets: Option<&LiveDataSetStore>,
+/// An implicit deny revokes the allow without attributing it to a policy rule.
+pub(crate) struct Revocation {
+    pub(crate) rule_index: Option<u32>,
+}
+
+/// L1 and L0 share the same evaluation and resolve reserved sets only once
+/// per scan. A priority exception still applies to ordinary named datasets.
+pub(crate) struct EvictionMatcher<'a> {
+    snapshot: &'a InspectionSnapshot,
+    deny: DenyLists<'a>,
+}
+
+impl<'a> EvictionMatcher<'a> {
+    pub(crate) fn new(snapshot: &'a InspectionSnapshot) -> Option<Self> {
+        let deny = snapshot.datasets.deny_lists();
+        if snapshot.policy.eviction_index().is_empty() && deny.is_empty() {
+            return None;
+        }
+        Some(Self { snapshot, deny })
+    }
+
+    pub(crate) fn matching_drop(&self, forward: EstablishedFingerprint) -> Option<Revocation> {
+        let policy = &self.snapshot.policy;
+        let datasets = Some(&self.snapshot.datasets);
+        let reverse = swap_endpoints(forward);
+        let rule = match (
+            policy.should_evict_established_with_datasets(&forward, datasets),
+            policy.should_evict_established_with_datasets(&reverse, datasets),
+        ) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => {
+                return self
+                    .deny
+                    .matches_fingerprint(forward.sni_hash, forward.etld1_hash, forward.ja4_hash)
+                    .then_some(Revocation { rule_index: None });
+            }
+        };
+        Some(Revocation {
+            rule_index: u32::try_from(rule).ok(),
+        })
+    }
+}
+
+fn scan(
     ops: &mut impl EvictMapOps,
     batch_size: NonZeroUsize,
     now_sec: u32,
     block_ttl_sec: u32,
-) -> EvictionReport {
-    let mut report = EvictionReport::default();
-    if snapshot.eviction_index().is_empty() {
-        return report;
-    }
-
+    check: impl Fn(&AllowEntry) -> Option<Revocation>,
+) -> Result<EvictionReport, EvictionError> {
+    let mut progress = EvictionReport::default();
     let mut scratch = vec![AllowEntry::default(); batch_size.get()];
     let mut cursor = 0u64;
     let expire_sec = if block_ttl_sec == 0 {
@@ -162,152 +243,127 @@ pub fn run_eviction_scan_with_datasets(
             .saturating_add(block_ttl_sec)
             .raw()
     };
-
     loop {
-        let (next_cursor, count, done) = ops.scan_allow_batch(cursor, &mut scratch);
-        report.batches = report.batches.saturating_add(1);
-        cursor = next_cursor;
-
-        let valid_count = count.min(scratch.len());
-        for entry in &scratch[..valid_count] {
-            report.scanned = report.scanned.saturating_add(1);
+        progress.batches += 1;
+        let batch = ops
+            .scan_allow_batch(cursor, &mut scratch)
+            .map_err(|reason| EvictionError { progress, reason })?;
+        if batch.written > scratch.len()
+            || batch
+                .next
+                .is_some_and(|next| next <= cursor || batch.written == 0)
+        {
+            return Err(EvictionError {
+                progress,
+                reason: "invalid scan count or cursor did not advance".to_owned(),
+            });
+        }
+        for entry in &scratch[..batch.written] {
+            progress.scanned += 1;
             if entry.val.state != FLOW_STATE_ALLOW {
                 continue;
             }
-
-            let fp_fwd = fingerprint_from_allow(entry);
-            let fp_rev = swap_endpoints(fp_fwd);
-            let matched_rule = match (
-                snapshot.should_evict_established_with_datasets(&fp_fwd, datasets),
-                snapshot.should_evict_established_with_datasets(&fp_rev, datasets),
-            ) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                (None, None) => None,
-            };
-
-            let Some(rule_id) = matched_rule else {
+            let Some(revocation) = check(entry) else {
                 continue;
             };
-            report.matched = report.matched.saturating_add(1);
-
+            progress.matched += 1;
             let block = BlockFlowVal {
                 flow_id: entry.val.sni_hash,
                 expire_sec,
-                rule_id: u32::try_from(rule_id).unwrap_or(u32::MAX),
+                rule_id: revocation.rule_index.unwrap_or(NO_MATCHED_RULE),
                 flow_gen: entry.val.flow_gen,
                 reason: EVICT_BLOCK_REASON,
                 flags: 0,
             };
-
-            if ops.block_and_delete_if_gen_matches(&entry.key, entry.val.flow_gen, &block) {
-                report.evicted = report.evicted.saturating_add(1);
-            } else {
-                report.aba_skipped = report.aba_skipped.saturating_add(1);
+            match ops.block_and_delete_if_gen_matches(&entry.key, entry.val.flow_gen, &block) {
+                Ok(true) => progress.evicted += 1,
+                Ok(false) => progress.aba_skipped += 1,
+                Err(reason) => return Err(EvictionError { progress, reason }),
             }
         }
-
-        if done || valid_count == 0 {
-            break;
-        }
-    }
-
-    report
-}
-
-fn entry_matches_stage0_targets(
-    entry: &AllowEntry,
-    cidrs_v4: &[Ipv4Cidr],
-    cidrs_v6: &[Ipv6Cidr],
-    ips_v4: &[[u8; 4]],
-) -> bool {
-    match entry.key.ip_version {
-        4 => {
-            let ep0 = [
-                entry.key.ep0_ip[0],
-                entry.key.ep0_ip[1],
-                entry.key.ep0_ip[2],
-                entry.key.ep0_ip[3],
-            ];
-            let ep1 = [
-                entry.key.ep1_ip[0],
-                entry.key.ep1_ip[1],
-                entry.key.ep1_ip[2],
-                entry.key.ep1_ip[3],
-            ];
-            ips_v4.iter().any(|ip| *ip == ep0 || *ip == ep1)
-                || cidrs_v4
-                    .iter()
-                    .any(|cidr| cidr.matches_bytes(ep0) || cidr.matches_bytes(ep1))
-        }
-        6 => cidrs_v6.iter().any(|cidr| {
-            cidr.matches_bytes(entry.key.ep0_ip) || cidr.matches_bytes(entry.key.ep1_ip)
-        }),
-        _ => false,
+        let Some(next) = batch.next else {
+            return Ok(progress);
+        };
+        cursor = next;
     }
 }
 
-/// Scans `ALLOW_FLOW_MAP` and evicts `FLOW_STATE_ALLOW` flows whose endpoints match any newly
-/// upserted Stage 0 deny CIDR or IPv4 entity-tag entry.
+/// Compile the union of the affected networks once per patch. Both
+/// endpoints of a flow then take at most two binary searches, independent
+/// of how many overlapping prefixes the control plane supplied.
+#[derive(Default)]
+struct Stage0Targets {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+fn merge_ranges<T: Copy + Ord>(ranges: &mut Vec<(T, T)>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, previous| {
+        if next.0 > previous.1 {
+            return false;
+        }
+        previous.1 = previous.1.max(next.1);
+        true
+    });
+}
+
+fn contains<T: Copy + Ord>(ranges: &[(T, T)], address: T) -> bool {
+    let end = ranges.partition_point(|&(lo, _)| lo <= address);
+    end != 0 && address <= ranges[end - 1].1
+}
+
+impl FromIterator<IpCidr> for Stage0Targets {
+    fn from_iter<I: IntoIterator<Item = IpCidr>>(targets: I) -> Self {
+        let mut index = Self::default();
+        for target in targets {
+            match target {
+                IpCidr::V4(net) => index.v4.push(net.range()),
+                IpCidr::V6(net) => index.v6.push(net.range()),
+            }
+        }
+        merge_ranges(&mut index.v4);
+        merge_ranges(&mut index.v6);
+        index
+    }
+}
+
+impl Stage0Targets {
+    fn matches(&self, key: &CanonicalFlowKey) -> bool {
+        let endpoints = [key.ep0_ip, key.ep1_ip];
+        match key.ip_version {
+            4 => endpoints
+                .iter()
+                .any(|ip| contains(&self.v4, u32::from_be_bytes([ip[0], ip[1], ip[2], ip[3]]))),
+            6 => endpoints
+                .into_iter()
+                .any(|ip| contains(&self.v6, u128::from_be_bytes(ip))),
+            _ => false,
+        }
+    }
+}
+
+/// Evict established flows whose endpoints match a surviving Stage 0
+/// upsert. IPv4 entity tags are represented as host prefixes.
+///
+/// # Errors
+/// Returns partial progress on a backend failure or a stalled cursor.
 pub fn run_stage0_dataset_eviction_scan(
-    cidrs_v4: &[Ipv4Cidr],
-    cidrs_v6: &[Ipv6Cidr],
-    ips_v4: &[[u8; 4]],
+    targets: impl IntoIterator<Item = IpCidr>,
     ops: &mut impl EvictMapOps,
     batch_size: NonZeroUsize,
     now_sec: u32,
     block_ttl_sec: u32,
-) -> EvictionReport {
-    let mut report = EvictionReport::default();
-    if cidrs_v4.is_empty() && cidrs_v6.is_empty() && ips_v4.is_empty() {
-        return report;
+) -> Result<EvictionReport, EvictionError> {
+    let index: Stage0Targets = targets.into_iter().collect();
+    if index.v4.is_empty() && index.v6.is_empty() {
+        return Ok(EvictionReport::default());
     }
-
-    let mut scratch = vec![AllowEntry::default(); batch_size.get()];
-    let mut cursor = 0u64;
-    let expire_sec = if block_ttl_sec == 0 {
-        0
-    } else {
-        MonotonicSec::new(now_sec)
-            .saturating_add(block_ttl_sec)
-            .raw()
-    };
-
-    loop {
-        let (next_cursor, count, done) = ops.scan_allow_batch(cursor, &mut scratch);
-        report.batches = report.batches.saturating_add(1);
-        cursor = next_cursor;
-
-        let valid_count = count.min(scratch.len());
-        for entry in &scratch[..valid_count] {
-            report.scanned = report.scanned.saturating_add(1);
-            if entry.val.state != FLOW_STATE_ALLOW
-                || !entry_matches_stage0_targets(entry, cidrs_v4, cidrs_v6, ips_v4)
-            {
-                continue;
-            }
-            report.matched = report.matched.saturating_add(1);
-            let block = BlockFlowVal {
-                flow_id: entry.val.sni_hash,
-                expire_sec,
-                rule_id: 0,
-                flow_gen: entry.val.flow_gen,
-                reason: EVICT_BLOCK_REASON,
-                flags: 0,
-            };
-            if ops.block_and_delete_if_gen_matches(&entry.key, entry.val.flow_gen, &block) {
-                report.evicted = report.evicted.saturating_add(1);
-            } else {
-                report.aba_skipped = report.aba_skipped.saturating_add(1);
-            }
-        }
-
-        if done || valid_count == 0 {
-            break;
-        }
-    }
-
-    report
+    scan(ops, batch_size, now_sec, block_ttl_sec, |entry| {
+        index
+            .matches(&entry.key)
+            .then_some(Revocation { rule_index: None })
+    })
 }
 
 #[cfg(test)]
@@ -315,12 +371,19 @@ mod tests {
     use std::collections::HashMap;
 
     use thunderwall_common::hash::fnv1a_64_ascii_lower;
-    use thunderwall_common::{FLOW_STATE_CLOSING, FLOW_STATE_PROBING};
-    use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
+    use thunderwall_common::{FLOW_STATE_CLOSING, FLOW_STATE_PROBING, Ipv4Cidr, Ipv6Cidr};
+    use thunderwall_policy::{LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
     use super::*;
 
+    #[derive(Clone, Copy)]
+    enum Failure {
+        Scan,
+        Move,
+    }
+
     struct FakeMap {
+        fail_on_second: Option<Failure>,
         order: Vec<CanonicalFlowKey>,
         entries: HashMap<CanonicalFlowKey, AllowFlowVal>,
         blocked: HashMap<CanonicalFlowKey, BlockFlowVal>,
@@ -348,16 +411,27 @@ mod tests {
                 before_block_key: None,
                 before_block_new_gen: 0,
                 stuck_empty: false,
+                fail_on_second: None,
                 scan_calls: 0,
             }
         }
     }
 
     impl EvictMapOps for FakeMap {
-        fn scan_allow_batch(&mut self, cursor: u64, out: &mut [AllowEntry]) -> (u64, usize, bool) {
+        fn scan_allow_batch(
+            &mut self,
+            cursor: u64,
+            out: &mut [AllowEntry],
+        ) -> Result<ScanBatch, String> {
             self.scan_calls += 1;
+            if matches!(self.fail_on_second, Some(Failure::Scan)) && self.scan_calls == 2 {
+                return Err("read failed".into());
+            }
             if self.stuck_empty {
-                return (cursor, 0, false);
+                return Ok(ScanBatch {
+                    written: 0,
+                    next: Some(cursor),
+                });
             }
 
             let start = usize::try_from(cursor).unwrap_or(self.order.len());
@@ -372,7 +446,10 @@ mod tests {
                 }
             }
             let done = idx >= self.order.len();
-            (idx as u64, written, done)
+            Ok(ScanBatch {
+                written,
+                next: (!done).then_some(idx as u64),
+            })
         }
 
         fn block_and_delete_if_gen_matches(
@@ -380,8 +457,11 @@ mod tests {
             key: &CanonicalFlowKey,
             expected_flow_gen: u32,
             block: &BlockFlowVal,
-        ) -> bool {
+        ) -> Result<bool, String> {
             self.block_calls.push(*key);
+            if matches!(self.fail_on_second, Some(Failure::Move)) && self.block_calls.len() == 2 {
+                return Err("move failed".into());
+            }
             if self.before_block_key == Some(*key) {
                 self.before_block_key = None;
                 if let Some(live) = self.entries.get_mut(key) {
@@ -390,14 +470,14 @@ mod tests {
             }
 
             let Some(live) = self.entries.get(key) else {
-                return false;
+                return Ok(false);
             };
             if live.flow_gen != expected_flow_gen {
-                return false;
+                return Ok(false);
             }
             self.entries.remove(key);
             self.blocked.insert(*key, *block);
-            true
+            Ok(true)
         }
     }
 
@@ -526,12 +606,13 @@ mod tests {
 
         let mut map = FakeMap::new(vec![exact, wild, ja4, allowed, benign]);
         let report = run_eviction_scan(
-            &snapshot,
+            &InspectionSnapshot::from(snapshot),
             &mut map,
             NonZeroUsize::new(2).unwrap(),
             1_000,
             300,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             report,
@@ -591,7 +672,14 @@ mod tests {
         assert_eq!(entry.0.ep1_ip[..4], [198, 51, 100, 42]);
 
         let mut map = FakeMap::new(vec![entry]);
-        let report = run_eviction_scan(&snapshot, &mut map, NonZeroUsize::new(4).unwrap(), 500, 0);
+        let report = run_eviction_scan(
+            &InspectionSnapshot::from(snapshot),
+            &mut map,
+            NonZeroUsize::new(4).unwrap(),
+            500,
+            0,
+        )
+        .unwrap();
 
         assert_eq!(
             report,
@@ -627,11 +715,62 @@ mod tests {
             3,
         );
         let mut map = FakeMap::new(vec![entry]);
-        let report = run_eviction_scan(&snapshot, &mut map, NonZeroUsize::new(4).unwrap(), 500, 60);
+        let report = run_eviction_scan(
+            &InspectionSnapshot::from(snapshot),
+            &mut map,
+            NonZeroUsize::new(4).unwrap(),
+            500,
+            60,
+        )
+        .unwrap();
 
         assert_eq!(report.matched, 0);
         assert_eq!(report.evicted, 0);
         assert!(map.entries.contains_key(&entry.0));
+    }
+
+    #[test]
+    fn backend_errors_keep_partial_progress_without_counting_an_aba_skip() {
+        let items = multi_batch_entries();
+        for (failure, reason, processed) in [
+            (Failure::Scan, "read failed", 1),
+            (Failure::Move, "move failed", 2),
+        ] {
+            let mut map = FakeMap::new(items.to_vec());
+            map.fail_on_second = Some(failure);
+            let err = scan(&mut map, NonZeroUsize::MIN, 1, 60, |_| {
+                Some(Revocation {
+                    rule_index: Some(7),
+                })
+            })
+            .unwrap_err();
+            assert_eq!(err.reason, reason);
+            assert_eq!(
+                err.progress,
+                EvictionReport {
+                    batches: 2,
+                    scanned: processed,
+                    matched: processed,
+                    evicted: 1,
+                    aba_skipped: 0,
+                }
+            );
+            assert!(map.blocked.contains_key(&items[0].0));
+            assert!(map.entries.contains_key(&items[1].0));
+            assert_eq!(map.blocked.len(), 1);
+
+            // A fresh traversal finishes the remaining entries after the
+            // transient failure. It must not evict the first key twice.
+            map.fail_on_second = None;
+            let retry = scan(&mut map, NonZeroUsize::MIN, 2, 60, |_| {
+                Some(Revocation {
+                    rule_index: Some(7),
+                })
+            })
+            .unwrap();
+            assert_eq!(retry.evicted as usize, items.len() - 1);
+            assert!(map.entries.is_empty());
+        }
     }
 
     #[test]
@@ -659,7 +798,14 @@ mod tests {
         map.before_block_key = Some(entry.0);
         map.before_block_new_gen = 8;
 
-        let report = run_eviction_scan(&snapshot, &mut map, NonZeroUsize::new(4).unwrap(), 100, 60);
+        let report = run_eviction_scan(
+            &InspectionSnapshot::from(snapshot),
+            &mut map,
+            NonZeroUsize::new(4).unwrap(),
+            100,
+            60,
+        )
+        .unwrap();
 
         assert_eq!(
             report,
@@ -709,7 +855,14 @@ mod tests {
         closing.1.state = FLOW_STATE_CLOSING;
 
         let mut map = FakeMap::new(vec![probing, closing]);
-        let report = run_eviction_scan(&snapshot, &mut map, NonZeroUsize::new(4).unwrap(), 10, 60);
+        let report = run_eviction_scan(
+            &InspectionSnapshot::from(snapshot),
+            &mut map,
+            NonZeroUsize::new(4).unwrap(),
+            10,
+            60,
+        )
+        .unwrap();
 
         assert_eq!(report.scanned, 2);
         assert_eq!(report.matched, 0);
@@ -733,7 +886,15 @@ mod tests {
         let mut map = FakeMap::new(Vec::new());
         map.stuck_empty = true;
 
-        let report = run_eviction_scan(&snapshot, &mut map, NonZeroUsize::MIN, 10, 60);
+        let report = run_eviction_scan(
+            &InspectionSnapshot::from(snapshot),
+            &mut map,
+            NonZeroUsize::MIN,
+            10,
+            60,
+        )
+        .unwrap_err()
+        .progress;
 
         assert_eq!(
             report,
@@ -771,52 +932,98 @@ mod tests {
         );
         let mut map = FakeMap::new(vec![entry]);
 
-        let report = run_eviction_scan(&snapshot, &mut map, NonZeroUsize::new(4).unwrap(), 10, 60);
+        let report = run_eviction_scan(
+            &InspectionSnapshot::from(snapshot),
+            &mut map,
+            NonZeroUsize::new(4).unwrap(),
+            10,
+            60,
+        )
+        .unwrap();
 
         assert_eq!(report, EvictionReport::default());
         assert_eq!(map.scan_calls, 0);
     }
 
-    #[test]
-    fn run_eviction_scan_with_datasets_evicts_in_dataset_and_respects_allow() {
+    fn revoked_sets(domains: &str, ja4: &str) -> LiveDataSetStore {
+        use thunderwall_policy::LiveDataSetKind;
         let mut datasets = LiveDataSetStore::new();
         datasets
             .apply_patch(
-                "domain_deny",
-                thunderwall_policy::LiveDataSetKind::Domain,
-                &["evil.example".to_owned(), "*.bad.org".to_owned()],
+                domains,
+                LiveDataSetKind::Domain,
+                &["exact.bad.org".into(), "*.evil.com".into()],
                 &[],
-                false,
+                true,
             )
             .unwrap();
         datasets
             .apply_patch(
-                "ja4_deny",
-                thunderwall_policy::LiveDataSetKind::Ja4,
-                &["t13d1516h2_bad_fp".to_owned()],
+                ja4,
+                LiveDataSetKind::Ja4,
+                &["t13d1516h2_8daaf6152771_b186095e22b6".into()],
                 &[],
-                false,
+                true,
             )
             .unwrap();
+        datasets
+    }
 
+    #[test]
+    fn implicit_denies_apply_to_stored_fingerprints_without_cel_rules() {
+        let datasets = revoked_sets("domain_deny", "ja4_deny");
+        let snapshot = PolicyCompiler::compile(&[], RuleAction::Allow).unwrap();
+        let mut entries = multi_batch_entries().to_vec();
+        for (port, sni) in [(52001, "evil.com"), (52002, "")] {
+            entries.push(make_entry(
+                ([10, 0, 0, 7], port),
+                ([192, 0, 2, 7], 443),
+                sni,
+                if sni.is_empty() { "" } else { "evil.com" },
+                "",
+                999,
+            ));
+        }
+        let mut map = FakeMap::new(entries.clone());
+        let report = run_eviction_scan(
+            &InspectionSnapshot::new(snapshot, datasets),
+            &mut map,
+            NonZeroUsize::MIN,
+            10,
+            60,
+        )
+        .unwrap();
+        assert_eq!(report.evicted, 4);
+        for (i, (key, _)) in entries.iter().enumerate() {
+            if i < 4 {
+                assert_eq!(map.blocked[key].rule_id, NO_MATCHED_RULE);
+            } else {
+                assert!(map.entries.contains_key(key));
+            }
+        }
+    }
+
+    #[test]
+    fn named_dataset_rules_respect_a_higher_priority_allow() {
+        let datasets = revoked_sets("revoked_names", "revoked_ja4");
         let snapshot = PolicyCompiler::compile(
             &[
                 rule(
                     1,
                     "allow-safe",
-                    r#"tls.sni == "safe.bad.org""#,
+                    r#"tls.sni == "safe.evil.com""#,
                     RuleAction::Allow,
                 ),
                 rule(
                     10,
                     "drop-dom-ds",
-                    r#"tls.sni.inDataSet("domain_deny")"#,
+                    r#"tls.sni.inDataSet("revoked_names")"#,
                     RuleAction::Drop,
                 ),
                 rule(
                     20,
                     "drop-ja4-ds",
-                    r#"tls.ja4.inDataSet("ja4_deny")"#,
+                    r#"tls.ja4.inDataSet("revoked_ja4")"#,
                     RuleAction::Drop,
                 ),
             ],
@@ -824,62 +1031,83 @@ mod tests {
         )
         .expect("compile");
 
-        let e_exact = make_entry(
-            ([10, 0, 0, 1], 41001),
-            ([198, 51, 100, 1], 443),
-            "evil.example",
-            "evil.example",
-            "",
-            1,
-        );
-        let e_wild = make_entry(
-            ([10, 0, 0, 2], 41002),
-            ([198, 51, 100, 2], 443),
-            "sub.bad.org",
-            "bad.org",
-            "",
-            1,
-        );
-        let e_allow = make_entry(
-            ([10, 0, 0, 3], 41003),
-            ([198, 51, 100, 3], 443),
-            "safe.bad.org",
-            "bad.org",
-            "",
-            1,
-        );
-        let e_ja4 = make_entry(
-            ([10, 0, 0, 4], 41004),
-            ([198, 51, 100, 4], 443),
-            "innocent.example",
-            "innocent.example",
-            "t13d1516h2_bad_fp",
-            1,
-        );
-        let e_ok = make_entry(
-            ([10, 0, 0, 5], 41005),
-            ([198, 51, 100, 5], 443),
-            "good.example",
-            "good.example",
-            "",
-            1,
-        );
-
+        let [e_exact, e_wild, e_ja4, e_allow, e_ok] = multi_batch_entries();
         let mut map = FakeMap::new(vec![e_exact, e_wild, e_allow, e_ja4, e_ok]);
         let (batch2, batch4) = (NonZeroUsize::new(2).unwrap(), NonZeroUsize::new(4).unwrap());
         // Without datasets, InDataSet evaluates to Unknown -> nothing evicted.
         assert_eq!(
-            run_eviction_scan_with_datasets(&snapshot, None, &mut map, batch4, 10, 60).evicted,
+            run_eviction_scan(
+                &InspectionSnapshot::from(snapshot.clone()),
+                &mut map,
+                batch4,
+                10,
+                60
+            )
+            .unwrap()
+            .evicted,
             0
         );
-        let report =
-            run_eviction_scan_with_datasets(&snapshot, Some(&datasets), &mut map, batch2, 10, 60);
+        let report = run_eviction_scan(
+            &InspectionSnapshot::new(snapshot, datasets),
+            &mut map,
+            batch2,
+            10,
+            60,
+        )
+        .unwrap();
         assert_eq!(report.evicted, 3);
         assert!(map.blocked.contains_key(&e_exact.0));
         assert!(map.blocked.contains_key(&e_wild.0));
         assert!(map.blocked.contains_key(&e_ja4.0));
         assert!(!map.blocked.contains_key(&e_allow.0));
         assert!(!map.blocked.contains_key(&e_ok.0));
+    }
+
+    #[test]
+    fn stage0_interval_union_matches_linear_lookup_at_prefix_boundaries() {
+        let mut targets = Vec::new();
+        for n in 0..=u8::MAX {
+            targets.push(IpCidr::V4(Ipv4Cidr::new([192, n, n, n], 24).unwrap()));
+            targets.push(IpCidr::V6(Ipv6Cidr::new([n; 16], 120).unwrap()));
+        }
+        for s in [
+            "192.0.0.0/9",
+            "192.1.0.0/16",
+            "192.0.0.0/9",
+            "255.255.255.255/32",
+            "ffff::/16",
+        ] {
+            targets.push(IpCidr::parse(s).unwrap());
+        }
+        let index: Stage0Targets = targets.iter().copied().collect();
+        for &cidr in &targets {
+            match cidr {
+                IpCidr::V4(net) => {
+                    let (lo, hi) = net.range();
+                    for ip in [lo.saturating_sub(1), lo, hi, hi.saturating_add(1)] {
+                        let addr = std::net::IpAddr::V4(ip.into());
+                        assert_eq!(
+                            contains(&index.v4, ip),
+                            targets.iter().any(|c| c.contains(addr))
+                        );
+                    }
+                }
+                IpCidr::V6(net) => {
+                    let (lo, hi) = net.range();
+                    for ip in [lo.saturating_sub(1), lo, hi, hi.saturating_add(1)] {
+                        let addr = std::net::IpAddr::V6(ip.into());
+                        assert_eq!(
+                            contains(&index.v6, ip),
+                            targets.iter().any(|c| c.contains(addr))
+                        );
+                    }
+                }
+            }
+        }
+        targets.extend([IpCidr::V4(Ipv4Cidr::ALL), IpCidr::V6(Ipv6Cidr::ALL)]);
+        let index: Stage0Targets = targets.into_iter().collect();
+        assert_eq!(index.v4, [(0, u32::MAX)]);
+        assert_eq!(index.v6, [(0, u128::MAX)]);
     }
 
     #[test]
@@ -925,28 +1153,25 @@ mod tests {
         let e_clean = make_entry(([10, 0, 0, 9], 40009), ([1, 1, 1, 1], 443), "", "", "", 1);
         let mut map = FakeMap::new(vec![e_v4_ip, e_v4_cidr, e_v6, e_clean]);
 
-        let empty = run_stage0_dataset_eviction_scan(
-            &[],
-            &[],
-            &[],
-            &mut map,
-            NonZeroUsize::new(4).unwrap(),
-            10,
-            60,
-        );
+        let empty =
+            run_stage0_dataset_eviction_scan([], &mut map, NonZeroUsize::new(4).unwrap(), 10, 60)
+                .unwrap();
         assert_eq!(empty, EvictionReport::default());
         assert_eq!(map.scan_calls, 0);
 
         let v6_prefix = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let report = run_stage0_dataset_eviction_scan(
-            &[Ipv4Cidr::new([198, 51, 100, 0], 24).unwrap()],
-            &[Ipv6Cidr::new(v6_prefix, 32).unwrap()],
-            &[[203, 0, 113, 9]],
+            [
+                IpCidr::V4(Ipv4Cidr::new([198, 51, 100, 0], 24).unwrap()),
+                IpCidr::V6(Ipv6Cidr::new(v6_prefix, 32).unwrap()),
+                IpCidr::V4(Ipv4Cidr::new([203, 0, 113, 9], 32).unwrap()),
+            ],
             &mut map,
             NonZeroUsize::new(2).unwrap(),
             10,
             60,
-        );
+        )
+        .unwrap();
         assert_eq!(report.evicted, 3);
         assert!(map.blocked.contains_key(&e_v4_ip.0));
         assert!(map.blocked.contains_key(&e_v4_cidr.0));

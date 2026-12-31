@@ -22,12 +22,15 @@ Usage: ./scripts/kvm-e2e.sh
 Runs all 6 live Debian 13 KVM verification scenarios against a snapshot boot:
   1. tw-wasm-pack build/verify + 0644 permissions across all 10 Tier B plugins
   2. Linux 6.12 BPF verifier + XDP_DRV attach + BPF_PROG_TYPE_SYSCALL + unpin
+     + split IPv4 fragments across two queues with tc and check TX ownership
   3. SIGKILL Fail-Open survival + zero-detach hot-restart (reused=23/replaced)
+     + RPC snapshot, dataset publication and LKG recovery after restart
      + hyper /healthz & /metrics + thunderwall-l2 eager 413 & /v1/ban override
   4. Live TCP L0 ALLOW_FLOW_MAP offload + --watch-dir @evict_existing true
      atomic SyscallEvictProg eviction + --send-rst
   5. Live Tier B Wasm AOT plugin (socks5.cwasm) allow/block inspection
   6. --mode host/side-router loopback rejection + --print-nft + live NFQUEUE bind
+     + managed table lifecycle and UDP revalidation when nft is installed
 EOF
   exit 0
 fi
@@ -108,6 +111,8 @@ scp -q "${SCP_OPTS[@]}" \
   "${LOADER_BIN}" \
   "${L2_BIN}" \
   "${PACK_BIN}" \
+  "${ROOT_DIR}/scripts/kvm/check_snapshot.py" \
+  "${ROOT_DIR}/scripts/kvm/check_nfqueue.py" \
   "${EBPF_OBJ}" \
   root@127.0.0.1:/tmp/tw-e2e/
 scp -q "${SCP_OPTS[@]}" "${PLUGINS_DIR}"/*.wat root@127.0.0.1:/tmp/tw-e2e/plugins/
@@ -155,6 +160,21 @@ stop_bg() {
   fi
 }
 
+check_failed_start() {
+  local backend="$1"
+  local log="/tmp/tw-e2e/start-$backend.log"
+  shift
+  # This VM has CPUs 0 and 1. Binding the second queue to CPU 7 fails in
+  # the worker thread, after the parent's socket setup has succeeded.
+  if /tmp/tw-e2e/thunderwall-loader "$@" --queues 2 --cpus 0,7 --max-seconds 1 >"$log" 2>&1 ||
+    grep -q "^READY " "$log" || ! grep -qE "initialization: pin (nfq )?worker 1" "$log"; then
+    cat "$log" >&2
+    echo "FAIL: $backend did not reject partial worker startup" >&2
+    return 1
+  fi
+  echo "START_REJECTED_OK backend=$backend failed_queue=1"
+}
+
 cleanup_veth() {
   ip netns del ns_a 2>/dev/null || true
   ip netns del ns_b 2>/dev/null || true
@@ -173,11 +193,14 @@ remote_cleanup() {
 trap remote_cleanup EXIT
 
 setup_veth_pair() {
+  local queues="${1:-1}"
   cleanup_veth
   ip netns add ns_a
   ip netns add ns_b
-  ip link add tw_a type veth peer name veth_a
-  ip link add tw_b type veth peer name veth_b
+  for side in a b; do
+    ip link add "tw_$side" numtxqueues "$queues" numrxqueues "$queues" \
+      type veth peer name "veth_$side" numtxqueues "$queues" numrxqueues "$queues"
+  done
   ip link set veth_a netns ns_a
   ip link set veth_b netns ns_b
   ip netns exec ns_a sysctl -qw net.ipv6.conf.all.disable_ipv6=1
@@ -213,9 +236,25 @@ for f in /tmp/tw-e2e/cwasm/*.cwasm /tmp/tw-e2e/cwasm/manifest.sha256; do
 done
 echo "SCENARIO1_WASM_PACK_OK"
 
-setup_veth_pair
+setup_veth_pair 2
 
-echo "--- Scenario 2: XDP_DRV verifier + BPF_PROG_TYPE_SYSCALL + SIGTERM unpin ---"
+echo "--- Scenario 2: XDP_DRV verifier + BPF_PROG_TYPE_SYSCALL + cross-queue fragments + SIGTERM unpin ---"
+check_failed_start xdp --mode inline --bpf-obj /tmp/tw-e2e/thunderwall-ebpf \
+  --iface-a tw_a --iface-b tw_b --xdp-mode drv \
+  --pin-dir /sys/fs/bpf/tw_w6_start --unpin-on-exit
+# Avoid ARP forwarding through veth's native XDP peer. Queue 1 receives
+# only the first fragment of each request (MF set, zero offset).
+mac_a="$(ip netns exec ns_a cat /sys/class/net/veth_a/address)"
+mac_b="$(ip netns exec ns_b cat /sys/class/net/veth_b/address)"
+ip netns exec ns_a ip neigh replace 10.222.0.2 lladdr "$mac_b" nud permanent dev veth_a
+ip netns exec ns_b ip neigh replace 10.222.0.1 lladdr "$mac_a" nud permanent dev veth_b
+for side in a b; do
+  ip netns exec "ns_$side" tc qdisc add dev "veth_$side" clsact
+  ip netns exec "ns_$side" tc filter add dev "veth_$side" egress protocol ip pref 20 \
+    matchall action skbedit queue_mapping 0
+done
+ip netns exec ns_a tc filter add dev veth_a egress protocol ip pref 10 \
+  u32 match u16 0x2000 0x3fff at 6 action skbedit queue_mapping 1
 rm -rf /sys/fs/bpf/tw_w6_drv /tmp/tw-e2e/s2.log
 /tmp/tw-e2e/thunderwall-loader \
   --mode inline \
@@ -223,7 +262,8 @@ rm -rf /sys/fs/bpf/tw_w6_drv /tmp/tw-e2e/s2.log
   --iface-a tw_a --iface-b tw_b \
   --xdp-mode drv \
   --pin-dir /sys/fs/bpf/tw_w6_drv --unpin-on-exit \
-  --queues 1 \
+  --queues 2 --frag-worker \
+  --rpc-uds /tmp/tw-e2e/tw.sock --token-admin test-rpc-token \
   >/tmp/tw-e2e/s2.log 2>&1 &
 LOADER_PID=$!
 wait_for_log /tmp/tw-e2e/s2.log "^READY " "${LOADER_PID}"
@@ -231,12 +271,15 @@ grep -q "BPF_MAPS .*pinned=23 reused=0 created=23" /tmp/tw-e2e/s2.log
 grep -q "EVICT_PROG mode=bpf_syscall" /tmp/tw-e2e/s2.log
 grep -q "XDP_LINK iface=tw_a action=attached mode=Driver" /tmp/tw-e2e/s2.log
 grep -q "XDP_LINK iface=tw_b action=attached mode=Driver" /tmp/tw-e2e/s2.log
+ip netns exec ns_a ping -c 3 -i 0.2 -M dont -s 3000 -W 2 10.222.0.2
+python3 /tmp/tw-e2e/check_snapshot.py fragments
 stop_bg LOADER_PID
 grep -q "STOP reason=signal" /tmp/tw-e2e/s2.log
 [[ -z "$(ls -A /sys/fs/bpf/tw_w6_drv/maps 2>/dev/null || true)" ]]
 [[ -z "$(ls -A /sys/fs/bpf/tw_w6_drv/links 2>/dev/null || true)" ]]
 echo "SCENARIO2_XDP_DRV_OK"
 
+setup_veth_pair
 echo "--- Scenario 3: SIGKILL Fail-Open + hot-restart reused=23/replaced + hyper + L2 413/ban ---"
 rm -rf /sys/fs/bpf/tw_w6_hot /tmp/tw-e2e/tw.sock /tmp/tw-e2e/s3a.log /tmp/tw-e2e/s3b.log /tmp/tw-e2e/l2.log
 /tmp/tw-e2e/thunderwall-loader \
@@ -245,6 +288,7 @@ rm -rf /sys/fs/bpf/tw_w6_hot /tmp/tw-e2e/tw.sock /tmp/tw-e2e/s3a.log /tmp/tw-e2e
   --iface-a tw_a --iface-b tw_b \
   --xdp-mode skb \
   --pin-dir /sys/fs/bpf/tw_w6_hot \
+  --lkg-dir /tmp/tw-e2e/lkg \
   --queues 1 \
   --rpc-uds /tmp/tw-e2e/tw.sock \
   --metrics-bind 127.0.0.1:19100 \
@@ -266,6 +310,8 @@ with urllib.request.urlopen("http://127.0.0.1:19100/metrics", timeout=3) as r:
     assert "thunderwall_" in body, "missing thunderwall_ metrics"
     print("METRICS", r.status, "lines=" + str(len(body.splitlines())))
 PY
+
+python3 /tmp/tw-e2e/check_snapshot.py publish
 
 ip netns exec ns_a ping -I 10.222.0.1 -c 3 -W 2 10.222.0.2 >/dev/null
 ip netns exec ns_a ping -I 10.222.0.11 -c 2 -W 2 10.222.0.2 >/dev/null
@@ -347,6 +393,9 @@ rm -f /tmp/tw-e2e/tw.sock
   --iface-a tw_a --iface-b tw_b \
   --xdp-mode skb \
   --pin-dir /sys/fs/bpf/tw_w6_hot \
+  --lkg-dir /tmp/tw-e2e/lkg \
+  --rpc-uds /tmp/tw-e2e/tw.sock \
+  --token-admin test-rpc-token \
   --unpin-on-exit \
   --queues 1 \
   >/tmp/tw-e2e/s3b.log 2>&1 &
@@ -355,6 +404,7 @@ wait_for_log /tmp/tw-e2e/s3b.log "^READY " "${LOADER_PID}"
 grep -q "BPF_MAPS .*pinned=23 reused=23 created=0" /tmp/tw-e2e/s3b.log
 grep -q "XDP_LINK iface=tw_a action=replaced" /tmp/tw-e2e/s3b.log
 grep -q "XDP_LINK iface=tw_b action=replaced" /tmp/tw-e2e/s3b.log
+python3 /tmp/tw-e2e/check_snapshot.py restored
 ip netns exec ns_a ping -I 10.222.0.1 -c 2 -W 1 10.222.0.2 >/dev/null
 if ip netns exec ns_a ping -I 10.222.0.11 -c 2 -W 1 10.222.0.2 >/dev/null 2>&1; then
   echo "FAIL: banned IP 10.222.0.11 escaped after hot restart!" >&2
@@ -544,6 +594,7 @@ stop_bg LOADER_PID
 echo "SCENARIO5_WASM_SOCKS5_OK"
 
 echo "--- Scenario 6: NFQUEUE loopback rejection + --print-nft + live host bind ---"
+check_failed_start nfqueue --mode host
 if /tmp/tw-e2e/thunderwall-loader --mode host --iface lo --print-nft >/dev/null 2>&1; then
   echo "FAIL: --mode host --iface lo was unexpectedly accepted!" >&2
   exit 1
@@ -559,26 +610,46 @@ if grep -q 'iifname != "lo"' <<<"${nft_out}"; then
   exit 1
 fi
 
-rm -f /tmp/tw-e2e/s6.log
-/tmp/tw-e2e/thunderwall-loader --mode host --allow-mgmt-port 22 >/tmp/tw-e2e/s6.log 2>&1 &
+rm -f /tmp/tw-e2e/s6.log /tmp/tw-e2e/tw.sock
+/tmp/tw-e2e/thunderwall-loader --mode host --allow-mgmt-port 22 \
+  --rpc-uds /tmp/tw-e2e/tw.sock --token-admin test-rpc-token >/tmp/tw-e2e/s6.log 2>&1 &
 HOST_PID=$!
 wait_for_log /tmp/tw-e2e/s6.log "^READY mode=host " "${HOST_PID}"
+python3 /tmp/tw-e2e/check_snapshot.py external-nft
 stop_bg HOST_PID
 grep -q "STOP reason=signal" /tmp/tw-e2e/s6.log
 
 if command -v nft >/dev/null 2>&1; then
-  rm -f /tmp/tw-e2e/s6-nft.log
-  /tmp/tw-e2e/thunderwall-loader --mode host --allow-mgmt-port 22 --manage-nft --nft-table tw_w6_host >/tmp/tw-e2e/s6-nft.log 2>&1 &
+  # Each packet comes from a namespace isolated from the guest's SSH route.
+  # Reuse the same UDP tuple across publication to exercise both conntrack
+  # generation rollover and the worker's local allow cache.
+  setup_veth_pair
+  ip addr add 10.222.0.254/24 dev tw_a
+  mkdir -p /tmp/tw-e2e/watch_nfq
+  printf '# allow initially\n' >/tmp/tw-e2e/watch_nfq/rules.conf
+  /tmp/tw-e2e/thunderwall-loader --mode host --iface tw_a --queues 2 \
+    --allow-mgmt-port 22 --manage-nft --nft-table tw_w6_host \
+    --watch-dir /tmp/tw-e2e/watch_nfq >/tmp/tw-e2e/s6-nft.log 2>&1 &
   HOST_PID=$!
   wait_for_log /tmp/tw-e2e/s6-nft.log "^READY mode=host " "${HOST_PID}"
-  nft list table inet tw_w6_host >/dev/null
+  before="$(nft list table inet tw_w6_host)"
+  python3 -u /tmp/tw-e2e/check_nfqueue.py serve >/tmp/tw-e2e/s6-server.log &
+  SRV_PID=$!
+  wait_for_log /tmp/tw-e2e/s6-server.log "^READY" "${SRV_PID}"
+  ip netns exec ns_a python3 /tmp/tw-e2e/check_nfqueue.py check
+  after="$(nft list table inet tw_w6_host)"
+  [[ "$before" != "$after" ]]
+  stop_bg SRV_PID
+  # Timeout alone could be caused by a lost response after successful delivery.
+  [[ "$(cat /tmp/tw-e2e/s6-server.log)" == $'READY\nbefore\ncontrol' ]]
+  echo "S6_NFQUEUE_UDP_OK queues=2 reused_tuple=blocked control=allowed"
   stop_bg HOST_PID
   if nft list table inet tw_w6_host >/dev/null 2>&1; then
     echo "FAIL: nft table tw_w6_host persisted after SIGTERM!" >&2
     exit 1
   fi
 else
-  echo "NOTE: nft binary absent in image; skipped --manage-nft table lifecycle test"
+  echo "NOTE: nft binary absent in image; skipped managed table and UDP verdict tests"
 fi
 echo "SCENARIO6_NFQUEUE_HOST_OK"
 echo "KVM_E2E_ALL_PASS"

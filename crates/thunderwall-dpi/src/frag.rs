@@ -256,6 +256,9 @@ impl IpFragReasm {
     ///
     /// Returns the number of expired slots freed.
     pub fn reap_expired(&mut self, now_ms: u64) -> usize {
+        if self.active_count == 0 {
+            return 0;
+        }
         let mut reaped = 0;
         for idx in 0..self.slots.len() {
             let expired = self.slots[idx]

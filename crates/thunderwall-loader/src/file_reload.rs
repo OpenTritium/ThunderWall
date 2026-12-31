@@ -10,8 +10,10 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::net::Ipv4Addr;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use thunderwall_api::Stage0Patch;
 
 use thunderwall_api::{DirSnapshot, FileWatchConfig};
 use thunderwall_policy::{
@@ -21,34 +23,76 @@ use thunderwall_policy::{
 const RULES_FILE_NAME: &str = "rules.conf";
 const IP_TAG_V4_FILE_NAME: &str = "ip_tag_v4.list";
 const STAGE0_DENY_FILE_NAME: &str = "stage0_deny.list";
-const DEFAULT_IP_TAG: u32 = 1;
 const DEFAULT_MAX_PACKETS: u32 = 16;
 const DEFAULT_MAX_BYTES: u32 = 16_384;
 
 /// Parsed contents of `rules.conf` ready for atomic swap onto the L1 pipeline.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ParsedRulesFile {
     pub evict_existing: bool,
     pub default_action: RuleAction,
     pub snapshot: PolicySnapshot,
 }
 
-/// Incremental `(upserts, deletes)` update for `ip_tag_v4.list`.
-pub type IpTagV4Delta = (Vec<([u8; 4], u32)>, Vec<[u8; 4]>);
-
 /// Incremental changes produced by a single [`DirReloader::poll`] tick.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct FileReloadEvent {
     pub rules: Option<ParsedRulesFile>,
-    pub ip_tag_v4: Option<IpTagV4Delta>,
-    pub stage0_deny: Option<(Vec<String>, Vec<String>)>,
+    pub datasets: Vec<Stage0Patch>,
     pub warnings: Vec<String>,
 }
 
 impl FileReloadEvent {
     /// Returns `true` when no tracked rules or dataset updates are present.
     pub fn is_empty(&self) -> bool {
-        self.rules.is_none() && self.ip_tag_v4.is_none() && self.stage0_deny.is_none()
+        self.rules.is_none() && self.datasets.is_empty()
+    }
+}
+
+/// Acknowledge each file separately. A failed map update must never replay
+/// an already committed policy, or lose the keys that may need repair.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ReloadAck {
+    pub rules: bool,
+    pub ip_tag_v4: bool,
+    pub stage0_deny: bool,
+}
+
+/// Ties an acknowledgement to exactly one poll. Dropping the handle without
+/// acknowledging leaves all changes pending for the next poll.
+#[derive(Debug)]
+#[must_use]
+pub struct PendingReload<'a>(&'a mut DirReloader);
+
+impl PendingReload<'_> {
+    pub fn event(&self) -> &FileReloadEvent {
+        &self.0.pending
+    }
+
+    /// Returns true when all pending changes have been applied.
+    pub fn acknowledge(self, applied: ReloadAck) -> bool {
+        let r = self.0;
+        if applied.rules {
+            r.pending.rules = None;
+        }
+        r.pending.datasets.retain(|patch| match patch {
+            Stage0Patch::IpTagV4 { upserts, deletes } if applied.ip_tag_v4 => {
+                r.prev_ip_tags.extend(upserts.iter().copied());
+                for key in deletes {
+                    r.prev_ip_tags.remove(key);
+                }
+                false
+            }
+            Stage0Patch::Deny { upserts, deletes } if applied.stage0_deny => {
+                r.prev_deny_cidrs.extend(upserts.iter().copied());
+                for key in deletes {
+                    r.prev_deny_cidrs.remove(key);
+                }
+                false
+            }
+            _ => true,
+        });
+        r.pending.is_empty()
     }
 }
 
@@ -57,8 +101,9 @@ impl FileReloadEvent {
 pub struct DirReloader {
     watch_cfg: FileWatchConfig,
     snapshot: DirSnapshot,
-    prev_ip_tags: BTreeMap<[u8; 4], u32>,
-    prev_deny_cidrs: BTreeSet<String>,
+    pending: FileReloadEvent,
+    prev_ip_tags: BTreeMap<[u8; 4], NonZeroU32>,
+    prev_deny_cidrs: BTreeSet<IpCidr>,
 }
 
 impl DirReloader {
@@ -87,6 +132,7 @@ impl DirReloader {
                 poll_interval,
             },
             snapshot: DirSnapshot::default(),
+            pending: FileReloadEvent::default(),
             prev_ip_tags: BTreeMap::new(),
             prev_deny_cidrs: BTreeSet::new(),
         })
@@ -97,109 +143,154 @@ impl DirReloader {
         self.watch_cfg.poll_interval
     }
 
-    /// Polls the watched directory and returns incremental changes for tracked files.
+    /// Observing a new fingerprint does not advance the applied baseline.
+    /// Unacknowledged deltas are retried even if the directory did not change.
     ///
     /// # Errors
-    /// Returns [`io::Error`] if capturing the directory snapshot fails.
-    pub fn poll(&mut self) -> io::Result<Option<FileReloadEvent>> {
-        let next = DirSnapshot::capture(&self.watch_cfg)?;
+    /// Returns an I/O error if capturing the directory snapshot fails.
+    pub fn poll(&mut self) -> io::Result<Option<PendingReload<'_>>> {
+        let next = DirSnapshot::capture_matching(&self.watch_cfg, |name| {
+            matches!(
+                name.to_str(),
+                Some(RULES_FILE_NAME | IP_TAG_V4_FILE_NAME | STAGE0_DENY_FILE_NAME)
+            )
+        })?;
         let diff = self.snapshot.diff(&next);
-        if diff.is_empty() {
-            return Ok(None);
-        }
         self.snapshot = next;
-
-        let mut event = FileReloadEvent::default();
+        self.pending.warnings.clear();
         for path in diff.added.iter().chain(&diff.modified) {
-            self.handle_upsert(path, &mut event);
+            self.handle_upsert(path);
         }
         for path in &diff.removed {
-            self.handle_removal(path, &mut event);
+            match path.file_name().and_then(OsStr::to_str) {
+                Some(RULES_FILE_NAME) => {
+                    self.pending.rules = None;
+                    self.pending
+                        .warnings
+                        .push(format!("{RULES_FILE_NAME} removed; keeping LKG policy"));
+                }
+                Some(IP_TAG_V4_FILE_NAME) => self.plan_tags(&BTreeMap::new()),
+                Some(STAGE0_DENY_FILE_NAME) => self.plan_deny(&BTreeSet::new()),
+                _ => {}
+            }
         }
-
-        if event.is_empty() && event.warnings.is_empty() {
+        if self.pending.is_empty() && self.pending.warnings.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(event))
+            Ok(Some(PendingReload(self)))
         }
     }
 
-    fn handle_upsert(&mut self, path: &Path, event: &mut FileReloadEvent) {
-        match path.file_name().and_then(OsStr::to_str) {
-            Some(RULES_FILE_NAME) => match fs::read_to_string(path)
-                .map_err(|err| format!("failed to read {RULES_FILE_NAME}: {err}"))
-                .and_then(|contents| parse_rules_file(&contents))
-            {
-                Ok(parsed) => event.rules = Some(parsed),
-                Err(err) => event
-                    .warnings
-                    .push(format!("{RULES_FILE_NAME}: {err}; keeping LKG policy")),
-            },
-            Some(IP_TAG_V4_FILE_NAME) => match fs::read_to_string(path)
-                .map_err(|err| format!("failed to read {IP_TAG_V4_FILE_NAME}: {err}"))
-                .and_then(|contents| parse_ip_tag_v4_file(&contents))
-            {
-                Ok(new_map) => {
-                    let upserts: Vec<([u8; 4], u32)> = new_map
+    fn handle_upsert(&mut self, path: &Path) {
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            return;
+        };
+        let contents =
+            fs::read_to_string(path).map_err(|err| format!("failed to read {name}: {err}"));
+        let result = match name {
+            RULES_FILE_NAME => {
+                self.pending.rules = None;
+                contents
+                    .and_then(|text| parse_rules_file(&text))
+                    .map(|parsed| self.pending.rules = Some(parsed))
+            }
+            IP_TAG_V4_FILE_NAME => contents
+                .and_then(|text| parse_ip_tag_v4_file(&text))
+                .map(|new| self.plan_tags(&new)),
+            STAGE0_DENY_FILE_NAME => contents
+                .and_then(|text| parse_cidr_list_file(&text))
+                .map(|new| self.plan_deny(&new)),
+            _ => return,
+        };
+        if let Err(err) = result {
+            // An invalid replacement must not install an older uncommitted
+            // version. Restore any keys that a partial map write may have touched.
+            match name {
+                IP_TAG_V4_FILE_NAME
+                    if self
+                        .pending
+                        .datasets
                         .iter()
-                        .filter(|&(ip, tag)| self.prev_ip_tags.get(ip) != Some(tag))
-                        .map(|(&ip, &tag)| (ip, tag))
-                        .collect();
-                    let deletes: Vec<[u8; 4]> = self
-                        .prev_ip_tags
-                        .keys()
-                        .filter(|ip| !new_map.contains_key(*ip))
-                        .copied()
-                        .collect();
-                    self.prev_ip_tags = new_map;
-                    if !upserts.is_empty() || !deletes.is_empty() {
-                        event.ip_tag_v4 = Some((upserts, deletes));
-                    }
+                        .any(|p| matches!(p, Stage0Patch::IpTagV4 { .. })) =>
+                {
+                    self.plan_tags(&self.prev_ip_tags.clone());
                 }
-                Err(err) => event
-                    .warnings
-                    .push(format!("{IP_TAG_V4_FILE_NAME}: {err}; keeping LKG entries")),
-            },
-            Some(STAGE0_DENY_FILE_NAME) => match fs::read_to_string(path)
-                .map_err(|err| format!("failed to read {STAGE0_DENY_FILE_NAME}: {err}"))
-                .and_then(|contents| parse_cidr_list_file(&contents))
-            {
-                Ok(new_set) => {
-                    let upserts: Vec<String> =
-                        new_set.difference(&self.prev_deny_cidrs).cloned().collect();
-                    let deletes: Vec<String> =
-                        self.prev_deny_cidrs.difference(&new_set).cloned().collect();
-                    self.prev_deny_cidrs = new_set;
-                    if !upserts.is_empty() || !deletes.is_empty() {
-                        event.stage0_deny = Some((upserts, deletes));
-                    }
+                STAGE0_DENY_FILE_NAME
+                    if self
+                        .pending
+                        .datasets
+                        .iter()
+                        .any(|p| matches!(p, Stage0Patch::Deny { .. })) =>
+                {
+                    self.plan_deny(&self.prev_deny_cidrs.clone());
                 }
-                Err(err) => event.warnings.push(format!(
-                    "{STAGE0_DENY_FILE_NAME}: {err}; keeping LKG entries"
-                )),
-            },
-            _ => {}
+                _ => {}
+            }
+            let keep = if name == RULES_FILE_NAME {
+                "policy"
+            } else {
+                "entries"
+            };
+            self.pending
+                .warnings
+                .push(format!("{name}: {err}; keeping LKG {keep}"));
         }
     }
 
-    fn handle_removal(&mut self, path: &Path, event: &mut FileReloadEvent) {
-        match path.file_name().and_then(OsStr::to_str) {
-            Some(RULES_FILE_NAME) => {
-                event
-                    .warnings
-                    .push(format!("{RULES_FILE_NAME} removed; keeping LKG policy"));
+    fn plan_tags(&mut self, next: &BTreeMap<[u8; 4], NonZeroU32>) {
+        let mut dirty = BTreeSet::new();
+        self.pending.datasets.retain(|patch| {
+            if let Stage0Patch::IpTagV4 { upserts, deletes } = patch {
+                dirty.extend(upserts.iter().map(|&(ip, _)| ip));
+                dirty.extend(deletes.iter().copied());
+                false
+            } else {
+                true
             }
-            Some(IP_TAG_V4_FILE_NAME) if !self.prev_ip_tags.is_empty() => {
-                let deletes = self.prev_ip_tags.keys().copied().collect();
-                self.prev_ip_tags.clear();
-                event.ip_tag_v4 = Some((Vec::new(), deletes));
+        });
+        dirty.extend(
+            next.iter()
+                .filter(|&(ip, tag)| self.prev_ip_tags.get(ip) != Some(tag))
+                .map(|(&ip, _)| ip),
+        );
+        dirty.extend(
+            self.prev_ip_tags
+                .keys()
+                .filter(|ip| !next.contains_key(*ip))
+                .copied(),
+        );
+        if !dirty.is_empty() {
+            let (mut upserts, mut deletes) = (Vec::new(), Vec::new());
+            for ip in dirty {
+                if let Some(&tag) = next.get(&ip) {
+                    upserts.push((ip, tag));
+                } else {
+                    deletes.push(ip);
+                }
             }
-            Some(STAGE0_DENY_FILE_NAME) if !self.prev_deny_cidrs.is_empty() => {
-                let deletes = self.prev_deny_cidrs.iter().cloned().collect();
-                self.prev_deny_cidrs.clear();
-                event.stage0_deny = Some((Vec::new(), deletes));
+            self.pending
+                .datasets
+                .push(Stage0Patch::IpTagV4 { upserts, deletes });
+        }
+    }
+
+    fn plan_deny(&mut self, next: &BTreeSet<IpCidr>) {
+        let mut dirty = BTreeSet::new();
+        self.pending.datasets.retain(|patch| {
+            if let Stage0Patch::Deny { upserts, deletes } = patch {
+                dirty.extend(upserts.iter().copied());
+                dirty.extend(deletes.iter().copied());
+                false
+            } else {
+                true
             }
-            _ => {}
+        });
+        dirty.extend(self.prev_deny_cidrs.symmetric_difference(next).copied());
+        if !dirty.is_empty() {
+            let (upserts, deletes) = dirty.into_iter().partition(|cidr| next.contains(cidr));
+            self.pending
+                .datasets
+                .push(Stage0Patch::Deny { upserts, deletes });
         }
     }
 }
@@ -277,7 +368,7 @@ pub fn parse_rules_file(contents: &str) -> Result<ParsedRulesFile, String> {
 ///
 /// # Errors
 /// Returns an error if any line has an invalid IPv4 address, invalid or zero tag, or extra tokens.
-pub fn parse_ip_tag_v4_file(contents: &str) -> Result<BTreeMap<[u8; 4], u32>, String> {
+pub fn parse_ip_tag_v4_file(contents: &str) -> Result<BTreeMap<[u8; 4], NonZeroU32>, String> {
     let mut entries = BTreeMap::new();
     for (idx, raw_line) in contents.lines().enumerate() {
         let line_no = idx + 1;
@@ -295,12 +386,10 @@ pub fn parse_ip_tag_v4_file(contents: &str) -> Result<BTreeMap<[u8; 4], u32>, St
         let tag = if let Some(tag_str) = parts.next() {
             let parsed = parse_strict_uint::<u32>(tag_str)
                 .map_err(|err| format!("line {line_no}: invalid tag '{tag_str}': {err}"))?;
-            if parsed == 0 {
-                return Err(format!("line {line_no}: tag must be non-zero"));
-            }
-            parsed
+            NonZeroU32::new(parsed)
+                .ok_or_else(|| format!("line {line_no}: tag must be non-zero"))?
         } else {
-            DEFAULT_IP_TAG
+            NonZeroU32::MIN
         };
         if let Some(extra) = parts.next() {
             return Err(format!("line {line_no}: unexpected extra token '{extra}'"));
@@ -310,13 +399,13 @@ pub fn parse_ip_tag_v4_file(contents: &str) -> Result<BTreeMap<[u8; 4], u32>, St
     Ok(entries)
 }
 
-/// Parses a `stage0_deny.list` file into canonical masked `"<net>/<plen>"` CIDR strings.
+/// Parses a `stage0_deny.list` file into canonical IPv4/IPv6 prefixes.
 ///
 /// Blank lines and `#` comments are ignored. Host bits are masked to zero for both IPv4 and IPv6.
 ///
 /// # Errors
 /// Returns an error if any line fails [`IpCidr::parse`].
-pub fn parse_cidr_list_file(contents: &str) -> Result<BTreeSet<String>, String> {
+pub fn parse_cidr_list_file(contents: &str) -> Result<BTreeSet<IpCidr>, String> {
     let mut cidrs = BTreeSet::new();
     for (idx, raw_line) in contents.lines().enumerate() {
         let line_no = idx + 1;
@@ -326,7 +415,7 @@ pub fn parse_cidr_list_file(contents: &str) -> Result<BTreeSet<String>, String> 
         }
         let canonical = IpCidr::parse(line)
             .map_err(|err| format!("line {line_no}: invalid CIDR '{line}': {err}"))?;
-        cidrs.insert(canonical.to_string());
+        cidrs.insert(canonical);
     }
     Ok(cidrs)
 }

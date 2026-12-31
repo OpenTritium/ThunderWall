@@ -19,9 +19,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use thunderwall_common::{IpCidr, PortRange};
 
-use crate::compiler::PolicySnapshot;
+use crate::compiler::{PolicySnapshot, WILDCARD_RULE_WARN_THRESHOLD};
 
-use expr_eq::{expr_covers, is_const_false};
+use expr_eq::{ExprScratch, is_const_false};
 use space::{
     CoverOutcome, IpSpaceAddr, RuleSpace, check_covered, cidrs_to_ranges, ports_to_ranges,
     protos_to_mask, verify_invariant_space,
@@ -56,6 +56,36 @@ pub struct PolicyAnalysis {
     pub shadowed: Vec<ShadowedRule>,
     pub wildcard_l3_l4_rules: usize,
     pub truncated: bool,
+}
+
+impl PolicyAnalysis {
+    /// Formats policy diagnostic warnings for wildcard L3/L4 rule explosions and shadowed rules.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let wildcards = self.wildcard_l3_l4_rules;
+        if wildcards > WILDCARD_RULE_WARN_THRESHOLD {
+            warnings.push(format!(
+                "WARN POLICY_WILDCARD count={wildcards} threshold={WILDCARD_RULE_WARN_THRESHOLD}"
+            ));
+        }
+        if self.truncated {
+            warnings.push("WARN POLICY_ANALYSIS_TRUNCATED verification budget exceeded".to_owned());
+        }
+        let shadowed = &self.shadowed;
+        if !shadowed.is_empty() {
+            let ids: Vec<&str> = shadowed
+                .iter()
+                .take(8)
+                .map(|item| item.rule_id.as_str())
+                .collect();
+            warnings.push(format!(
+                "WARN POLICY_SHADOWED count={} rules={}",
+                shadowed.len(),
+                ids.join(",")
+            ));
+        }
+        warnings
+    }
 }
 
 /// Desired enforcement outcome for a [`PolicyInvariant`].
@@ -154,6 +184,7 @@ impl PolicySnapshot {
             self.rules().iter().map(RuleSpace::from_rule).collect();
 
         let mut shadowed = Vec::new();
+        let mut scratch = ExprScratch::default();
         let mut truncated = false;
 
         for (idx, rule) in self.rules().iter().enumerate() {
@@ -182,15 +213,7 @@ impl PolicySnapshot {
             let mut hit_budget = false;
 
             if let Some(target_v4) = &spaces_v4[idx] {
-                let earlier_v4: Vec<&RuleSpace<u32>> = self.rules()[..idx]
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, cand)| {
-                        expr_covers(self.arena(), cand, rule) && !is_const_false(cand, self.arena())
-                    })
-                    .filter_map(|(j, _)| spaces_v4[j].as_ref())
-                    .filter(|sp| sp.intersects(target_v4))
-                    .collect();
+                let earlier_v4 = self.earlier_blockers(idx, target_v4, &spaces_v4, &mut scratch);
                 match check_covered(target_v4, &earlier_v4, &mut cells_checked) {
                     CoverOutcome::Covered(used) => blockers.extend(used),
                     CoverOutcome::Uncovered => reachable = true,
@@ -202,15 +225,7 @@ impl PolicySnapshot {
                 && !hit_budget
                 && let Some(target_v6) = &spaces_v6[idx]
             {
-                let earlier_v6: Vec<&RuleSpace<u128>> = self.rules()[..idx]
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, cand)| {
-                        expr_covers(self.arena(), cand, rule) && !is_const_false(cand, self.arena())
-                    })
-                    .filter_map(|(j, _)| spaces_v6[j].as_ref())
-                    .filter(|sp| sp.intersects(target_v6))
-                    .collect();
+                let earlier_v6 = self.earlier_blockers(idx, target_v6, &spaces_v6, &mut scratch);
                 match check_covered(target_v6, &earlier_v6, &mut cells_checked) {
                     CoverOutcome::Covered(used) => blockers.extend(used),
                     CoverOutcome::Uncovered => reachable = true,
@@ -241,6 +256,30 @@ impl PolicySnapshot {
             wildcard_l3_l4_rules: self.wildcard_l3_l4_rule_count(),
             truncated,
         }
+    }
+
+    // Keep candidate order identical across both address families. Reject disjoint
+    // protocols and ports before comparing CEL, then check address ranges.
+    fn earlier_blockers<'a, A: IpSpaceAddr>(
+        &self,
+        idx: usize,
+        target: &RuleSpace<A>,
+        spaces: &'a [Option<RuleSpace<A>>],
+        scratch: &mut ExprScratch,
+    ) -> Vec<&'a RuleSpace<A>> {
+        let rule = &self.rules()[idx];
+        self.rules()[..idx]
+            .iter()
+            .enumerate()
+            .filter_map(|(j, cand)| {
+                let s = spaces[j].as_ref()?;
+                (s.intersects_l4(target)
+                    && !is_const_false(cand, self.arena())
+                    && scratch.covers(self.arena(), cand, rule)
+                    && s.intersects_l3(target))
+                .then_some(s)
+            })
+            .collect()
     }
 
     /// Soundly proves or refutes `inv` over both IPv4 and IPv6 header spaces.

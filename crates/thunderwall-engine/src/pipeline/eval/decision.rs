@@ -72,6 +72,14 @@ pub fn init_eval_view<'a, 'd>(
     (view, initial_bits)
 }
 
+/// An implicit deny list or a cached CID block can override the rule result.
+/// A pending TLS lookup must not be treated as a negative lookup.
+enum DatasetCheck {
+    Unchanged,
+    Pending,
+    Blocked,
+}
+
 impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
     fn apply_eager_tls(
         &mut self,
@@ -84,11 +92,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             return;
         }
         let payload = self.spec.payload;
-        if self.spec.transport.is_tcp()
-            && payload.len() >= 5
-            && payload[0] == 0x16
-            && payload[1] == 0x03
-        {
+        if self.spec.transport.is_tcp() && payload.first() == Some(&0x16) {
             match parse_tls_client_hello_buffered(payload, self.tls_scratch) {
                 TlsParseStatus::Complete(tls) => {
                     copy_tls_fields_to_view(
@@ -121,7 +125,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                     qctx.ensure_quic_slot(self.pkt.flow_key, self.now_sec, self.report)
             {
                 self.state.quic_slot = Some((flow_idx, Some(stage2_idx)));
-                let reasm = &mut qctx.stage2_slots[stage2_idx.as_usize()].quic_reasm;
+                let reasm = &mut qctx.store.stage2_slots[stage2_idx.as_usize()].quic_reasm;
                 match reasm.process_initial(payload, self.tls_scratch) {
                     QuicInitialOutcome::Complete(quic) => {
                         view.quic.set_quic(quic.version.as_u32(), false);
@@ -165,60 +169,50 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         }
     }
 
-    pub fn apply_datasets_and_eager_tls(
+    fn check_datasets(
         &mut self,
         eager_tls_fingerprints: bool,
         view: &mut LiveFactView<'a, '_>,
-        action: &mut RuleAction,
-        mode: &mut RuleMode,
-        matched_rule_id: &mut Option<usize>,
-        need_more: &mut bool,
-    ) {
-        let has_domain_deny = self.datasets.has_entries("domain_deny");
-        let has_ja4_deny = self.datasets.has_entries("ja4_deny");
+        enforced_drop: bool,
+        need_more: bool,
+    ) -> DatasetCheck {
+        let deny = self.datasets.deny_lists();
         if self.spec.transport.is_syn_no_payload() {
-            if (has_domain_deny || has_ja4_deny) && *action != RuleAction::Drop {
-                *need_more = true;
-            }
-            return;
+            return if !deny.is_empty() && !enforced_drop {
+                DatasetCheck::Pending
+            } else {
+                DatasetCheck::Unchanged
+            };
         }
-        let need_dataset_tls = (has_domain_deny || has_ja4_deny)
-            && view.tls_ja4.is_none()
-            && self.spec.pre_dns.is_none();
+        let need_dataset_tls =
+            !deny.is_empty() && view.tls_ja4.is_none() && self.spec.pre_dns.is_none();
         let want_eager_tls = eager_tls_fingerprints
-            && !*need_more
+            && !need_more
             && !matches!(
                 self.state.quic_phase,
                 QuicPhase::NeedMore | QuicPhase::ZeroRtt
             )
             && view.tls_ja4.is_none()
-            && *action != RuleAction::Drop;
-        self.apply_eager_tls(view, need_dataset_tls, want_eager_tls, need_more);
+            && !enforced_drop;
+        let mut pending = need_dataset_tls && self.state.quic_phase == QuicPhase::NeedMore;
+        self.apply_eager_tls(view, need_dataset_tls, want_eager_tls, &mut pending);
+        if enforced_drop {
+            return DatasetCheck::Unchanged;
+        }
 
-        let dataset_hit = (has_domain_deny
-            && (view
-                .tls_sni()
-                .is_some_and(|s| self.datasets.matches_domain("domain_deny", s))
+        let dataset_hit = !deny.is_empty()
+            && (view.tls_sni().is_some_and(|name| deny.matches_domain(name))
                 || view
                     .dns
                     .as_valid()
-                    .is_some_and(|d| self.datasets.matches_domain("domain_deny", d.qname()))))
-            || (has_ja4_deny
-                && view
-                    .tls_ja4()
-                    .is_some_and(|ja4| self.datasets.matches_ja4("ja4_deny", ja4)));
-        if dataset_hit && *action != RuleAction::Drop {
-            *action = RuleAction::Drop;
-            *mode = RuleMode::Enforce;
-            *matched_rule_id = None;
-        }
-        if let Some(entry) = self.spec.migrated_entry
-            && entry.blocked
-            && *action != RuleAction::Drop
-        {
-            *action = RuleAction::Drop;
-            *mode = RuleMode::Enforce;
-            *matched_rule_id = None;
+                    .is_some_and(|dns| deny.matches_domain(dns.qname()))
+                || view.tls_ja4().is_some_and(|ja4| deny.matches_ja4(ja4)));
+        if dataset_hit || self.spec.migrated_entry.is_some_and(|entry| entry.blocked) {
+            DatasetCheck::Blocked
+        } else if pending {
+            DatasetCheck::Pending
+        } else {
+            DatasetCheck::Unchanged
         }
     }
 
@@ -226,9 +220,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         &self,
         view: &mut LiveFactView<'_, '_>,
         eager_fet_telemetry: bool,
-        action: RuleAction,
-        mode: RuleMode,
-        matched_rule_id: Option<usize>,
+        outcome: &EvalOutcome,
     ) -> FlowDecision {
         let (sni_hash, etld1_hash) = view
             .tls_sni()
@@ -287,9 +279,11 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             .with_flag(DecisionFlags::DPI_TRUNCATED, view.flags.dpi_truncated());
         FlowDecision {
             flow_key: self.pkt.flow_key,
-            action,
-            mode,
-            matched_rule_id,
+            action: outcome.action,
+            mode: outcome.mode,
+            matched_rule_index: outcome
+                .matched_rule_index
+                .and_then(|idx| u32::try_from(idx).ok()),
             facts_requested: self.state.total_facts_requested,
             flags,
             sni_hash: sni_hash.raw(),
@@ -307,69 +301,77 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         }
     }
 
-    pub fn finish(
-        self,
+    /// While facts are pending the policy result can be a provisional default.
+    /// It must neither suppress an implicit deny nor delay a confirmed one.
+    fn rule_pending(
+        &self,
         policy: &PolicySnapshot,
+        outcome: &EvalOutcome,
+        need_more: bool,
+    ) -> bool {
+        if self.spec.transport.is_syn_no_payload() && need_more {
+            return true;
+        }
+        if self.state.quic_phase == QuicPhase::ZeroRtt {
+            return !(outcome.is_enforced_drop()
+                && outcome
+                    .matched_rule_index
+                    .is_some_and(|id| (policy.rules()[id].needed_facts & FACT_QUIC) != 0));
+        }
+        let quic_pending = self.state.quic_phase == QuicPhase::NeedMore;
+        if self.state.cur_overlap
+            || self.state.cur_truncated
+            || !(need_more || outcome.pending_facts != 0 || quic_pending)
+        {
+            return false;
+        }
+        outcome
+            .matched_rule_index
+            .is_none_or(|id| quic_pending && (policy.rules()[id].needed_facts & FACT_TLS) != 0)
+    }
+
+    pub fn finish(
+        mut self,
+        policy: &PolicySnapshot,
+        eager_tls_fingerprints: bool,
         eager_fet_telemetry: bool,
-        view: &mut LiveFactView<'_, '_>,
-        outcome: EvalOutcome,
+        view: &mut LiveFactView<'a, '_>,
+        mut outcome: EvalOutcome,
         need_more: bool,
     ) -> EvalResult {
-        if self.spec.transport.is_syn_no_payload() && need_more {
+        let rule_pending = self.rule_pending(policy, &outcome, need_more);
+        let dataset = self.check_datasets(
+            eager_tls_fingerprints,
+            view,
+            !rule_pending && outcome.is_enforced_drop(),
+            need_more,
+        );
+        let zero_rtt = self.state.quic_phase == QuicPhase::ZeroRtt;
+        if matches!(dataset, DatasetCheck::Blocked) {
+            outcome.action = RuleAction::Drop;
+            outcome.mode = RuleMode::Enforce;
+            outcome.matched_rule_index = None;
+        } else if rule_pending
+            || (matches!(dataset, DatasetCheck::Pending)
+                && !self.state.cur_overlap
+                && !self.state.cur_truncated)
+        {
             return EvalResult::Pending {
-                quic_buffered: false,
-                held_0rtt: false,
+                quic_buffered: matches!(self.state.quic_slot, Some((_, Some(_)))),
+                held_0rtt: zero_rtt,
             };
         }
-        let mut explicit_zero_rtt_drop = false;
-        if self.state.quic_phase == QuicPhase::ZeroRtt {
-            let is_explicit_drop = outcome.action == RuleAction::Drop
-                && outcome
-                    .matched_rule_id
-                    .is_some_and(|id| (policy.rules()[id].needed_facts & FACT_QUIC) != 0);
-            if !is_explicit_drop {
-                return EvalResult::Pending {
-                    quic_buffered: false,
-                    held_0rtt: true,
-                };
-            }
-            explicit_zero_rtt_drop = true;
-        } else if (need_more
-            || outcome.pending_facts != 0
-            || self.state.quic_phase == QuicPhase::NeedMore)
-            && !self.state.cur_overlap
-            && !self.state.cur_truncated
-        {
-            let should_hold = outcome.matched_rule_id.is_none()
-                || (self.state.quic_phase == QuicPhase::NeedMore
-                    && outcome
-                        .matched_rule_id
-                        .is_some_and(|id| (policy.rules()[id].needed_facts & FACT_TLS) != 0));
-            if should_hold {
-                return EvalResult::Pending {
-                    quic_buffered: matches!(self.state.quic_slot, Some((_, Some(_)))),
-                    held_0rtt: false,
-                };
-            }
-        }
-        let decision = self.build_flow_decision(
-            view,
-            eager_fet_telemetry,
-            outcome.action,
-            outcome.mode,
-            outcome.matched_rule_id,
-        );
+        let decision = self.build_flow_decision(view, eager_fet_telemetry, &outcome);
         let stateless_drop = !self.spec.transport.is_tcp()
             && self.spec.is_short_hint
             && self.spec.migrated_entry.is_none()
-            && outcome.mode == RuleMode::Enforce
-            && outcome.action == RuleAction::Drop
+            && outcome.is_enforced_drop()
             && (self.state.total_facts_requested & FACT_QUIC) != 0;
         EvalResult::Decided {
             decision,
             quic_slot: self.state.quic_slot,
             quic_meta: self.state.quic_meta,
-            explicit_zero_rtt_drop,
+            explicit_zero_rtt_drop: zero_rtt && !rule_pending,
             stateless_drop,
         }
     }

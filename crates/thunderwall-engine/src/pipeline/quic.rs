@@ -1,45 +1,45 @@
 //! QUIC bidirectional confirmation, CID migration table, and `0-RTT` handling.
 
-use thunderwall_common::{
-    CanonicalFlowKey, DomainHash, Etld1Hash, InlineVec, Ja4Hash, MonotonicSec,
-};
-use thunderwall_dpi::flow_slab::{FlowSlab, Stage2Slab};
-use thunderwall_dpi::parsers::ja4t::Ja4tFacts;
+use thunderwall_common::{CanonicalFlowKey, DomainHash, Etld1Hash, Ja4Hash, MonotonicSec};
 use thunderwall_dpi::parsers::quic::{
     QuicCid, QuicLongHeader, QuicLongKind, QuicVersion, parse_quic_long_header,
 };
-use thunderwall_dpi::quic_cid::{QuicCidEntry, QuicCidKey, QuicCidTable};
-use thunderwall_dpi::reasm::ReasmSlab;
+use thunderwall_dpi::quic_cid::{QuicCidEntry, QuicCidKey};
 use thunderwall_dpi::{FlowIdx, Stage2Idx};
 use thunderwall_io::parse::ParsedIp;
 use thunderwall_policy::{PacketMeta, RuleAction, RuleMode};
 
-use super::eval::{record_flow_decision, release_stage2_slot_parts};
+use super::eval::record_flow_decision;
 use super::fact_view::LiveFactView;
 use super::types::{
-    EvalResult, FlowDecision, FlowFlags, PendingAllow, PendingQuicAllow, PipelineReport,
-    Stage2Owner, Stage2Slot, server_endpoint_from_meta,
+    EvalResult, FlowDecision, FlowFlags, PacketOutcome, PendingAllow, PendingQuicAllow,
+    PipelineReport, server_endpoint_from_meta,
 };
 
 pub struct UdpQuicCtx<'a> {
-    pub flows: &'a mut FlowSlab,
-    pub pending_allows: &'a mut [Option<PendingAllow>],
-    pub flow_ja4t: &'a mut [Option<Ja4tFacts>],
-    pub flow_tunnel_hash: &'a mut [u64],
-    pub quic_cids: &'a mut QuicCidTable,
+    pub store: &'a mut super::FlowStore,
     pub meta: PacketMeta,
     pub tunnel_depth: u8,
     pub initiator_is_forward: bool,
     pub cur_tunnel_hash: u64,
-    pub stage2: &'a mut Stage2Slab,
-    pub stage2_slots: &'a mut [Stage2Slot],
-    pub reasm: &'a mut ReasmSlab,
-    pub evicted_slots: InlineVec<Option<FlowIdx>, 2>,
+    pub evicted_slot: Option<FlowIdx>,
 }
 
 impl UdpQuicCtx<'_> {
-    pub fn release_stage2_slot(&mut self, stage2_idx: Stage2Idx) {
-        release_stage2_slot_parts(stage2_idx, self.stage2, self.stage2_slots, self.reasm);
+    fn track(
+        &mut self,
+        key: CanonicalFlowKey,
+        now: MonotonicSec,
+        report: &mut PipelineReport,
+    ) -> super::TrackedFlow {
+        let flow = self.store.track(key, now, self.cur_tunnel_hash, report);
+        // One evaluation can acquire its own key only. The dispatcher is
+        // borrowed by EvalCtx until the evaluation has finished.
+        if flow.evicted {
+            debug_assert!(self.evicted_slot.is_none());
+            self.evicted_slot = Some(flow.idx);
+        }
+        flow
     }
 
     pub fn ensure_quic_slot(
@@ -48,29 +48,12 @@ impl UdpQuicCtx<'_> {
         now_sec: MonotonicSec,
         report: &mut PipelineReport,
     ) -> Result<(FlowIdx, Stage2Idx), FlowIdx> {
-        let (flow_idx, evicted) = self.flows.insert_or_evict(flow_key, now_sec);
-        if let Some(evicted) = evicted {
-            report.flow_evictions += 1;
-            if let Some(s2_idx) = evicted.stage2_idx {
-                self.release_stage2_slot(s2_idx);
-            }
-            self.pending_allows[flow_idx.as_usize()] = None;
-            self.flow_ja4t[flow_idx.as_usize()] = None;
-            self.flow_tunnel_hash[flow_idx.as_usize()] = 0;
-            let _ = self.evicted_slots.push(Some(flow_idx));
-        }
-        let (existing_flags, existing_s2) = {
-            let entry = self
-                .flows
-                .get_by_idx(flow_idx)
-                .expect("inserted QUIC flow slot must be live");
-            (FlowFlags::from_raw(entry.hot.flags), entry.hot.stage2_idx)
-        };
-        if existing_flags.is_empty() && self.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
-            self.flow_tunnel_hash[flow_idx.as_usize()] = self.cur_tunnel_hash;
-        }
+        let flow = self.track(flow_key, now_sec, report);
+        let flow_idx = flow.idx;
+        let existing_s2 = flow.stage2_idx;
         if let Some(s2_idx) = existing_s2 {
             if self
+                .store
                 .stage2_slots
                 .get(s2_idx.as_usize())
                 .is_some_and(|slot| slot.state.is_quic())
@@ -81,21 +64,10 @@ impl UdpQuicCtx<'_> {
             return Err(flow_idx);
         }
 
-        let Some(new_idx) = self.stage2.alloc() else {
+        let Some(new_idx) = self.store.alloc_quic(flow_idx, now_sec) else {
             report.reasm_pool_exhausted += 1;
             return Err(flow_idx);
         };
-        let slot = &mut self.stage2_slots[new_idx.as_usize()];
-        slot.quic_reasm.reset();
-        slot.state = Stage2Owner::Quic {
-            flow_idx,
-            alloc_sec: now_sec,
-        };
-        let entry = self
-            .flows
-            .get_by_idx_mut(flow_idx)
-            .expect("QUIC flow slot must remain live");
-        entry.hot.stage2_idx = Some(new_idx);
         Ok((flow_idx, new_idx))
     }
 
@@ -130,31 +102,35 @@ impl UdpQuicCtx<'_> {
             };
             saved.blocked = false;
             let entry = self
+                .store
                 .flows
                 .get_by_idx_mut(flow_idx)
                 .expect("QUIC flow slot must remain live");
             entry.hot.flags = FlowFlags::from_raw(entry.hot.flags)
                 .with_allow_pending()
                 .raw();
-            self.pending_allows[flow_idx.as_usize()] = Some(PendingAllow::Quic(PendingQuicAllow {
-                decision: *decision,
-                initiator_is_forward: self.initiator_is_forward,
-                version: *version,
-                server,
-                client_scid: *client_scid,
-                saved,
-            }));
+            self.store.pending_allows.set(
+                flow_idx,
+                &PendingAllow::Quic(PendingQuicAllow {
+                    decision: *decision,
+                    initiator_is_forward: self.initiator_is_forward,
+                    version: *version,
+                    server,
+                    client_scid: *client_scid,
+                    saved,
+                }),
+            );
         } else if decision.mode == RuleMode::Enforce
             && decision.action == RuleAction::Drop
             && self.tunnel_depth == 0
         {
-            self.pending_allows[flow_idx.as_usize()] = None;
+            self.store.pending_allows.clear(flow_idx);
             saved.blocked = true;
             if let Some(server) = server_endpoint_from_meta(&self.meta)
                 && let Some(cid) = odcid.try_into_tracked()
             {
                 let key = QuicCidKey::new(server, cid);
-                let _ = self.quic_cids.insert(key, saved);
+                let _ = self.store.quic_cids.insert(key, saved);
             }
         }
     }
@@ -165,7 +141,7 @@ impl UdpQuicCtx<'_> {
         now_sec: MonotonicSec,
         eval: &EvalResult,
         report: &mut PipelineReport,
-    ) -> bool {
+    ) -> PacketOutcome {
         match eval {
             EvalResult::Decided {
                 decision,
@@ -176,9 +152,9 @@ impl UdpQuicCtx<'_> {
             } => {
                 if *stateless_drop {
                     if let Some((_, Some(idx))) = *quic_slot {
-                        self.release_stage2_slot(idx);
+                        self.store.release_stage2_slot(idx);
                     }
-                    return true;
+                    return PacketOutcome::Decided(*decision);
                 }
                 let is_migrated = matches!(quic_meta, Some(QuicEvalMeta::Migrated));
                 let is_enforced_initial =
@@ -186,16 +162,14 @@ impl UdpQuicCtx<'_> {
                         && decision.mode == RuleMode::Enforce
                         && ((decision.action == RuleAction::Allow && self.tunnel_depth == 0)
                             || decision.action == RuleAction::Drop);
-                if let Some((flow_idx, stage2_idx)) = *quic_slot {
-                    if let Some(idx) = stage2_idx {
-                        self.release_stage2_slot(idx);
+                let flow_idx = if let Some((flow_idx, _)) = *quic_slot {
+                    // A reassembly slot alone is no proof of a valid Client
+                    // Initial. Ignore a peer Initial seen first.
+                    if quic_meta.is_none() && decision.action == RuleAction::Allow {
+                        self.store.finish_reassembly(flow_idx);
+                        return PacketOutcome::tracked(*decision);
                     }
-                    let entry = self
-                        .flows
-                        .get_by_idx_mut(flow_idx)
-                        .expect("QUIC flow slot must remain live");
-                    record_flow_decision(entry, decision);
-                    self.finish_quic_flow_decision(flow_idx, now_sec, decision, quic_meta.as_ref());
+                    flow_idx
                 } else if *explicit_zero_rtt_drop
                     || is_migrated
                     || is_enforced_initial
@@ -203,45 +177,36 @@ impl UdpQuicCtx<'_> {
                         && decision.action == RuleAction::Drop
                         && decision.facts_requested != 0)
                 {
-                    let (flow_idx, evicted) = self.flows.insert_or_evict(flow_key, now_sec);
-                    if let Some(evicted) = evicted {
-                        report.flow_evictions += 1;
-                        if let Some(s2_idx) = evicted.stage2_idx {
-                            self.release_stage2_slot(s2_idx);
-                        }
-                        self.pending_allows[flow_idx.as_usize()] = None;
-                        self.flow_ja4t[flow_idx.as_usize()] = None;
-                        self.flow_tunnel_hash[flow_idx.as_usize()] = 0;
-                        let _ = self.evicted_slots.push(Some(flow_idx));
-                    }
-                    let (existing_flags, existing_s2) = {
-                        let entry = self
-                            .flows
-                            .get_by_idx(flow_idx)
-                            .expect("flow slot must remain live");
-                        (FlowFlags::from_raw(entry.hot.flags), entry.hot.stage2_idx)
-                    };
-                    if existing_flags.is_empty() && self.flow_tunnel_hash[flow_idx.as_usize()] == 0
-                    {
-                        self.flow_tunnel_hash[flow_idx.as_usize()] = self.cur_tunnel_hash;
-                    }
-                    if let Some(s2_idx) = existing_s2 {
-                        self.release_stage2_slot(s2_idx);
-                    }
-                    let entry = self
-                        .flows
-                        .get_by_idx_mut(flow_idx)
-                        .expect("flow slot must remain live");
-                    record_flow_decision(entry, decision);
-                    self.finish_quic_flow_decision(flow_idx, now_sec, decision, quic_meta.as_ref());
+                    self.track(flow_key, now_sec, report).idx
+                } else {
+                    return PacketOutcome::tracked(*decision);
+                };
+                self.store.finish_reassembly(flow_idx);
+                let entry = self
+                    .store
+                    .flows
+                    .get_by_idx_mut(flow_idx)
+                    .expect("QUIC flow slot must remain live");
+                record_flow_decision(entry, decision);
+                self.finish_quic_flow_decision(flow_idx, now_sec, decision, quic_meta.as_ref());
+                if is_migrated {
+                    PacketOutcome::eligible(*decision)
+                } else {
+                    PacketOutcome::tracked(*decision)
                 }
-                false
             }
-            EvalResult::Pending { quic_buffered, .. } => {
+            EvalResult::Pending {
+                quic_buffered,
+                held_0rtt,
+            } => {
                 if *quic_buffered {
                     report.pending_segments += 1;
                 }
-                false
+                if *held_0rtt {
+                    PacketOutcome::Hold
+                } else {
+                    PacketOutcome::Forward
+                }
             }
         }
     }

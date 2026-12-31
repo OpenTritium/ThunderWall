@@ -176,6 +176,8 @@ pub struct BitVectorIndex {
     port_ranges: Vec<(PortRange, CandidateMask2048)>,
     port_range_lookup: HashMap<PortRange, usize>,
     port_ranges_sorted: bool,
+    /// Nondecreasing maximum end up to each position in the sorted range table.
+    port_prefix_ends: Vec<u16>,
     src_cidrs: CidrIndex,
     dst_cidrs: CidrIndex,
 }
@@ -198,6 +200,7 @@ impl BitVectorIndex {
             port_ranges: Vec::new(),
             port_range_lookup: HashMap::new(),
             port_ranges_sorted: true,
+            port_prefix_ends: Vec::new(),
             src_cidrs: CidrIndex::default(),
             dst_cidrs: CidrIndex::default(),
         }
@@ -252,6 +255,7 @@ impl BitVectorIndex {
                     self.port_ranges.push((range, mask));
                     self.port_range_lookup.insert(range, idx);
                     self.port_ranges_sorted = false;
+                    self.port_prefix_ends.clear();
                 }
             }
         }
@@ -268,6 +272,15 @@ impl BitVectorIndex {
             self.port_range_lookup.insert(range, idx);
         }
         self.port_ranges_sorted = true;
+        self.port_prefix_ends.clear();
+        if self.port_ranges.len() >= 64 {
+            self.port_prefix_ends.reserve(self.port_ranges.len());
+            let mut last = 0;
+            for (range, _) in &self.port_ranges {
+                last = last.max(range.end());
+                self.port_prefix_ends.push(last);
+            }
+        }
         self.src_cidrs.finalize();
         self.dst_cidrs.finalize();
     }
@@ -289,7 +302,12 @@ impl BitVectorIndex {
         if let Some(exact) = self.port_exact.get(&meta.dst_port) {
             port_mask.or_with(exact);
         }
-        for &(range, ref range_mask) in &self.port_ranges {
+        // All earlier ranges ended before this port, even when ranges overlap.
+        // An unfinalized index or a short table has an empty prefix, so skip none.
+        let first = self
+            .port_prefix_ends
+            .partition_point(|&end| end < meta.dst_port);
+        for &(range, ref range_mask) in &self.port_ranges[first..] {
             if self.port_ranges_sorted && range.start() > meta.dst_port {
                 break;
             }

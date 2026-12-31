@@ -8,7 +8,10 @@
 //! - Fixed-capacity `PendingDnsTable` flooding, oldest eviction, expiry cleanup, and resolution
 //! - QUIC `Stage2Slab` slot recycling, LRU eviction, exhaustion fail-closed, and decrypt failure
 
+pub mod support;
+
 use std::io::Cursor;
+use support::{build_eth_ipv4_tcp, udp_frame as build_eth_ipv4_udp};
 
 use thunderwall_common::{FACT_OPENVPN, FACT_QUIC, FACT_SSH, FACT_WIREGUARD, PortRange};
 use thunderwall_dpi::hash::{extract_etld1, fnv1a_64_ascii_lower};
@@ -246,103 +249,6 @@ fn seal_initial_packet(
     packet
 }
 
-fn internet_checksum(bytes: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        sum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
-        i += 2;
-    }
-    if i < bytes.len() {
-        sum += u32::from(bytes[i]) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn build_eth_ipv4_udp(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
-) -> Vec<u8> {
-    let udp_len = 8 + payload.len();
-    let ip_len = 20 + udp_len;
-    let mut frame = Vec::with_capacity(14 + ip_len);
-    frame.extend_from_slice(&[0xaa; 6]);
-    frame.extend_from_slice(&[0xbb; 6]);
-    frame.extend_from_slice(&0x0800u16.to_be_bytes());
-
-    let mut ip = [0u8; 20];
-    ip[0] = 0x45;
-    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
-    ip[8] = 64;
-    ip[9] = 17;
-    ip[12..16].copy_from_slice(&src_ip);
-    ip[16..20].copy_from_slice(&dst_ip);
-    let ip_csum = internet_checksum(&ip);
-    ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-    frame.extend_from_slice(&ip);
-
-    let mut udp = vec![0u8; udp_len];
-    udp[0..2].copy_from_slice(&src_port.to_be_bytes());
-    udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-    udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
-    udp[8..].copy_from_slice(payload);
-    frame.extend_from_slice(&udp);
-    frame
-}
-
-fn build_eth_ipv4_tcp(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
-) -> Vec<u8> {
-    let ip_len = 20 + 20 + payload.len();
-    let mut frame = Vec::with_capacity(14 + ip_len);
-    frame.extend_from_slice(&[0xaa; 6]);
-    frame.extend_from_slice(&[0xbb; 6]);
-    frame.extend_from_slice(&0x0800u16.to_be_bytes());
-
-    let mut ip = [0u8; 20];
-    ip[0] = 0x45;
-    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
-    ip[8] = 64;
-    ip[9] = 6;
-    ip[12..16].copy_from_slice(&src_ip);
-    ip[16..20].copy_from_slice(&dst_ip);
-    let ip_csum = internet_checksum(&ip);
-    ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-    frame.extend_from_slice(&ip);
-
-    let tcp_len = 20 + payload.len();
-    let mut tcp = vec![0u8; tcp_len];
-    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
-    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-    tcp[4..8].copy_from_slice(&1u32.to_be_bytes());
-    tcp[12] = 0x50;
-    tcp[13] = 0x18;
-    tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
-    tcp[20..].copy_from_slice(payload);
-
-    let mut pseudo = Vec::with_capacity(12 + tcp_len);
-    pseudo.extend_from_slice(&src_ip);
-    pseudo.extend_from_slice(&dst_ip);
-    pseudo.push(0);
-    pseudo.push(6);
-    pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
-    pseudo.extend_from_slice(&tcp);
-    let csum = internet_checksum(&pseudo);
-    tcp[16..18].copy_from_slice(&csum.to_be_bytes());
-    frame.extend_from_slice(&tcp);
-    frame
-}
-
 fn build_dns_query(txid: u16, qname: &str) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend_from_slice(&txid.to_be_bytes());
@@ -466,17 +372,17 @@ fn multi_packet_pq_quic_v1_initial_blocked_by_sni_and_ja4_and_persists_hashes() 
     // Out-of-order: second fragment arrives first and must NOT emit an Allow decision.
     let f2 = build_eth_ipv4_udp([10, 0, 0, 1], [1, 1, 1, 1], 50_001, 443, &pkt2);
     let r1 = run_batch(&mut pipeline, &[(1_000_000_000, f2)]);
-    assert_eq!(r1.decisions, []);
+    assert_eq!(r1.decisions(), []);
     assert_eq!(r1.pending_segments, 1);
     assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity - 1);
 
     // First fragment completes reassembly, drops by `tls.sni`, persists hashes, and frees slot.
     let f1 = build_eth_ipv4_udp([10, 0, 0, 1], [1, 1, 1, 1], 50_001, 443, &pkt1);
     let r2 = run_batch(&mut pipeline, &[(1_001_000_000, f1)]);
-    assert_eq!(r2.decisions.len(), 1);
-    let d = &r2.decisions[0];
+    assert_eq!(r2.decisions().len(), 1);
+    let d = &r2.decisions()[0];
     assert_eq!(d.action, RuleAction::Drop);
-    assert_eq!(d.matched_rule_id, Some(0));
+    assert_eq!(d.matched_rule_index, Some(0));
     assert!(d.flags.tls_has_ech());
     assert_eq!(d.sni_hash, fnv1a_64_ascii_lower(b"pq.blocked.example"));
     assert_eq!(
@@ -502,7 +408,7 @@ fn multi_packet_pq_quic_v1_initial_blocked_by_sni_and_ja4_and_persists_hashes() 
             build_eth_ipv4_udp([10, 0, 0, 1], [1, 1, 1, 1], 50_001, 443, &post_0rtt),
         )],
     );
-    assert_eq!(r3.decisions, []);
+    assert_eq!(r3.decisions(), []);
     assert_eq!(r3.quic_0rtt_held, 0);
 
     // Second QUIC flow matched via `quic.is_quic`, `quic.version`, `tls.ja4` ('q' prefix), and `tls.etld1`.
@@ -522,10 +428,10 @@ fn multi_packet_pq_quic_v1_initial_blocked_by_sni_and_ja4_and_persists_hashes() 
             build_eth_ipv4_udp([10, 0, 0, 2], [1, 1, 1, 1], 50_002, 443, &q2),
         )],
     );
-    assert_eq!(r4.decisions.len(), 1);
-    assert_eq!(r4.decisions[0].action, RuleAction::Drop);
-    assert_eq!(r4.decisions[0].matched_rule_id, Some(1));
-    assert_ne!(r4.decisions[0].ja4_hash, 0);
+    assert_eq!(r4.decisions().len(), 1);
+    assert_eq!(r4.decisions()[0].action, RuleAction::Drop);
+    assert_eq!(r4.decisions()[0].matched_rule_index, Some(1));
+    assert_ne!(r4.decisions()[0].ja4_hash, 0);
     assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity);
 }
 
@@ -571,7 +477,7 @@ fn quic_0rtt_held_before_initial_and_explicitly_dropped_by_policy() {
             build_eth_ipv4_udp([10, 0, 1, 1], [1, 1, 1, 1], 51_001, 443, &v1_0rtt),
         )],
     );
-    assert_eq!(r_hold.decisions, []);
+    assert_eq!(r_hold.decisions(), []);
     assert_eq!(r_hold.quic_0rtt_held, 1);
     assert_eq!(hold_pipe.free_stage2_slots(), cfg.stage2_capacity);
 
@@ -613,9 +519,9 @@ fn quic_0rtt_held_before_initial_and_explicitly_dropped_by_policy() {
         ],
     );
     assert_eq!(r_mid.quic_0rtt_held, 1);
-    assert_eq!(r_mid.decisions.len(), 1);
-    assert_eq!(r_mid.decisions[0].action, RuleAction::Drop);
-    assert_eq!(r_mid.decisions[0].matched_rule_id, Some(0));
+    assert_eq!(r_mid.decisions().len(), 1);
+    assert_eq!(r_mid.decisions()[0].action, RuleAction::Drop);
+    assert_eq!(r_mid.decisions()[0].matched_rule_index, Some(0));
     assert_eq!(hold_pipe.free_stage2_slots(), cfg.stage2_capacity);
 
     // Case B: explicit `quic.is_0rtt == true -> Drop` rule drops both v1 and v2 0-RTT immediately.
@@ -645,10 +551,10 @@ fn quic_0rtt_held_before_initial_and_explicitly_dropped_by_policy() {
         ],
     );
     assert_eq!(r_drop.quic_0rtt_held, 2);
-    assert_eq!(r_drop.decisions.len(), 2);
-    for d in &r_drop.decisions {
+    assert_eq!(r_drop.decisions().len(), 2);
+    for d in r_drop.decisions() {
         assert_eq!(d.action, RuleAction::Drop);
-        assert_eq!(d.matched_rule_id, Some(0));
+        assert_eq!(d.matched_rule_index, Some(0));
         assert_ne!(d.facts_requested & FACT_QUIC, 0);
     }
 
@@ -672,7 +578,7 @@ fn quic_0rtt_held_before_initial_and_explicitly_dropped_by_policy() {
             build_eth_ipv4_udp([10, 0, 1, 4], [1, 1, 1, 1], 51_004, 443, &v1_0rtt),
         )],
     );
-    assert_eq!(r_allow.decisions, []);
+    assert_eq!(r_allow.decisions(), []);
     assert_eq!(r_allow.quic_0rtt_held, 1);
 }
 
@@ -740,10 +646,10 @@ fn quic_conflicting_crypto_overlap_sets_tcp_overlap_and_drops() {
             ),
         ],
     );
-    assert_eq!(report.decisions.len(), 1);
-    let d = &report.decisions[0];
+    assert_eq!(report.decisions().len(), 1);
+    let d = &report.decisions()[0];
     assert_eq!(d.action, RuleAction::Drop);
-    assert_eq!(d.matched_rule_id, Some(0));
+    assert_eq!(d.matched_rule_index, Some(0));
     assert!(d.flags.tcp_overlap());
     assert_eq!(pipeline.free_stage2_slots(), cfg.stage2_capacity);
 }
@@ -812,13 +718,13 @@ fn quic_dns_mismatch_uses_sni_from_quic_initial() {
     assert_eq!(report.dns_cache_inserts, 1);
     let by_port = |port: u16| {
         report
-            .decisions
+            .decisions()
             .iter()
             .find(|d| d.flow_key.ep0_port == port || d.flow_key.ep1_port == port)
             .expect("decision")
     };
     assert_eq!(by_port(53_001).action, RuleAction::Drop);
-    assert_eq!(by_port(53_001).matched_rule_id, Some(0));
+    assert_eq!(by_port(53_001).matched_rule_index, Some(0));
     assert_eq!(by_port(53_002).action, RuleAction::Allow);
 }
 
@@ -864,11 +770,11 @@ fn pure_l3_l4_rule_on_quic_skips_decryption() {
             ),
         ],
     );
-    assert_eq!(report.decisions.len(), 2);
+    assert_eq!(report.decisions().len(), 2);
     assert_eq!(report.quic_0rtt_held, 0);
     assert_eq!(pipeline.active_flows(), 0);
     assert_eq!(pipeline.free_stage2_slots(), cfg.stage2_capacity);
-    for d in &report.decisions {
+    for d in report.decisions() {
         assert_eq!(d.action, RuleAction::Drop);
         assert_eq!(d.facts_requested, 0);
     }
@@ -985,7 +891,7 @@ fn tunnel_rules_ssh_wireguard_and_openvpn_lazy_eval() {
 
     let by_port = |port: u16| {
         report
-            .decisions
+            .decisions()
             .iter()
             .find(|d| d.flow_key.ep0_port == port || d.flow_key.ep1_port == port)
             .expect("decision")
@@ -1007,7 +913,7 @@ fn tunnel_rules_ssh_wireguard_and_openvpn_lazy_eval() {
     assert_eq!(by_port(55_008).action, RuleAction::Allow);
 
     assert_eq!(by_port(55_009).action, RuleAction::Drop);
-    assert_eq!(by_port(55_009).matched_rule_id, Some(3));
+    assert_eq!(by_port(55_009).matched_rule_index, Some(3));
 }
 
 #[test]
@@ -1208,10 +1114,10 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
         })
         .collect();
     let r_tail = run_batch(&mut lru_pipe, &tail);
-    assert_eq!(r_tail.decisions.len(), 4);
+    assert_eq!(r_tail.decisions().len(), 4);
     assert!(
         r_tail
-            .decisions
+            .decisions()
             .iter()
             .all(|d| d.action == RuleAction::Allow && !d.flags.dpi_truncated())
     );
@@ -1257,10 +1163,10 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
         ],
     );
     assert_eq!(r_exh.reasm_pool_exhausted, 1);
-    assert_eq!(r_exh.decisions.len(), 1);
-    assert_eq!(r_exh.decisions[0].action, RuleAction::Drop);
-    assert_eq!(r_exh.decisions[0].matched_rule_id, Some(0));
-    assert!(r_exh.decisions[0].flags.dpi_truncated());
+    assert_eq!(r_exh.decisions().len(), 1);
+    assert_eq!(r_exh.decisions()[0].action, RuleAction::Drop);
+    assert_eq!(r_exh.decisions()[0].matched_rule_index, Some(0));
+    assert!(r_exh.decisions()[0].flags.dpi_truncated());
     assert_eq!(exh_pipe.free_stage2_slots(), 0);
 
     // Completing flow 1 returns the sole Stage2 slot.
@@ -1279,8 +1185,8 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
             build_eth_ipv4_udp([10, 0, 8, 1], [1, 1, 1, 1], 58_001, 443, &p1_cont),
         )],
     );
-    assert_eq!(r_done.decisions.len(), 1);
-    assert_eq!(r_done.decisions[0].action, RuleAction::Allow);
+    assert_eq!(r_done.decisions().len(), 1);
+    assert_eq!(r_done.decisions()[0].action, RuleAction::Allow);
     assert_eq!(exh_pipe.free_stage2_slots(), 1);
 
     // Part 3: DecryptFailed on first Initial packet must release its slot with zero leak.
@@ -1300,7 +1206,7 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
             build_eth_ipv4_udp([10, 0, 8, 3], [1, 1, 1, 1], 58_003, 443, &tampered),
         )],
     );
-    assert_eq!(r_bad.decisions.len(), 1);
+    assert_eq!(r_bad.decisions().len(), 1);
     assert_eq!(exh_pipe.free_stage2_slots(), 1);
 
     // Part 4: Mid-handshake DecryptFailed after an authenticated Initial #1 must NOT prematurely
@@ -1337,7 +1243,7 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
             ),
         ],
     );
-    assert_eq!(r_mid.decisions, []);
+    assert_eq!(r_mid.decisions(), []);
     assert_eq!(exh_pipe.free_stage2_slots(), 0);
     let r_mid_done = run_batch(
         &mut exh_pipe,
@@ -1346,8 +1252,8 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
             build_eth_ipv4_udp([10, 0, 8, 4], [1, 1, 1, 1], 58_004, 443, &ok2),
         )],
     );
-    assert_eq!(r_mid_done.decisions.len(), 1);
-    assert_eq!(r_mid_done.decisions[0].action, RuleAction::Allow);
+    assert_eq!(r_mid_done.decisions().len(), 1);
+    assert_eq!(r_mid_done.decisions()[0].action, RuleAction::Allow);
     assert_eq!(exh_pipe.free_stage2_slots(), 1);
 }
 
@@ -1435,10 +1341,10 @@ fn quic_retry_dcid_change_resets_crypto_buffer_in_pipeline() {
         ),
     ];
     let report = run_batch(&mut pipe, &frames);
-    assert_eq!(report.decisions.len(), 1);
-    assert_eq!(report.decisions[0].action, RuleAction::Drop);
-    assert_eq!(report.decisions[0].matched_rule_id, Some(0));
-    assert!(!report.decisions[0].flags.tcp_overlap());
+    assert_eq!(report.decisions().len(), 1);
+    assert_eq!(report.decisions()[0].action, RuleAction::Drop);
+    assert_eq!(report.decisions()[0].matched_rule_index, Some(0));
+    assert!(!report.decisions()[0].flags.tcp_overlap());
     assert_eq!(pipe.free_stage2_slots(), cfg.stage2_capacity);
 }
 
@@ -1491,17 +1397,42 @@ fn quic_stage2_independent_timeout_reaps_stalled_initial_and_fails_closed() {
     let mut report = PipelineReport::default();
 
     let o1 = pipe.inspect_frame(&f1, 10, &mut report);
-    assert_eq!(o1.verdict, thunderwall_engine::PacketVerdict::Forward);
+    assert_eq!(o1.verdict(), thunderwall_engine::PacketVerdict::Forward);
     assert_eq!(pipe.active_stage2_slots(), 1);
 
-    assert_eq!(pipe.reap_expired_flows(12, 300, 8), 0);
+    assert_eq!(pipe.reap_stale_stage2(12, 8), 0);
     assert_eq!(pipe.active_stage2_slots(), 1);
 
     assert_eq!(pipe.reap_expired_flows(13, 300, 8), 0);
+    assert_eq!(pipe.active_stage2_slots(), 1);
+    assert_eq!(pipe.reap_stale_stage2(13, 0), 0);
+    assert_eq!(pipe.reap_stale_stage2(13, 8), 1);
     assert_eq!(pipe.active_stage2_slots(), 0);
     assert_eq!(pipe.free_stage2_slots(), cfg.stage2_capacity);
     assert_eq!(pipe.active_flows(), 1);
 
     let o2 = pipe.inspect_frame(&f2, 14, &mut report);
-    assert_eq!(o2.verdict, thunderwall_engine::PacketVerdict::Drop);
+    assert_eq!(o2.verdict(), thunderwall_engine::PacketVerdict::Drop);
+}
+
+#[test]
+fn shadow_drop_cannot_release_early_quic_data() {
+    let mut shadow = rule(
+        10,
+        "shadow-0rtt",
+        vec![17],
+        vec![PortRange::single(443)],
+        "quic.is_0rtt == true",
+        RuleAction::Drop,
+    );
+    shadow.mode = RuleMode::Shadow;
+    let snapshot = PolicyCompiler::compile(&[shadow], RuleAction::Allow).expect("compile");
+    let mut pipe = InspectionPipeline::new(snapshot, &PipelineConfig::default());
+    let payload = [0xd0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+    let packet = build_eth_ipv4_udp([10, 0, 1, 2], [1, 1, 1, 1], 51_002, 443, &payload);
+    let mut report = PipelineReport::default();
+    let outcome = pipe.inspect_frame(&packet, 1, &mut report);
+    assert_eq!(outcome.verdict(), thunderwall_engine::PacketVerdict::Hold);
+    assert!(outcome.decision().is_none());
+    assert_eq!(report.quic_0rtt_held, 1);
 }

@@ -902,8 +902,11 @@ fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
         100,
         &mut rep,
     );
-    assert_eq!(zt_out.verdict, PacketVerdict::Drop);
-    assert_eq!(zt_out.offload.expect("zt offload").action, RuleAction::Drop);
+    assert_eq!(zt_out.verdict(), PacketVerdict::Drop);
+    assert_eq!(
+        zt_out.offload().expect("zt offload").decision().action,
+        RuleAction::Drop
+    );
 
     let zt_enc_out = pipeline.inspect_frame(
         &eth_ipv4_udp_frame(
@@ -916,7 +919,7 @@ fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
         100,
         &mut rep,
     );
-    assert_eq!(zt_enc_out.verdict, PacketVerdict::Forward);
+    assert_eq!(zt_enc_out.verdict(), PacketVerdict::Forward);
 
     // SOCKS5 greeting drops + offloads; HTTP/1.1 forwards.
     let s5_out = pipeline.inspect_frame(
@@ -924,15 +927,18 @@ fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
         100,
         &mut rep,
     );
-    assert_eq!(s5_out.verdict, PacketVerdict::Drop);
-    assert_eq!(s5_out.offload.expect("s5 offload").action, RuleAction::Drop);
+    assert_eq!(s5_out.verdict(), PacketVerdict::Drop);
+    assert_eq!(
+        s5_out.offload().expect("s5 offload").decision().action,
+        RuleAction::Drop
+    );
 
     let http_out = pipeline.inspect_frame(
         &eth_ipv4_tcp_frame(c, s, 51002, 1080, 1, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"),
         100,
         &mut rep,
     );
-    assert_eq!(http_out.verdict, PacketVerdict::Forward);
+    assert_eq!(http_out.verdict(), PacketVerdict::Forward);
 
     // h2c preface drops + offloads; TLS ClientHello prefix forwards.
     let h2c_out = pipeline.inspect_frame(
@@ -940,9 +946,9 @@ fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
         100,
         &mut rep,
     );
-    assert_eq!(h2c_out.verdict, PacketVerdict::Drop);
+    assert_eq!(h2c_out.verdict(), PacketVerdict::Drop);
     assert_eq!(
-        h2c_out.offload.expect("h2c offload").action,
+        h2c_out.offload().expect("h2c offload").decision().action,
         RuleAction::Drop
     );
 
@@ -951,5 +957,5 @@ fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
         100,
         &mut rep,
     );
-    assert_eq!(tls_out.verdict, PacketVerdict::Forward);
+    assert_eq!(tls_out.verdict(), PacketVerdict::Forward);
 }

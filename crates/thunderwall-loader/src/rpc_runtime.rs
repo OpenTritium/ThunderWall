@@ -2,28 +2,26 @@
 //!
 //! Runs the async `ConnectRPC` server and telemetry pump on a dedicated `"tw-core0-rpc"` thread
 //! so the `AF_XDP` / L1 data-plane thread remains non-blocking and communicates over a bounded
-//! [`std::sync::mpsc`] command channel plus [`DualTelemetryRing`].
+//! [`std::sync::mpsc`] command channel plus [`TelemetryHub`].
 
+use crate::worker::{PublishError, UpdateGate};
 use std::io;
-use std::net::Ipv4Addr;
-use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use buffa::EnumValue;
 use thunderwall_api::{
-    DualTelemetryRing, FlowEventKind, OverrideOp, OverrideTarget, TelemetryFlowKey,
-    TokenAuthorizer, ValidatedOverride,
+    FlowEventKind, OverrideOp, OverrideTarget, TelemetryFlowKey, TelemetryHub, TokenAuthorizer,
+    ValidatedOverride,
 };
-use thunderwall_common::{IpCidr, Ipv4Cidr, Ipv6Cidr};
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::metrics::{MetricsConfig, serve_metrics_listener};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::reverse::{ReverseAgentConfig, run_reverse_agent};
 use thunderwall_rpc::tls::{HotReloadClientTls, HotReloadServerTls, serve_tls_listener};
 use thunderwall_rpc::{
-    Action as RpcAction, BindMode, ControlPlaneHook, DataSetDelta, DataSetKind, EngineState,
+    Action as RpcAction, ApplyHookResult, BindMode, ControlPlaneHook, DataSetPatch, EngineState,
     FlowEvent, FlowEventBatch as RpcFlowEventBatch, FlowInterimUpdate, FlowKey, FlowSummary,
     FlowVerdict, HookError, HookErrorCode, PatchHookResult, ThunderwallRpcService,
     build_router_for_service, serve_uds,
@@ -37,79 +35,47 @@ pub const DEFAULT_CMD_QUEUE_CAPACITY: usize = 64;
 /// Default deadline for waiting on an L1 reply to a control-plane command.
 pub const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Polling interval for draining [`DualTelemetryRing`] into [`EngineState`].
+/// Polling interval for draining [`TelemetryHub`] into [`EngineState`].
 pub const TELEMETRY_PUMP_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Maximum number of telemetry events drained per pump tick.
 pub const TELEMETRY_MAX_BATCH: usize = 64;
 
-/// Validated, target-specific dataset patch payload for Stage 0 eBPF or live in-memory datasets.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DataSetPatchPayload {
-    /// `IP_TAG_V4_MAP` updates pairing IPv4 octets with non-zero entity tags.
-    IpTagV4 {
-        upserts: Vec<([u8; 4], NonZeroU32)>,
-        deletes: Vec<[u8; 4]>,
-    },
-    /// `STAGE0_DENY_V4` and `STAGE0_DENY_V6` canonical masked CIDR updates.
-    Stage0DenyCidr {
-        upserts_v4: Vec<Ipv4Cidr>,
-        upserts_v6: Vec<Ipv6Cidr>,
-        deletes_v4: Vec<Ipv4Cidr>,
-        deletes_v6: Vec<Ipv6Cidr>,
-    },
-    /// `STAGE0_BYPASS_V4` and `STAGE0_BYPASS_V6` canonical masked CIDR updates with non-zero group masks.
-    Stage0BypassCidr {
-        upserts: Vec<(IpCidr, NonZeroU32)>,
-        deletes: Vec<IpCidr>,
-    },
-    /// Live in-memory `DOMAIN` set updates.
-    Domain {
-        set_id: String,
-        upserts: Vec<String>,
-        deletes: Vec<String>,
-    },
-    /// Live in-memory `JA4` set updates.
-    Ja4 {
-        set_id: String,
-        upserts: Vec<String>,
-        deletes: Vec<String>,
-    },
+/// A command and its reply share the same admission deadline. Once claimed,
+/// a mutation is irrevocable and the caller must observe the committed result.
+#[derive(Debug)]
+pub struct CommandReply<T> {
+    gate: UpdateGate,
+    tx: mpsc::SyncSender<Result<T, HookError>>,
 }
 
-impl DataSetPatchPayload {
-    /// Returns a concise static label identifying the target dataset kind for logs.
-    pub const fn kind_label(&self) -> &'static str {
-        match self {
-            Self::IpTagV4 { .. } => "IpTagV4",
-            Self::Stage0DenyCidr { .. } => "Stage0DenyCidr",
-            Self::Stage0BypassCidr { .. } => "Stage0BypassCidr",
-            Self::Domain { .. } => "Domain",
-            Self::Ja4 { .. } => "Ja4",
-        }
+impl<T> CommandReply<T> {
+    pub const fn gate(&self) -> &UpdateGate {
+        &self.gate
     }
 
-    /// Returns `(upsert_count, delete_count)` carried by this payload.
-    pub fn counts(&self) -> (usize, usize) {
-        match self {
-            Self::IpTagV4 { upserts, deletes } => (upserts.len(), deletes.len()),
-            Self::Stage0DenyCidr {
-                upserts_v4,
-                upserts_v6,
-                deletes_v4,
-                deletes_v6,
-            } => (
-                upserts_v4.len() + upserts_v6.len(),
-                deletes_v4.len() + deletes_v6.len(),
-            ),
-            Self::Stage0BypassCidr { upserts, deletes } => (upserts.len(), deletes.len()),
-            Self::Domain {
-                upserts, deletes, ..
-            }
-            | Self::Ja4 {
-                upserts, deletes, ..
-            } => (upserts.len(), deletes.len()),
-        }
+    /// # Errors
+    /// Returns the reply if the request thread has exited.
+    pub fn send(
+        self,
+        result: Result<T, HookError>,
+    ) -> Result<(), mpsc::SendError<Result<T, HookError>>> {
+        self.tx.send(result)
+    }
+}
+
+impl From<PublishError> for HookError {
+    fn from(err: PublishError) -> Self {
+        let code = match err {
+            PublishError::Timeout(_) | PublishError::Expired => HookErrorCode::DeadlineExceeded,
+            PublishError::Exhausted => HookErrorCode::FailedPrecondition,
+            PublishError::Reconciling
+            | PublishError::NoWorkers
+            | PublishError::Full(_)
+            | PublishError::Disconnected(_)
+            | PublishError::Behind(_) => HookErrorCode::Unavailable,
+        };
+        Self::new(code, err.to_string())
     }
 }
 
@@ -119,9 +85,9 @@ pub enum ControlCmd {
     ApplyPolicy {
         version: String,
         generation: u32,
-        snapshot: Arc<PolicySnapshot>,
+        snapshot: PolicySnapshot,
         evict_existing: bool,
-        reply: mpsc::SyncSender<Result<u64, HookError>>,
+        reply: CommandReply<ApplyHookResult>,
     },
     UpsertOverride {
         override_id: u64,
@@ -129,63 +95,65 @@ pub enum ControlCmd {
         op: OverrideOp,
         rule_id: u32,
         priority: u32,
-        reply: mpsc::SyncSender<Result<(), HookError>>,
+        reply: CommandReply<()>,
     },
     PatchDataSet {
-        payload: DataSetPatchPayload,
-        replace_all: bool,
-        evict_existing: bool,
-        reply: mpsc::SyncSender<Result<PatchHookResult, HookError>>,
+        revision: u64,
+        patch: DataSetPatch,
+        reply: CommandReply<PatchHookResult>,
     },
 }
 
-/// [`ControlPlaneHook`] adapter that validates RPC requests and forwards [`ControlCmd`] values
+/// [`ControlPlaneHook`] adapter that forwards validated [`ControlCmd`] values
 /// over a bounded synchronous channel to the L1 data-plane loop.
 #[derive(Debug)]
 pub struct ChannelControlHook {
-    // `mpsc::SyncSender` is `Send` but not `Sync`; guard only the enqueue call and release before
-    // waiting on the reply channel.
-    tx: Mutex<mpsc::SyncSender<ControlCmd>>,
+    tx: mpsc::SyncSender<ControlCmd>,
     timeout: Duration,
 }
 
 impl ChannelControlHook {
-    /// Creates a new hook backed by `tx` and waiting up to `timeout` for each L1 reply.
+    /// The timeout covers queueing and preparation. Once the coordinator
+    /// commits, reporting a timeout as a rejection would reuse a live revision.
     pub fn new(tx: mpsc::SyncSender<ControlCmd>, timeout: Duration) -> Self {
-        Self {
-            tx: Mutex::new(tx),
-            timeout,
-        }
+        Self { tx, timeout }
     }
 
-    fn send_and_wait<T>(
+    fn request<T>(
         &self,
-        cmd: ControlCmd,
-        reply_rx: &mpsc::Receiver<Result<T, HookError>>,
+        build: impl FnOnce(CommandReply<T>) -> ControlCmd,
     ) -> Result<T, HookError> {
-        let send_res = {
-            let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.send(cmd)
-        };
-        if send_res.is_err() {
-            return Err(HookError::new(
+        let (tx, rx) = mpsc::sync_channel(1);
+        let gate = UpdateGate::new(self.timeout);
+        let deadline = gate.deadline();
+        let cancel = gate.cancellation();
+        let closed = || {
+            HookError::new(
                 HookErrorCode::Unavailable,
                 "data plane control channel closed",
-            ));
-        }
-        match reply_rx.recv_timeout(self.timeout) {
+            )
+        };
+        self.tx
+            .try_send(build(CommandReply { gate, tx }))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => {
+                    HookError::new(HookErrorCode::Unavailable, "data plane control queue full")
+                }
+                mpsc::TrySendError::Disconnected(_) => closed(),
+            })?;
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(HookError::new(
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(closed()),
+            Err(mpsc::RecvTimeoutError::Timeout) if cancel() => Err(HookError::new(
                 HookErrorCode::DeadlineExceeded,
                 format!(
                     "data plane control command timed out after {} ms",
                     self.timeout.as_millis()
                 ),
             )),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(HookError::new(
-                HookErrorCode::Unavailable,
-                "data plane control channel closed",
-            )),
+            // Commit beat cancellation. The sender is owned solely by the
+            // command handler and is dropped on unwind/shutdown.
+            Err(mpsc::RecvTimeoutError::Timeout) => rx.recv().map_err(|_| closed())?,
         }
     }
 }
@@ -195,18 +163,16 @@ impl ControlPlaneHook for ChannelControlHook {
         &self,
         version: &str,
         generation: u32,
-        snapshot: &Arc<PolicySnapshot>,
+        snapshot: &PolicySnapshot,
         evict_existing: bool,
-    ) -> Result<u64, HookError> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let cmd = ControlCmd::ApplyPolicy {
+    ) -> Result<ApplyHookResult, HookError> {
+        self.request(|reply| ControlCmd::ApplyPolicy {
             version: version.to_owned(),
             generation,
-            snapshot: Arc::clone(snapshot),
+            snapshot: snapshot.clone(),
             evict_existing,
-            reply: reply_tx,
-        };
-        self.send_and_wait(cmd, &reply_rx)
+            reply,
+        })
     }
 
     fn on_upsert_override(
@@ -214,177 +180,27 @@ impl ControlPlaneHook for ChannelControlHook {
         override_id: u64,
         req: &ValidatedOverride,
     ) -> Result<(), HookError> {
-        let rule_id = u32::try_from(override_id).unwrap_or(u32::MAX);
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let cmd = ControlCmd::UpsertOverride {
+        self.request(|reply| ControlCmd::UpsertOverride {
             override_id,
             target: req.target,
             op: req.op,
-            rule_id,
+            rule_id: u32::try_from(override_id).unwrap_or(u32::MAX),
             priority: req.priority,
-            reply: reply_tx,
-        };
-        self.send_and_wait(cmd, &reply_rx)
+            reply,
+        })
     }
 
     fn on_patch_dataset(
         &self,
-        req: &DataSetDelta,
+        patch: DataSetPatch,
         next_revision: u64,
-    ) -> Result<(u32, u32), HookError> {
-        self.on_patch_dataset_ex(req, next_revision)
-            .map(|r| (r.applied_upserts, r.applied_deletes))
-    }
-
-    fn on_patch_dataset_ex(
-        &self,
-        req: &DataSetDelta,
-        _next_revision: u64,
     ) -> Result<PatchHookResult, HookError> {
-        let (payload, replace_all) = convert_dataset_delta(req)?;
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let cmd = ControlCmd::PatchDataSet {
-            payload,
-            replace_all,
-            evict_existing: req.evict_existing,
-            reply: reply_tx,
-        };
-        self.send_and_wait(cmd, &reply_rx)
+        self.request(|reply| ControlCmd::PatchDataSet {
+            revision: next_revision,
+            patch,
+            reply,
+        })
     }
-}
-
-fn parse_nonzero_tag_u32(
-    kind_label: &str,
-    key: &str,
-    tag_bits: u64,
-) -> Result<NonZeroU32, HookError> {
-    let tag = u32::try_from(tag_bits).map_err(|_| {
-        HookError::new(
-            HookErrorCode::InvalidArgument,
-            format!(
-                "tag_bits {tag_bits} exceeds {} for {kind_label} entry {key:?}",
-                u32::MAX
-            ),
-        )
-    })?;
-    NonZeroU32::new(tag).ok_or_else(|| {
-        HookError::new(
-            HookErrorCode::InvalidArgument,
-            format!("tag_bits must be non-zero for {kind_label} entry {key:?}"),
-        )
-    })
-}
-
-fn parse_cidr_arg(kind_label: &str, role: &str, raw: &str) -> Result<IpCidr, HookError> {
-    IpCidr::parse(raw).map_err(|err| {
-        HookError::new(
-            HookErrorCode::InvalidArgument,
-            format!("invalid CIDR {raw:?} for {kind_label}{role}: {err}"),
-        )
-    })
-}
-
-fn convert_ip_tag_v4_delta(req: &DataSetDelta) -> Result<DataSetPatchPayload, HookError> {
-    let mut upserts = Vec::with_capacity(req.upserts.len());
-    for entry in &req.upserts {
-        let tag = parse_nonzero_tag_u32("IpTagV4", &entry.key, entry.tag_bits)?;
-        let ip = entry.key.parse::<Ipv4Addr>().map_err(|err| {
-            HookError::new(
-                HookErrorCode::InvalidArgument,
-                format!("invalid IPv4 address {:?} for ip_tag_v4: {err}", entry.key),
-            )
-        })?;
-        upserts.push((ip.octets(), tag));
-    }
-    let mut deletes = Vec::with_capacity(req.deletes.len());
-    for ip_str in &req.deletes {
-        let ip = ip_str.parse::<Ipv4Addr>().map_err(|err| {
-            HookError::new(
-                HookErrorCode::InvalidArgument,
-                format!("invalid IPv4 address {ip_str:?} for ip_tag_v4 delete: {err}"),
-            )
-        })?;
-        deletes.push(ip.octets());
-    }
-    Ok(DataSetPatchPayload::IpTagV4 { upserts, deletes })
-}
-
-fn convert_stage0_deny_delta(req: &DataSetDelta) -> Result<DataSetPatchPayload, HookError> {
-    let mut upserts_v4 = Vec::new();
-    let mut upserts_v6 = Vec::new();
-    for entry in &req.upserts {
-        match parse_cidr_arg("stage0_deny", "", &entry.key)? {
-            IpCidr::V4(c) => upserts_v4.push(c),
-            IpCidr::V6(c) => upserts_v6.push(c),
-        }
-    }
-    let mut deletes_v4 = Vec::new();
-    let mut deletes_v6 = Vec::new();
-    for raw in &req.deletes {
-        match parse_cidr_arg("stage0_deny", " delete", raw)? {
-            IpCidr::V4(c) => deletes_v4.push(c),
-            IpCidr::V6(c) => deletes_v6.push(c),
-        }
-    }
-    Ok(DataSetPatchPayload::Stage0DenyCidr {
-        upserts_v4,
-        upserts_v6,
-        deletes_v4,
-        deletes_v6,
-    })
-}
-
-fn convert_stage0_bypass_delta(req: &DataSetDelta) -> Result<DataSetPatchPayload, HookError> {
-    let mut upserts = Vec::with_capacity(req.upserts.len());
-    for entry in &req.upserts {
-        let mask = parse_nonzero_tag_u32("Stage0BypassCidr", &entry.key, entry.tag_bits)?;
-        let cidr = parse_cidr_arg("stage0_bypass", "", &entry.key)?;
-        upserts.push((cidr, mask));
-    }
-    let mut deletes = Vec::with_capacity(req.deletes.len());
-    for raw in &req.deletes {
-        deletes.push(parse_cidr_arg("stage0_bypass", " delete", raw)?);
-    }
-    Ok(DataSetPatchPayload::Stage0BypassCidr { upserts, deletes })
-}
-
-fn convert_dataset_delta(req: &DataSetDelta) -> Result<(DataSetPatchPayload, bool), HookError> {
-    let payload = match (req.kind, req.set_id.as_str()) {
-        (EnumValue::Known(DataSetKind::DATA_SET_KIND_ENTITY_TAG), "ip_tag_v4") => {
-            convert_ip_tag_v4_delta(req)?
-        }
-        (EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR), "stage0_deny") => {
-            convert_stage0_deny_delta(req)?
-        }
-        (EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR), "stage0_bypass") => {
-            convert_stage0_bypass_delta(req)?
-        }
-        (EnumValue::Known(DataSetKind::DATA_SET_KIND_DOMAIN), id) if !id.is_empty() => {
-            DataSetPatchPayload::Domain {
-                set_id: id.to_owned(),
-                upserts: req.upserts.iter().map(|e| e.key.clone()).collect(),
-                deletes: req.deletes.clone(),
-            }
-        }
-        (EnumValue::Known(DataSetKind::DATA_SET_KIND_JA4), id) if !id.is_empty() => {
-            DataSetPatchPayload::Ja4 {
-                set_id: id.to_owned(),
-                upserts: req.upserts.iter().map(|e| e.key.clone()).collect(),
-                deletes: req.deletes.clone(),
-            }
-        }
-        _ => {
-            return Err(HookError::new(
-                HookErrorCode::Unimplemented,
-                format!(
-                    "unsupported dataset patch target ({:?}, {:?})",
-                    req.kind, req.set_id
-                ),
-            ));
-        }
-    };
-
-    Ok((payload, req.replace_all))
 }
 
 const fn convert_action(action: thunderwall_api::Action) -> RpcAction {
@@ -422,31 +238,23 @@ fn convert_telemetry_key(key: Option<TelemetryFlowKey>) -> Option<FlowKey> {
     })
 }
 
-/// Converts a compact [`thunderwall_api::FlowEventBatch`] drained from [`DualTelemetryRing`]
+/// Converts a compact [`thunderwall_api::FlowEventBatch`] drained from [`TelemetryHub`]
 /// into the `ConnectRPC` wire [`thunderwall_rpc::FlowEventBatch`].
 ///
 /// Compact `FlowEventRecord` payloads store 64-bit hashes instead of raw strings; non-zero
 /// `sni_hash`, `etld1_hash`, and `ja4_hash` values are encoded as `"hash:<16-hex>"`, and
 /// non-zero `app_proto_id` values are formatted as decimal strings.
 pub fn convert_event_batch(batch: thunderwall_api::FlowEventBatch) -> RpcFlowEventBatch {
-    convert_event_batch_with_policy_version(batch, "")
-}
-
-/// Converts a compact [`thunderwall_api::FlowEventBatch`] into the wire batch, stamping each
-/// [`FlowVerdict`] with `policy_version` for telemetry causal attribution.
-pub fn convert_event_batch_with_policy_version(
-    batch: thunderwall_api::FlowEventBatch,
-    policy_version: &str,
-) -> RpcFlowEventBatch {
     let events = batch
         .events
         .into_iter()
         .map(|record| {
             let payload = match record.kind {
                 FlowEventKind::Verdict {
+                    policy_version,
                     key,
                     action,
-                    rule_id,
+                    rule_index,
                     app_proto_id,
                     sni_hash,
                     etld1_hash,
@@ -463,7 +271,7 @@ pub fn convert_event_batch_with_policy_version(
                 } => EventPayload::Verdict(Box::new({
                     let mut verdict = FlowVerdict {
                         action: EnumValue::Known(convert_action(action)),
-                        rule_id,
+                        rule_index,
                         app_proto: if app_proto_id == 0 {
                             String::new()
                         } else {
@@ -481,7 +289,7 @@ pub fn convert_event_batch_with_policy_version(
                         fet_yes,
                         evasion_confidence,
                         evasion_signals,
-                        policy_version: policy_version.to_owned(),
+                        policy_version: policy_version.as_deref().unwrap_or_default().to_owned(),
                         ..FlowVerdict::default()
                     };
                     if let Some(fk) = convert_telemetry_key(key) {
@@ -576,8 +384,7 @@ impl Drop for RpcRuntimeHandle {
     }
 }
 
-fn pump_telemetry_once(ring: &DualTelemetryRing, state: &EngineState) {
-    let policy_version = state.active_policy_version();
+fn pump_telemetry_once(ring: &TelemetryHub, state: &EngineState) {
     for _ in 0..8 {
         let batch = ring.drain_batch(TELEMETRY_MAX_BATCH);
         let has_events = !batch.events.is_empty();
@@ -585,10 +392,7 @@ fn pump_telemetry_once(ring: &DualTelemetryRing, state: &EngineState) {
             || batch.dropped_low_prio_since_last > 0
             || batch.dropped_high_prio_since_last > 0
         {
-            state.publish_event_batch(convert_event_batch_with_policy_version(
-                batch,
-                &policy_version,
-            ));
+            state.publish_event_batch(convert_event_batch(batch));
         }
         if !has_events {
             break;
@@ -618,7 +422,7 @@ fn run_rpc_thread(
     cfg: RpcRuntimeConfig,
     server_tls: Option<Arc<HotReloadServerTls>>,
     state: Arc<EngineState>,
-    ring: Arc<DualTelemetryRing>,
+    ring: Arc<TelemetryHub>,
     shutdown_rx: watch::Receiver<bool>,
     tls_reload_notify: Arc<Notify>,
     ready_tx: &mpsc::SyncSender<io::Result<()>>,
@@ -820,7 +624,7 @@ fn run_rpc_thread(
 pub fn spawn_rpc_runtime(
     cfg: RpcRuntimeConfig,
     state: Arc<EngineState>,
-    ring: Arc<DualTelemetryRing>,
+    ring: Arc<TelemetryHub>,
 ) -> io::Result<RpcRuntimeHandle> {
     let mut server_tls = None;
     if let Some(bind_mode) = &cfg.bind_mode {

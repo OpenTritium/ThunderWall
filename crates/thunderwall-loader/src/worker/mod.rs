@@ -9,57 +9,32 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, mpsc};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::thread::JoinHandle;
 
 use aya::Pod;
 use aya::maps::{Array, HashMap, Map, MapData};
 #[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
-use thunderwall_api::OverrideTarget;
 use thunderwall_common::{L3Mtu, WorkerState, XdpDeployMode};
+use thunderwall_engine::InspectionSnapshot;
 use thunderwall_io::afxdp_linux::AfXdpSocket;
 use thunderwall_io::umem::FramePool;
-use thunderwall_policy::{LiveDataSetStore, PolicySnapshot};
 
 mod frag;
+pub use frag::{FragmentPort, FragmentRouter, FragmentWorker};
 mod l1;
+mod publication;
+mod startup;
+pub(crate) use startup::ReadySignal;
+pub use startup::StartingWorker;
+mod tx;
+#[cfg(feature = "rpc")]
+pub(crate) use publication::broadcast_inject_rst;
+pub use publication::{PublishError, UpdateGate};
+pub(crate) use publication::{SnapshotPublisher, WorkerControlMsg, WorkerInbox};
 mod shared;
 #[cfg(test)]
 mod tests;
-
-/// Bounded control message broadcast from Core 0 to each L1 / fragment worker.
-#[derive(Debug)]
-pub enum WorkerControlMsg {
-    SwapPolicy {
-        snapshot: Arc<PolicySnapshot>,
-        ack: mpsc::SyncSender<()>,
-    },
-    #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
-    SwapDataSets {
-        datasets: Arc<LiveDataSetStore>,
-        ack: mpsc::SyncSender<()>,
-    },
-    #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
-    InjectRst {
-        target: OverrideTarget,
-        ack: mpsc::SyncSender<usize>,
-    },
-}
-
-/// Cross-queue raw IP fragment handed from an L1 worker to `"tw-frag"`.
-#[derive(Debug)]
-pub struct FragJob {
-    pub ingress_is_a: bool,
-    pub data: Vec<u8>,
-}
-
-/// Atomic egress frame batch sent from `"tw-frag"` to Worker 0's TX rings.
-#[derive(Debug)]
-pub struct TxInjectJob {
-    pub to_b: bool,
-    pub frames: Vec<Vec<u8>>,
-}
 
 /// Lock-free per-worker telemetry counters polled by Core 0.
 #[derive(Debug, Default)]
@@ -69,16 +44,94 @@ pub struct WorkerCounters {
     pub drop_packets: AtomicU64,
     pub active_flows: AtomicU64,
     pub stage2_flows: AtomicU64,
+    pub pending_allows: AtomicU64,
+    pub reassembly_pages: AtomicU64,
     pub last_heartbeat_ns: AtomicU64,
     pub overloaded: AtomicBool,
-    pub rst_sent: AtomicU64,
+    pub rst_submitted: AtomicU64,
+    pub rst_requested: AtomicU64,
+    pub verdict_errors: AtomicU64,
+    pub tx_errors: AtomicU64,
+    pub offload_errors: AtomicU64,
+    pub fragments_buffered: AtomicU64,
+    pub fragment_drops: AtomicU64,
+    pub snapshot_generation: AtomicU64,
+}
+
+impl WorkerCounters {
+    pub(crate) fn record_pipeline(&self, pipeline: &thunderwall_engine::InspectionPipeline) {
+        use std::sync::atomic::Ordering;
+        let [stage2, pages] = pipeline.inspection_pressure();
+        self.active_flows
+            .store(pipeline.active_flows() as u64, Ordering::Relaxed);
+        self.pending_allows
+            .store(pipeline.pending_allow_count() as u64, Ordering::Relaxed);
+        self.stage2_flows
+            .store(stage2.used as u64, Ordering::Relaxed);
+        self.reassembly_pages
+            .store(pages.used as u64, Ordering::Relaxed);
+    }
+}
+
+/// Final totals are sampled only after joining the thread that owns them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WorkerTotals {
+    pub rx: u64,
+    pub tx: u64,
+    pub dropped: u64,
+    pub verdict_errors: u64,
+    pub tx_errors: u64,
+    pub offload_errors: u64,
+    pub fragments_buffered: u64,
+    pub fragment_drops: u64,
+}
+
+impl std::fmt::Display for WorkerTotals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "rx={} tx={} drop={} verdict_errors={} tx_errors={} offload_errors={} fragments_buffered={} fragment_drops={}",
+            self.rx,
+            self.tx,
+            self.dropped,
+            self.verdict_errors,
+            self.tx_errors,
+            self.offload_errors,
+            self.fragments_buffered,
+            self.fragment_drops
+        )
+    }
+}
+
+pub fn join_workers(workers: Vec<WorkerHandle>) -> WorkerTotals {
+    use std::sync::atomic::Ordering;
+    let mut totals = WorkerTotals::default();
+    for w in workers {
+        drop(w.ctrl_tx);
+        match w.join.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::error!(worker = w.worker_id, exit_err = %err, "worker exit error");
+            }
+            Err(_) => tracing::error!(worker = w.worker_id, "worker panicked"),
+        }
+        totals.rx += w.counters.rx_packets.load(Ordering::Relaxed);
+        totals.tx += w.counters.tx_packets.load(Ordering::Relaxed);
+        totals.dropped += w.counters.drop_packets.load(Ordering::Relaxed);
+        totals.verdict_errors += w.counters.verdict_errors.load(Ordering::Relaxed);
+        totals.tx_errors += w.counters.tx_errors.load(Ordering::Relaxed);
+        totals.offload_errors += w.counters.offload_errors.load(Ordering::Relaxed);
+        totals.fragments_buffered += w.counters.fragments_buffered.load(Ordering::Relaxed);
+        totals.fragment_drops += w.counters.fragment_drops.load(Ordering::Relaxed);
+    }
+    totals
 }
 
 /// Handle retained by Core 0 for broadcasting control updates and joining a worker on exit.
 #[derive(Debug)]
 pub struct WorkerHandle {
     pub worker_id: u32,
-    pub ctrl_tx: mpsc::SyncSender<WorkerControlMsg>,
+    pub(crate) ctrl_tx: mpsc::SyncSender<WorkerControlMsg>,
     pub counters: Arc<WorkerCounters>,
     pub join: JoinHandle<Result<(), String>>,
 }
@@ -112,82 +165,12 @@ pub fn open_pinned_hash_map<K: Pod, V: Pod>(path: &Path) -> Result<HashMap<MapDa
     HashMap::try_from(map).map_err(|e| format!("HashMap {}: {e}", path.display()))
 }
 
-fn broadcast_control<R>(
-    workers: &[WorkerHandle],
-    timeout: Duration,
-    mut build_msg: impl FnMut(mpsc::SyncSender<R>) -> WorkerControlMsg,
-    mut on_ack: impl FnMut(R),
-) {
-    for w in workers {
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if w.ctrl_tx.send(build_msg(ack_tx)).is_ok()
-            && let Ok(reply) = ack_rx.recv_timeout(timeout)
-        {
-            on_ack(reply);
-        }
-    }
-}
-
-/// Broadcasts a compiled policy snapshot to all workers and waits up to `timeout` per worker.
-pub fn broadcast_policy(
-    workers: &[WorkerHandle],
-    snapshot: &Arc<PolicySnapshot>,
-    timeout: Duration,
-) {
-    broadcast_control(
-        workers,
-        timeout,
-        |ack| WorkerControlMsg::SwapPolicy {
-            snapshot: Arc::clone(snapshot),
-            ack,
-        },
-        |()| {},
-    );
-}
-
-/// Broadcasts a live `DOMAIN`/`JA4` dataset snapshot to all workers.
-#[cfg_attr(not(feature = "rpc"), allow(dead_code))]
-pub fn broadcast_datasets(
-    workers: &[WorkerHandle],
-    datasets: &Arc<LiveDataSetStore>,
-    timeout: Duration,
-) {
-    broadcast_control(
-        workers,
-        timeout,
-        |ack| WorkerControlMsg::SwapDataSets {
-            datasets: Arc::clone(datasets),
-            ack,
-        },
-        |()| {},
-    );
-}
-
-/// Broadcasts an active TCP `RST|ACK` teardown command to all workers, returning total sent.
-#[cfg_attr(not(feature = "rpc"), allow(dead_code))]
-pub fn broadcast_inject_rst(
-    workers: &[WorkerHandle],
-    target: OverrideTarget,
-    timeout: Duration,
-) -> usize {
-    let mut total = 0usize;
-    broadcast_control(
-        workers,
-        timeout,
-        |ack| WorkerControlMsg::InjectRst { target, ack },
-        |n| total = total.saturating_add(n),
-    );
-    total
-}
-
 /// Configuration fields shared across L1 `AF_XDP`, fragment, and `NFQUEUE` workers.
 pub struct CommonWorkerConfig {
     pub worker_id: u32,
     pub cpu_id: Option<usize>,
     pub send_rst: bool,
     pub eager_tls_fingerprints: bool,
-    pub initial_policy: Arc<PolicySnapshot>,
-    pub initial_datasets: Arc<LiveDataSetStore>,
     pub shutdown: Arc<AtomicBool>,
     #[cfg(feature = "rpc")]
     pub telemetry_ring: Option<Arc<DualTelemetryRing>>,
@@ -215,8 +198,7 @@ pub struct L1WorkerParams {
     pub sock_a: AfXdpSocket,
     pub sock_b: AfXdpSocket,
     pub pool: FramePool,
-    pub frag_tx: Option<mpsc::SyncSender<FragJob>>,
-    pub tx_inject_rx: Option<mpsc::Receiver<TxInjectJob>>,
+    pub fragments: FragmentPort,
 }
 
 impl std::fmt::Debug for L1WorkerParams {
@@ -229,65 +211,38 @@ impl std::fmt::Debug for L1WorkerParams {
     }
 }
 
-/// Parameters for spawning the dedicated cross-queue fragment-reassembly worker.
-pub struct FragWorkerParams {
-    pub common: CommonWorkerConfig,
-    pub maps_dir: PathBuf,
-    pub deploy_mode: XdpDeployMode,
-    pub egress_l3_mtu: L3Mtu,
-    pub frag_rx: mpsc::Receiver<FragJob>,
-    pub tx_inject_tx: mpsc::SyncSender<TxInjectJob>,
-}
-
-impl std::fmt::Debug for FragWorkerParams {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FragWorkerParams")
-            .field("common", &self.common)
-            .field("maps_dir", &self.maps_dir)
-            .field("deploy_mode", &self.deploy_mode)
-            .finish_non_exhaustive()
-    }
-}
-
 /// Spawns one lock-free L1 `AF_XDP` worker thread owning its sockets, UMEM pool, and pipeline.
 ///
 /// # Errors
 /// Returns an error if the OS refuses to spawn the worker thread.
-pub fn spawn_l1_worker(params: L1WorkerParams) -> Result<WorkerHandle, String> {
+pub fn spawn_l1_worker(
+    params: L1WorkerParams,
+    initial: InspectionSnapshot,
+) -> Result<StartingWorker, String> {
     let worker_id = params.common.worker_id;
-    let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(64);
-    let counters = Arc::new(WorkerCounters::default());
-    let counters_worker = Arc::clone(&counters);
-    let name = format!("tw-w{worker_id}");
-    let join = thread::Builder::new()
-        .name(name)
-        .spawn(move || l1::run_l1_worker(params, &ctrl_rx, &counters_worker))
-        .map_err(|e| format!("spawn worker {worker_id}: {e}"))?;
-    Ok(WorkerHandle {
+    StartingWorker::spawn(
+        &format!("tw-w{worker_id}"),
         worker_id,
-        ctrl_tx,
-        counters,
-        join,
-    })
+        move |inbox, counters, ready| l1::run_l1_worker(params, initial, inbox, counters, ready),
+    )
 }
 
-/// Spawns the dedicated cross-queue fragment-reassembly worker thread (`"tw-frag"`).
-///
-/// # Errors
-/// Returns an error if the OS refuses to spawn the fragment worker thread.
-pub fn spawn_frag_worker(params: FragWorkerParams) -> Result<WorkerHandle, String> {
-    let worker_id = params.common.worker_id;
-    let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(64);
+#[cfg(test)]
+pub(crate) fn test_worker(
+    worker_id: u32,
+    run: impl FnOnce(WorkerInbox, Arc<WorkerCounters>) + Send + 'static,
+) -> WorkerHandle {
+    let (ctrl_tx, rx) = mpsc::sync_channel(1);
     let counters = Arc::new(WorkerCounters::default());
-    let counters_worker = Arc::clone(&counters);
-    let join = thread::Builder::new()
-        .name("tw-frag".to_owned())
-        .spawn(move || frag::run_frag_worker(&params, &ctrl_rx, &counters_worker))
-        .map_err(|e| format!("spawn frag worker {worker_id}: {e}"))?;
-    Ok(WorkerHandle {
+    let worker_counters = Arc::clone(&counters);
+    let join = std::thread::spawn(move || {
+        run(WorkerInbox::new(rx), worker_counters);
+        Ok(())
+    });
+    WorkerHandle {
         worker_id,
         ctrl_tx,
         counters,
         join,
-    })
+    }
 }

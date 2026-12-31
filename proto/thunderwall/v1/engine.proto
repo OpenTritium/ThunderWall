@@ -5,7 +5,7 @@ package thunderwall.engine.v1;
 // Policy authoring, RBAC, asset sync, threat-intel ingestion, and cross-flow
 // Sonata/Sketch aggregation live outside thunderwall-engine.
 service FirewallControl {
-  // Atomic rule snapshot replacement with compile-time validation receipt (ACK/NACK).
+  // Validate and publish one rule snapshot. Check warnings for post-commit work.
   rpc ApplyRuleSet(RuleSetSnapshot) returns (ApplyReceipt);
 
   // High-frequency in-place delta update for DataSets and EntityTags (never recompiles rules).
@@ -36,12 +36,6 @@ enum RuleMode {
   RULE_MODE_SHADOW = 2;
 }
 
-enum FailMode {
-  FAIL_MODE_UNSPECIFIED = 0;
-  FAIL_MODE_OPEN = 1;
-  FAIL_MODE_CLOSED = 2;
-}
-
 message Rule {
   uint32 priority = 1;
   string id = 2;
@@ -67,10 +61,12 @@ message PortRange {
 message RuleSetSnapshot {
   string version = 1;
   repeated Rule rules = 2;
-  // When true, Core 0 scans L0 AllowFlowMap in background batches and blocks matching
-  // established flows without kicking non-matching flows back to L1.
+  // Check established allows using saved fingerprints. XDP scans L0 after
+  // the workers install the snapshot. NFQUEUE retires its allow generation.
   bool evict_existing = 3;
-  FailMode default_fail_mode = 4;
+  // Fail mode is a daemon setting established at startup.
+  reserved 4;
+  reserved "default_fail_mode";
   // When true, validates and compiles rules without swapping active policy or invoking hooks.
   bool dry_run = 5;
 }
@@ -82,6 +78,9 @@ message ApplyReceipt {
   string error_code = 4;
   string error_detail = 5;
   uint32 evicted_flows = 6;
+  // Accepted updates can carry non-fatal diagnostics or deferred post-commit work.
+  // Rejections use error_detail and never advance the version.
+  repeated string warnings = 7;
 }
 
 enum DataSetKind {
@@ -94,12 +93,18 @@ enum DataSetKind {
 
 message DataSetEntry {
   string key = 1;
-  // Bitmask used for EntityTags; ignored for plain membership sets.
+  // Required non-zero 32-bit mask for ip_tag_v4 and stage0_bypass.
+  // Omit or set to zero for plain membership sets.
   uint64 tag_bits = 2;
-  uint32 ttl_sec = 3;
+  // Entries persist until replaced or deleted. Only flow overrides have a TTL.
+  reserved 3;
+  reserved "ttl_sec";
 }
 
 message DataSetDelta {
+  // CIDR targets are stage0_deny and stage0_bypass. ENTITY_TAG targets
+  // ip_tag_v4. DOMAIN and JA4 use named live sets. domain_deny and ja4_deny
+  // are reserved for the corresponding implicit deny lists.
   string set_id = 1;
   DataSetKind kind = 2;
   repeated DataSetEntry upserts = 3;
@@ -108,7 +113,9 @@ message DataSetDelta {
   // Optional optimistic-concurrency guard for incremental updates (0 disables check).
   // Rejected with NEED_FULL_SYNC if replace_all == false and current revision differs.
   uint64 expected_base_revision = 6;
-  // When true, scans L0 AllowFlowMap in background batches and evicts matching established flows.
+  // Recheck saved fingerprints against eligible rules and both implicit
+  // deny lists. XDP checks surviving Stage 0 deny and tag upserts too.
+  // evicted_flows counts completed kernel evictions at receipt time.
   bool evict_existing = 7;
 }
 
@@ -119,6 +126,10 @@ message PatchReceipt {
   uint32 applied_deletes = 4;
   string error_detail = 5;
   uint32 evicted_flows = 6;
+  // Accepted updates can carry non-fatal diagnostics or deferred post-commit work.
+  // A rejected Stage 0 update may have performed individual map writes.
+  // Retry the same patch to reconcile. Rejections never advance the revision.
+  repeated string warnings = 7;
 }
 
 message FlowKey {
@@ -163,6 +174,38 @@ message WorkerStatus {
   uint64 stage2_flows = 6;
   uint64 dropped_low_prio_events = 7;
   uint64 dropped_high_prio_events = 8;
+  // Local coordinator sequence covering both policy and live dataset publications.
+  uint64 snapshot_generation = 9;
+  uint64 pending_allows = 10;
+  uint64 reassembly_pages = 11;
+  // Submitted forwarded frames or accepted NFQUEUE packets.
+  uint64 tx_packets = 12;
+  // Discarded packets including unsuccessful inline submissions.
+  uint64 drop_packets = 13;
+  // Failed NFQUEUE verdict submissions.
+  uint64 verdict_errors = 14;
+  // Failed AF_XDP data submissions or invalid completions.
+  uint64 tx_errors = 15;
+  // Failed writes of newly decided fast-path entries.
+  uint64 offload_errors = 16;
+  // NFQUEUE reset requests submitted to nftables.
+  uint64 rst_requested = 17;
+  // Reset frames submitted to AF_XDP.
+  uint64 rst_submitted = 18;
+  // Input fragments retained for additional reassembly.
+  uint64 fragments_buffered = 19;
+  // Fragment queue errors, rejections and expired datagrams.
+  uint64 fragment_drops = 20;
+}
+
+// Counters for the XDP statistics producer, independent of packet workers.
+message FlowStatsStatus {
+  uint64 tracked = 1;
+  uint64 overflow = 2;
+  uint64 scan_errors = 3;
+  uint64 reaped = 4;
+  uint64 last_scan_us = 5;
+  uint64 dropped_events = 6;
 }
 
 message EngineStatus {
@@ -174,6 +217,9 @@ message EngineStatus {
   repeated WorkerStatus workers = 6;
   uint32 active_overrides = 7;
   uint64 dataset_revision = 8;
+  // Last committed snapshot, shared across RPC and file-based changes.
+  uint64 snapshot_generation = 9;
+  FlowStatsStatus flow_stats = 10;
 }
 
 message TelemetrySubscribe {
@@ -186,7 +232,10 @@ message TelemetrySubscribe {
 message FlowVerdict {
   FlowKey key = 1;
   Action action = 2;
-  uint32 rule_id = 3;
+  // Zero-based position in the compiled rules of policy_version. Absent
+  // for defaults and implicit denies. Rule.id is the user-defined string.
+  optional uint32 rule_index = 3;
+  reserved "rule_id";
   string app_proto = 4;
   string tls_sni = 5;
   string tls_ja4 = 6;

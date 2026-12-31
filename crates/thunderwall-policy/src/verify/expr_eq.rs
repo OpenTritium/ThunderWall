@@ -15,38 +15,56 @@ pub fn is_const_false(rule: &CompiledRule, arena: &ExprArena) -> bool {
         .is_some_and(|root| arena.nodes[root as usize] == ExprNode::BoolLit(false))
 }
 
-pub fn expr_covers(arena: &ExprArena, earlier: &CompiledRule, later: &CompiledRule) -> bool {
-    if is_unconditional(earlier, arena) {
-        return true;
-    }
-    match (earlier.root_expr, later.root_expr) {
-        (Some(lhs), Some(rhs)) => expr_eq(arena, lhs, rhs),
-        _ => false,
-    }
+/// Temporary traversal stack local to a single analysis.
+#[derive(Default)]
+pub(super) struct ExprScratch {
+    stack: Vec<(u32, u32, usize)>,
 }
 
-fn expr_eq(arena: &ExprArena, root_a: u32, root_b: u32) -> bool {
-    let mut stack = Vec::with_capacity(16);
-    stack.push((root_a, root_b, 0usize));
-    while let Some((idx_a, idx_b, depth)) = stack.pop() {
-        if depth > MAX_EXPR_DEPTH {
-            return false;
+impl ExprScratch {
+    pub(super) fn covers(
+        &mut self,
+        arena: &ExprArena,
+        earlier: &CompiledRule,
+        later: &CompiledRule,
+    ) -> bool {
+        if is_unconditional(earlier, arena) {
+            return true;
         }
-        match (&arena.nodes[idx_a as usize], &arena.nodes[idx_b as usize]) {
-            (ExprNode::Not(a), ExprNode::Not(b)) => stack.push((*a, *b, depth + 1)),
-            (ExprNode::And(al, ar), ExprNode::And(bl, br))
-            | (ExprNode::Or(al, ar), ExprNode::Or(bl, br)) => {
-                stack.push((*al, *bl, depth + 1));
-                stack.push((*ar, *br, depth + 1));
+        match (earlier.root_expr, later.root_expr) {
+            (Some(lhs), Some(rhs)) => self.expr_eq(arena, lhs, rhs),
+            _ => false,
+        }
+    }
+
+    fn expr_eq(&mut self, arena: &ExprArena, root_a: u32, root_b: u32) -> bool {
+        // A previous comparison may have returned early with siblings still pending.
+        let stack = &mut self.stack;
+        stack.clear();
+        // Descend directly into the right branch, saving only unexplored siblings.
+        let mut current = (root_a, root_b, 0usize);
+        loop {
+            let (idx_a, idx_b, depth) = current;
+            if depth > MAX_EXPR_DEPTH {
+                return false;
             }
-            (node_a, node_b) => {
-                if !leaf_eq(arena, node_a, node_b) {
-                    return false;
+            match (&arena.nodes[idx_a as usize], &arena.nodes[idx_b as usize]) {
+                (ExprNode::Not(a), ExprNode::Not(b)) => current = (*a, *b, depth + 1),
+                (ExprNode::And(al, ar), ExprNode::And(bl, br))
+                | (ExprNode::Or(al, ar), ExprNode::Or(bl, br)) => {
+                    stack.push((*al, *bl, depth + 1));
+                    current = (*ar, *br, depth + 1);
+                }
+                (node_a, node_b) => {
+                    if !leaf_eq(arena, node_a, node_b) {
+                        return false;
+                    }
+                    let Some(next) = stack.pop() else { return true };
+                    current = next;
                 }
             }
         }
     }
-    true
 }
 
 fn leaf_eq(arena: &ExprArena, node_a: &ExprNode, node_b: &ExprNode) -> bool {
