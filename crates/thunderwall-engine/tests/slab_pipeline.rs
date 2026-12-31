@@ -221,7 +221,7 @@ fn flow_slab_flood_lru_eviction_releases_stage2_and_reasm_without_leaks() {
         tail_report
             .decisions
             .iter()
-            .all(|d| d.action == RuleAction::Allow && !d.dpi_truncated)
+            .all(|d| d.action == RuleAction::Allow && !d.flags.dpi_truncated())
     );
     assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity);
     assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages);
@@ -271,7 +271,7 @@ fn stage2_slab_exhaustion_fails_closed_with_truncated_drop() {
     assert_eq!(report.reasm_pool_exhausted, 1);
     assert_eq!(report.decisions.len(), 1);
     assert_eq!(report.decisions[0].action, RuleAction::Drop);
-    assert!(report.decisions[0].dpi_truncated);
+    assert!(report.decisions[0].flags.dpi_truncated());
     assert_eq!(report.decisions[0].matched_rule_id, Some(0));
     assert_eq!(report.decisions[0].flow_key.ep1_port, 50_002);
     assert_eq!(pipeline.active_flows(), 2);
@@ -361,7 +361,7 @@ fn reasm_pool_exhaustion_fails_closed_and_frees_stage2() {
     assert_eq!(pool_report.reasm_pool_exhausted, 1);
     assert_eq!(pool_report.decisions.len(), 1);
     assert_eq!(pool_report.decisions[0].action, RuleAction::Drop);
-    assert!(pool_report.decisions[0].dpi_truncated);
+    assert!(pool_report.decisions[0].flags.dpi_truncated());
     assert_eq!(pool_pipe.free_stage2_slots(), pool_cfg.stage2_capacity - 1);
     assert_eq!(pool_pipe.free_reasm_pages(), 0);
 }
@@ -418,7 +418,7 @@ fn reasm_source_quota_exhaustion_fails_closed_and_frees_stage2() {
     assert_eq!(quota_report.reasm_pool_exhausted, 1);
     assert_eq!(quota_report.decisions.len(), 1);
     assert_eq!(quota_report.decisions[0].action, RuleAction::Drop);
-    assert!(quota_report.decisions[0].dpi_truncated);
+    assert!(quota_report.decisions[0].flags.dpi_truncated());
     assert_eq!(
         quota_pipe.free_stage2_slots(),
         quota_cfg.stage2_capacity - 1

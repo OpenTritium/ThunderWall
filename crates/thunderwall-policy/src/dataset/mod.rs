@@ -12,6 +12,9 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 
 use foldhash::fast::RandomState;
+use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash};
+
+pub use patch::DomainPattern;
 
 /// DoS-resistant seeded hash set backing live `DOMAIN` and `JA4` datasets.
 pub type DataSetHashSet<T> = HashSet<T, RandomState>;
@@ -35,12 +38,12 @@ enum LiveSet {
     Domain {
         exact: DataSetHashSet<String>,
         wildcards: DataSetHashSet<String>,
-        exact_hashes: DataSetHashSet<u64>,
-        wildcard_etld1_hashes: DataSetHashSet<u64>,
+        exact_hashes: DataSetHashSet<DomainHash>,
+        wildcard_etld1_hashes: DataSetHashSet<Etld1Hash>,
     },
     Ja4 {
         entries: DataSetHashSet<String>,
-        hashes: DataSetHashSet<u64>,
+        hashes: DataSetHashSet<Ja4Hash>,
     },
 }
 
@@ -150,7 +153,12 @@ impl LiveDataSetStore {
     }
 
     /// Matches pre-hashed `(sni_hash, etld1_hash)` against a `Domain` dataset in O(1).
-    pub fn matches_domain_hash(&self, set_id: &str, sni_hash: u64, etld1_hash: u64) -> bool {
+    pub fn matches_domain_hash(
+        &self,
+        set_id: &str,
+        sni_hash: DomainHash,
+        etld1_hash: Etld1Hash,
+    ) -> bool {
         let Some(LiveSet::Domain {
             exact_hashes,
             wildcard_etld1_hashes,
@@ -159,15 +167,15 @@ impl LiveDataSetStore {
         else {
             return false;
         };
-        (sni_hash != 0 && exact_hashes.contains(&sni_hash))
-            || (etld1_hash != 0
-                && sni_hash != etld1_hash
+        (!sni_hash.is_zero() && exact_hashes.contains(&sni_hash))
+            || (!etld1_hash.is_zero()
+                && sni_hash.raw() != etld1_hash.raw()
                 && wildcard_etld1_hashes.contains(&etld1_hash))
     }
 
     /// Matches a pre-hashed `eTLD+1` against a `Domain` dataset in O(1).
-    pub fn matches_etld1_hash(&self, set_id: &str, etld1_hash: u64) -> bool {
-        if etld1_hash == 0 {
+    pub fn matches_etld1_hash(&self, set_id: &str, etld1_hash: Etld1Hash) -> bool {
+        if etld1_hash.is_zero() {
             return false;
         }
         let Some(LiveSet::Domain {
@@ -178,7 +186,8 @@ impl LiveDataSetStore {
         else {
             return false;
         };
-        exact_hashes.contains(&etld1_hash) || wildcard_etld1_hashes.contains(&etld1_hash)
+        exact_hashes.contains(&DomainHash::new(etld1_hash.raw()))
+            || wildcard_etld1_hashes.contains(&etld1_hash)
     }
 
     /// Matches `value` (ASCII case-insensitive) against a `Ja4` dataset with zero heap allocation.
@@ -201,8 +210,8 @@ impl LiveDataSetStore {
     }
 
     /// Matches a pre-hashed `JA4` fingerprint against a `Ja4` dataset in O(1).
-    pub fn matches_ja4_hash(&self, set_id: &str, ja4_hash: u64) -> bool {
-        if ja4_hash == 0 {
+    pub fn matches_ja4_hash(&self, set_id: &str, ja4_hash: Ja4Hash) -> bool {
+        if ja4_hash.is_zero() {
             return false;
         }
         let Some(LiveSet::Ja4 { hashes, .. }) = self.sets.get(set_id) else {

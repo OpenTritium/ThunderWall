@@ -12,8 +12,8 @@
 //! - **Supported predicates**: L3/L4 fields (`src.ip`, `dst.ip`, `ip.proto`, `dst.port`,
 //!   `src.port`, `vlan.id`), exact `tls.sni` (`==`, `!=`, `in`), exact `tls.etld1`
 //!   (`==`, `!=`, `in`), registrable-domain wildcard `tls.sni.endsWith(".<etld1>")` matched
-//!   via `etld1_hash` (excluding bare apex `sni_hash == etld1_hash`), and exact `tls.ja4`
-//!   (`==`, `!=`, `in`). Empty CEL expressions (pure L3/L4 rules) are always eligible.
+//!   via `etld1_hash` (excluding bare apex `sni_hash.raw() == etld1_hash.raw()`), and exact
+//!   `tls.ja4` (`==`, `!=`, `in`). Empty CEL expressions (pure L3/L4 rules) are always eligible.
 //! - **NOT matched against established ciphertext hashes**: arbitrary substring/prefix/suffix
 //!   predicates (`contains`, `startsWith`, non-eTLD+1 `endsWith` such as `endsWith("evil.com")`
 //!   or `endsWith(".sub.evil.com")` or bare public suffixes like `endsWith(".co.uk")`), regex
@@ -30,15 +30,15 @@
 //!     `None`) to preserve First-Match semantics when an exception matches the flow.
 //!   - Higher-priority un-evaluable `Allow` rules (e.g., `http.uri.contains(...)`) cannot be
 //!     decided from L0 hashes and therefore do not block lower-priority `Drop` evictions.
-//! - **Absent hashes**: When `sni_hash == 0`, `etld1_hash == 0`, or `ja4_hash == 0`, equality
-//!   and inequality checks against that field yield `Unknown` so flows lacking a fingerprint
-//!   are never evicted by negation (e.g., `!(tls.sni == "good.com")`).
+//! - **Absent hashes**: When `sni_hash`, `etld1_hash`, or `ja4_hash` is zero (`is_zero()`),
+//!   equality and inequality checks against that field yield `Unknown` so flows lacking a
+//!   fingerprint are never evicted by negation (e.g., `!(tls.sni == "good.com")`).
 
 use std::collections::HashMap;
 use std::ops::Range;
 
-use thunderwall_common::IpCidr;
-use thunderwall_common::hash::{extract_etld1, fnv1a_64_ascii_lower, is_two_part_suffix};
+use thunderwall_common::hash::{extract_etld1, is_two_part_suffix};
+use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, IpCidr, Ja4Hash};
 
 use crate::compiler::PolicySnapshot;
 use crate::dataset::LiveDataSetStore;
@@ -61,10 +61,10 @@ pub struct EstablishedFingerprint {
     pub src_port: u16,
     pub dst_port: u16,
     pub vlan_id: u16,
-    pub sni_hash: u64,
-    pub etld1_hash: u64,
-    pub ja4_hash: u64,
-    pub app_proto_id: u16,
+    pub sni_hash: DomainHash,
+    pub etld1_hash: Etld1Hash,
+    pub ja4_hash: Ja4Hash,
+    pub app_proto_id: AppProtoId,
 }
 
 impl EstablishedFingerprint {
@@ -84,10 +84,10 @@ impl EstablishedFingerprint {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HashKind {
-    Sni,
-    Etld1,
-    Ja4,
+enum TypedHash {
+    Sni(DomainHash),
+    Etld1(Etld1Hash),
+    Ja4(Ja4Hash),
 }
 
 #[derive(Clone, Debug)]
@@ -117,16 +117,14 @@ enum EvictNode {
         range: Range<usize>,
     },
     HashCmp {
-        kind: HashKind,
         eq: bool,
-        hash: u64,
+        hash: TypedHash,
     },
-    InHashList {
-        kind: HashKind,
-        range: Range<usize>,
-    },
+    InSniHashList(Range<usize>),
+    InEtld1HashList(Range<usize>),
+    InJa4HashList(Range<usize>),
     SniEndsWithEtld1 {
-        hash: u64,
+        hash: Etld1Hash,
     },
     InDataSet {
         field: FieldId,
@@ -140,17 +138,19 @@ pub struct EvictionIndex {
     active_mask: CandidateMask2048,
     drop_mask: CandidateMask2048,
     sni_any: CandidateMask2048,
-    sni_map: HashMap<u64, CandidateMask2048>,
+    sni_map: HashMap<DomainHash, CandidateMask2048>,
     etld1_any: CandidateMask2048,
-    etld1_map: HashMap<u64, CandidateMask2048>,
+    etld1_map: HashMap<Etld1Hash, CandidateMask2048>,
     ja4_any: CandidateMask2048,
-    ja4_map: HashMap<u64, CandidateMask2048>,
+    ja4_map: HashMap<Ja4Hash, CandidateMask2048>,
     /// Per-rule compiled eviction root (`NO_ROOT` for ineligible rules; `u32::MAX - 1` for
     /// unconditional L3/L4 rules with empty `cel_expr`).
     roots: Vec<u32>,
     nodes: Vec<EvictNode>,
     u64_pool: Vec<u64>,
-    hash_pool: Vec<u64>,
+    sni_hash_pool: Vec<DomainHash>,
+    etld1_hash_pool: Vec<Etld1Hash>,
+    ja4_hash_pool: Vec<Ja4Hash>,
     cidr_pool: Vec<IpCidr>,
     str_pool: String,
     eligible_drop_count: usize,
@@ -180,7 +180,9 @@ pub fn build_eviction_index(rules: &[CompiledRule], arena: &ExprArena) -> Evicti
 
         let checkpoint = idx.nodes.len();
         let u64_cp = idx.u64_pool.len();
-        let hash_cp = idx.hash_pool.len();
+        let sni_hash_cp = idx.sni_hash_pool.len();
+        let etld1_hash_cp = idx.etld1_hash_pool.len();
+        let ja4_hash_cp = idx.ja4_hash_pool.len();
         let cidr_cp = idx.cidr_pool.len();
         let str_cp = idx.str_pool.len();
 
@@ -190,7 +192,9 @@ pub fn build_eviction_index(rules: &[CompiledRule], arena: &ExprArena) -> Evicti
         } else {
             idx.nodes.truncate(checkpoint);
             idx.u64_pool.truncate(u64_cp);
-            idx.hash_pool.truncate(hash_cp);
+            idx.sni_hash_pool.truncate(sni_hash_cp);
+            idx.etld1_hash_pool.truncate(etld1_hash_cp);
+            idx.ja4_hash_pool.truncate(ja4_hash_cp);
             idx.cidr_pool.truncate(cidr_cp);
             idx.str_pool.truncate(str_cp);
         }
@@ -369,28 +373,9 @@ impl EvictionIndex {
             }
             ExprNode::CmpStr {
                 field, op, range, ..
-            } => self.lower_cmp_str(*field, *op, &arena.str_pool[range.clone()]),
+            } => lower_cmp_str(*field, *op, &arena.str_pool[range.clone()]),
             ExprNode::InStrList { field, range, .. } => {
-                let Some(kind) = hash_kind_for_field(*field) else {
-                    return EvictNode::Unknown;
-                };
-                let start = self.hash_pool.len();
-                for item_range in &arena.str_items[range.clone()] {
-                    let raw = &arena.str_pool[item_range.clone()];
-                    let normalized = normalize_for_hash(kind, raw);
-                    if !normalized.is_empty() {
-                        self.hash_pool
-                            .push(fnv1a_64_ascii_lower(normalized.as_bytes()));
-                    }
-                }
-                if self.hash_pool.len() == start {
-                    EvictNode::Unknown
-                } else {
-                    EvictNode::InHashList {
-                        kind,
-                        range: start..self.hash_pool.len(),
-                    }
-                }
+                self.lower_in_str_list(*field, range, arena)
             }
             ExprNode::InDataSet {
                 field, set_range, ..
@@ -414,32 +399,54 @@ impl EvictionIndex {
         }
     }
 
-    #[allow(clippy::unused_self)]
-    fn lower_cmp_str(&self, field: FieldId, op: StrOp, raw: &str) -> EvictNode {
-        match (field, op) {
-            (FieldId::TlsSni, StrOp::EndsWith) => {
-                if let Some(suffix) = raw.strip_prefix('.') {
-                    let trimmed = suffix.trim_end_matches('.');
-                    if is_registrable_etld1(trimmed) {
-                        return EvictNode::SniEndsWithEtld1 {
-                            hash: fnv1a_64_ascii_lower(trimmed.as_bytes()),
-                        };
+    fn lower_in_str_list(
+        &mut self,
+        field: FieldId,
+        range: &Range<usize>,
+        arena: &ExprArena,
+    ) -> EvictNode {
+        match field {
+            FieldId::TlsSni => {
+                let start = self.sni_hash_pool.len();
+                for item_range in &arena.str_items[range.clone()] {
+                    let trimmed = arena.str_pool[item_range.clone()].trim_end_matches('.');
+                    if !trimmed.is_empty() {
+                        self.sni_hash_pool.push(DomainHash::from_domain(trimmed));
                     }
                 }
-                EvictNode::Unknown
-            }
-            (field, StrOp::Eq | StrOp::Ne) => {
-                let Some(kind) = hash_kind_for_field(field) else {
-                    return EvictNode::Unknown;
-                };
-                let normalized = normalize_for_hash(kind, raw);
-                if normalized.is_empty() {
-                    return EvictNode::Unknown;
+                if self.sni_hash_pool.len() == start {
+                    EvictNode::Unknown
+                } else {
+                    EvictNode::InSniHashList(start..self.sni_hash_pool.len())
                 }
-                EvictNode::HashCmp {
-                    kind,
-                    eq: op == StrOp::Eq,
-                    hash: fnv1a_64_ascii_lower(normalized.as_bytes()),
+            }
+            FieldId::TlsEtld1 => {
+                let start = self.etld1_hash_pool.len();
+                for item_range in &arena.str_items[range.clone()] {
+                    let trimmed = arena.str_pool[item_range.clone()].trim_end_matches('.');
+                    if !trimmed.is_empty() {
+                        self.etld1_hash_pool.push(Etld1Hash::from_etld1(trimmed));
+                    }
+                }
+                if self.etld1_hash_pool.len() == start {
+                    EvictNode::Unknown
+                } else {
+                    EvictNode::InEtld1HashList(start..self.etld1_hash_pool.len())
+                }
+            }
+            FieldId::TlsJa4 => {
+                let start = self.ja4_hash_pool.len();
+                for item_range in &arena.str_items[range.clone()] {
+                    let raw = &arena.str_pool[item_range.clone()];
+                    if !raw.is_empty() {
+                        self.ja4_hash_pool
+                            .push(Ja4Hash::from_ja4_bytes(raw.as_bytes()));
+                    }
+                }
+                if self.ja4_hash_pool.len() == start {
+                    EvictNode::Unknown
+                } else {
+                    EvictNode::InJa4HashList(start..self.ja4_hash_pool.len())
                 }
             }
             _ => EvictNode::Unknown,
@@ -524,9 +531,9 @@ impl EvictionIndex {
     fn collect_required_hashes(
         &self,
         root: u32,
-        sni_out: &mut Vec<u64>,
-        etld1_out: &mut Vec<u64>,
-        ja4_out: &mut Vec<u64>,
+        sni_out: &mut Vec<DomainHash>,
+        etld1_out: &mut Vec<Etld1Hash>,
+        ja4_out: &mut Vec<Ja4Hash>,
     ) {
         let mut stack = vec![root];
         while let Some(idx) = stack.pop() {
@@ -535,29 +542,20 @@ impl EvictionIndex {
                     stack.push(*rhs);
                     stack.push(*lhs);
                 }
-                EvictNode::HashCmp {
-                    kind,
-                    eq: true,
-                    hash,
-                } => {
-                    let target = match kind {
-                        HashKind::Sni => &mut *sni_out,
-                        HashKind::Etld1 => &mut *etld1_out,
-                        HashKind::Ja4 => &mut *ja4_out,
-                    };
-                    if target.is_empty() {
-                        target.push(*hash);
-                    }
+                EvictNode::HashCmp { eq: true, hash } => match hash {
+                    TypedHash::Sni(h) if sni_out.is_empty() => sni_out.push(*h),
+                    TypedHash::Etld1(h) if etld1_out.is_empty() => etld1_out.push(*h),
+                    TypedHash::Ja4(h) if ja4_out.is_empty() => ja4_out.push(*h),
+                    _ => {}
+                },
+                EvictNode::InSniHashList(range) if sni_out.is_empty() => {
+                    sni_out.extend_from_slice(&self.sni_hash_pool[range.clone()]);
                 }
-                EvictNode::InHashList { kind, range } => {
-                    let target = match kind {
-                        HashKind::Sni => &mut *sni_out,
-                        HashKind::Etld1 => &mut *etld1_out,
-                        HashKind::Ja4 => &mut *ja4_out,
-                    };
-                    if target.is_empty() {
-                        target.extend_from_slice(&self.hash_pool[range.clone()]);
-                    }
+                EvictNode::InEtld1HashList(range) if etld1_out.is_empty() => {
+                    etld1_out.extend_from_slice(&self.etld1_hash_pool[range.clone()]);
+                }
+                EvictNode::InJa4HashList(range) if ja4_out.is_empty() => {
+                    ja4_out.extend_from_slice(&self.ja4_hash_pool[range.clone()]);
                 }
                 EvictNode::SniEndsWithEtld1 { hash } if etld1_out.is_empty() => {
                     etld1_out.push(*hash);
@@ -570,7 +568,7 @@ impl EvictionIndex {
     #[inline]
     fn narrow_by_hash_masks(&self, mask: &mut CandidateMask2048, fp: &EstablishedFingerprint) {
         let mut sni_mask = self.sni_any;
-        if fp.sni_hash != 0
+        if !fp.sni_hash.is_zero()
             && let Some(bucket) = self.sni_map.get(&fp.sni_hash)
         {
             sni_mask.or_with(bucket);
@@ -581,7 +579,7 @@ impl EvictionIndex {
         }
 
         let mut etld1_mask = self.etld1_any;
-        if fp.etld1_hash != 0
+        if !fp.etld1_hash.is_zero()
             && let Some(bucket) = self.etld1_map.get(&fp.etld1_hash)
         {
             etld1_mask.or_with(bucket);
@@ -592,7 +590,7 @@ impl EvictionIndex {
         }
 
         let mut ja4_mask = self.ja4_any;
-        if fp.ja4_hash != 0
+        if !fp.ja4_hash.is_zero()
             && let Some(bucket) = self.ja4_map.get(&fp.ja4_hash)
         {
             ja4_mask.or_with(bucket);
@@ -667,26 +665,45 @@ impl EvictionIndex {
                         .any(|cidr| cidr.matches_bytes(ip, fp.ip_version)),
                 )
             }
-            EvictNode::HashCmp { kind, eq, hash } => {
-                let actual = read_hash(*kind, fp);
-                if actual == 0 {
+            EvictNode::HashCmp { eq, hash } => {
+                let (is_zero, matched) = match hash {
+                    TypedHash::Sni(expected) => (fp.sni_hash.is_zero(), fp.sni_hash == *expected),
+                    TypedHash::Etld1(expected) => {
+                        (fp.etld1_hash.is_zero(), fp.etld1_hash == *expected)
+                    }
+                    TypedHash::Ja4(expected) => (fp.ja4_hash.is_zero(), fp.ja4_hash == *expected),
+                };
+                if is_zero {
                     TriBool::Unknown
                 } else {
-                    from_bool((actual == *hash) == *eq)
+                    from_bool(matched == *eq)
                 }
             }
-            EvictNode::InHashList { kind, range } => {
-                let actual = read_hash(*kind, fp);
-                if actual == 0 {
+            EvictNode::InSniHashList(range) => {
+                if fp.sni_hash.is_zero() {
                     TriBool::Unknown
                 } else {
-                    from_bool(self.hash_pool[range.clone()].contains(&actual))
+                    from_bool(self.sni_hash_pool[range.clone()].contains(&fp.sni_hash))
+                }
+            }
+            EvictNode::InEtld1HashList(range) => {
+                if fp.etld1_hash.is_zero() {
+                    TriBool::Unknown
+                } else {
+                    from_bool(self.etld1_hash_pool[range.clone()].contains(&fp.etld1_hash))
+                }
+            }
+            EvictNode::InJa4HashList(range) => {
+                if fp.ja4_hash.is_zero() {
+                    TriBool::Unknown
+                } else {
+                    from_bool(self.ja4_hash_pool[range.clone()].contains(&fp.ja4_hash))
                 }
             }
             EvictNode::SniEndsWithEtld1 { hash } => {
-                if fp.etld1_hash == 0 {
+                if fp.etld1_hash.is_zero() {
                     TriBool::Unknown
-                } else if fp.etld1_hash == *hash && fp.sni_hash != *hash {
+                } else if fp.etld1_hash == *hash && fp.sni_hash.raw() != hash.raw() {
                     TriBool::True
                 } else {
                     TriBool::False
@@ -695,37 +712,46 @@ impl EvictionIndex {
             EvictNode::InDataSet {
                 field,
                 set_id_range,
-            } => {
-                let Some(ds) = datasets else {
-                    return TriBool::Unknown;
-                };
-                let set_id = &self.str_pool[set_id_range.clone()];
-                match field {
-                    FieldId::TlsSni => {
-                        if fp.sni_hash == 0 {
-                            TriBool::Unknown
-                        } else {
-                            from_bool(ds.matches_domain_hash(set_id, fp.sni_hash, fp.etld1_hash))
-                        }
-                    }
-                    FieldId::TlsEtld1 => {
-                        if fp.etld1_hash == 0 {
-                            TriBool::Unknown
-                        } else {
-                            from_bool(ds.matches_etld1_hash(set_id, fp.etld1_hash))
-                        }
-                    }
-                    FieldId::TlsJa4 => {
-                        if fp.ja4_hash == 0 {
-                            TriBool::Unknown
-                        } else {
-                            from_bool(ds.matches_ja4_hash(set_id, fp.ja4_hash))
-                        }
-                    }
-                    _ => TriBool::Unknown,
+            } => self.eval_in_dataset(*field, set_id_range, fp, datasets),
+            EvictNode::Not(_) | EvictNode::And(_, _) | EvictNode::Or(_, _) => unreachable!(),
+        }
+    }
+
+    #[inline]
+    fn eval_in_dataset(
+        &self,
+        field: FieldId,
+        set_id_range: &Range<usize>,
+        fp: &EstablishedFingerprint,
+        datasets: Option<&LiveDataSetStore>,
+    ) -> TriBool {
+        let Some(ds) = datasets else {
+            return TriBool::Unknown;
+        };
+        let set_id = &self.str_pool[set_id_range.clone()];
+        match field {
+            FieldId::TlsSni => {
+                if fp.sni_hash.is_zero() {
+                    TriBool::Unknown
+                } else {
+                    from_bool(ds.matches_domain_hash(set_id, fp.sni_hash, fp.etld1_hash))
                 }
             }
-            EvictNode::Not(_) | EvictNode::And(_, _) | EvictNode::Or(_, _) => unreachable!(),
+            FieldId::TlsEtld1 => {
+                if fp.etld1_hash.is_zero() {
+                    TriBool::Unknown
+                } else {
+                    from_bool(ds.matches_etld1_hash(set_id, fp.etld1_hash))
+                }
+            }
+            FieldId::TlsJa4 => {
+                if fp.ja4_hash.is_zero() {
+                    TriBool::Unknown
+                } else {
+                    from_bool(ds.matches_ja4_hash(set_id, fp.ja4_hash))
+                }
+            }
+            _ => TriBool::Unknown,
         }
     }
 }
@@ -799,30 +825,49 @@ const fn is_meta_u64_field(field: FieldId) -> bool {
     )
 }
 
-#[inline]
-const fn hash_kind_for_field(field: FieldId) -> Option<HashKind> {
-    match field {
-        FieldId::TlsSni => Some(HashKind::Sni),
-        FieldId::TlsEtld1 => Some(HashKind::Etld1),
-        FieldId::TlsJa4 => Some(HashKind::Ja4),
-        _ => None,
-    }
-}
-
-#[inline]
-fn normalize_for_hash(kind: HashKind, raw: &str) -> &str {
-    match kind {
-        HashKind::Sni | HashKind::Etld1 => raw.trim_end_matches('.'),
-        HashKind::Ja4 => raw,
-    }
-}
-
-#[inline]
-const fn read_hash(kind: HashKind, fp: &EstablishedFingerprint) -> u64 {
-    match kind {
-        HashKind::Sni => fp.sni_hash,
-        HashKind::Etld1 => fp.etld1_hash,
-        HashKind::Ja4 => fp.ja4_hash,
+fn lower_cmp_str(field: FieldId, op: StrOp, raw: &str) -> EvictNode {
+    match (field, op) {
+        (FieldId::TlsSni, StrOp::EndsWith) => {
+            if let Some(suffix) = raw.strip_prefix('.') {
+                let trimmed = suffix.trim_end_matches('.');
+                if is_registrable_etld1(trimmed) {
+                    return EvictNode::SniEndsWithEtld1 {
+                        hash: Etld1Hash::from_etld1(trimmed),
+                    };
+                }
+            }
+            EvictNode::Unknown
+        }
+        (FieldId::TlsSni, StrOp::Eq | StrOp::Ne) => {
+            let trimmed = raw.trim_end_matches('.');
+            if trimmed.is_empty() {
+                return EvictNode::Unknown;
+            }
+            EvictNode::HashCmp {
+                eq: op == StrOp::Eq,
+                hash: TypedHash::Sni(DomainHash::from_domain(trimmed)),
+            }
+        }
+        (FieldId::TlsEtld1, StrOp::Eq | StrOp::Ne) => {
+            let trimmed = raw.trim_end_matches('.');
+            if trimmed.is_empty() {
+                return EvictNode::Unknown;
+            }
+            EvictNode::HashCmp {
+                eq: op == StrOp::Eq,
+                hash: TypedHash::Etld1(Etld1Hash::from_etld1(trimmed)),
+            }
+        }
+        (FieldId::TlsJa4, StrOp::Eq | StrOp::Ne) => {
+            if raw.is_empty() {
+                return EvictNode::Unknown;
+            }
+            EvictNode::HashCmp {
+                eq: op == StrOp::Eq,
+                hash: TypedHash::Ja4(Ja4Hash::from_ja4_bytes(raw.as_bytes())),
+            }
+        }
+        _ => EvictNode::Unknown,
     }
 }
 

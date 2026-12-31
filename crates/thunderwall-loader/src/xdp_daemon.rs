@@ -16,9 +16,9 @@ use aya::programs::{Xdp, XdpMode};
 use thunderwall_api::DualTelemetryRing;
 use thunderwall_common::{
     FRAG_SLOT_INGRESS, GlobalCfg, IpCidr, L2_FLAG_ALLOW_LLDP_A, L2_FLAG_ALLOW_LLDP_B,
-    L2_FLAG_ALLOW_STP_A, L2_FLAG_ALLOW_STP_B, WorkerState, XdpDeployMode,
+    L2_FLAG_ALLOW_STP_A, L2_FLAG_ALLOW_STP_B, L3Mtu, WorkerState, XdpDeployMode,
 };
-use thunderwall_io::afxdp_abi::{AfXdpConfig, MAX_MTU, XdpBindMode};
+use thunderwall_io::afxdp_abi::{AfXdpConfig, MAX_MTU, ValidatedAfXdpConfig, XdpBindMode};
 use thunderwall_io::afxdp_linux::{
     AfXdpSocket, PromiscGuard, UmemRegion, clock_monotonic_ns, if_nametoindex, iface_mtu,
 };
@@ -175,23 +175,23 @@ fn bind_queue_pairs(
     bpf: &mut Ebpf,
     cfg: &Config,
     xdp: &XdpConfig,
-    mtu: u16,
+    mtu: L3Mtu,
 ) -> Result<Vec<QueuePair>, Box<dyn std::error::Error>> {
-    let xdp_cfg = AfXdpConfig {
-        mtu_a: mtu,
-        mtu_b: mtu,
+    let xdp_cfg = ValidatedAfXdpConfig::new(AfXdpConfig {
+        mtu_a: mtu.get(),
+        mtu_b: mtu.get(),
         chunk_size: 4096,
         ring_depth: RING_DEPTH,
         total_rx_rings: 2,
         umem_frames: UMEM_FRAMES,
         bind_mode: XdpBindMode::Copy,
-    };
+    })?;
     let queues = cfg.queues.get();
     let mut queue_pairs = Vec::with_capacity(queues as usize);
     let mut xskmap: XskMap<_> = XskMap::try_from(required_map_mut(bpf, "XSKMAP")?)?;
     for q in 0..queues {
         let umem = UmemRegion::allocate(&xdp_cfg)?;
-        let pool = FramePool::new(UMEM_FRAMES as usize, u64::from(xdp_cfg.chunk_size))?;
+        let pool = FramePool::new(UMEM_FRAMES as usize, xdp_cfg.chunk_size())?;
         let sock_a = AfXdpSocket::bind(xdp.iface_a.as_str(), q, &xdp_cfg, Arc::clone(&umem), None)?;
         let sock_b = AfXdpSocket::bind(
             xdp.iface_b.as_str(),
@@ -234,7 +234,7 @@ fn build_cli_global_cfg(
 
 struct SharedWorkerCtx<'a> {
     maps_dir: &'a Path,
-    egress_l3_mtu: usize,
+    egress_l3_mtu: L3Mtu,
     policy_arc: &'a Arc<PolicySnapshot>,
     datasets_arc: &'a Arc<LiveDataSetStore>,
     shutdown: &'a Arc<AtomicBool>,
@@ -252,7 +252,7 @@ fn spawn_all_workers(
     let policy_arc = shared.policy_arc;
     let datasets_arc = shared.datasets_arc;
     let shutdown = shared.shutdown;
-    let deploy_mode = xdp.deploy_mode as u32;
+    let deploy_mode = xdp.deploy_mode;
     let queues = cfg.queues.get();
     let total_workers = queues + u32::from(xdp.frag_worker);
     let (frag_sender, frag_receiver, inject_sender, inject_receiver) = if xdp.frag_worker {
@@ -698,7 +698,7 @@ fn print_ready(
     let _ = std::io::Write::flush(&mut std::io::stdout());
 }
 
-fn check_iface_mtu_parity(iface_a: &str, iface_b: &str) -> Result<u16, String> {
+fn check_iface_mtu_parity(iface_a: &str, iface_b: &str) -> Result<L3Mtu, String> {
     let mtu_a = iface_mtu(iface_a).map_err(|e| format!("read MTU for '{iface_a}': {e}"))?;
     let mtu_b = iface_mtu(iface_b).map_err(|e| format!("read MTU for '{iface_b}': {e}"))?;
     if mtu_a != mtu_b {
@@ -706,12 +706,18 @@ fn check_iface_mtu_parity(iface_a: &str, iface_b: &str) -> Result<u16, String> {
             "interface MTU mismatch: '{iface_a}'={mtu_a} != '{iface_b}'={mtu_b}"
         ));
     }
-    if !(68..=u32::from(MAX_MTU)).contains(&mtu_a) {
+    if !(u32::from(L3Mtu::MIN)..=u32::from(MAX_MTU)).contains(&mtu_a) {
         return Err(format!(
-            "interface MTU {mtu_a} on '{iface_a}'/'{iface_b}' is outside supported range 68..={MAX_MTU}"
+            "interface MTU {mtu_a} on '{iface_a}'/'{iface_b}' is outside supported range {}..={MAX_MTU}",
+            L3Mtu::MIN
         ));
     }
-    Ok(mtu_a as u16)
+    L3Mtu::new(mtu_a as u16).ok_or_else(|| {
+        format!(
+            "interface MTU {mtu_a} on '{iface_a}'/'{iface_b}' is below minimum {}",
+            L3Mtu::MIN
+        )
+    })
 }
 
 pub fn run_xdp_daemon(
@@ -765,7 +771,7 @@ pub fn run_xdp_daemon(
     let rpc_session = maybe_start_rpc_session(rpc, cfg.default_action, lkg_version.as_deref())?;
     let shared = SharedWorkerCtx {
         maps_dir: &maps_dir,
-        egress_l3_mtu: usize::from(mtu),
+        egress_l3_mtu: mtu,
         policy_arc: &policy_arc,
         datasets_arc: &datasets_arc,
         shutdown,

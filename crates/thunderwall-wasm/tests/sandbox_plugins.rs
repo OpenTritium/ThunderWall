@@ -2,9 +2,17 @@ use std::time::Instant;
 
 use thunderwall_wasm::{
     ABI_VERSION, FlowPluginState, INPUT_HEADER_LEN, MAX_DETAIL_LEN, MAX_PROTO_NAME_LEN,
-    OUTPUT_FACTS_LEN, PluginError, PluginFilter, PluginInputMeta, PluginRegistry, PluginStatus,
-    SandboxConfig, WasmPluginRuntime, decode_output_facts,
+    OUTPUT_FACTS_LEN, PluginError, PluginFilter, PluginInputMeta, PluginName, PluginRegistry,
+    PluginStatus, SandboxConfig, WasmFuel, WasmPluginRuntime, decode_output_facts,
 };
+
+fn plugin_name(name: &str) -> PluginName {
+    PluginName::new(name).expect("valid plugin name")
+}
+
+fn fuel(limit: u64) -> WasmFuel {
+    WasmFuel::new(limit).expect("non-zero fuel")
+}
 
 const ZEROTIER_HELLO_WAT: &str = r#"
 (module
@@ -212,7 +220,10 @@ fn real_wat_plugins_detect_zerotier_socks5_and_h2c() {
 
     // 1. ZeroTier HELLO (both default port 9993 and non-standard UDP 41234).
     let zt_mod = rt
-        .compile_wasm("zerotier_hello", &compile_wat(ZEROTIER_HELLO_WAT))
+        .compile_wasm(
+            plugin_name("zerotier_hello"),
+            &compile_wat(ZEROTIER_HELLO_WAT),
+        )
         .expect("compile zt");
     let mut zt = zt_mod
         .instantiate(
@@ -260,7 +271,10 @@ fn real_wat_plugins_detect_zerotier_socks5_and_h2c() {
 
     // 2. SOCKS5 greeting.
     let socks_mod = rt
-        .compile_wasm("socks5_greeting", &compile_wat(SOCKS5_GREETING_WAT))
+        .compile_wasm(
+            plugin_name("socks5_greeting"),
+            &compile_wat(SOCKS5_GREETING_WAT),
+        )
         .expect("compile socks5");
     let mut socks = socks_mod
         .instantiate(
@@ -300,7 +314,7 @@ fn real_wat_plugins_detect_zerotier_socks5_and_h2c() {
 
     // 3. Plaintext h2c connection preface.
     let h2c_mod = rt
-        .compile_wasm("h2c_preface", &compile_wat(H2C_PREFACE_WAT))
+        .compile_wasm(plugin_name("h2c_preface"), &compile_wat(H2C_PREFACE_WAT))
         .expect("compile h2c");
     let mut h2c = h2c_mod
         .instantiate(
@@ -340,7 +354,7 @@ fn aot_cwasm_precompile_and_load_roundtrip_works() {
 
     let rt2 = WasmPluginRuntime::new(SandboxConfig::default()).expect("rt2");
     // SAFETY: `cwasm` was just produced by `rt1` with identical Wasmtime build and config.
-    let loaded = unsafe { rt2.load_cwasm("zt_aot", &cwasm) }.expect("load cwasm");
+    let loaded = unsafe { rt2.load_cwasm(plugin_name("zt_aot"), &cwasm) }.expect("load cwasm");
     let mut inst = loaded
         .instantiate(&rt2, PluginFilter::default())
         .expect("instantiate aot");
@@ -364,13 +378,13 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
 
     // 1. Fuel exhaustion stops infinite loop deterministically.
     let spin_mod = rt
-        .compile_wasm("spin", &compile_wat(INFINITE_LOOP_WAT))
+        .compile_wasm(plugin_name("spin"), &compile_wat(INFINITE_LOOP_WAT))
         .expect("compile spin");
     let mut spin = spin_mod
         .instantiate(
             &rt,
             PluginFilter {
-                fuel_per_call: 5_000,
+                fuel_per_call: fuel(5_000),
                 ..PluginFilter::default()
             },
         )
@@ -382,7 +396,7 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
 
     // 2. Memory bomb cannot grow beyond StoreLimits (256 KiB).
     let bomb_mod = rt
-        .compile_wasm("bomb", &compile_wat(MEMORY_BOMB_WAT))
+        .compile_wasm(plugin_name("bomb"), &compile_wat(MEMORY_BOMB_WAT))
         .expect("compile bomb");
     let mut bomb = bomb_mod
         .instantiate(&rt, PluginFilter::default())
@@ -413,11 +427,13 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
       (func (export "tw_inspect") (param i32) (result i32) (i32.const 0))
     )"#;
     assert_eq!(
-        rt.compile_wasm("wasi", &compile_wat(wasi_wat)).unwrap_err(),
+        rt.compile_wasm(plugin_name("wasi"), &compile_wat(wasi_wat))
+            .unwrap_err(),
         PluginError::ImportsNotAllowed { count: 1 }
     );
     assert_eq!(
-        rt.compile_wasm("host", &compile_wat(host_wat)).unwrap_err(),
+        rt.compile_wasm(plugin_name("host"), &compile_wat(host_wat))
+            .unwrap_err(),
         PluginError::ImportsNotAllowed { count: 1 }
     );
 
@@ -431,7 +447,7 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
       (func (export "tw_inspect") (param i32) (result i32) (i32.const 0))
     )"#;
     assert!(matches!(
-        rt.compile_wasm("bad_abi", &compile_wat(bad_abi))
+        rt.compile_wasm(plugin_name("bad_abi"), &compile_wat(bad_abi))
             .unwrap()
             .instantiate(&rt, PluginFilter::default()),
         Err(PluginError::InvalidAbi(_))
@@ -446,7 +462,7 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
       (func (export "tw_inspect") (param i32) (result i32) (i32.const 0))
     )"#;
     assert!(matches!(
-        rt.compile_wasm("oob", &compile_wat(oob_ptr))
+        rt.compile_wasm(plugin_name("oob"), &compile_wat(oob_ptr))
             .unwrap()
             .instantiate(&rt, PluginFilter::default()),
         Err(PluginError::BoundsError(_))
@@ -461,7 +477,7 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
       (func (export "tw_inspect") (param i32) (result i32) (i32.const 0))
     )"#;
     assert!(matches!(
-        rt.compile_wasm("overlap", &compile_wat(overlap))
+        rt.compile_wasm(plugin_name("overlap"), &compile_wat(overlap))
             .unwrap()
             .instantiate(&rt, PluginFilter::default()),
         Err(PluginError::BoundsError(_))
@@ -476,7 +492,7 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
       (func (export "tw_inspect") (param i32) (result i32) (i32.const 99))
     )"#;
     let mut bad_st = rt
-        .compile_wasm("bad_status", &compile_wat(bad_status))
+        .compile_wasm(plugin_name("bad_status"), &compile_wat(bad_status))
         .unwrap()
         .instantiate(&rt, PluginFilter::default())
         .unwrap();
@@ -509,13 +525,13 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
 
     // Slot 0: infinite-loop plugin must be isolated when it hits FuelExhausted.
     reg.register(
-        rt.compile_wasm("spin", &compile_wat(INFINITE_LOOP_WAT))
+        rt.compile_wasm(plugin_name("spin"), &compile_wat(INFINITE_LOOP_WAT))
             .unwrap()
             .instantiate(
                 &rt,
                 PluginFilter {
                     ip_proto: Some(17),
-                    fuel_per_call: 2_000,
+                    fuel_per_call: fuel(2_000),
                     ..PluginFilter::default()
                 },
             )
@@ -524,7 +540,7 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
     .unwrap();
     // Slot 1: ZeroTier HELLO (still matches even after slot 0 exhausts fuel).
     reg.register(
-        rt.compile_wasm("zt", &compile_wat(ZEROTIER_HELLO_WAT))
+        rt.compile_wasm(plugin_name("zt"), &compile_wat(ZEROTIER_HELLO_WAT))
             .unwrap()
             .instantiate(
                 &rt,
@@ -538,7 +554,7 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
     .unwrap();
     // Slot 2: SOCKS5 greeting with prefix pre-filter [0x05].
     reg.register(
-        rt.compile_wasm("socks5", &compile_wat(SOCKS5_GREETING_WAT))
+        rt.compile_wasm(plugin_name("socks5"), &compile_wat(SOCKS5_GREETING_WAT))
             .unwrap()
             .instantiate(
                 &rt,
@@ -553,18 +569,21 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
     .unwrap();
     // Slot 3: NeedMore on call 0, Matched on call 1.
     reg.register(
-        rt.compile_wasm("two_step", &compile_wat(NEED_MORE_THEN_MATCH_WAT))
-            .unwrap()
-            .instantiate(
-                &rt,
-                PluginFilter {
-                    ip_proto: Some(6),
-                    ports: vec![7777],
-                    max_calls_per_flow: 2,
-                    ..PluginFilter::default()
-                },
-            )
-            .unwrap(),
+        rt.compile_wasm(
+            plugin_name("two_step"),
+            &compile_wat(NEED_MORE_THEN_MATCH_WAT),
+        )
+        .unwrap()
+        .instantiate(
+            &rt,
+            PluginFilter {
+                ip_proto: Some(6),
+                ports: vec![7777],
+                max_calls_per_flow: 2,
+                ..PluginFilter::default()
+            },
+        )
+        .unwrap(),
     )
     .unwrap();
 
@@ -611,17 +630,20 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
 
     // Warm latency benchmark across 10,000 invocations (ZeroTier, SOCKS5, h2c).
     let mut zt_inst = rt
-        .compile_wasm("zt_bench", &compile_wat(ZEROTIER_HELLO_WAT))
+        .compile_wasm(plugin_name("zt_bench"), &compile_wat(ZEROTIER_HELLO_WAT))
         .unwrap()
         .instantiate(&rt, PluginFilter::default())
         .unwrap();
     let mut socks_inst = rt
-        .compile_wasm("socks_bench", &compile_wat(SOCKS5_GREETING_WAT))
+        .compile_wasm(
+            plugin_name("socks_bench"),
+            &compile_wat(SOCKS5_GREETING_WAT),
+        )
         .unwrap()
         .instantiate(&rt, PluginFilter::default())
         .unwrap();
     let mut h2c_inst = rt
-        .compile_wasm("h2c_bench", &compile_wat(H2C_PREFACE_WAT))
+        .compile_wasm(plugin_name("h2c_bench"), &compile_wat(H2C_PREFACE_WAT))
         .unwrap()
         .instantiate(&rt, PluginFilter::default())
         .unwrap();
@@ -776,7 +798,7 @@ fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
     let rt = WasmPluginRuntime::new(SandboxConfig::default()).expect("rt");
     let mut reg = PluginRegistry::new();
     reg.register(
-        rt.compile_wasm("zerotier", &compile_wat(ZEROTIER_HELLO_WAT))
+        rt.compile_wasm(plugin_name("zerotier"), &compile_wat(ZEROTIER_HELLO_WAT))
             .unwrap()
             .instantiate(
                 &rt,
@@ -789,7 +811,7 @@ fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
     )
     .unwrap();
     reg.register(
-        rt.compile_wasm("socks5", &compile_wat(SOCKS5_GREETING_WAT))
+        rt.compile_wasm(plugin_name("socks5"), &compile_wat(SOCKS5_GREETING_WAT))
             .unwrap()
             .instantiate(
                 &rt,
@@ -802,7 +824,7 @@ fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
     )
     .unwrap();
     reg.register(
-        rt.compile_wasm("h2c", &compile_wat(H2C_PREFACE_WAT))
+        rt.compile_wasm(plugin_name("h2c"), &compile_wat(H2C_PREFACE_WAT))
             .unwrap()
             .instantiate(
                 &rt,

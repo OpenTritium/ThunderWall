@@ -17,8 +17,9 @@ pub use abi::{
     OUTPUT_FACTS_LEN, PluginFacts, PluginInputMeta, PluginStatus, decode_output_facts,
     encode_input_header,
 };
-pub use filter::PluginFilter;
+pub use filter::{PluginFilter, WasmFuel, WasmMemoryLimit};
 pub use runtime::{
     CompiledPlugin, FlowPluginState, MAX_PLUGINS, PluginError, PluginInstance, PluginMatch,
-    PluginRegistry, SandboxConfig, WasmPluginDispatcher, WasmPluginRuntime, load_plugin_file,
+    PluginName, PluginRegistry, SandboxConfig, WasmPluginDispatcher, WasmPluginRuntime,
+    load_plugin_file,
 };

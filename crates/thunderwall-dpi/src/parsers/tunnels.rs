@@ -5,10 +5,31 @@
 /// Maximum RFC 4253 §4.2 SSH identification string length including line terminator.
 const MAX_SSH_BANNER_BYTES: usize = 255;
 
+/// Supported RFC 4253 §4.2 SSH protocol version prefixes.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SshProtoVersion {
+    /// `SSH-1.99-...` (compatibility mode).
+    V1_99,
+    /// `SSH-2.0-...`.
+    V2_0,
+}
+
+impl SshProtoVersion {
+    /// Returns the wire version string (`"1.99"` or `"2.0"`).
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1_99 => "1.99",
+            Self::V2_0 => "2.0",
+        }
+    }
+}
+
 /// Objective fields extracted from an RFC 4253 §4.2 SSH identification banner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SshFacts<'a> {
-    pub proto_version: &'a str,
+    pub proto_version: SshProtoVersion,
     pub software: &'a str,
     pub comments: Option<&'a str>,
 }
@@ -22,11 +43,74 @@ pub enum WireGuardKind {
     Transport,
 }
 
+/// Validated 5-bit `OpenVPN` packet opcode (`0..=31`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OpenVpnOpcode(u8);
+
+impl OpenVpnOpcode {
+    /// `P_CONTROL_HARD_RESET_CLIENT_V1` (opcode `1`).
+    pub const P_CONTROL_HARD_RESET_CLIENT_V1: Self = Self(1);
+    /// `P_CONTROL_HARD_RESET_SERVER_V1` (opcode `2`).
+    pub const P_CONTROL_HARD_RESET_SERVER_V1: Self = Self(2);
+    /// `P_CONTROL_SOFT_RESET_V1` (opcode `3`).
+    pub const P_CONTROL_SOFT_RESET_V1: Self = Self(3);
+    /// `P_CONTROL_V1` (opcode `4`).
+    pub const P_CONTROL_V1: Self = Self(4);
+    /// `P_ACK_V1` (opcode `5`).
+    pub const P_ACK_V1: Self = Self(5);
+    /// `P_DATA_V1` (opcode `6`).
+    pub const P_DATA_V1: Self = Self(6);
+    /// `P_CONTROL_HARD_RESET_CLIENT_V2` (opcode `7`).
+    pub const P_CONTROL_HARD_RESET_CLIENT_V2: Self = Self(7);
+    /// `P_CONTROL_HARD_RESET_SERVER_V2` (opcode `8`).
+    pub const P_CONTROL_HARD_RESET_SERVER_V2: Self = Self(8);
+    /// `P_DATA_V2` (opcode `9`).
+    pub const P_DATA_V2: Self = Self(9);
+    /// `P_CONTROL_HARD_RESET_CLIENT_V3` (opcode `10`).
+    pub const P_CONTROL_HARD_RESET_CLIENT_V3: Self = Self(10);
+
+    /// Wraps a raw 5-bit `OpenVPN` opcode, returning `None` if `raw > 31`.
+    #[inline]
+    pub const fn new(raw: u8) -> Option<Self> {
+        if raw <= 31 { Some(Self(raw)) } else { None }
+    }
+
+    /// Returns the raw 5-bit opcode value (`0..=31`).
+    #[inline]
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` for `OpenVPN` control hard/soft reset opcodes (`1`, `2`, `3`, `7`, `8`, `10`).
+    #[inline]
+    pub const fn is_control_reset(self) -> bool {
+        matches!(self.0, 1 | 2 | 3 | 7 | 8 | 10)
+    }
+}
+
+/// Validated 3-bit `OpenVPN` key identifier (`0..=7`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OpenVpnKeyId(u8);
+
+impl OpenVpnKeyId {
+    /// Wraps a raw 3-bit `OpenVPN` key identifier, returning `None` if `raw > 7`.
+    #[inline]
+    pub const fn new(raw: u8) -> Option<Self> {
+        if raw <= 7 { Some(Self(raw)) } else { None }
+    }
+
+    /// Returns the raw 3-bit key identifier (`0..=7`).
+    #[inline]
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+}
+
 /// Objective outer header fields extracted from an `OpenVPN` packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenVpnFacts {
-    pub opcode: u8,
-    pub key_id: u8,
+    pub opcode: OpenVpnOpcode,
+    pub key_id: OpenVpnKeyId,
     pub is_control_reset: bool,
 }
 
@@ -36,9 +120,9 @@ pub struct OpenVpnFacts {
 /// fields, or non-printable ASCII control bytes.
 pub fn parse_ssh_banner(payload: &[u8]) -> Option<SshFacts<'_>> {
     let (proto_version, prefix_len) = if payload.starts_with(b"SSH-2.0-") {
-        ("2.0", 8usize)
+        (SshProtoVersion::V2_0, 8usize)
     } else if payload.starts_with(b"SSH-1.99-") {
-        ("1.99", 9usize)
+        (SshProtoVersion::V1_99, 9usize)
     } else {
         return None;
     };
@@ -107,39 +191,39 @@ pub fn parse_openvpn_outer(payload: &[u8], is_tcp: bool) -> Option<OpenVpnFacts>
     };
 
     let &first = body.first()?;
-    let opcode = first >> 3;
-    let key_id = first & 0x07;
-    if !(1..=10).contains(&opcode) {
-        return None;
-    }
+    let opcode = OpenVpnOpcode::new(first >> 3)?;
+    let key_id = OpenVpnKeyId::new(first & 0x07)?;
 
     let valid_len = match opcode {
         // Control reset messages: require initial message_packet_id == 0 (or tls-crypt-v2 V3 layout).
-        1 | 2 | 3 | 7 | 8 => is_initial_control_reset(body),
+        OpenVpnOpcode::P_CONTROL_HARD_RESET_CLIENT_V1
+        | OpenVpnOpcode::P_CONTROL_HARD_RESET_SERVER_V1
+        | OpenVpnOpcode::P_CONTROL_SOFT_RESET_V1
+        | OpenVpnOpcode::P_CONTROL_HARD_RESET_CLIENT_V2
+        | OpenVpnOpcode::P_CONTROL_HARD_RESET_SERVER_V2 => is_initial_control_reset(body),
         // V3 client hard reset (opcode=10): standard pkt_id == 0 or --tls-crypt-v2 (key_id=0, pkt_id=1).
-        10 => {
+        OpenVpnOpcode::P_CONTROL_HARD_RESET_CLIENT_V3 => {
             is_initial_control_reset(body)
-                || (key_id == 0 && body.len() >= 49 && body[9..13] == [0, 0, 0, 1])
+                || (key_id.raw() == 0 && body.len() >= 49 && body[9..13] == [0, 0, 0, 1])
         }
         // P_CONTROL_V1: opcode(1) + session_id(8) + ack_len(1) + acks(4*n [+ remote_sid(8)]) + msg_pkt_id(4)
-        4 => validate_control_len(body, true),
+        OpenVpnOpcode::P_CONTROL_V1 => validate_control_len(body, true),
         // P_ACK_V1: opcode(1) + session_id(8) + ack_len(1) + acks(4*n [+ remote_sid(8)])
-        5 => validate_control_len(body, false),
+        OpenVpnOpcode::P_ACK_V1 => validate_control_len(body, false),
         // P_DATA_V1: opcode(1) + at least 16B MAC/AEAD payload
-        6 => body.len() >= 17,
+        OpenVpnOpcode::P_DATA_V1 => body.len() >= 17,
         // P_DATA_V2: opcode(1) + peer_id(3) + at least 16B MAC/AEAD payload
-        9 => body.len() >= 20,
-        _ => false,
+        OpenVpnOpcode::P_DATA_V2 => body.len() >= 20,
+        _ => return None,
     };
     if !valid_len {
         return None;
     }
 
-    let is_control_reset = matches!(opcode, 1 | 2 | 3 | 7 | 8 | 10);
     Some(OpenVpnFacts {
         opcode,
         key_id,
-        is_control_reset,
+        is_control_reset: opcode.is_control_reset(),
     })
 }
 
@@ -169,11 +253,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validates_openvpn_newtypes_and_ssh_proto_version_strings() {
+        assert_eq!(SshProtoVersion::V1_99.as_str(), "1.99");
+        assert_eq!(SshProtoVersion::V2_0.as_str(), "2.0");
+
+        assert_eq!(OpenVpnOpcode::new(0).map(OpenVpnOpcode::raw), Some(0));
+        assert_eq!(OpenVpnOpcode::new(31).map(OpenVpnOpcode::raw), Some(31));
+        assert_eq!(OpenVpnOpcode::new(32), None);
+        assert_eq!(OpenVpnOpcode::new(255), None);
+        assert!(OpenVpnOpcode::P_CONTROL_HARD_RESET_CLIENT_V1.is_control_reset());
+        assert!(OpenVpnOpcode::P_CONTROL_HARD_RESET_CLIENT_V2.is_control_reset());
+        assert!(OpenVpnOpcode::P_CONTROL_HARD_RESET_CLIENT_V3.is_control_reset());
+        assert!(!OpenVpnOpcode::P_CONTROL_V1.is_control_reset());
+        assert!(!OpenVpnOpcode::P_DATA_V2.is_control_reset());
+
+        assert_eq!(OpenVpnKeyId::new(0).map(OpenVpnKeyId::raw), Some(0));
+        assert_eq!(OpenVpnKeyId::new(7).map(OpenVpnKeyId::raw), Some(7));
+        assert_eq!(OpenVpnKeyId::new(8), None);
+        assert_eq!(OpenVpnKeyId::new(255), None);
+    }
+
+    #[test]
     fn parses_valid_ssh_banners_and_rejects_invalid_or_oversized() {
         assert_eq!(
             parse_ssh_banner(b"SSH-2.0-OpenSSH_9.6p1\r\n"),
             Some(SshFacts {
-                proto_version: "2.0",
+                proto_version: SshProtoVersion::V2_0,
                 software: "OpenSSH_9.6p1",
                 comments: None,
             })
@@ -181,7 +286,7 @@ mod tests {
         assert_eq!(
             parse_ssh_banner(b"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13\r\n"),
             Some(SshFacts {
-                proto_version: "2.0",
+                proto_version: SshProtoVersion::V2_0,
                 software: "OpenSSH_9.6p1",
                 comments: Some("Ubuntu-3ubuntu13"),
             })
@@ -189,7 +294,7 @@ mod tests {
         assert_eq!(
             parse_ssh_banner(b"SSH-1.99-Cisco-1.25\n"),
             Some(SshFacts {
-                proto_version: "1.99",
+                proto_version: SshProtoVersion::V1_99,
                 software: "Cisco-1.25",
                 comments: None,
             })
@@ -272,8 +377,8 @@ mod tests {
         assert_eq!(
             parse_openvpn_outer(&udp_reset, false),
             Some(OpenVpnFacts {
-                opcode: 7,
-                key_id: 0,
+                opcode: OpenVpnOpcode::P_CONTROL_HARD_RESET_CLIENT_V2,
+                key_id: OpenVpnKeyId::new(0).unwrap(),
                 is_control_reset: true,
             })
         );
@@ -284,8 +389,8 @@ mod tests {
         assert_eq!(
             parse_openvpn_outer(&tcp_reset, true),
             Some(OpenVpnFacts {
-                opcode: 7,
-                key_id: 0,
+                opcode: OpenVpnOpcode::P_CONTROL_HARD_RESET_CLIENT_V2,
+                key_id: OpenVpnKeyId::new(0).unwrap(),
                 is_control_reset: true,
             })
         );
@@ -298,8 +403,8 @@ mod tests {
         assert_eq!(
             parse_openvpn_outer(&v3, false),
             Some(OpenVpnFacts {
-                opcode: 10,
-                key_id: 2,
+                opcode: OpenVpnOpcode::P_CONTROL_HARD_RESET_CLIENT_V3,
+                key_id: OpenVpnKeyId::new(2).unwrap(),
                 is_control_reset: true,
             })
         );
@@ -310,8 +415,8 @@ mod tests {
         assert_eq!(
             parse_openvpn_outer(&data_v2, false),
             Some(OpenVpnFacts {
-                opcode: 9,
-                key_id: 0,
+                opcode: OpenVpnOpcode::P_DATA_V2,
+                key_id: OpenVpnKeyId::new(0).unwrap(),
                 is_control_reset: false,
             })
         );
@@ -341,8 +446,8 @@ mod tests {
         assert_eq!(
             parse_openvpn_outer(&real_udp, false),
             Some(OpenVpnFacts {
-                opcode: 7,
-                key_id: 0,
+                opcode: OpenVpnOpcode::P_CONTROL_HARD_RESET_CLIENT_V2,
+                key_id: OpenVpnKeyId::new(0).unwrap(),
                 is_control_reset: true,
             })
         );
@@ -353,8 +458,8 @@ mod tests {
         assert_eq!(
             parse_openvpn_outer(&real_tcp, true),
             Some(OpenVpnFacts {
-                opcode: 7,
-                key_id: 0,
+                opcode: OpenVpnOpcode::P_CONTROL_HARD_RESET_CLIENT_V2,
+                key_id: OpenVpnKeyId::new(0).unwrap(),
                 is_control_reset: true,
             })
         );
@@ -366,8 +471,8 @@ mod tests {
         assert_eq!(
             parse_openvpn_outer(&tc_v2_v3, false),
             Some(OpenVpnFacts {
-                opcode: 10,
-                key_id: 0,
+                opcode: OpenVpnOpcode::P_CONTROL_HARD_RESET_CLIENT_V3,
+                key_id: OpenVpnKeyId::new(0).unwrap(),
                 is_control_reset: true,
             })
         );

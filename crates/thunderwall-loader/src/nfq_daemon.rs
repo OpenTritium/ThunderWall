@@ -20,13 +20,13 @@ use thunderwall_loader::nft::{
     check_side_router_sysctls, delete_nft_table, render_nft_ruleset,
 };
 #[cfg(feature = "rpc")]
-use thunderwall_loader::rpc_runtime::{ControlCmd, DataSetPatchKind, RpcRuntimeConfig};
+use thunderwall_loader::rpc_runtime::{ControlCmd, DataSetPatchPayload, RpcRuntimeConfig};
 use thunderwall_loader::worker::{self, CommonWorkerConfig, WorkerHandle};
 #[cfg(feature = "rpc")]
 use thunderwall_policy::{LiveDataSetKind, save_datasets_lkg_atomic};
 use thunderwall_policy::{LiveDataSetStore, PolicySnapshot, save_lkg_atomic};
 #[cfg(feature = "rpc")]
-use thunderwall_rpc::{HookError, PatchHookResult};
+use thunderwall_rpc::{HookError, HookErrorCode, PatchHookResult};
 
 #[cfg(feature = "wasm-aot")]
 use crate::daemon_common::load_wasm_bundle;
@@ -178,20 +178,29 @@ fn handle_nfq_patch_dataset_cmd(
     datasets: &mut LiveDataSetStore,
     cmd: &PatchCmdArgs,
 ) -> Result<PatchHookResult, HookError> {
-    let ds_kind = match &cmd.kind {
-        DataSetPatchKind::Domain { set_id } => (LiveDataSetKind::Domain, set_id),
-        DataSetPatchKind::Ja4 { set_id } => (LiveDataSetKind::Ja4, set_id),
-        _ => {
+    let (ds_kind, set_id, up, deletes) = match &cmd.payload {
+        DataSetPatchPayload::Domain {
+            set_id,
+            upserts,
+            deletes,
+        } => (LiveDataSetKind::Domain, set_id, upserts, deletes),
+        DataSetPatchPayload::Ja4 {
+            set_id,
+            upserts,
+            deletes,
+        } => (LiveDataSetKind::Ja4, set_id, upserts, deletes),
+        DataSetPatchPayload::IpTagV4 { .. }
+        | DataSetPatchPayload::Stage0DenyCidr { .. }
+        | DataSetPatchPayload::Stage0BypassCidr { .. } => {
             return Err(HookError::new(
-                "UNIMPLEMENTED",
+                HookErrorCode::Unimplemented,
                 "Stage 0 eBPF dataset patches are unavailable in NFQUEUE modes",
             ));
         }
     };
-    let up: Vec<String> = cmd.upserts.iter().map(|(k, _)| k.clone()).collect();
     datasets
-        .apply_patch(ds_kind.1, ds_kind.0, &up, &cmd.deletes, cmd.replace_all)
-        .map_err(|e| HookError::new("INVALID_ARGUMENT", e))?;
+        .apply_patch(set_id, ds_kind, up, deletes, cmd.replace_all)
+        .map_err(|e| HookError::new(HookErrorCode::InvalidArgument, e))?;
     worker::broadcast_datasets(workers, &Arc::new(datasets.clone()), Duration::from_secs(2));
     if cmd.evict_existing
         && let Err(err) = bump_nfq_allow_gen(nfq, cfg.fail_mode, allow_gen)
@@ -205,7 +214,7 @@ fn handle_nfq_patch_dataset_cmd(
     }
     Ok(PatchHookResult {
         applied_upserts: u32::try_from(up.len()).unwrap_or(u32::MAX),
-        applied_deletes: u32::try_from(cmd.deletes.len()).unwrap_or(u32::MAX),
+        applied_deletes: u32::try_from(deletes.len()).unwrap_or(u32::MAX),
         evicted_flows: 0,
     })
 }
@@ -231,7 +240,7 @@ fn drain_nfq_rpc_cmds(
             } => {
                 if watch_dir_owns_policy {
                     let _ = reply.send(Err(HookError::new(
-                        "FAILED_PRECONDITION",
+                        HookErrorCode::FailedPrecondition,
                         "ApplyRuleSet is disabled while --watch-dir owns policy",
                     )));
                     continue;
@@ -257,14 +266,12 @@ fn drain_nfq_rpc_cmds(
             }
             ControlCmd::UpsertOverride { reply, .. } => {
                 let _ = reply.send(Err(HookError::new(
-                    "UNIMPLEMENTED",
+                    HookErrorCode::Unimplemented,
                     "UpsertFlowOverride is unavailable in NFQUEUE modes",
                 )));
             }
             ControlCmd::PatchDataSet {
-                kind,
-                upserts,
-                deletes,
+                payload,
                 replace_all,
                 evict_existing,
                 reply,
@@ -276,9 +283,7 @@ fn drain_nfq_rpc_cmds(
                     allow_gen,
                     datasets,
                     &PatchCmdArgs {
-                        kind,
-                        upserts,
-                        deletes,
+                        payload,
                         replace_all,
                         evict_existing,
                     },

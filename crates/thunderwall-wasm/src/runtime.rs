@@ -14,10 +14,7 @@ use crate::abi::{
     ABI_VERSION, INPUT_HEADER_LEN, MAX_PAYLOAD_BYTES, OUTPUT_FACTS_LEN, PluginFacts,
     PluginInputMeta, PluginStatus, decode_output_facts, encode_input_header,
 };
-use crate::filter::{DEFAULT_FUEL_PER_CALL, DEFAULT_MAX_MEMORY_BYTES, PluginFilter};
-
-/// Minimum linear memory reservation accepted by [`SandboxConfig`].
-const MIN_MEMORY_BYTES: usize = 64 * 1024;
+use crate::filter::{PluginFilter, WasmFuel, WasmMemoryLimit};
 
 /// Default guard region size (64 KiB) to keep virtual address footprint small on edge boxes.
 const DEFAULT_MEMORY_GUARD_BYTES: u64 = 64 * 1024;
@@ -62,20 +59,70 @@ impl fmt::Display for PluginError {
 
 impl Error for PluginError {}
 
+/// Validated non-empty (trimmed non-empty) plugin identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PluginName(String);
+
+impl PluginName {
+    /// Validates and wraps a plugin name whose trimmed content is non-empty, preserving the
+    /// original string verbatim.
+    ///
+    /// # Errors
+    /// Returns [`PluginError::Config`] if `name` is empty or contains only whitespace.
+    pub fn new(name: impl Into<String>) -> Result<Self, PluginError> {
+        let name = name.into();
+        if name.trim().is_empty() {
+            return Err(PluginError::Config(
+                "plugin name must not be empty".to_owned(),
+            ));
+        }
+        Ok(Self(name))
+    }
+
+    /// Returns the plugin name as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PluginName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for PluginName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for PluginName {
+    fn eq(&self, other: &str) -> bool {
+        self.0.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for PluginName {
+    fn eq(&self, other: &&str) -> bool {
+        self.0.as_str() == *other
+    }
+}
+
 /// Engine-wide memory and fuel defaults for a [`WasmPluginRuntime`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SandboxConfig {
-    pub max_memory_bytes: usize,
+    pub max_memory_bytes: WasmMemoryLimit,
     pub memory_guard_size: u64,
-    pub default_fuel: u64,
+    pub default_fuel: WasmFuel,
 }
 
 impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
-            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+            max_memory_bytes: WasmMemoryLimit::DEFAULT,
             memory_guard_size: DEFAULT_MEMORY_GUARD_BYTES,
-            default_fuel: DEFAULT_FUEL_PER_CALL,
+            default_fuel: WasmFuel::DEFAULT,
         }
     }
 }
@@ -98,22 +145,11 @@ impl WasmPluginRuntime {
     /// Creates a new sandboxed Wasmtime runtime.
     ///
     /// # Errors
-    /// Returns [`PluginError::Config`] if memory or fuel limits are invalid, or if Wasmtime
-    /// rejects the engine configuration.
+    /// Returns [`PluginError::Config`] if Wasmtime rejects the engine configuration.
     pub fn new(config: SandboxConfig) -> Result<Self, PluginError> {
-        if config.max_memory_bytes < MIN_MEMORY_BYTES {
-            return Err(PluginError::Config(format!(
-                "max_memory_bytes {} must be >= {MIN_MEMORY_BYTES}",
-                config.max_memory_bytes
-            )));
-        }
-        if config.default_fuel == 0 {
-            return Err(PluginError::Config("default_fuel must be > 0".to_owned()));
-        }
-
         let mut wt_cfg = Config::new();
         wt_cfg.consume_fuel(true);
-        wt_cfg.memory_reservation(config.max_memory_bytes as u64);
+        wt_cfg.memory_reservation(config.max_memory_bytes.as_u64());
         wt_cfg.memory_guard_size(config.memory_guard_size);
 
         let engine = Engine::new(&wt_cfg).map_err(|err| PluginError::Config(err.to_string()))?;
@@ -132,16 +168,13 @@ impl WasmPluginRuntime {
     #[cfg(feature = "compile")]
     pub fn compile_wasm(
         &self,
-        name: impl Into<String>,
+        name: PluginName,
         wasm: &[u8],
     ) -> Result<CompiledPlugin, PluginError> {
         let module =
             Module::new(&self.engine, wasm).map_err(|err| PluginError::Compile(err.to_string()))?;
         validate_zero_imports(&module)?;
-        Ok(CompiledPlugin {
-            name: name.into(),
-            module,
-        })
+        Ok(CompiledPlugin { name, module })
     }
 
     /// Validates zero imports and compiles raw `.wasm` bytecode into an AOT `.cwasm` blob.
@@ -168,7 +201,7 @@ impl WasmPluginRuntime {
     /// Returns [`PluginError::Compile`] or [`PluginError::ImportsNotAllowed`].
     pub unsafe fn load_cwasm(
         &self,
-        name: impl Into<String>,
+        name: PluginName,
         cwasm: &[u8],
     ) -> Result<CompiledPlugin, PluginError> {
         // SAFETY: Caller guarantees `cwasm` originates from a trusted compatible Wasmtime
@@ -176,16 +209,13 @@ impl WasmPluginRuntime {
         let module = unsafe { Module::deserialize(&self.engine, cwasm) }
             .map_err(|err| PluginError::Compile(err.to_string()))?;
         validate_zero_imports(&module)?;
-        Ok(CompiledPlugin {
-            name: name.into(),
-            module,
-        })
+        Ok(CompiledPlugin { name, module })
     }
 }
 
 /// Validated zero-import Wasm module ready to instantiate per L1 worker thread.
 pub struct CompiledPlugin {
-    name: String,
+    name: PluginName,
     module: Module,
 }
 
@@ -198,42 +228,41 @@ impl fmt::Debug for CompiledPlugin {
 }
 
 impl CompiledPlugin {
-    /// Returns the human-readable plugin identifier.
-    pub fn name(&self) -> &str {
+    /// Returns the validated human-readable plugin identifier.
+    pub const fn name(&self) -> &PluginName {
         &self.name
     }
 
-    /// Instantiates this validated plugin with an isolated [`Store`] and memory/fuel limits.
+    /// Instantiates this validated zero-import plugin with an isolated [`Store`] and
+    /// memory/fuel limits.
+    ///
+    /// Zero-import validation is already enforced by `WasmPluginRuntime::compile_wasm` and
+    /// [`WasmPluginRuntime::load_cwasm`] when constructing [`CompiledPlugin`].
     ///
     /// # Errors
-    /// Returns [`PluginError`] if imports exist, limits exceed the runtime cap, required ABI
-    /// exports are missing or invalid, or ABI buffers fall outside exported linear memory.
+    /// Returns [`PluginError`] if `filter.max_memory_bytes` exceeds the runtime cap, required
+    /// ABI exports are missing or invalid, or ABI buffers fall outside exported linear memory.
     pub fn instantiate(
         &self,
         runtime: &WasmPluginRuntime,
         filter: PluginFilter,
     ) -> Result<PluginInstance, PluginError> {
-        validate_zero_imports(&self.module)?;
-        if filter.max_memory_bytes == 0 || filter.max_memory_bytes > runtime.config.max_memory_bytes
-        {
+        if filter.max_memory_bytes > runtime.config.max_memory_bytes {
             return Err(PluginError::MemoryLimitExceeded(format!(
-                "filter max_memory_bytes {} outside 1..={}",
+                "filter max_memory_bytes {} exceeds runtime limit {}",
                 filter.max_memory_bytes, runtime.config.max_memory_bytes
             )));
         }
-        if filter.fuel_per_call == 0 {
-            return Err(PluginError::Config("fuel_per_call must be > 0".to_owned()));
-        }
 
         let limits = StoreLimitsBuilder::new()
-            .memory_size(filter.max_memory_bytes)
+            .memory_size(filter.max_memory_bytes.get())
             .instances(1)
             .tables(1)
             .build();
         let mut store = Store::new(&runtime.engine, limits);
         store.limiter(|lim: &mut StoreLimits| lim);
         store
-            .set_fuel(runtime.config.default_fuel)
+            .set_fuel(runtime.config.default_fuel.get())
             .map_err(|err| PluginError::Config(err.to_string()))?;
 
         let instance =
@@ -292,7 +321,7 @@ impl CompiledPlugin {
 
 /// Reusable per-worker sandboxed plugin instance.
 pub struct PluginInstance {
-    name: String,
+    name: PluginName,
     store: Store<StoreLimits>,
     memory: Memory,
     inspect_fn: TypedFunc<i32, i32>,
@@ -313,8 +342,8 @@ impl fmt::Debug for PluginInstance {
 }
 
 impl PluginInstance {
-    /// Returns the plugin identifier.
-    pub fn name(&self) -> &str {
+    /// Returns the validated plugin identifier.
+    pub const fn name(&self) -> &PluginName {
         &self.name
     }
 
@@ -336,7 +365,7 @@ impl PluginInstance {
         let clamped_len = payload.len().min(MAX_PAYLOAD_BYTES);
 
         self.store
-            .set_fuel(self.filter.fuel_per_call)
+            .set_fuel(self.filter.fuel_per_call.get())
             .map_err(|err| PluginError::Config(err.to_string()))?;
 
         let header = encode_input_header(meta, clamped_len as u32);
@@ -469,7 +498,7 @@ impl PluginRegistry {
                     if facts.done || calls_done {
                         state.finished_mask |= bit;
                     }
-                    if on_match(idx, &inst.name, facts) {
+                    if on_match(idx, inst.name.as_str(), facts) {
                         return false;
                     }
                 }
@@ -601,7 +630,7 @@ impl AppPluginDispatcher for WasmPluginDispatcher {
 /// compilation/deserialization failure, or forbidden imports.
 pub unsafe fn load_plugin_file(
     runtime: &WasmPluginRuntime,
-    name: impl Into<String>,
+    name: PluginName,
     path: &Path,
 ) -> Result<CompiledPlugin, PluginError> {
     let bytes = std::fs::read(path)
@@ -679,6 +708,80 @@ fn map_wasm_error(err: &wasmtime::Error) -> PluginError {
     }
 }
 
+#[cfg(test)]
+mod validation_tests {
+    use std::collections::HashSet;
+    use std::num::NonZeroU64;
+
+    use super::*;
+    use crate::filter::{DEFAULT_FUEL_PER_CALL, DEFAULT_MAX_MEMORY_BYTES, MIN_MEMORY_BYTES};
+
+    #[test]
+    fn wasm_fuel_enforces_non_zero_and_traits() {
+        assert_eq!(WasmFuel::new(0), None);
+        let one = WasmFuel::new(1).expect("non-zero fuel");
+        assert_eq!(one.get(), 1);
+        assert_eq!(one.as_non_zero(), NonZeroU64::new(1).expect("non-zero"));
+        assert_eq!(WasmFuel::default(), WasmFuel::DEFAULT);
+        assert_eq!(WasmFuel::DEFAULT.get(), DEFAULT_FUEL_PER_CALL);
+        assert_eq!(
+            WasmFuel::DEFAULT.to_string(),
+            DEFAULT_FUEL_PER_CALL.to_string()
+        );
+        assert!(one < WasmFuel::DEFAULT);
+
+        let mut set = HashSet::new();
+        assert!(set.insert(WasmFuel::DEFAULT));
+        assert!(!set.insert(WasmFuel::new(DEFAULT_FUEL_PER_CALL).expect("default fuel")));
+    }
+
+    #[test]
+    fn wasm_memory_limit_enforces_minimum_and_traits() {
+        assert_eq!(WasmMemoryLimit::new(0), None);
+        assert_eq!(WasmMemoryLimit::new(MIN_MEMORY_BYTES - 1), None);
+        let min = WasmMemoryLimit::new(MIN_MEMORY_BYTES).expect("min memory limit");
+        assert_eq!(min, WasmMemoryLimit::MIN);
+        assert_eq!(min.get(), MIN_MEMORY_BYTES);
+        assert_eq!(min.as_u64(), MIN_MEMORY_BYTES as u64);
+        assert_eq!(WasmMemoryLimit::default(), WasmMemoryLimit::DEFAULT);
+        assert_eq!(WasmMemoryLimit::DEFAULT.get(), DEFAULT_MAX_MEMORY_BYTES);
+        assert_eq!(
+            WasmMemoryLimit::DEFAULT.to_string(),
+            DEFAULT_MAX_MEMORY_BYTES.to_string()
+        );
+        assert!(WasmMemoryLimit::MIN < WasmMemoryLimit::DEFAULT);
+
+        let mut set = HashSet::new();
+        assert!(set.insert(WasmMemoryLimit::MIN));
+        assert!(!set.insert(WasmMemoryLimit::new(MIN_MEMORY_BYTES).expect("min memory")));
+    }
+
+    #[test]
+    fn plugin_name_rejects_empty_or_whitespace_and_preserves_valid_values() {
+        for bad in ["", "   ", "\t\n"] {
+            assert!(
+                matches!(PluginName::new(bad), Err(PluginError::Config(_))),
+                "expected Config error for {bad:?}"
+            );
+        }
+
+        let name = PluginName::new("zerotier").expect("valid name");
+        assert_eq!(name.as_str(), "zerotier");
+        let as_ref: &str = name.as_ref();
+        assert_eq!(as_ref, "zerotier");
+        assert_eq!(name.to_string(), "zerotier");
+        assert_eq!(name, *"zerotier");
+        assert_eq!(name, "zerotier");
+
+        let padded = PluginName::new("  padded  ").expect("trimmed non-empty name");
+        assert_eq!(padded.as_str(), "  padded  ");
+
+        let mut set = HashSet::new();
+        assert!(set.insert(name));
+        assert!(!set.insert(PluginName::new("zerotier").expect("duplicate name")));
+    }
+}
+
 #[cfg(all(test, feature = "compile"))]
 mod tests {
     use super::*;
@@ -741,12 +844,12 @@ mod tests {
 
         let instantiate = |name: &str, src: &str, fuel: u64, max_calls: u32| {
             let wasm = wat::parse_str(src).expect("parse wat");
-            rt.compile_wasm(name, &wasm)
+            rt.compile_wasm(PluginName::new(name).expect("valid plugin name"), &wasm)
                 .expect("compile")
                 .instantiate(
                     &rt,
                     PluginFilter {
-                        fuel_per_call: fuel,
+                        fuel_per_call: WasmFuel::new(fuel).expect("non-zero fuel"),
                         max_calls_per_flow: max_calls,
                         ..PluginFilter::default()
                     },
@@ -799,5 +902,25 @@ mod tests {
         let (st, _) = only_need_more.inspect_flow_first_match(&mut flow3, &meta, b"pkt");
         assert_eq!(st, PluginStatus::NotMatched);
         assert_eq!(only_need_more.error_count(), 0);
+    }
+
+    #[test]
+    fn instantiate_rejects_filter_memory_exceeding_runtime_limit() {
+        let small_rt = WasmPluginRuntime::new(SandboxConfig {
+            max_memory_bytes: WasmMemoryLimit::MIN,
+            ..SandboxConfig::default()
+        })
+        .expect("small runtime");
+        let compiled = small_rt
+            .compile_wasm(
+                PluginName::new("oversized_filter").expect("valid plugin name"),
+                &wat::parse_str(NOT_MATCHED_WAT).expect("parse wat"),
+            )
+            .expect("compile");
+        assert_eq!(compiled.name().as_str(), "oversized_filter");
+        assert!(matches!(
+            compiled.instantiate(&small_rt, PluginFilter::default()),
+            Err(PluginError::MemoryLimitExceeded(_))
+        ));
     }
 }

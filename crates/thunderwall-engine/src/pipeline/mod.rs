@@ -4,20 +4,19 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use thunderwall_common::{
-    CanonicalFlowKey, DomainHash, Etld1Hash, FACT_JA4T, Ja4Hash, MonotonicSec,
+    CanonicalFlowKey, DomainHash, Etld1Hash, FACT_JA4T, IpProto, Ja4Hash, MonotonicNs, MonotonicSec,
 };
 use thunderwall_dpi::flow::FlowEntry;
 use thunderwall_dpi::flow_slab::{EvictedFlow, FlowSlab, Stage2Slab};
 use thunderwall_dpi::parsers::ja4t::{Ja4tFacts, parse_ja4t};
 use thunderwall_dpi::parsers::quic::QuicCryptoReasm;
 use thunderwall_dpi::quic_cid::QuicCidTable;
-use thunderwall_dpi::reasm::{DEFAULT_MAX_FLOW_BYTES, ReasmSlab, ReasmStream};
+use thunderwall_dpi::reasm::{DEFAULT_MAX_FLOW_BYTES, ReasmSlab};
 use thunderwall_dpi::{
     AppPluginDispatcher, DnsCache, FlowIdx, Stage2Idx, parsers::tls::TlsScratch,
 };
 use thunderwall_io::parse::{
-    IP_PROTO_TCP, IP_PROTO_UDP, NORM_STRICT_REJECT_MASK, ParsedFrame, ParsedIp, TCP_ACK, TCP_RST,
-    TCP_SYN, parse_frame, parse_ip_packet_with_l4_csum,
+    L4Header, ParsedFrame, ParsedIp, parse_frame, parse_ip_packet_with_l4_csum,
 };
 use thunderwall_io::{IoError, PacketIo};
 use thunderwall_policy::{LiveDataSetStore, PolicySnapshot, RuleAction, RuleMode};
@@ -52,22 +51,22 @@ mod types;
 
 use pending_dns::PendingDnsTable;
 use track::{track_other, track_tcp, track_udp};
-use types::{EvalResult, FlowFlags, PendingAllow, drop_outcome, forward_outcome};
+use types::{
+    EvalResult, FlowFlags, PendingAllow, Stage2Owner, Stage2Slot, drop_outcome, forward_outcome,
+};
 
 pub use types::{
-    FlowDecision, FlowOffload, PacketOutcome, PacketVerdict, PipelineConfig, PipelineReport,
+    DecisionFlags, FlowDecision, FlowOffload, NormalizationConfig, PacketOutcome, PacketVerdict,
+    PipelineConfig, PipelineReport,
 };
 
 /// Single-worker L1 packet inspection pipeline.
-#[expect(clippy::struct_excessive_bools)]
 pub struct InspectionPipeline {
     policy: PolicySnapshot,
     datasets: Arc<LiveDataSetStore>,
     eager_tls_fingerprints: bool,
     eager_fet_telemetry: bool,
-    strict_normalization: bool,
-    min_tcp_payload_ttl: u8,
-    drop_syn_with_payload: bool,
+    normalization: NormalizationConfig,
     eager_quic: QuicCryptoReasm,
     quic_cids: QuicCidTable,
     flows: FlowSlab,
@@ -75,14 +74,10 @@ pub struct InspectionPipeline {
     flow_ja4t: Box<[Option<Ja4tFacts>]>,
     flow_tunnel_hash: Box<[u64]>,
     stage2: Stage2Slab,
-    stage2_owner: Box<[FlowIdx]>,
-    stage2_alloc_sec: Box<[MonotonicSec]>,
+    stage2_slots: Box<[Stage2Slot]>,
     stage2_reasm_timeout_sec: u32,
     stage2_reap_cursor: usize,
     reasm: ReasmSlab,
-    reasm_streams: Box<[ReasmStream]>,
-    quic_reasms: Box<[QuicCryptoReasm]>,
-    quic_active: Box<[bool]>,
     dns_cache: DnsCache,
     trusted_dns_servers: HashSet<[u8; 16]>,
     pending_dns: PendingDnsTable,
@@ -112,17 +107,12 @@ impl InspectionPipeline {
         let flow_ja4t = vec![None; config.flow_capacity].into_boxed_slice();
         let flow_tunnel_hash = vec![0u64; config.flow_capacity].into_boxed_slice();
         let stage2 = Stage2Slab::new(config.stage2_capacity);
-        let stage2_owner = vec![FlowIdx::NONE; config.stage2_capacity].into_boxed_slice();
-        let stage2_alloc_sec =
-            vec![MonotonicSec::new(0); config.stage2_capacity].into_boxed_slice();
+        let stage2_slots = vec![Stage2Slot::new(); config.stage2_capacity].into_boxed_slice();
         let reasm = ReasmSlab::with_limits(
             config.reasm_pages,
             DEFAULT_MAX_FLOW_BYTES,
             config.max_pages_per_source,
         );
-        let reasm_streams = vec![ReasmStream::new(); config.stage2_capacity].into_boxed_slice();
-        let quic_reasms = vec![QuicCryptoReasm::new(); config.stage2_capacity].into_boxed_slice();
-        let quic_active = vec![false; config.stage2_capacity].into_boxed_slice();
         let dns_cache = DnsCache::new(config.dns_cache_sets, config.dns_cache_seed);
         let pending_dns = PendingDnsTable::new(config.pending_dns_capacity);
         Self {
@@ -130,9 +120,7 @@ impl InspectionPipeline {
             datasets: Arc::new(LiveDataSetStore::default()),
             eager_tls_fingerprints: config.eager_tls_fingerprints,
             eager_fet_telemetry: config.eager_fet_telemetry,
-            strict_normalization: config.strict_normalization,
-            min_tcp_payload_ttl: config.min_tcp_payload_ttl,
-            drop_syn_with_payload: config.drop_syn_with_payload,
+            normalization: config.normalization,
             eager_quic: QuicCryptoReasm::new(),
             quic_cids: QuicCidTable::new(config.quic_cid_capacity, config.quic_cid_ttl_sec),
             flows,
@@ -140,14 +128,10 @@ impl InspectionPipeline {
             flow_ja4t,
             flow_tunnel_hash,
             stage2,
-            stage2_owner,
-            stage2_alloc_sec,
+            stage2_slots,
             stage2_reasm_timeout_sec: config.stage2_reasm_timeout_sec,
             stage2_reap_cursor: 0,
             reasm,
-            reasm_streams,
-            quic_reasms,
-            quic_active,
             dns_cache,
             trusted_dns_servers: config.trusted_dns_servers.clone(),
             pending_dns,
@@ -163,7 +147,9 @@ impl InspectionPipeline {
     }
 
     fn cleanup_evicted_flow(&mut self, flow_idx: FlowIdx, evicted: EvictedFlow) {
-        self.release_stage2_slot(evicted.stage2_idx);
+        if let Some(s2_idx) = evicted.stage2_idx {
+            self.release_stage2_slot(s2_idx);
+        }
         let slot = flow_idx.as_usize();
         self.pending_allows[slot] = None;
         self.flow_ja4t[slot] = None;
@@ -190,7 +176,9 @@ impl InspectionPipeline {
             );
             return true;
         }
-        self.release_stage2_slot(removed.hot.stage2_idx);
+        if let Some(s2_idx) = removed.hot.stage2_idx {
+            self.release_stage2_slot(s2_idx);
+        }
         true
     }
 
@@ -229,7 +217,7 @@ impl InspectionPipeline {
     /// mark the owning undecided flow fail-closed (`FLOW_DECIDED | FLOW_ACTION_DROP`) so a slow
     /// sender cannot bypass DPI after timeout. Returns the number of slots reaped.
     pub fn reap_stale_stage2(&mut self, now_sec: u32, max_steps: usize) -> usize {
-        let cap = self.stage2_owner.len();
+        let cap = self.stage2_slots.len();
         if self.stage2_reasm_timeout_sec == 0 || cap == 0 || max_steps == 0 {
             return 0;
         }
@@ -241,16 +229,28 @@ impl InspectionPipeline {
         for _ in 0..steps {
             let slot = cursor;
             cursor = (cursor + 1) % cap;
-            let owner = self.stage2_owner[slot];
-            if owner.is_none() || now.elapsed_since(self.stage2_alloc_sec[slot]) <= timeout {
+            let (owner, alloc_sec) = match self.stage2_slots[slot].state {
+                Stage2Owner::Free => continue,
+                Stage2Owner::Tcp {
+                    flow_idx,
+                    alloc_sec,
+                }
+                | Stage2Owner::Quic {
+                    flow_idx,
+                    alloc_sec,
+                } => (flow_idx, alloc_sec),
+            };
+            if now.elapsed_since(alloc_sec) <= timeout {
                 continue;
             }
-            let s2_idx = Stage2Idx::new(slot as u32);
+            let Some(s2_idx) = Stage2Idx::new(slot as u32) else {
+                continue;
+            };
             self.release_stage2_slot(s2_idx);
             if let Some(entry) = self.flows.get_by_idx_mut(owner)
-                && entry.hot.stage2_idx == s2_idx
+                && entry.hot.stage2_idx == Some(s2_idx)
             {
-                entry.hot.stage2_idx = Stage2Idx::NONE;
+                entry.hot.stage2_idx = None;
                 if !FlowFlags::from_raw(entry.hot.flags).is_decided() {
                     entry.hot.flags = FlowFlags::fail_closed_drop().raw();
                     self.pending_allows[owner.as_usize()] = None;
@@ -293,33 +293,30 @@ impl InspectionPipeline {
             let Some(pending) = slot.take() else {
                 continue;
             };
-            let stage2_to_release = self
-                .flows
-                .get_mut(&pending.decision().flow_key)
-                .map(|entry| {
-                    let flags = FlowFlags::from_raw(entry.hot.flags);
-                    if !flags.is_allow_pending() {
-                        return Stage2Idx::NONE;
-                    }
-                    // Clear decision and pending-allow flags alongside metadata so subsequent
-                    // packets re-evaluate under the new snapshot instead of inheriting the
-                    // superseded ALLOW decision.
-                    entry.hot.flags = flags.clear_decision().raw();
-                    entry.hot.matched_rule_id = 0;
-                    entry.meta.sni_hash = DomainHash::ZERO;
-                    entry.meta.etld1_hash = Etld1Hash::ZERO;
-                    entry.meta.ja4_hash = Ja4Hash::ZERO;
-                    std::mem::replace(&mut entry.hot.stage2_idx, Stage2Idx::NONE)
-                });
+            let stage2_to_release =
+                self.flows
+                    .get_mut(&pending.decision().flow_key)
+                    .and_then(|entry| {
+                        let flags = FlowFlags::from_raw(entry.hot.flags);
+                        if !flags.is_allow_pending() {
+                            return None;
+                        }
+                        // Clear decision and pending-allow flags alongside metadata so subsequent
+                        // packets re-evaluate under the new snapshot instead of inheriting the
+                        // superseded ALLOW decision.
+                        entry.hot.flags = flags.clear_decision().raw();
+                        entry.hot.matched_rule_id = 0;
+                        entry.meta.sni_hash = DomainHash::ZERO;
+                        entry.meta.etld1_hash = Etld1Hash::ZERO;
+                        entry.meta.ja4_hash = Ja4Hash::ZERO;
+                        entry.hot.stage2_idx.take()
+                    });
             if let Some(stage2_idx) = stage2_to_release {
                 release_stage2_slot_parts(
                     stage2_idx,
                     &mut self.stage2,
-                    &mut self.stage2_owner,
+                    &mut self.stage2_slots,
                     &mut self.reasm,
-                    &mut self.reasm_streams,
-                    &mut self.quic_reasms,
-                    &mut self.quic_active,
                 );
             }
         }
@@ -361,7 +358,7 @@ impl InspectionPipeline {
     /// Returns the number of currently allocated `Stage2Slab` slots.
     #[inline]
     pub fn active_stage2_slots(&self) -> usize {
-        self.stage2_owner
+        self.stage2_slots
             .len()
             .saturating_sub(self.stage2.free_count())
     }
@@ -380,7 +377,7 @@ impl InspectionPipeline {
         let mut report = PipelineReport::default();
         while let Some(view) = io.next_packet()? {
             report.total_packets += 1;
-            let now_sec = (view.timestamp_ns / 1_000_000_000) as u32;
+            let now_sec = MonotonicNs::new(view.timestamp_ns).as_sec();
             let _ = self.process_frame(view.frame, now_sec, &mut report);
         }
         Ok(report)
@@ -398,7 +395,7 @@ impl InspectionPipeline {
         report: &mut PipelineReport,
     ) -> PacketOutcome {
         report.total_packets += 1;
-        self.process_frame(frame, now_sec, report)
+        self.process_frame(frame, MonotonicSec::new(now_sec), report)
     }
 
     /// Inspects an already-parsed L3 packet and returns its forwarding verdict, optional L0
@@ -410,7 +407,7 @@ impl InspectionPipeline {
         report: &mut PipelineReport,
     ) -> PacketOutcome {
         report.total_packets += 1;
-        self.process_parsed_ip(pkt, now_sec, report)
+        self.process_parsed_ip(pkt, MonotonicSec::new(now_sec), report)
     }
 
     /// Inspects one raw L3 `IPv4`/`IPv6` packet (without Ethernet header) and returns its
@@ -431,7 +428,7 @@ impl InspectionPipeline {
             report.dropped_malformed += 1;
             return drop_outcome();
         };
-        self.process_parsed_ip(pkt, now_sec, report)
+        self.process_parsed_ip(pkt, MonotonicSec::new(now_sec), report)
     }
 
     #[inline]
@@ -444,7 +441,7 @@ impl InspectionPipeline {
     fn process_frame(
         &mut self,
         frame: &[u8],
-        now_sec: u32,
+        now_sec: MonotonicSec,
         report: &mut PipelineReport,
     ) -> PacketOutcome {
         let Ok(parsed) = parse_frame(frame) else {
@@ -463,20 +460,20 @@ impl InspectionPipeline {
     }
 
     fn should_drop_normalized(&self, pkt: &ParsedIp<'_>) -> bool {
-        (pkt.norm_flags & NORM_STRICT_REJECT_MASK) != 0
-            || (self.min_tcp_payload_ttl > 0
-                && !pkt.is_fragment
-                && pkt.ip_proto == IP_PROTO_TCP
+        pkt.norm_flags.has_strict_violation()
+            || (self.normalization.min_tcp_payload_ttl > 0
+                && !pkt.is_fragment()
+                && pkt.ip_proto == IpProto::TCP
                 && !pkt.l4_payload.is_empty()
-                && pkt.hop_limit < self.min_tcp_payload_ttl)
-            || (self.drop_syn_with_payload && pkt.syn_with_payload)
+                && pkt.hop_limit < self.normalization.min_tcp_payload_ttl)
+            || (self.normalization.drop_syn_with_payload && pkt.syn_with_payload())
     }
 
     #[expect(clippy::too_many_lines)]
     fn process_parsed_ip(
         &mut self,
         pkt: ParsedIp<'_>,
-        now_sec: u32,
+        now: MonotonicSec,
         report: &mut PipelineReport,
     ) -> PacketOutcome {
         // Drop desync / bad-checksum decoys before any DPI or AllowFlowMap insertion.
@@ -484,20 +481,19 @@ impl InspectionPipeline {
             report.dropped_bad_csum += 1;
             return drop_outcome();
         }
-        if self.strict_normalization && self.should_drop_normalized(&pkt) {
+        if self.normalization.strict && self.should_drop_normalized(&pkt) {
             report.dropped_normalized += 1;
             return drop_outcome();
         }
-        if pkt.is_fragment {
+        if pkt.is_fragment() {
             report.ip_fragments += 1;
             return drop_outcome();
         }
 
         let meta = packet_meta_from_parsed(&pkt);
-        let is_dns = pkt.ip_proto == IP_PROTO_UDP && (pkt.dst_port == 53 || pkt.src_port == 53);
-        let tracked = pkt.ip_proto == IP_PROTO_TCP || (pkt.ip_proto == IP_PROTO_UDP && !is_dns);
-        let now = MonotonicSec::new(now_sec);
-        let cur_tunnel_hash = tunnel_identity_hash(&pkt.tunnel);
+        let is_dns = pkt.ip_proto == IpProto::UDP && (pkt.dst_port() == 53 || pkt.src_port() == 53);
+        let tracked = pkt.ip_proto == IpProto::TCP || (pkt.ip_proto == IpProto::UDP && !is_dns);
+        let cur_tunnel_hash = tunnel_identity_hash(pkt.tunnel.as_ref());
 
         let tunnel_collision = tracked
             && self
@@ -507,12 +503,19 @@ impl InspectionPipeline {
         if tunnel_collision {
             // Do not read or mutate the cached FlowSlab entry owned by a different outer tunnel
             // context (or untunneled flow); evaluate this frame statelessly without L0 offload.
-            let is_tcp = pkt.ip_proto == IP_PROTO_TCP;
-            let pre_ja4t = if is_tcp
-                && (pkt.tcp_flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN
+            let is_tcp = pkt.ip_proto == IpProto::TCP;
+            let pre_ja4t = if let L4Header::Tcp {
+                flags,
+                window,
+                options,
+                ..
+            } = pkt.l4
+                && flags.is_syn()
+                && !flags.is_ack()
+                && !flags.is_rst()
                 && (self.policy.all_needed_facts() & FACT_JA4T) != 0
             {
-                parse_ja4t(pkt.tcp_flags, pkt.tcp_window, pkt.tcp_options)
+                parse_ja4t(flags.bits(), window, options)
             } else {
                 None
             };
@@ -563,18 +566,16 @@ impl InspectionPipeline {
             FlowFlags::EMPTY
         };
 
-        let track = if pkt.ip_proto == IP_PROTO_UDP {
-            track_udp(self, &pkt, &meta, cur_tunnel_hash, now, report)
-        } else if pkt.ip_proto == IP_PROTO_TCP {
-            track_tcp(self, &pkt, &meta, cur_tunnel_hash, now, report)
-        } else {
-            track_other(self, &pkt, &meta, now, report)
+        let track = match pkt.ip_proto {
+            IpProto::UDP => track_udp(self, &pkt, &meta, cur_tunnel_hash, now, report),
+            IpProto::TCP => track_tcp(self, &pkt, &meta, cur_tunnel_hash, now, report),
+            _ => track_other(self, &pkt, &meta, now, report),
         };
 
         if tracked {
             let flags_after = self.flow_flags(&pkt.flow_key);
             let mut outcome = tracked_outcome(flags_before, flags_after, &track);
-            if pkt.tunnel.depth > 0 {
+            if pkt.tunnel.is_some() {
                 // Keep decapsulated L3 tunnel traffic in L1 so outer/inner flows cannot hijack
                 // or smuggle past L0 maps.
                 outcome.offload = None;
@@ -600,11 +601,8 @@ impl InspectionPipeline {
         release_stage2_slot_parts(
             stage2_idx,
             &mut self.stage2,
-            &mut self.stage2_owner,
+            &mut self.stage2_slots,
             &mut self.reasm,
-            &mut self.reasm_streams,
-            &mut self.quic_reasms,
-            &mut self.quic_active,
         );
     }
 }

@@ -52,13 +52,10 @@ impl NfqueueSocket {
     /// Opens, binds, configures, and awaits kernel ACKs for the requested `NFQUEUE` queue.
     ///
     /// # Errors
-    /// Returns [`io::Error`] if `cfg` is invalid, socket creation/binding fails, or the kernel
-    /// rejects `NFQNL_CFG_CMD_BIND` / `NFQNL_MSG_CONFIG` (e.g. missing `CAP_NET_ADMIN` or queue
+    /// Returns [`io::Error`] if socket creation/binding fails, or the kernel rejects
+    /// `NFQNL_CFG_CMD_BIND` / `NFQNL_MSG_CONFIG` (e.g. missing `CAP_NET_ADMIN` or queue
     /// already bound by another process).
-    pub fn open(cfg: &NfqueueConfig) -> io::Result<Self> {
-        cfg.validate()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
+    pub fn open(cfg: NfqueueConfig) -> io::Result<Self> {
         // SAFETY: Valid `AF_NETLINK` socket creation returning a fresh fd or -1.
         let raw_fd = unsafe {
             libc::socket(
@@ -89,7 +86,7 @@ impl NfqueueSocket {
         }
 
         // Best-effort receive buffer sizing and ENOBUFS suppression.
-        if let Ok(rcvbuf) = libc::c_int::try_from(cfg.rcvbuf_bytes) {
+        if let Ok(rcvbuf) = libc::c_int::try_from(cfg.rcvbuf_bytes.get()) {
             // SAFETY: Valid pointer/length for `SO_RCVBUF`.
             unsafe {
                 let _ = libc::setsockopt(

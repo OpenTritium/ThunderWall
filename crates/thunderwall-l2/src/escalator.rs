@@ -3,13 +3,13 @@
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
 
-use buffa::EnumValue;
 use lru::LruCache;
+use thunderwall_api::Action as ApiAction;
+use thunderwall_rpc::FlowEvent;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
-use thunderwall_rpc::{Action, FlowEvent};
 
 use crate::allowlist::IpAllowlist;
-use crate::window::{DualBucket, parse_ip_bytes};
+use crate::window::{DualBucket, parse_ip_bytes, proto_action_to_api};
 
 /// Policy knobs controlling how [`AutoEscalator`] scores and escalates repeated offenders.
 #[derive(Clone, Debug)]
@@ -61,8 +61,7 @@ impl Default for EscalatorConfig {
 pub struct VerdictSignal {
     pub src_ip: IpAddr,
     pub dst_port: Option<u16>,
-    pub is_drop: bool,
-    pub is_shadow: bool,
+    pub action: ApiAction,
     pub evasion_signals: u32,
 }
 
@@ -88,13 +87,10 @@ pub fn extract_verdict_signal(event: &FlowEvent) -> Option<VerdictSignal> {
     } else {
         u16::try_from(key.dst_port).ok()
     };
-    let is_drop = verdict.action == EnumValue::Known(Action::ACTION_DROP);
-    let is_shadow = verdict.action == EnumValue::Known(Action::ACTION_SHADOW_LOG);
     Some(VerdictSignal {
         src_ip,
         dst_port,
-        is_drop,
-        is_shadow,
+        action: proto_action_to_api(verdict.action),
         evasion_signals: verdict.evasion_signals,
     })
 }
@@ -184,11 +180,12 @@ impl AutoEscalator {
         if self.allowlist.is_protected_ip(signal.src_ip) {
             return None;
         }
+        let is_drop = signal.action == ApiAction::Drop;
+        let is_shadow = signal.action == ApiAction::ShadowLog;
         let delta = self.signal_score(&signal);
         let tracks_ports = self.config.port_scan_threshold > 0
-            && (signal.is_drop
-                || (signal.evasion_signals != 0
-                    && (!signal.is_shadow || self.config.shadow_weight > 0)));
+            && (is_drop
+                || (signal.evasion_signals != 0 && (!is_shadow || self.config.shadow_weight > 0)));
         if delta == 0 && !(tracks_ports && signal.dst_port.is_some()) {
             return None;
         }
@@ -241,9 +238,9 @@ impl AutoEscalator {
         if entry.window.cur.port_bonus_applied {
             reasons.push(format!("port_scan={distinct_ports}"));
         }
-        if signal.is_drop {
+        if is_drop {
             reasons.push("drop".to_owned());
-        } else if signal.is_shadow && self.config.shadow_weight > 0 {
+        } else if is_shadow && self.config.shadow_weight > 0 {
             reasons.push("shadow".to_owned());
         }
         if reasons.is_empty() {
@@ -264,12 +261,14 @@ impl AutoEscalator {
 
     fn signal_score(&self, signal: &VerdictSignal) -> u32 {
         let mut score = 0u32;
-        if signal.is_drop {
+        let is_drop = signal.action == ApiAction::Drop;
+        let is_shadow = signal.action == ApiAction::ShadowLog;
+        if is_drop {
             score = score.saturating_add(self.config.drop_weight);
-        } else if signal.is_shadow {
+        } else if is_shadow {
             score = score.saturating_add(self.config.shadow_weight);
         }
-        if signal.is_drop || !signal.is_shadow || self.config.shadow_weight > 0 {
+        if is_drop || !is_shadow || self.config.shadow_weight > 0 {
             let bits = signal.evasion_signals.count_ones();
             score = score.saturating_add(bits.saturating_mul(self.config.evasion_bit_weight));
         }

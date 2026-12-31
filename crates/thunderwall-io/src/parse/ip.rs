@@ -1,40 +1,36 @@
 //! Bounded L3 (`IPv4`/`IPv6`) and L3 tunnel (`GRE`/`IPIP`/`6in4`/`6in6`) parsing.
 
-use thunderwall_common::CanonicalFlowKey;
 use thunderwall_common::checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_valid};
+use thunderwall_common::{CanonicalFlowKey, IpProto, NormFlags, VlanId};
 
 use super::l4::{L4Info, parse_l4};
 use super::{
-    ETH_TYPE_IPV4, ETH_TYPE_IPV6, ETH_TYPE_TEB, IP_PROTO_AH, IP_PROTO_DSTOPT, IP_PROTO_FRAGMENT,
-    IP_PROTO_GRE, IP_PROTO_HOPOPT, IP_PROTO_IPIP, IP_PROTO_IPV6_ENCAP, IP_PROTO_ROUTING,
-    MAX_IPV6_EXT_HEADERS, MAX_TUNNEL_LAYERS, NORM_IPV4_MALFORMED_OPTS, NORM_IPV4_SOURCE_ROUTE,
-    ParseError, ParsedIp, TunnelMeta, parse_eth_header,
+    ETH_TYPE_IPV4, ETH_TYPE_IPV6, ETH_TYPE_TEB, IpFragInfo, IpVersion, L4Header,
+    MAX_IPV6_EXT_HEADERS, MAX_TUNNEL_LAYERS, ParseError, ParsedIp, TunnelMeta, parse_eth_header,
 };
 
 struct IpLayer<'a> {
-    ip_version: u8,
-    ip_proto: u8,
+    ip_version: IpVersion,
+    ip_proto: IpProto,
     hop_limit: u8,
     addrs: IpAddrPair,
-    is_fragment: bool,
-    frag_offset: u16,
-    more_fragments: bool,
+    fragment: Option<IpFragInfo>,
     hdr_csum_valid: bool,
-    norm_flags: u16,
+    norm_flags: NormFlags,
     payload: &'a [u8],
 }
 
 #[expect(clippy::too_many_lines)]
 pub fn parse_ip_bounded(
     mut src_mac: [u8; 6],
-    mut vlan_id: u16,
+    mut vlan_id: VlanId,
     mut ethertype: u16,
     mut payload: &[u8],
     trust_l4_csum: bool,
 ) -> Result<ParsedIp<'_>, ParseError> {
-    let mut tunnel = TunnelMeta::default();
+    let mut tunnel: Option<TunnelMeta> = None;
     let mut outer_csum_valid = true;
-    let mut outer_norm_flags = 0u16;
+    let mut outer_norm_flags = NormFlags::EMPTY;
 
     loop {
         let layer = match ethertype {
@@ -45,33 +41,26 @@ pub fn parse_ip_bounded(
 
         let is_tunnel = matches!(
             layer.ip_proto,
-            IP_PROTO_IPIP | IP_PROTO_IPV6_ENCAP | IP_PROTO_GRE
+            IpProto::IPIP | IpProto::IP6IP | IpProto::GRE
         );
-        if !layer.is_fragment && is_tunnel {
-            let next_depth = tunnel.depth.saturating_add(1);
+        if layer.fragment.is_none() && is_tunnel {
+            let next_depth = tunnel.map_or(0, |meta| meta.depth).saturating_add(1);
             if usize::from(next_depth) > MAX_TUNNEL_LAYERS {
                 return Err(ParseError::TooManyTunnels);
             }
             outer_csum_valid &= layer.hdr_csum_valid;
-            outer_norm_flags |= layer.norm_flags;
+            outer_norm_flags = outer_norm_flags.with(layer.norm_flags);
             let (outer_src_ip, outer_dst_ip) = layer.addrs.as_ipv6_bytes();
-            let (next_mac, next_vlan, next_et, next_payload, gre_key, has_gre_key) = match layer
-                .ip_proto
-            {
-                IP_PROTO_IPIP => (src_mac, vlan_id, ETH_TYPE_IPV4, layer.payload, 0, false),
-                IP_PROTO_IPV6_ENCAP => (src_mac, vlan_id, ETH_TYPE_IPV6, layer.payload, 0, false),
-                IP_PROTO_GRE => {
+            let (next_mac, next_vlan, next_et, next_payload, gre_key) = match layer.ip_proto {
+                IpProto::IPIP => (src_mac, vlan_id, ETH_TYPE_IPV4, layer.payload, None),
+                IpProto::IP6IP => (src_mac, vlan_id, ETH_TYPE_IPV6, layer.payload, None),
+                IpProto::GRE => {
                     let gre = parse_gre(layer.payload)?;
                     outer_csum_valid &= gre.csum_valid;
                     match gre.proto_type {
-                        ETH_TYPE_IPV4 | ETH_TYPE_IPV6 => (
-                            src_mac,
-                            vlan_id,
-                            gre.proto_type,
-                            gre.payload,
-                            gre.key,
-                            gre.has_key,
-                        ),
+                        ETH_TYPE_IPV4 | ETH_TYPE_IPV6 => {
+                            (src_mac, vlan_id, gre.proto_type, gre.payload, gre.key)
+                        }
                         ETH_TYPE_TEB => {
                             let inner = parse_eth_header(gre.payload)?;
                             if inner.ethertype != ETH_TYPE_IPV4 && inner.ethertype != ETH_TYPE_IPV6
@@ -84,7 +73,6 @@ pub fn parse_ip_bounded(
                                 inner.ethertype,
                                 inner.payload,
                                 gre.key,
-                                gre.has_key,
                             )
                         }
                         other => return Err(ParseError::UnsupportedGreProtocol(other)),
@@ -93,18 +81,17 @@ pub fn parse_ip_bounded(
                 _ => unreachable!(),
             };
 
-            if tunnel.depth == 0 {
-                tunnel = TunnelMeta {
+            if let Some(meta) = &mut tunnel {
+                meta.depth = next_depth;
+            } else {
+                tunnel = Some(TunnelMeta {
                     depth: next_depth,
                     outer_proto: layer.ip_proto,
                     outer_ip_version: layer.ip_version,
                     outer_src_ip,
                     outer_dst_ip,
                     gre_key,
-                    has_gre_key,
-                };
-            } else {
-                tunnel.depth = next_depth;
+                });
             }
             src_mac = next_mac;
             vlan_id = next_vlan;
@@ -113,18 +100,12 @@ pub fn parse_ip_bounded(
             continue;
         }
 
-        let l4 = if layer.is_fragment && layer.frag_offset > 0 {
+        let is_fragment = layer.fragment.is_some();
+        let l4 = if layer.fragment.is_some_and(|frag| frag.offset > 0) {
             L4Info {
-                src_port: 0,
-                dst_port: 0,
-                tcp_flags: 0,
-                tcp_window: 0,
-                tcp_options: &[],
-                seq: 0,
-                ack: 0,
-                syn_with_payload: false,
+                header: L4Header::Other,
                 csum_valid: true,
-                norm_flags: 0,
+                norm_flags: NormFlags::EMPTY,
                 l4_payload: layer.payload,
             }
         } else {
@@ -132,20 +113,27 @@ pub fn parse_ip_bounded(
                 layer.ip_proto,
                 layer.payload,
                 &layer.addrs,
-                layer.is_fragment,
-                !layer.is_fragment && !trust_l4_csum,
+                is_fragment,
+                !is_fragment && !trust_l4_csum,
             )?
         };
 
+        let (src_port, dst_port) = match l4.header {
+            L4Header::Tcp {
+                src_port, dst_port, ..
+            }
+            | L4Header::Udp { src_port, dst_port } => (src_port, dst_port),
+            L4Header::Other => (0, 0),
+        };
         let (src_ip, dst_ip) = layer.addrs.as_ipv6_bytes();
         let (flow_key, is_forward) = CanonicalFlowKey::from_endpoints(
             src_ip,
             dst_ip,
-            l4.src_port,
-            l4.dst_port,
-            layer.ip_proto,
-            layer.ip_version,
-            vlan_id,
+            src_port,
+            dst_port,
+            layer.ip_proto.raw(),
+            layer.ip_version.as_u8(),
+            vlan_id.raw(),
         );
 
         return Ok(ParsedIp {
@@ -156,21 +144,12 @@ pub fn parse_ip_bounded(
             ip_version: layer.ip_version,
             ip_proto: layer.ip_proto,
             hop_limit: layer.hop_limit,
-            src_port: l4.src_port,
-            dst_port: l4.dst_port,
-            tcp_flags: l4.tcp_flags,
-            tcp_window: l4.tcp_window,
-            tcp_options: l4.tcp_options,
-            seq: l4.seq,
-            ack: l4.ack,
-            syn_with_payload: l4.syn_with_payload,
-            is_fragment: layer.is_fragment,
-            frag_offset: layer.frag_offset,
-            more_fragments: layer.more_fragments,
+            l4: l4.header,
+            fragment: layer.fragment,
             csum_valid: outer_csum_valid
                 && layer.hdr_csum_valid
                 && (trust_l4_csum || l4.csum_valid),
-            norm_flags: outer_norm_flags | layer.norm_flags | l4.norm_flags,
+            norm_flags: outer_norm_flags.with(layer.norm_flags).with(l4.norm_flags),
             tunnel,
             l4_payload: l4.l4_payload,
         });
@@ -179,8 +158,7 @@ pub fn parse_ip_bounded(
 
 struct GreInfo<'a> {
     proto_type: u16,
-    key: u32,
-    has_key: bool,
+    key: Option<u32>,
     csum_valid: bool,
     payload: &'a [u8],
 }
@@ -206,20 +184,19 @@ fn parse_gre(payload: &[u8]) -> Result<GreInfo<'_>, ParseError> {
     let csum_valid = !has_csum || ones_complement_valid(0, payload);
     let key = if has_key {
         let off = if has_csum { 8 } else { 4 };
-        u32::from_be_bytes([
+        Some(u32::from_be_bytes([
             payload[off],
             payload[off + 1],
             payload[off + 2],
             payload[off + 3],
-        ])
+        ]))
     } else {
-        0
+        None
     };
     let proto_type = u16::from_be_bytes([payload[2], payload[3]]);
     Ok(GreInfo {
         proto_type,
         key,
-        has_key,
         csum_valid,
         payload: &payload[hdr_len..],
     })
@@ -248,10 +225,10 @@ impl IpAddrPair {
         }
     }
 
-    pub fn pseudo_sum(&self, proto: u8, len: u32) -> u64 {
+    pub fn pseudo_sum(&self, proto: IpProto, len: u32) -> u64 {
         match *self {
-            Self::V4(src, dst) => ipv4_pseudo_sum(src, dst, proto, len),
-            Self::V6(src, dst) => ipv6_pseudo_sum(src, dst, proto, len),
+            Self::V4(src, dst) => ipv4_pseudo_sum(src, dst, proto.raw(), len),
+            Self::V6(src, dst) => ipv6_pseudo_sum(src, dst, proto.raw(), len),
         }
     }
 }
@@ -288,29 +265,30 @@ fn parse_ipv4_layer(ip: &[u8]) -> Result<IpLayer<'_>, ParseError> {
     let flags_frag = u16::from_be_bytes([ip[6], ip[7]]);
     let more_fragments = (flags_frag & 0x2000) != 0;
     let frag_offset = (flags_frag & 0x1FFF) * 8;
-    let is_fragment = more_fragments || frag_offset > 0;
+    let fragment = (more_fragments || frag_offset > 0).then_some(IpFragInfo {
+        offset: frag_offset,
+        more_fragments,
+    });
 
     let hop_limit = ip[8];
-    let ip_proto = ip[9];
+    let ip_proto = IpProto::new(ip[9]);
     let src_ip = [ip[12], ip[13], ip[14], ip[15]];
     let dst_ip = [ip[16], ip[17], ip[18], ip[19]];
 
     Ok(IpLayer {
-        ip_version: 4,
+        ip_version: IpVersion::V4,
         ip_proto,
         hop_limit,
         addrs: IpAddrPair::V4(src_ip, dst_ip),
-        is_fragment,
-        frag_offset,
-        more_fragments,
+        fragment,
         hdr_csum_valid,
         norm_flags,
         payload: &ip[ihl_len..total_len_usize],
     })
 }
 
-fn validate_ipv4_options(opts: &[u8]) -> u16 {
-    let mut flags = 0u16;
+fn validate_ipv4_options(opts: &[u8]) -> NormFlags {
+    let mut flags = NormFlags::EMPTY;
     let mut pos = 0usize;
     while pos < opts.len() {
         let kind = opts[pos];
@@ -322,16 +300,16 @@ fn validate_ipv4_options(opts: &[u8]) -> u16 {
             continue;
         }
         if pos + 1 >= opts.len() {
-            flags |= NORM_IPV4_MALFORMED_OPTS;
+            flags = flags.with(NormFlags::IPV4_MALFORMED_OPTS);
             break;
         }
         let len = usize::from(opts[pos + 1]);
         if len < 2 || pos + len > opts.len() {
-            flags |= NORM_IPV4_MALFORMED_OPTS;
+            flags = flags.with(NormFlags::IPV4_MALFORMED_OPTS);
             break;
         }
         if kind == 0x83 || kind == 0x89 {
-            flags |= NORM_IPV4_SOURCE_ROUTE;
+            flags = flags.with(NormFlags::IPV4_SOURCE_ROUTE);
         }
         pos += len;
     }
@@ -363,60 +341,58 @@ fn parse_ipv6_layer(ip: &[u8]) -> Result<IpLayer<'_>, ParseError> {
     src_ip.copy_from_slice(&ip[8..24]);
     dst_ip.copy_from_slice(&ip[24..40]);
 
-    let ext = walk_ipv6_ext_headers(ip[6], &ip[40..40 + payload_len_usize])?;
+    let ext = walk_ipv6_ext_headers(IpProto::new(ip[6]), &ip[40..40 + payload_len_usize])?;
     Ok(IpLayer {
-        ip_version: 6,
+        ip_version: IpVersion::V6,
         ip_proto: ext.next_header,
         hop_limit,
         addrs: IpAddrPair::V6(src_ip, dst_ip),
-        is_fragment: ext.is_fragment,
-        frag_offset: ext.frag_offset,
-        more_fragments: ext.more_fragments,
+        fragment: ext.fragment,
         hdr_csum_valid: true,
-        norm_flags: 0,
+        norm_flags: NormFlags::EMPTY,
         payload: ext.rest,
     })
 }
 
 struct Ipv6ExtResult<'a> {
-    next_header: u8,
+    next_header: IpProto,
     rest: &'a [u8],
-    is_fragment: bool,
-    frag_offset: u16,
-    more_fragments: bool,
+    fragment: Option<IpFragInfo>,
 }
 
 fn walk_ipv6_ext_headers(
-    mut next_header: u8,
+    mut next_header: IpProto,
     mut rest: &[u8],
 ) -> Result<Ipv6ExtResult<'_>, ParseError> {
     let mut ext_count = 0usize;
-    let mut is_fragment = false;
-    let mut frag_offset = 0u16;
-    let mut more_fragments = false;
+    let mut fragment: Option<IpFragInfo> = None;
 
     loop {
         let hdr_len = match next_header {
-            IP_PROTO_HOPOPT | IP_PROTO_ROUTING | IP_PROTO_DSTOPT => {
+            IpProto::HOPOPT | IpProto::ROUTING | IpProto::DSTOPT => {
                 check_ext_header(ext_count, rest)?;
                 (usize::from(rest[1]) + 1) * 8
             }
-            IP_PROTO_AH => {
+            IpProto::AH => {
                 check_ext_header(ext_count, rest)?;
                 // RFC 4302: AH payload length counts 32-bit words minus 2.
                 (usize::from(rest[1]) + 2) * 4
             }
-            IP_PROTO_FRAGMENT => {
+            IpProto::FRAGMENT => {
                 check_ext_header(ext_count, rest)?;
-                let nh = rest[0];
+                let nh = IpProto::new(rest[0]);
                 let frag_field = u16::from_be_bytes([rest[2], rest[3]]);
-                frag_offset = frag_field & 0xFFF8;
-                more_fragments |= (frag_field & 0x0001) != 0;
-                is_fragment = true;
+                let offset = frag_field & 0xFFF8;
+                let more_fragments =
+                    fragment.is_some_and(|frag| frag.more_fragments) || (frag_field & 0x0001) != 0;
+                fragment = Some(IpFragInfo {
+                    offset,
+                    more_fragments,
+                });
                 rest = &rest[8..];
                 next_header = nh;
                 ext_count += 1;
-                if frag_offset > 0 {
+                if offset > 0 {
                     break;
                 }
                 continue;
@@ -427,7 +403,7 @@ fn walk_ipv6_ext_headers(
         if rest.len() < hdr_len {
             return Err(ParseError::TruncatedExtHeader);
         }
-        next_header = rest[0];
+        next_header = IpProto::new(rest[0]);
         rest = &rest[hdr_len..];
         ext_count += 1;
     }
@@ -435,9 +411,7 @@ fn walk_ipv6_ext_headers(
     Ok(Ipv6ExtResult {
         next_header,
         rest,
-        is_fragment,
-        frag_offset,
-        more_fragments,
+        fragment,
     })
 }
 

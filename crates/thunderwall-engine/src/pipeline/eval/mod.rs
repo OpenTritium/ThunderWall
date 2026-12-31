@@ -7,7 +7,7 @@ mod providers;
 mod tests;
 
 use thunderwall_common::{
-    DomainHash, Etld1Hash, FACT_DPI_TRUNCATED, FACT_TCP_OVERLAP, Ja4Hash, MonotonicSec,
+    AppProtoId, DomainHash, Etld1Hash, FACT_DPI_TRUNCATED, FACT_TCP_OVERLAP, Ja4Hash, MonotonicSec,
 };
 use thunderwall_dpi::flow::FlowEntry;
 use thunderwall_dpi::flow_slab::Stage2Slab;
@@ -16,55 +16,45 @@ use thunderwall_dpi::parsers::ja4t::Ja4tFacts;
 use thunderwall_dpi::parsers::quic::QuicCryptoReasm;
 use thunderwall_dpi::parsers::tls::TlsScratch;
 use thunderwall_dpi::quic_cid::QuicCidEntry;
-use thunderwall_dpi::reasm::{ReasmSlab, ReasmStream};
+use thunderwall_dpi::reasm::ReasmSlab;
 use thunderwall_dpi::{AppPluginDispatcher, DnsCache, FlowIdx, Stage2Idx};
-use thunderwall_io::parse::{ParsedIp, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, TunnelMeta};
+use thunderwall_io::parse::{L4Header, ParsedIp, TunnelMeta};
 use thunderwall_policy::{LiveDataSetStore, PacketMeta, PolicySnapshot, RuleAction, RuleMode};
 
 use super::fact_view::DnsView;
 use super::quic::{QuicEvalMeta, UdpQuicCtx};
 use super::types::{
     EvalResult, FlowDecision, FlowFlags, FlowOffload, NO_MATCHED_RULE, PacketOutcome,
-    PacketVerdict, PendingTcpAllow, PipelineReport, TrackOutcome,
+    PacketVerdict, PendingTcpAllow, PipelineReport, Stage2Owner, Stage2Slot, TrackOutcome,
 };
 use decision::init_eval_view;
 
 pub fn release_stage2_slot_parts(
     stage2_idx: Stage2Idx,
     stage2: &mut Stage2Slab,
-    stage2_owner: &mut [FlowIdx],
+    stage2_slots: &mut [Stage2Slot],
     reasm: &mut ReasmSlab,
-    reasm_streams: &mut [ReasmStream],
-    quic_reasms: &mut [QuicCryptoReasm],
-    quic_active: &mut [bool],
 ) {
-    if stage2_idx.is_none() {
-        return;
-    }
-    let idx = stage2_idx.as_usize();
-    if let Some(owner) = stage2_owner.get_mut(idx) {
-        *owner = FlowIdx::NONE;
-    }
-    if let Some(active) = quic_active.get_mut(idx)
-        && *active
-    {
-        if let Some(quic) = quic_reasms.get_mut(idx) {
-            quic.reset();
+    if let Some(slot) = stage2_slots.get_mut(stage2_idx.as_usize()) {
+        match slot.state {
+            Stage2Owner::Free => {}
+            Stage2Owner::Tcp { .. } => reasm.release(&mut slot.reasm_stream),
+            Stage2Owner::Quic { .. } => slot.quic_reasm.reset(),
         }
-        *active = false;
-    } else if let Some(stream) = reasm_streams.get_mut(idx) {
-        reasm.release(stream);
+        slot.state = Stage2Owner::Free;
     }
     let _ = stage2.release(stage2_idx);
 }
 
 #[inline]
 pub fn expected_ack_for(pkt: &ParsedIp<'_>) -> u32 {
+    let L4Header::Tcp { flags, seq, .. } = pkt.l4 else {
+        return 0;
+    };
     if pkt.l4_payload.is_empty() {
-        pkt.seq
-            .wrapping_add(u32::from((pkt.tcp_flags & (TCP_SYN | TCP_FIN)) != 0))
+        seq.wrapping_add(u32::from(flags.is_syn() || flags.is_fin()))
     } else {
-        pkt.seq.wrapping_add(pkt.l4_payload.len() as u32)
+        seq.wrapping_add(pkt.l4_payload.len() as u32)
     }
 }
 
@@ -73,11 +63,13 @@ pub const fn peer_confirms_allow(pkt: &ParsedIp<'_>, pending: &PendingTcpAllow) 
     if !pkt.csum_valid || pkt.is_forward == pending.initiator_is_forward {
         return false;
     }
-    if (pkt.tcp_flags & TCP_RST) != 0 {
+    let L4Header::Tcp { flags, ack, .. } = pkt.l4 else {
+        return false;
+    };
+    if flags.is_rst() {
         return false;
     }
-    let ack_covers = (pkt.tcp_flags & TCP_ACK) != 0
-        && pkt.ack.wrapping_sub(pending.expected_ack).cast_signed() >= 0;
+    let ack_covers = flags.is_ack() && ack.wrapping_sub(pending.expected_ack).cast_signed() >= 0;
     ack_covers || !pkt.l4_payload.is_empty()
 }
 
@@ -153,7 +145,7 @@ pub const fn tracked_outcome(
 }
 
 pub fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecision) {
-    entry.hot.stage2_idx = Stage2Idx::NONE;
+    entry.hot.stage2_idx = None;
     entry.hot.flags = FlowFlags::from_decision(decision).raw();
     entry.hot.matched_rule_id = decision
         .matched_rule_id
@@ -165,9 +157,9 @@ pub fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecision) {
     entry.meta.ja4t_hash = decision.ja4t_hash;
 }
 
-fn classify_clear_proto_prefix(data: &[u8]) -> u16 {
+fn classify_clear_proto_prefix(data: &[u8]) -> AppProtoId {
     if data.len() >= 3 && (0x14..=0x17).contains(&data[0]) && data[1] == 0x03 && data[2] <= 0x04 {
-        return 1; // TLS record
+        return AppProtoId::Tls;
     }
     if data.starts_with(b"GET ")
         || data.starts_with(b"POST ")
@@ -176,12 +168,12 @@ fn classify_clear_proto_prefix(data: &[u8]) -> u16 {
         || data.starts_with(b"OPTIONS ")
         || data.starts_with(b"HTTP/")
     {
-        return 3; // HTTP
+        return AppProtoId::Http;
     }
     if data.starts_with(b"SSH-") {
-        return 6; // SSH
+        return AppProtoId::Ssh;
     }
-    0
+    AppProtoId::Unknown
 }
 
 pub struct EvalCtx<'a> {
@@ -475,7 +467,10 @@ pub fn evaluate_packet(
     )
 }
 
-pub fn tunnel_identity_hash(tunnel: &TunnelMeta) -> u64 {
+pub fn tunnel_identity_hash(tunnel: Option<&TunnelMeta>) -> u64 {
+    let Some(tunnel) = tunnel else {
+        return 0;
+    };
     if tunnel.depth == 0 {
         return 0;
     }
@@ -486,12 +481,12 @@ pub fn tunnel_identity_hash(tunnel: &TunnelMeta) -> u64 {
     };
     let mut buf = [0u8; 40];
     buf[0] = tunnel.depth;
-    buf[1] = tunnel.outer_proto;
-    buf[2] = tunnel.outer_ip_version;
-    buf[3] = u8::from(tunnel.has_gre_key);
+    buf[1] = tunnel.outer_proto.raw();
+    buf[2] = tunnel.outer_ip_version.as_u8();
+    buf[3] = u8::from(tunnel.gre_key.is_some());
     buf[4..20].copy_from_slice(ep0);
     buf[20..36].copy_from_slice(ep1);
-    buf[36..40].copy_from_slice(&tunnel.gre_key.to_be_bytes());
+    buf[36..40].copy_from_slice(&tunnel.gre_key.unwrap_or(0).to_be_bytes());
     fnv1a_64(&buf) | 1
 }
 
@@ -514,10 +509,10 @@ pub fn packet_meta_from_parsed(pkt: &ParsedIp<'_>) -> PacketMeta {
     PacketMeta {
         src_ip,
         dst_ip,
-        ip_version: pkt.ip_version,
-        ip_proto: pkt.ip_proto,
+        ip_version: pkt.ip_version.as_u8(),
+        ip_proto: pkt.ip_proto.raw(),
         src_port,
         dst_port,
-        vlan_id: pkt.vlan_id,
+        vlan_id: pkt.vlan_id.raw(),
     }
 }

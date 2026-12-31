@@ -224,7 +224,7 @@ fn start_rpc_session(
     let reverse_label = rpc_cfg.reverse.as_ref().map(|r| {
         format!(
             "addr={} agent={} tls={}",
-            r.controller_addr,
+            r.controller,
             r.agent_id,
             r.tls.is_some()
         )

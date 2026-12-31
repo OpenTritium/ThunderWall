@@ -1,7 +1,5 @@
 //! Core 0 live policy, override, dataset, and file-reload coordination.
 
-#[cfg(feature = "rpc")]
-use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
@@ -13,7 +11,7 @@ use aya::maps::{HashMap, MapData};
 #[cfg(feature = "rpc")]
 use thunderwall_api::{OverrideOp, OverrideTarget};
 #[cfg(feature = "rpc")]
-use thunderwall_common::{IpCidr, Ipv4Cidr, Ipv6Cidr};
+use thunderwall_common::{Ipv4Cidr, Ipv6Cidr};
 use thunderwall_engine::run_eviction_scan_with_datasets;
 #[cfg(feature = "rpc")]
 use thunderwall_engine::run_stage0_dataset_eviction_scan;
@@ -21,20 +19,20 @@ use thunderwall_engine::run_stage0_dataset_eviction_scan;
 use thunderwall_policy::{LiveDataSetKind, save_datasets_lkg_atomic};
 use thunderwall_policy::{LiveDataSetStore, PolicySnapshot, RuleAction, save_lkg_atomic};
 #[cfg(feature = "rpc")]
-use thunderwall_rpc::{HookError, PatchHookResult};
+use thunderwall_rpc::{HookError, HookErrorCode, PatchHookResult};
 
 use crate::control_bridge::{
     EbpfEvictOps, PodAllow, PodBlock, PodKey, apply_ip_tag_v4_delta, apply_stage0_deny_cidr_delta,
 };
 #[cfg(feature = "rpc")]
 use crate::control_bridge::{
-    OverrideError, OverrideTracker, apply_ip_tag_v4_replace, apply_stage0_bypass_cidr_delta,
-    apply_stage0_bypass_cidr_replace, apply_stage0_deny_parsed_delta,
+    OverrideError, OverrideTracker, apply_ip_tag_v4_replace, apply_stage0_bypass_parsed_delta,
+    apply_stage0_bypass_parsed_replace, apply_stage0_deny_parsed_delta,
     apply_stage0_deny_parsed_replace,
 };
 use crate::file_reload::FileReloadEvent;
 #[cfg(feature = "rpc")]
-use crate::rpc_runtime::{ControlCmd, DataSetPatchKind};
+use crate::rpc_runtime::{ControlCmd, DataSetPatchPayload};
 use crate::syscall_evict::SyscallEvictProg;
 use crate::worker::{self, WorkerHandle};
 
@@ -219,9 +217,7 @@ impl Core0ControlCtx<'_> {
                     let _ = reply.send(res);
                 }
                 ControlCmd::PatchDataSet {
-                    kind,
-                    upserts,
-                    deletes,
+                    payload,
                     replace_all,
                     evict_existing,
                     reply,
@@ -229,9 +225,7 @@ impl Core0ControlCtx<'_> {
                     let res = self.handle_patch_dataset_cmd(
                         datasets,
                         &PatchCmdArgs {
-                            kind,
-                            upserts,
-                            deletes,
+                            payload,
                             replace_all,
                             evict_existing,
                         },
@@ -256,7 +250,7 @@ impl Core0ControlCtx<'_> {
     ) -> Result<u64, HookError> {
         if self.watch_dir_owns_policy {
             return Err(HookError::new(
-                "FAILED_PRECONDITION",
+                HookErrorCode::FailedPrecondition,
                 "ApplyRuleSet is disabled while --watch-dir owns policy",
             ));
         }
@@ -292,9 +286,7 @@ impl Core0ControlCtx<'_> {
             self.maps,
             datasets,
             self.workers,
-            &cmd.kind,
-            &cmd.upserts,
-            &cmd.deletes,
+            &cmd.payload,
             cmd.replace_all,
         )?;
         let evicted_flows = if cmd.evict_existing {
@@ -303,8 +295,8 @@ impl Core0ControlCtx<'_> {
             0
         };
         if matches!(
-            cmd.kind,
-            DataSetPatchKind::Domain { .. } | DataSetPatchKind::Ja4 { .. }
+            cmd.payload,
+            DataSetPatchPayload::Domain { .. } | DataSetPatchPayload::Ja4 { .. }
         ) && let Some(dir) = self.lkg_dir
             && let Err(err) = save_datasets_lkg_atomic(&dir.join("datasets.lkg"), datasets)
         {
@@ -326,9 +318,9 @@ impl Core0ControlCtx<'_> {
     ) -> Result<(), HookError> {
         let map_err = |err: OverrideError| {
             let code = match &err {
-                OverrideError::HigherPriorityProtected => "PERMISSION_DENIED",
-                OverrideError::InvalidArgument(_) => "INVALID_ARGUMENT",
-                OverrideError::DataPlane(_) => "DATA_PLANE_ERROR",
+                OverrideError::HigherPriorityProtected => HookErrorCode::PermissionDenied,
+                OverrideError::InvalidArgument(_) => HookErrorCode::InvalidArgument,
+                OverrideError::DataPlane(_) => HookErrorCode::DataPlaneError,
             };
             HookError::new(code, err.to_string())
         };
@@ -459,116 +451,85 @@ enum EvictPatchTarget {
 }
 
 #[cfg(feature = "rpc")]
-type IpTagDelta = (Vec<([u8; 4], u32)>, Vec<[u8; 4]>);
-
-#[cfg(feature = "rpc")]
-struct ParsedDenyCidrs {
-    upserts_v4: Vec<Ipv4Cidr>,
-    upserts_v6: Vec<Ipv6Cidr>,
-    deletes_v4: Vec<Ipv4Cidr>,
-    deletes_v6: Vec<Ipv6Cidr>,
-}
-
-#[cfg(feature = "rpc")]
-fn parse_deny_cidrs(
-    upserts: &[(String, u32)],
-    deletes: &[String],
-) -> Result<ParsedDenyCidrs, HookError> {
-    let mut upserts_v4 = Vec::new();
-    let mut upserts_v6 = Vec::new();
-    for (raw, _) in upserts {
-        match IpCidr::parse(raw).map_err(|err| {
-            HookError::new(
-                "INVALID_ARGUMENT",
-                format!("invalid CIDR {raw:?} for stage0_deny: {err}"),
-            )
-        })? {
-            IpCidr::V4(c) => upserts_v4.push(c),
-            IpCidr::V6(c) => upserts_v6.push(c),
-        }
-    }
-    let mut deletes_v4 = Vec::new();
-    let mut deletes_v6 = Vec::new();
-    for raw in deletes {
-        match IpCidr::parse(raw).map_err(|err| {
-            HookError::new(
-                "INVALID_ARGUMENT",
-                format!("invalid CIDR {raw:?} for stage0_deny delete: {err}"),
-            )
-        })? {
-            IpCidr::V4(c) => deletes_v4.push(c),
-            IpCidr::V6(c) => deletes_v6.push(c),
-        }
-    }
-    Ok(ParsedDenyCidrs {
-        upserts_v4,
-        upserts_v6,
-        deletes_v4,
-        deletes_v6,
-    })
-}
-
-#[cfg(feature = "rpc")]
-fn parse_ip_tag_delta(
-    upserts: &[(String, u32)],
-    deletes: &[String],
-) -> Result<IpTagDelta, HookError> {
-    let mut parsed_upserts = Vec::with_capacity(upserts.len());
-    for (ip_str, tag) in upserts {
-        let ip = ip_str.parse::<Ipv4Addr>().map_err(|err| {
-            HookError::new(
-                "INVALID_ARGUMENT",
-                format!("invalid IPv4 address {ip_str:?} for ip_tag_v4: {err}"),
-            )
-        })?;
-        parsed_upserts.push((ip.octets(), *tag));
-    }
-    let mut parsed_deletes = Vec::with_capacity(deletes.len());
-    for ip_str in deletes {
-        let ip = ip_str.parse::<Ipv4Addr>().map_err(|err| {
-            HookError::new(
-                "INVALID_ARGUMENT",
-                format!("invalid IPv4 address {ip_str:?} for ip_tag_v4 delete: {err}"),
-            )
-        })?;
-        parsed_deletes.push(ip.octets());
-    }
-    Ok((parsed_upserts, parsed_deletes))
-}
-
-#[cfg(feature = "rpc")]
-fn apply_deny_cidr_patch(
+fn apply_dataset_patch_payload(
     maps: &mut LiveControlMaps,
-    upserts: &[(String, u32)],
-    deletes: &[String],
+    datasets: &mut LiveDataSetStore,
+    workers: &[WorkerHandle],
+    payload: &DataSetPatchPayload,
     replace_all: bool,
 ) -> Result<(crate::control_bridge::DeltaSummary, EvictPatchTarget), HookError> {
-    let parsed = parse_deny_cidrs(upserts, deletes)?;
-    let summary = if replace_all {
-        apply_stage0_deny_parsed_replace(
-            maps,
-            &parsed.upserts_v4,
-            &parsed.upserts_v6,
-            &parsed.deletes_v4,
-            &parsed.deletes_v6,
-        )
-    } else {
-        apply_stage0_deny_parsed_delta(
-            maps,
-            &parsed.upserts_v4,
-            &parsed.upserts_v6,
-            &parsed.deletes_v4,
-            &parsed.deletes_v6,
-        )
+    match payload {
+        DataSetPatchPayload::IpTagV4 { upserts, deletes } => {
+            let u: Vec<([u8; 4], u32)> = upserts.iter().map(|&(ip, tag)| (ip, tag.get())).collect();
+            let summary = if replace_all {
+                apply_ip_tag_v4_replace(maps, &u, deletes)
+            } else {
+                apply_ip_tag_v4_delta(maps, &u, deletes)
+            }
+            .map_err(|err| HookError::new(HookErrorCode::DataPlaneError, err))?;
+            let ips = u.into_iter().map(|(ip, _)| ip).collect();
+            Ok((summary, EvictPatchTarget::IpTagsV4(ips)))
+        }
+        DataSetPatchPayload::Stage0DenyCidr {
+            upserts_v4,
+            upserts_v6,
+            deletes_v4,
+            deletes_v6,
+        } => {
+            let summary = if replace_all {
+                apply_stage0_deny_parsed_replace(
+                    maps, upserts_v4, upserts_v6, deletes_v4, deletes_v6,
+                )
+            } else {
+                apply_stage0_deny_parsed_delta(maps, upserts_v4, upserts_v6, deletes_v4, deletes_v6)
+            }
+            .map_err(|err| HookError::new(HookErrorCode::DataPlaneError, err))?;
+            Ok((
+                summary,
+                EvictPatchTarget::Stage0DenyCidrs {
+                    v4: upserts_v4.clone(),
+                    v6: upserts_v6.clone(),
+                },
+            ))
+        }
+        DataSetPatchPayload::Stage0BypassCidr { upserts, deletes } => {
+            let summary = if replace_all {
+                apply_stage0_bypass_parsed_replace(maps, upserts, deletes)
+            } else {
+                apply_stage0_bypass_parsed_delta(maps, upserts, deletes)
+            }
+            .map_err(|err| HookError::new(HookErrorCode::DataPlaneError, err))?;
+            Ok((summary, EvictPatchTarget::None))
+        }
+        DataSetPatchPayload::Domain {
+            set_id,
+            upserts,
+            deletes,
+        }
+        | DataSetPatchPayload::Ja4 {
+            set_id,
+            upserts,
+            deletes,
+        } => {
+            let live_kind = if matches!(payload, DataSetPatchPayload::Domain { .. }) {
+                LiveDataSetKind::Domain
+            } else {
+                LiveDataSetKind::Ja4
+            };
+            let (applied_upserts, applied_deletes) = datasets
+                .apply_patch(set_id, live_kind, upserts, deletes, replace_all)
+                .map_err(|err| HookError::new(HookErrorCode::InvalidArgument, err))?;
+            let ds_arc = Arc::new(datasets.clone());
+            worker::broadcast_datasets(workers, &ds_arc, WORKER_ACK_TIMEOUT);
+            Ok((
+                crate::control_bridge::DeltaSummary {
+                    applied_upserts,
+                    applied_deletes,
+                },
+                EvictPatchTarget::LiveDataSet,
+            ))
+        }
     }
-    .map_err(|err| HookError::new("DATA_PLANE_ERROR", err))?;
-    Ok((
-        summary,
-        EvictPatchTarget::Stage0DenyCidrs {
-            v4: parsed.upserts_v4,
-            v6: parsed.upserts_v6,
-        },
-    ))
 }
 
 #[cfg(feature = "rpc")]
@@ -576,72 +537,21 @@ fn handle_patch_dataset(
     maps: &mut LiveControlMaps,
     datasets: &mut LiveDataSetStore,
     workers: &[WorkerHandle],
-    kind: &DataSetPatchKind,
-    upserts: &[(String, u32)],
-    deletes: &[String],
+    payload: &DataSetPatchPayload,
     replace_all: bool,
 ) -> Result<(u32, u32, EvictPatchTarget), HookError> {
-    let result = match kind {
-        DataSetPatchKind::IpTagV4 => parse_ip_tag_delta(upserts, deletes).and_then(|(u, d)| {
-            let summary = if replace_all {
-                apply_ip_tag_v4_replace(maps, &u, &d)
-            } else {
-                apply_ip_tag_v4_delta(maps, &u, &d)
-            }
-            .map_err(|err| HookError::new("DATA_PLANE_ERROR", err))?;
-            let ips = u.into_iter().map(|(ip, _)| ip).collect();
-            Ok((summary, EvictPatchTarget::IpTagsV4(ips)))
-        }),
-        DataSetPatchKind::Stage0DenyCidr => {
-            apply_deny_cidr_patch(maps, upserts, deletes, replace_all)
-        }
-        DataSetPatchKind::Stage0BypassCidr => {
-            let u: Vec<(&str, u32)> = upserts
-                .iter()
-                .map(|(s, mask)| (s.as_str(), *mask))
-                .collect();
-            let d: Vec<&str> = deletes.iter().map(String::as_str).collect();
-            if replace_all {
-                apply_stage0_bypass_cidr_replace(maps, &u, &d)
-            } else {
-                apply_stage0_bypass_cidr_delta(maps, &u, &d)
-            }
-            .map(|s| (s, EvictPatchTarget::None))
-            .map_err(|err| HookError::new("DATA_PLANE_ERROR", err))
-        }
-        DataSetPatchKind::Domain { set_id } | DataSetPatchKind::Ja4 { set_id } => {
-            let live_kind = if matches!(kind, DataSetPatchKind::Domain { .. }) {
-                LiveDataSetKind::Domain
-            } else {
-                LiveDataSetKind::Ja4
-            };
-            let keys: Vec<String> = upserts.iter().map(|(s, _)| s.clone()).collect();
-            datasets
-                .apply_patch(set_id, live_kind, &keys, deletes, replace_all)
-                .map(|(applied_upserts, applied_deletes)| {
-                    let ds_arc = Arc::new(datasets.clone());
-                    worker::broadcast_datasets(workers, &ds_arc, WORKER_ACK_TIMEOUT);
-                    (
-                        crate::control_bridge::DeltaSummary {
-                            applied_upserts,
-                            applied_deletes,
-                        },
-                        EvictPatchTarget::LiveDataSet,
-                    )
-                })
-                .map_err(|err| HookError::new("INVALID_ARGUMENT", err))
-        }
-    };
+    let kind_label = payload.kind_label();
+    let result = apply_dataset_patch_payload(maps, datasets, workers, payload, replace_all);
     match &result {
         Ok((summary, _)) => {
             println!(
-                "RPC_DATASET kind={kind:?} replace_all={replace_all} upserts={} deletes={}",
+                "RPC_DATASET kind={kind_label} replace_all={replace_all} upserts={} deletes={}",
                 summary.applied_upserts, summary.applied_deletes
             );
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
         Err(err) => {
-            tracing::warn!(?kind, replace_all, %err, "WARN RPC_DATASET");
+            tracing::warn!(kind = kind_label, replace_all, %err, "WARN RPC_DATASET");
         }
     }
     result.map(|(s, target)| (s.applied_upserts, s.applied_deletes, target))

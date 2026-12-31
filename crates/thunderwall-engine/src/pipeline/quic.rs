@@ -6,10 +6,10 @@ use thunderwall_common::{
 use thunderwall_dpi::flow_slab::{FlowSlab, Stage2Slab};
 use thunderwall_dpi::parsers::ja4t::Ja4tFacts;
 use thunderwall_dpi::parsers::quic::{
-    QuicCid, QuicCryptoReasm, QuicLongHeader, QuicLongKind, QuicVersion, parse_quic_long_header,
+    QuicCid, QuicLongHeader, QuicLongKind, QuicVersion, parse_quic_long_header,
 };
 use thunderwall_dpi::quic_cid::{QuicCidEntry, QuicCidKey, QuicCidTable};
-use thunderwall_dpi::reasm::{ReasmSlab, ReasmStream};
+use thunderwall_dpi::reasm::ReasmSlab;
 use thunderwall_dpi::{FlowIdx, Stage2Idx};
 use thunderwall_io::parse::ParsedIp;
 use thunderwall_policy::{PacketMeta, RuleAction, RuleMode};
@@ -18,7 +18,7 @@ use super::eval::{record_flow_decision, release_stage2_slot_parts};
 use super::fact_view::LiveFactView;
 use super::types::{
     EvalResult, FlowDecision, FlowFlags, PendingAllow, PendingQuicAllow, PipelineReport,
-    server_endpoint_from_meta,
+    Stage2Owner, Stage2Slot, server_endpoint_from_meta,
 };
 
 pub struct UdpQuicCtx<'a> {
@@ -32,26 +32,14 @@ pub struct UdpQuicCtx<'a> {
     pub initiator_is_forward: bool,
     pub cur_tunnel_hash: u64,
     pub stage2: &'a mut Stage2Slab,
-    pub stage2_owner: &'a mut [FlowIdx],
-    pub stage2_alloc_sec: &'a mut [MonotonicSec],
+    pub stage2_slots: &'a mut [Stage2Slot],
     pub reasm: &'a mut ReasmSlab,
-    pub reasm_streams: &'a mut [ReasmStream],
-    pub quic_reasms: &'a mut [QuicCryptoReasm],
-    pub quic_active: &'a mut [bool],
-    pub evicted_slots: InlineVec<FlowIdx, 2>,
+    pub evicted_slots: InlineVec<Option<FlowIdx>, 2>,
 }
 
 impl UdpQuicCtx<'_> {
     pub fn release_stage2_slot(&mut self, stage2_idx: Stage2Idx) {
-        release_stage2_slot_parts(
-            stage2_idx,
-            self.stage2,
-            self.stage2_owner,
-            self.reasm,
-            self.reasm_streams,
-            self.quic_reasms,
-            self.quic_active,
-        );
+        release_stage2_slot_parts(stage2_idx, self.stage2, self.stage2_slots, self.reasm);
     }
 
     pub fn ensure_quic_slot(
@@ -63,11 +51,13 @@ impl UdpQuicCtx<'_> {
         let (flow_idx, evicted) = self.flows.insert_or_evict(flow_key, now_sec);
         if let Some(evicted) = evicted {
             report.flow_evictions += 1;
-            self.release_stage2_slot(evicted.stage2_idx);
+            if let Some(s2_idx) = evicted.stage2_idx {
+                self.release_stage2_slot(s2_idx);
+            }
             self.pending_allows[flow_idx.as_usize()] = None;
             self.flow_ja4t[flow_idx.as_usize()] = None;
             self.flow_tunnel_hash[flow_idx.as_usize()] = 0;
-            let _ = self.evicted_slots.push(flow_idx);
+            let _ = self.evicted_slots.push(Some(flow_idx));
         }
         let (existing_flags, existing_s2) = {
             let entry = self
@@ -79,14 +69,13 @@ impl UdpQuicCtx<'_> {
         if existing_flags.is_empty() && self.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
             self.flow_tunnel_hash[flow_idx.as_usize()] = self.cur_tunnel_hash;
         }
-        if existing_s2.is_some() {
+        if let Some(s2_idx) = existing_s2 {
             if self
-                .quic_active
-                .get(existing_s2.as_usize())
-                .copied()
-                .unwrap_or(false)
+                .stage2_slots
+                .get(s2_idx.as_usize())
+                .is_some_and(|slot| slot.state.is_quic())
             {
-                return Ok((flow_idx, existing_s2));
+                return Ok((flow_idx, s2_idx));
             }
             report.reasm_pool_exhausted += 1;
             return Err(flow_idx);
@@ -96,15 +85,17 @@ impl UdpQuicCtx<'_> {
             report.reasm_pool_exhausted += 1;
             return Err(flow_idx);
         };
-        self.quic_reasms[new_idx.as_usize()].reset();
-        self.quic_active[new_idx.as_usize()] = true;
-        self.stage2_owner[new_idx.as_usize()] = flow_idx;
-        self.stage2_alloc_sec[new_idx.as_usize()] = now_sec;
+        let slot = &mut self.stage2_slots[new_idx.as_usize()];
+        slot.quic_reasm.reset();
+        slot.state = Stage2Owner::Quic {
+            flow_idx,
+            alloc_sec: now_sec,
+        };
         let entry = self
             .flows
             .get_by_idx_mut(flow_idx)
             .expect("QUIC flow slot must remain live");
-        entry.hot.stage2_idx = new_idx;
+        entry.hot.stage2_idx = Some(new_idx);
         Ok((flow_idx, new_idx))
     }
 
@@ -215,11 +206,13 @@ impl UdpQuicCtx<'_> {
                     let (flow_idx, evicted) = self.flows.insert_or_evict(flow_key, now_sec);
                     if let Some(evicted) = evicted {
                         report.flow_evictions += 1;
-                        self.release_stage2_slot(evicted.stage2_idx);
+                        if let Some(s2_idx) = evicted.stage2_idx {
+                            self.release_stage2_slot(s2_idx);
+                        }
                         self.pending_allows[flow_idx.as_usize()] = None;
                         self.flow_ja4t[flow_idx.as_usize()] = None;
                         self.flow_tunnel_hash[flow_idx.as_usize()] = 0;
-                        let _ = self.evicted_slots.push(flow_idx);
+                        let _ = self.evicted_slots.push(Some(flow_idx));
                     }
                     let (existing_flags, existing_s2) = {
                         let entry = self
@@ -232,8 +225,8 @@ impl UdpQuicCtx<'_> {
                     {
                         self.flow_tunnel_hash[flow_idx.as_usize()] = self.cur_tunnel_hash;
                     }
-                    if existing_s2.is_some() {
-                        self.release_stage2_slot(existing_s2);
+                    if let Some(s2_idx) = existing_s2 {
+                        self.release_stage2_slot(s2_idx);
                     }
                     let entry = self
                         .flows
@@ -276,7 +269,7 @@ pub fn capture_client_initial_meta(
     let saved = QuicCidEntry {
         version: hdr.version.as_u32(),
         sni: view.tls_sni,
-        has_ech: view.tls_has_ech,
+        has_ech: view.flags.tls_has_ech(),
         alpn: view.tls_alpn,
         ja4: view.tls_ja4,
         ..QuicCidEntry::default()

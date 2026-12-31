@@ -1,10 +1,17 @@
 //! Normalization, validation, capacity checking, and patch mutation for [`LiveDataSetStore`].
 
-use thunderwall_common::hash::fnv1a_64_ascii_lower;
+use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash};
 
 use crate::evict::is_registrable_etld1;
 
 use super::{DataSetHashSet, LiveDataSetKind, LiveDataSetStore, LiveSet, MAX_DOMAIN_LEN};
+
+/// Normalized domain dataset entry distinguishing exact hostnames from leading wildcards.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DomainPattern {
+    Exact(String),
+    WildcardSuffix(String),
+}
 
 pub fn normalize_domain_into(raw: &str, out: &mut [u8; MAX_DOMAIN_LEN + 1]) -> Option<usize> {
     let trimmed = raw.strip_suffix('.').unwrap_or(raw);
@@ -21,22 +28,22 @@ pub fn normalize_domain_into(raw: &str, out: &mut [u8; MAX_DOMAIN_LEN + 1]) -> O
 fn rebuild_domain_hashes(
     exact: &DataSetHashSet<String>,
     wildcards: &DataSetHashSet<String>,
-    exact_hashes: &mut DataSetHashSet<u64>,
-    wildcard_etld1_hashes: &mut DataSetHashSet<u64>,
+    exact_hashes: &mut DataSetHashSet<DomainHash>,
+    wildcard_etld1_hashes: &mut DataSetHashSet<Etld1Hash>,
 ) {
     exact_hashes.clear();
     for dom in exact {
-        exact_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
+        exact_hashes.insert(DomainHash::from_domain(dom));
     }
     wildcard_etld1_hashes.clear();
     for dom in wildcards {
         if is_registrable_etld1(dom) {
-            wildcard_etld1_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
+            wildcard_etld1_hashes.insert(Etld1Hash::from_etld1(dom));
         }
     }
 }
 
-fn parse_domain_key(raw: &str) -> Result<(bool, String), String> {
+fn parse_domain_key(raw: &str) -> Result<DomainPattern, String> {
     if raw.is_empty() || raw.len() > MAX_DOMAIN_LEN + 2 {
         return Err(format!("invalid domain dataset entry {raw:?}"));
     }
@@ -59,7 +66,12 @@ fn parse_domain_key(raw: &str) -> Result<(bool, String), String> {
             "domain entry {raw:?} contains non-ASCII or whitespace"
         ));
     }
-    Ok((is_wildcard, trimmed.to_ascii_lowercase()))
+    let normalized = trimmed.to_ascii_lowercase();
+    if is_wildcard {
+        Ok(DomainPattern::WildcardSuffix(normalized))
+    } else {
+        Ok(DomainPattern::Exact(normalized))
+    }
 }
 
 fn parse_ja4_key(raw: &str) -> Result<String, String> {
@@ -155,17 +167,20 @@ impl LiveDataSetStore {
         let mut applied_upserts = 0u32;
         let mut keep_exact = DataSetHashSet::default();
         let mut keep_wild = DataSetHashSet::default();
-        for (is_wild, dom) in parsed_upserts {
-            if is_wild {
-                keep_wild.insert(dom.clone());
-                if is_registrable_etld1(&dom) {
-                    wildcard_etld1_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
+        for pattern in parsed_upserts {
+            match pattern {
+                DomainPattern::WildcardSuffix(dom) => {
+                    keep_wild.insert(dom.clone());
+                    if is_registrable_etld1(&dom) {
+                        wildcard_etld1_hashes.insert(Etld1Hash::from_etld1(&dom));
+                    }
+                    wildcards.insert(dom);
                 }
-                wildcards.insert(dom);
-            } else {
-                keep_exact.insert(dom.clone());
-                exact_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
-                exact.insert(dom);
+                DomainPattern::Exact(dom) => {
+                    keep_exact.insert(dom.clone());
+                    exact_hashes.insert(DomainHash::from_domain(&dom));
+                    exact.insert(dom);
+                }
             }
             applied_upserts = applied_upserts.saturating_add(1);
         }
@@ -182,11 +197,10 @@ impl LiveDataSetStore {
             }
         }
         let mut explicit_removed = false;
-        for (is_wild, dom) in parsed_deletes {
-            let removed = if is_wild {
-                wildcards.remove(&dom)
-            } else {
-                exact.remove(&dom)
+        for pattern in parsed_deletes {
+            let removed = match pattern {
+                DomainPattern::WildcardSuffix(dom) => wildcards.remove(&dom),
+                DomainPattern::Exact(dom) => exact.remove(&dom),
             };
             if removed {
                 explicit_removed = true;
@@ -223,8 +237,8 @@ impl LiveDataSetStore {
     fn compute_domain_patch_len(
         &self,
         set_id: &str,
-        parsed_upserts: &[(bool, String)],
-        parsed_deletes: &[(bool, String)],
+        parsed_upserts: &[DomainPattern],
+        parsed_deletes: &[DomainPattern],
     ) -> usize {
         let existing = match self.sets.get(set_id) {
             Some(LiveSet::Domain {
@@ -235,25 +249,36 @@ impl LiveDataSetStore {
         };
         let mut deleted_exact = DataSetHashSet::default();
         let mut deleted_wild = DataSetHashSet::default();
-        for (is_wild, dom) in parsed_deletes {
-            if *is_wild {
-                deleted_wild.insert(dom.as_str());
-            } else {
-                deleted_exact.insert(dom.as_str());
+        for pattern in parsed_deletes {
+            match pattern {
+                DomainPattern::WildcardSuffix(dom) => {
+                    deleted_wild.insert(dom.as_str());
+                }
+                DomainPattern::Exact(dom) => {
+                    deleted_exact.insert(dom.as_str());
+                }
             }
         }
         let mut added_exact = DataSetHashSet::default();
         let mut added_wild = DataSetHashSet::default();
-        for (is_wild, dom) in parsed_upserts {
-            let key = dom.as_str();
-            if *is_wild {
-                if !deleted_wild.contains(key) && !existing.is_some_and(|(_, w)| w.contains(key)) {
-                    added_wild.insert(key);
+        for pattern in parsed_upserts {
+            match pattern {
+                DomainPattern::WildcardSuffix(dom) => {
+                    let key = dom.as_str();
+                    if !deleted_wild.contains(key)
+                        && !existing.is_some_and(|(_, w)| w.contains(key))
+                    {
+                        added_wild.insert(key);
+                    }
                 }
-            } else if !deleted_exact.contains(key)
-                && !existing.is_some_and(|(e, _)| e.contains(key))
-            {
-                added_exact.insert(key);
+                DomainPattern::Exact(dom) => {
+                    let key = dom.as_str();
+                    if !deleted_exact.contains(key)
+                        && !existing.is_some_and(|(e, _)| e.contains(key))
+                    {
+                        added_exact.insert(key);
+                    }
+                }
             }
         }
         let removed_existing = existing.map_or(0, |(e, w)| {
@@ -270,31 +295,33 @@ impl LiveDataSetStore {
     fn mutate_domain_set(
         exact: &mut DataSetHashSet<String>,
         wildcards: &mut DataSetHashSet<String>,
-        exact_hashes: &mut DataSetHashSet<u64>,
-        wildcard_etld1_hashes: &mut DataSetHashSet<u64>,
-        parsed_upserts: Vec<(bool, String)>,
-        parsed_deletes: Vec<(bool, String)>,
+        exact_hashes: &mut DataSetHashSet<DomainHash>,
+        wildcard_etld1_hashes: &mut DataSetHashSet<Etld1Hash>,
+        parsed_upserts: Vec<DomainPattern>,
+        parsed_deletes: Vec<DomainPattern>,
     ) -> (u32, u32) {
         let mut applied_upserts = 0u32;
-        for (is_wild, dom) in parsed_upserts {
-            if is_wild {
-                if is_registrable_etld1(&dom) {
-                    wildcard_etld1_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
+        for pattern in parsed_upserts {
+            match pattern {
+                DomainPattern::WildcardSuffix(dom) => {
+                    if is_registrable_etld1(&dom) {
+                        wildcard_etld1_hashes.insert(Etld1Hash::from_etld1(&dom));
+                    }
+                    wildcards.insert(dom);
                 }
-                wildcards.insert(dom);
-            } else {
-                exact_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
-                exact.insert(dom);
+                DomainPattern::Exact(dom) => {
+                    exact_hashes.insert(DomainHash::from_domain(&dom));
+                    exact.insert(dom);
+                }
             }
             applied_upserts = applied_upserts.saturating_add(1);
         }
         let mut applied_deletes = 0u32;
         let mut explicit_removed = false;
-        for (is_wild, dom) in parsed_deletes {
-            let removed = if is_wild {
-                wildcards.remove(&dom)
-            } else {
-                exact.remove(&dom)
+        for pattern in parsed_deletes {
+            let removed = match pattern {
+                DomainPattern::WildcardSuffix(dom) => wildcards.remove(&dom),
+                DomainPattern::Exact(dom) => exact.remove(&dom),
             };
             if removed {
                 explicit_removed = true;
@@ -310,8 +337,8 @@ impl LiveDataSetStore {
     fn apply_domain_patch_in_place(
         &mut self,
         set_id: &str,
-        parsed_upserts: Vec<(bool, String)>,
-        parsed_deletes: Vec<(bool, String)>,
+        parsed_upserts: Vec<DomainPattern>,
+        parsed_deletes: Vec<DomainPattern>,
     ) -> (u32, u32) {
         let mut is_empty = false;
         let counts = if let Some(LiveSet::Domain {
@@ -415,7 +442,7 @@ impl LiveDataSetStore {
         let mut keep = DataSetHashSet::default();
         for key in parsed_upserts {
             keep.insert(key.clone());
-            next_hashes.insert(fnv1a_64_ascii_lower(key.as_bytes()));
+            next_hashes.insert(Ja4Hash::from_ja4_bytes(key.as_bytes()));
             next.insert(key);
             applied_upserts = applied_upserts.saturating_add(1);
         }
@@ -436,7 +463,7 @@ impl LiveDataSetStore {
         if explicit_removed {
             next_hashes.clear();
             for key in &next {
-                next_hashes.insert(fnv1a_64_ascii_lower(key.as_bytes()));
+                next_hashes.insert(Ja4Hash::from_ja4_bytes(key.as_bytes()));
             }
         }
 
@@ -488,13 +515,13 @@ impl LiveDataSetStore {
 
     fn mutate_ja4_set(
         entries: &mut DataSetHashSet<String>,
-        hashes: &mut DataSetHashSet<u64>,
+        hashes: &mut DataSetHashSet<Ja4Hash>,
         parsed_upserts: Vec<String>,
         parsed_deletes: Vec<String>,
     ) -> (u32, u32) {
         let mut applied_upserts = 0u32;
         for key in parsed_upserts {
-            hashes.insert(fnv1a_64_ascii_lower(key.as_bytes()));
+            hashes.insert(Ja4Hash::from_ja4_bytes(key.as_bytes()));
             entries.insert(key);
             applied_upserts = applied_upserts.saturating_add(1);
         }
@@ -509,7 +536,7 @@ impl LiveDataSetStore {
         if explicit_removed {
             hashes.clear();
             for key in entries.iter() {
-                hashes.insert(fnv1a_64_ascii_lower(key.as_bytes()));
+                hashes.insert(Ja4Hash::from_ja4_bytes(key.as_bytes()));
             }
         }
         (applied_upserts, applied_deletes)

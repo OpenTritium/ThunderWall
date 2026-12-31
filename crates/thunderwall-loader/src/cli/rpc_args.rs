@@ -8,8 +8,8 @@ use clap::Args;
 use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
 use thunderwall_rpc::BindMode;
 use thunderwall_rpc::metrics::MetricsConfig;
-use thunderwall_rpc::reverse::ReverseAgentConfig;
-use thunderwall_rpc::tls::{TlsClientConfig, TlsServerConfig};
+use thunderwall_rpc::reverse::{ControllerEndpoint, ReverseAgentConfig, ReverseAgentId};
+use thunderwall_rpc::tls::{ClientCertKeyPair, TlsClientConfig, TlsServerConfig};
 
 use crate::rpc_runtime::RpcRuntimeConfig;
 
@@ -37,10 +37,14 @@ pub struct RawRpcArgs {
     metrics_bind: Option<SocketAddr>,
     #[arg(long = "unsafe-allow-metrics-non-loopback")]
     unsafe_allow_metrics_non_loopback: bool,
-    #[arg(long = "reverse-connect")]
-    reverse_connect: Option<String>,
-    #[arg(long = "reverse-agent-id", default_value = "thunderwall-edge")]
-    reverse_agent_id: String,
+    #[arg(long = "reverse-connect", value_parser = ControllerEndpoint::parse)]
+    reverse_connect: Option<ControllerEndpoint>,
+    #[arg(
+        long = "reverse-agent-id",
+        default_value = "thunderwall-edge",
+        value_parser = parse_reverse_agent_id
+    )]
+    reverse_agent_id: ReverseAgentId,
     #[arg(long = "reverse-tls-ca")]
     reverse_tls_ca: Option<PathBuf>,
     #[arg(long = "reverse-tls-sni")]
@@ -111,6 +115,10 @@ impl RawRpcArgs {
             Ok(None)
         }
     }
+}
+
+fn parse_reverse_agent_id(raw: &str) -> Result<ReverseAgentId, String> {
+    ReverseAgentId::try_new(raw)
 }
 
 fn parse_tls_reload_ms(raw: &str) -> Result<u64, String> {
@@ -216,27 +224,25 @@ fn build_metrics_config(
 }
 
 fn build_reverse_config(
-    reverse_connect: Option<String>,
-    agent_id: String,
+    reverse_connect: Option<ControllerEndpoint>,
+    agent_id: ReverseAgentId,
     tls_ca: Option<PathBuf>,
     tls_sni: Option<String>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     unsafe_allow_plaintext_remote: bool,
 ) -> Result<Option<ReverseAgentConfig>, String> {
-    if let Some(controller_addr) = reverse_connect {
+    if let Some(controller) = reverse_connect {
         let tls = match (tls_ca, tls_cert, tls_key) {
             (Some(ca_path), Some(c), Some(k)) => Some(TlsClientConfig {
                 ca_path,
                 server_name: tls_sni,
-                client_cert_path: Some(c),
-                client_key_path: Some(k),
+                client_auth: Some(ClientCertKeyPair::new(c, k)),
             }),
             (Some(ca_path), None, None) => Some(TlsClientConfig {
                 ca_path,
                 server_name: tls_sni,
-                client_cert_path: None,
-                client_key_path: None,
+                client_auth: None,
             }),
             (None, None, None) => {
                 if tls_sni.is_some() {
@@ -252,7 +258,7 @@ fn build_reverse_config(
             }
         };
         let rev = ReverseAgentConfig {
-            controller_addr,
+            controller,
             agent_id,
             tls,
             unsafe_allow_plaintext_remote,

@@ -31,24 +31,67 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const SATURATED_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_CONCURRENT_CONNS: usize = 64;
 
-/// Listener, authentication, and TTL bounds for the external WAF webhook bridge.
+/// Validated listener, authentication, and TTL bounds for the external WAF webhook bridge.
 #[derive(Clone, Debug)]
 pub struct WebhookConfig {
-    pub bind: SocketAddr,
-    pub unsafe_allow_non_loopback: bool,
-    pub token: Option<String>,
-    pub default_ttl_sec: u32,
-    pub max_ttl_sec: u32,
+    bind: SocketAddr,
+    unsafe_allow_non_loopback: bool,
+    token: Option<String>,
+    default_ttl_sec: u32,
+    max_ttl_sec: u32,
 }
 
 impl WebhookConfig {
-    /// Validates bind exposure rules before starting the HTTP listener.
+    /// Constructs and validates bind exposure rules, auth token presence, and TTL bounds.
     ///
     /// # Errors
     /// Returns an [`io::ErrorKind::InvalidInput`] error if bound to a non-loopback address without
     /// both `unsafe_allow_non_loopback = true` and a non-empty auth token, or if TTL bounds are
     /// zero.
-    pub fn validate(&self) -> io::Result<()> {
+    pub fn new(
+        bind: SocketAddr,
+        unsafe_allow_non_loopback: bool,
+        token: Option<String>,
+        default_ttl_sec: u32,
+        max_ttl_sec: u32,
+    ) -> io::Result<Self> {
+        let cfg = Self {
+            bind,
+            unsafe_allow_non_loopback,
+            token,
+            default_ttl_sec,
+            max_ttl_sec,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Returns the configured listener bind address.
+    pub const fn bind(&self) -> SocketAddr {
+        self.bind
+    }
+
+    /// Returns whether non-loopback binds were explicitly permitted.
+    pub const fn unsafe_allow_non_loopback(&self) -> bool {
+        self.unsafe_allow_non_loopback
+    }
+
+    /// Returns the optional authentication token.
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    /// Returns the default ban TTL in seconds.
+    pub const fn default_ttl_sec(&self) -> u32 {
+        self.default_ttl_sec
+    }
+
+    /// Returns the maximum allowed ban TTL in seconds.
+    pub const fn max_ttl_sec(&self) -> u32 {
+        self.max_ttl_sec
+    }
+
+    fn validate(&self) -> io::Result<()> {
         if self.default_ttl_sec == 0 || self.max_ttl_sec == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -104,7 +147,7 @@ struct ErrorResponse<'a> {
 /// Serves the webhook bridge on `cfg.bind` until `shutdown` resolves.
 ///
 /// # Errors
-/// Returns an error if validation, binding, or accepting connections fails.
+/// Returns an error if binding or accepting connections fails.
 pub async fn serve_webhook<F>(
     cfg: WebhookConfig,
     allowlist: Arc<IpAllowlist>,
@@ -114,7 +157,6 @@ pub async fn serve_webhook<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    cfg.validate()?;
     let listener = TcpListener::bind(cfg.bind).await?;
     serve_webhook_listener(listener, cfg, allowlist, client, shutdown).await
 }
@@ -122,7 +164,7 @@ where
 /// Serves the webhook bridge on an already-bound [`TcpListener`] (useful for ephemeral test ports).
 ///
 /// # Errors
-/// Returns an error if `cfg` validation fails or accepting connections fails.
+/// Returns an error if accepting connections fails.
 pub async fn serve_webhook_listener<F>(
     listener: TcpListener,
     cfg: WebhookConfig,
@@ -133,7 +175,6 @@ pub async fn serve_webhook_listener<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    cfg.validate()?;
     let cfg = Arc::new(cfg);
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     tokio::pin!(shutdown);
@@ -511,13 +552,7 @@ mod tests {
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let cfg = WebhookConfig {
-            bind: addr,
-            unsafe_allow_non_loopback: false,
-            token: None,
-            default_ttl_sec: 60,
-            max_ttl_sec: 300,
-        };
+        let cfg = WebhookConfig::new(addr, false, None, 60, 300).expect("valid webhook config");
         let allowlist = Arc::new(IpAllowlist::from_strings(Vec::<&str>::new()).expect("allowlist"));
         let client: Arc<dyn ControlClient> = Arc::new(DummyClient);
         let (sd_tx, sd_rx) = oneshot::channel::<()>();
@@ -648,13 +683,8 @@ mod tests {
     }
 
     fn test_webhook_config() -> WebhookConfig {
-        WebhookConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            unsafe_allow_non_loopback: false,
-            token: None,
-            default_ttl_sec: 60,
-            max_ttl_sec: 300,
-        }
+        WebhookConfig::new("127.0.0.1:0".parse().unwrap(), false, None, 60, 300)
+            .expect("valid test webhook config")
     }
 
     fn empty_ban_request() -> BanRequest {
@@ -750,10 +780,14 @@ mod tests {
         .expect_err("zero TTL must be rejected");
         assert_eq!(err, (StatusCode::BAD_REQUEST, "ttl_sec must be >= 1"));
 
-        let over_max_cfg = WebhookConfig {
-            max_ttl_sec: thunderwall_api::MAX_OVERRIDE_TTL_SEC + 1,
-            ..cfg
-        };
+        let over_max_cfg = WebhookConfig::new(
+            cfg.bind,
+            false,
+            None,
+            cfg.default_ttl_sec,
+            thunderwall_api::MAX_OVERRIDE_TTL_SEC + 1,
+        )
+        .expect("valid over-max test config");
         let err = parse_ban_request(
             BanRequest {
                 ip: Some("198.51.100.7".to_owned()),

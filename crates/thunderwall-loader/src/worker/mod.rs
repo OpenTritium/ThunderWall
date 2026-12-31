@@ -17,7 +17,7 @@ use aya::maps::{Array, HashMap, Map, MapData};
 #[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
 use thunderwall_api::OverrideTarget;
-use thunderwall_common::WorkerState;
+use thunderwall_common::{L3Mtu, WorkerState, XdpDeployMode};
 use thunderwall_io::afxdp_linux::AfXdpSocket;
 use thunderwall_io::umem::FramePool;
 use thunderwall_policy::{LiveDataSetStore, PolicySnapshot};
@@ -210,8 +210,8 @@ impl std::fmt::Debug for CommonWorkerConfig {
 pub struct L1WorkerParams {
     pub common: CommonWorkerConfig,
     pub maps_dir: PathBuf,
-    pub deploy_mode: u32,
-    pub egress_l3_mtu: usize,
+    pub deploy_mode: XdpDeployMode,
+    pub egress_l3_mtu: L3Mtu,
     pub sock_a: AfXdpSocket,
     pub sock_b: AfXdpSocket,
     pub pool: FramePool,
@@ -233,8 +233,8 @@ impl std::fmt::Debug for L1WorkerParams {
 pub struct FragWorkerParams {
     pub common: CommonWorkerConfig,
     pub maps_dir: PathBuf,
-    pub deploy_mode: u32,
-    pub egress_l3_mtu: usize,
+    pub deploy_mode: XdpDeployMode,
+    pub egress_l3_mtu: L3Mtu,
     pub frag_rx: mpsc::Receiver<FragJob>,
     pub tx_inject_tx: mpsc::SyncSender<TxInjectJob>,
 }

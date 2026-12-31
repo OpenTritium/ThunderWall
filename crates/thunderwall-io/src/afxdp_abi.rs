@@ -3,6 +3,9 @@
 
 use std::fmt;
 use std::mem::{align_of, offset_of, size_of};
+use std::num::{NonZeroU16, NonZeroU32};
+
+use crate::umem::ChunkSize;
 
 /// Address family for `AF_XDP` sockets (`linux/socket.h`).
 pub const AF_XDP: i32 = 44;
@@ -317,6 +320,132 @@ impl fmt::Display for AfXdpConfigError {
 
 impl std::error::Error for AfXdpConfigError {}
 
+/// Validated non-zero power-of-two `AF_XDP` ring descriptor count.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RingDepth(NonZeroU32);
+
+impl RingDepth {
+    /// Wraps `raw` if it is non-zero and a power of two.
+    #[inline]
+    pub const fn new(raw: u32) -> Option<Self> {
+        if !raw.is_power_of_two() {
+            return None;
+        }
+        match NonZeroU32::new(raw) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    /// Returns the validated ring descriptor count.
+    #[inline]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl fmt::Display for RingDepth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Validated dual-NIC `XDP_SHARED_UMEM` configuration constructed once via [`Self::new`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidatedAfXdpConfig {
+    mtu: NonZeroU16,
+    chunk_size: ChunkSize,
+    ring_depth: RingDepth,
+    total_rx_rings: NonZeroU32,
+    umem_frames: NonZeroU32,
+    bind_mode: XdpBindMode,
+}
+
+impl ValidatedAfXdpConfig {
+    /// Validates `cfg` once and wraps its invariants for `UmemRegion` and `AfXdpSocket`.
+    ///
+    /// # Errors
+    /// Returns [`AfXdpConfigError`] if any check in [`AfXdpConfig::validate`] fails.
+    pub fn new(cfg: AfXdpConfig) -> Result<Self, AfXdpConfigError> {
+        cfg.validate()?;
+        let mtu = NonZeroU16::new(cfg.mtu_a).ok_or(AfXdpConfigError::ZeroMtu)?;
+        let chunk_size = ChunkSize::new(u64::from(cfg.chunk_size)).ok_or(
+            AfXdpConfigError::InvalidChunkSize {
+                chunk_size: cfg.chunk_size,
+                min: MIN_CHUNK_SIZE,
+            },
+        )?;
+        let ring_depth =
+            RingDepth::new(cfg.ring_depth).ok_or(AfXdpConfigError::InvalidRingDepth {
+                ring_depth: cfg.ring_depth,
+                min: MIN_RING_DEPTH,
+            })?;
+        let total_rx_rings =
+            NonZeroU32::new(cfg.total_rx_rings).ok_or(AfXdpConfigError::ZeroRxRings)?;
+        let required = u128::from(MIN_UMEM_RING_MULTIPLIER)
+            * u128::from(total_rx_rings.get())
+            * u128::from(ring_depth.get());
+        let umem_frames =
+            NonZeroU32::new(cfg.umem_frames).ok_or(AfXdpConfigError::InsufficientUmemFrames {
+                configured: cfg.umem_frames,
+                required,
+            })?;
+        Ok(Self {
+            mtu,
+            chunk_size,
+            ring_depth,
+            total_rx_rings,
+            umem_frames,
+            bind_mode: cfg.bind_mode,
+        })
+    }
+
+    /// Returns the validated interface MTU (shared by both interfaces).
+    #[inline]
+    pub const fn mtu(self) -> NonZeroU16 {
+        self.mtu
+    }
+
+    /// Returns the validated power-of-two UMEM chunk size.
+    #[inline]
+    pub const fn chunk_size(self) -> ChunkSize {
+        self.chunk_size
+    }
+
+    /// Returns the validated power-of-two ring descriptor count.
+    #[inline]
+    pub const fn ring_depth(self) -> RingDepth {
+        self.ring_depth
+    }
+
+    /// Returns the validated non-zero total RX ring count across both interfaces.
+    #[inline]
+    pub const fn total_rx_rings(self) -> NonZeroU32 {
+        self.total_rx_rings
+    }
+
+    /// Returns the validated non-zero UMEM frame count.
+    #[inline]
+    pub const fn umem_frames(self) -> NonZeroU32 {
+        self.umem_frames
+    }
+
+    /// Returns the configured `AF_XDP` bind mode.
+    #[inline]
+    pub const fn bind_mode(self) -> XdpBindMode {
+        self.bind_mode
+    }
+}
+
+impl TryFrom<AfXdpConfig> for ValidatedAfXdpConfig {
+    type Error = AfXdpConfigError;
+
+    fn try_from(cfg: AfXdpConfig) -> Result<Self, Self::Error> {
+        Self::new(cfg)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +655,37 @@ mod tests {
         for err in errors {
             assert_ne!(err.to_string(), "");
         }
+    }
+
+    #[test]
+    fn ring_depth_and_validated_config_enforce_invariants_once() {
+        for bad in [0, 3, 63, 96] {
+            assert!(RingDepth::new(bad).is_none(), "expected None for {bad}");
+        }
+        assert_eq!(RingDepth::new(1).unwrap().get(), 1);
+        assert_eq!(RingDepth::new(2048).unwrap().to_string(), "2048");
+
+        let validated = ValidatedAfXdpConfig::try_from(AfXdpConfig::default()).unwrap();
+        assert_eq!(validated.mtu().get(), MAX_MTU);
+        assert_eq!(validated.chunk_size().get(), u64::from(DEFAULT_CHUNK_SIZE));
+        assert_eq!(validated.ring_depth().get(), DEFAULT_RING_DEPTH);
+        assert_eq!(validated.total_rx_rings().get(), 2);
+        assert_eq!(
+            validated.umem_frames().get(),
+            MIN_UMEM_RING_MULTIPLIER * 2 * DEFAULT_RING_DEPTH
+        );
+        assert_eq!(validated.bind_mode(), XdpBindMode::Copy);
+
+        let bad = AfXdpConfig {
+            ring_depth: 100,
+            ..AfXdpConfig::default()
+        };
+        assert_eq!(
+            ValidatedAfXdpConfig::new(bad),
+            Err(AfXdpConfigError::InvalidRingDepth {
+                ring_depth: 100,
+                min: MIN_RING_DEPTH,
+            })
+        );
     }
 }

@@ -142,6 +142,52 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     bool::from(eq)
 }
 
+/// Validated non-empty printable-ASCII Bearer token secret.
+///
+/// Rejects empty values, whitespace, control bytes, and non-ASCII bytes (matching
+/// `Authorization: Bearer <token>` header parsing). [`fmt::Debug`] always redacts the
+/// underlying secret and [`PartialEq`] compares bytes in constant time.
+#[derive(Clone)]
+pub struct BearerSecret(String);
+
+impl BearerSecret {
+    /// Validates and wraps a Bearer token secret.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::MalformedHeader`] when `raw` is empty or contains any byte
+    /// outside printable ASCII (`0x21..=0x7e`).
+    pub fn try_new(raw: &str) -> Result<Self, AuthError> {
+        if !is_valid_bearer_token(raw) {
+            return Err(AuthError::MalformedHeader);
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Returns the raw secret string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the raw secret bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl fmt::Debug for BearerSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BearerSecret(<redacted>)")
+    }
+}
+
+impl PartialEq for BearerSecret {
+    fn eq(&self, other: &Self) -> bool {
+        constant_time_eq(self.as_bytes(), other.as_bytes())
+    }
+}
+
+impl Eq for BearerSecret {}
+
 /// Configured Bearer token paired with its authorized [`Scope`].
 ///
 /// The custom [`fmt::Debug`] implementation redacts `token` so raw secrets are
@@ -150,6 +196,25 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub struct TokenEntry {
     pub token: String,
     pub scope: Scope,
+}
+
+impl TokenEntry {
+    /// Creates a token entry from a pre-validated [`BearerSecret`].
+    pub fn from_secret(token: BearerSecret, scope: Scope) -> Self {
+        Self {
+            token: token.0,
+            scope,
+        }
+    }
+
+    /// Attempts to validate the configured token string as a [`BearerSecret`].
+    ///
+    /// # Errors
+    /// Returns [`AuthError::MalformedHeader`] when `self.token` is empty or contains any byte
+    /// outside printable ASCII (`0x21..=0x7e`).
+    pub fn secret(&self) -> Result<BearerSecret, AuthError> {
+        BearerSecret::try_new(&self.token)
+    }
 }
 
 impl fmt::Debug for TokenEntry {
@@ -222,6 +287,10 @@ impl TokenAuthorizer {
     }
 }
 
+fn is_valid_bearer_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
 fn parse_bearer_header(header_value: Option<&str>) -> Result<&str, AuthError> {
     let Some(raw) = header_value else {
         return Err(AuthError::MissingToken);
@@ -229,7 +298,7 @@ fn parse_bearer_header(header_value: Option<&str>) -> Result<&str, AuthError> {
     let Some(token) = raw.strip_prefix("Bearer ") else {
         return Err(AuthError::MalformedHeader);
     };
-    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+    if !is_valid_bearer_token(token) {
         return Err(AuthError::MalformedHeader);
     }
     Ok(token)
@@ -383,6 +452,46 @@ mod tests {
                 method: ControlMethod::ApplyRuleSet,
             })
         );
+    }
+
+    #[test]
+    fn bearer_secret_validates_redacts_and_compares_in_constant_time() {
+        let raw = "tok-secret-alpha-1";
+        let secret = BearerSecret::try_new(raw).expect("valid printable ASCII secret");
+        assert_eq!(secret.as_str(), raw);
+        assert_eq!(secret.as_bytes(), raw.as_bytes());
+        assert_eq!(format!("{secret:?}"), "BearerSecret(<redacted>)");
+        assert!(!format!("{secret:?}").contains(raw));
+
+        let same = BearerSecret::try_new(raw).expect("same secret");
+        let diff = BearerSecret::try_new("tok-secret-beta-2").expect("different secret");
+        assert_eq!(secret, same);
+        assert_ne!(secret, diff);
+
+        for invalid in [
+            "",
+            " leading",
+            "trailing ",
+            "with space",
+            "with\ttab",
+            "with\nnewline",
+            "non\u{00a0}ascii",
+        ] {
+            assert_eq!(
+                BearerSecret::try_new(invalid),
+                Err(AuthError::MalformedHeader),
+                "expected MalformedHeader for {invalid:?}"
+            );
+        }
+
+        let entry = TokenEntry::from_secret(secret.clone(), Scope::Intel);
+        assert_eq!(entry.scope, Scope::Intel);
+        assert_eq!(entry.secret(), Ok(secret));
+        let empty = TokenEntry {
+            token: String::new(),
+            scope: Scope::ReadOnly,
+        };
+        assert_eq!(empty.secret(), Err(AuthError::MalformedHeader));
     }
 
     #[test]

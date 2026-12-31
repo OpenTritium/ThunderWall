@@ -10,7 +10,7 @@ use thunderwall_dpi::parsers::quic::{is_quic_short_header, parse_quic_long_heade
 use thunderwall_dpi::quic_cid::QuicCidKey;
 use thunderwall_dpi::reasm::{ReasmError, ReasmStream};
 use thunderwall_dpi::{DnsEntry, FlowIdx, Stage2Idx};
-use thunderwall_io::parse::{ParsedIp, TCP_ACK, TCP_RST, TCP_SYN};
+use thunderwall_io::parse::{L4Header, ParsedIp};
 use thunderwall_policy::{PacketMeta, RuleAction, RuleMode};
 
 use super::InspectionPipeline;
@@ -22,11 +22,12 @@ use super::fact_view::DnsView;
 use super::pending_dns::PendingDnsKey;
 use super::quic::{UdpQuicCtx, peer_confirms_quic_allow};
 use super::types::{
-    EvalResult, FlowDecision, FlowFlags, FlowOffload, NO_MATCHED_RULE, PendingAllow,
-    PendingTcpAllow, PipelineReport, TrackOutcome, ip_addr_to_wire, server_endpoint_from_meta,
+    DecisionFlags, EvalResult, FlowDecision, FlowFlags, FlowOffload, NO_MATCHED_RULE, PendingAllow,
+    PendingTcpAllow, PipelineReport, Stage2Owner, TrackOutcome, ip_addr_to_wire,
+    server_endpoint_from_meta,
 };
 
-enum Stage2Slot {
+enum Stage2Acquire {
     Ready(Stage2Idx),
     Exhausted(FlowDecision),
 }
@@ -68,7 +69,7 @@ pub fn track_udp(
     now_sec: MonotonicSec,
     report: &mut PipelineReport,
 ) -> TrackOutcome {
-    if pkt.dst_port == 53 || pkt.src_port == 53 {
+    if pkt.dst_port() == 53 || pkt.src_port() == 53 {
         let decision = pipeline.process_udp_dns(pkt, meta, now_sec, report);
         return TrackOutcome {
             decision,
@@ -98,7 +99,7 @@ pub fn track_udp(
     }
 
     let short_hdr = is_quic_short_header(pkt.l4_payload);
-    let migrated_entry = if short_hdr && pkt.tunnel.depth == 0 {
+    let migrated_entry = if short_hdr && pkt.tunnel.is_none() {
         server_endpoint_from_meta(meta).and_then(|server| {
             pipeline
                 .quic_cids
@@ -115,16 +116,12 @@ pub fn track_udp(
         flow_tunnel_hash: &mut pipeline.flow_tunnel_hash,
         quic_cids: &mut pipeline.quic_cids,
         meta: *meta,
-        tunnel_depth: pkt.tunnel.depth,
+        tunnel_depth: pkt.tunnel.map_or(0, |t| t.depth),
         initiator_is_forward: pkt.is_forward,
         cur_tunnel_hash,
         stage2: &mut pipeline.stage2,
-        stage2_owner: &mut pipeline.stage2_owner,
-        stage2_alloc_sec: &mut pipeline.stage2_alloc_sec,
+        stage2_slots: &mut pipeline.stage2_slots,
         reasm: &mut pipeline.reasm,
-        reasm_streams: &mut pipeline.reasm_streams,
-        quic_reasms: &mut pipeline.quic_reasms,
-        quic_active: &mut pipeline.quic_active,
         evicted_slots: InlineVec::new(),
     };
     let mut ctx = eval_ctx!(pipeline, now_sec);
@@ -143,7 +140,7 @@ pub fn track_udp(
     let stateless_drop = quic_ctx.apply_eval(pkt.flow_key, now_sec, &eval, report);
     let evicted_slots = quic_ctx.evicted_slots;
     if let Some(dispatcher) = pipeline.plugin_dispatcher.as_deref_mut() {
-        for &slot in evicted_slots.as_slice() {
+        for slot in evicted_slots.as_slice().iter().flatten() {
             dispatcher.reset_flow(slot.as_usize());
         }
     }
@@ -171,7 +168,17 @@ pub fn track_tcp(
     now_sec: MonotonicSec,
     report: &mut PipelineReport,
 ) -> TrackOutcome {
-    let is_pure_syn = (pkt.tcp_flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN;
+    let L4Header::Tcp {
+        flags: tcp_flags,
+        window: tcp_window,
+        options: tcp_options,
+        seq: tcp_seq,
+        ..
+    } = pkt.l4
+    else {
+        return TrackOutcome::none();
+    };
+    let is_pure_syn = tcp_flags.is_syn() && !tcp_flags.is_ack() && !tcp_flags.is_rst();
     let wants_ja4t = (pipeline.policy.all_needed_facts() & FACT_JA4T) != 0;
 
     if pkt.l4_payload.is_empty() {
@@ -192,7 +199,7 @@ pub fn track_tcp(
                 }
                 return TrackOutcome::none();
             }
-            let ja4t = parse_ja4t(pkt.tcp_flags, pkt.tcp_window, pkt.tcp_options);
+            let ja4t = parse_ja4t(tcp_flags.bits(), tcp_window, tcp_options);
             let (flow_idx, evicted) = pipeline.flows.insert_or_evict(pkt.flow_key, now_sec);
             if let Some(evicted) = evicted {
                 report.flow_evictions += 1;
@@ -281,7 +288,7 @@ pub fn track_tcp(
         return TrackOutcome::none();
     }
     if is_pure_syn && wants_ja4t && pipeline.flow_ja4t[flow_idx.as_usize()].is_none() {
-        let ja4t = parse_ja4t(pkt.tcp_flags, pkt.tcp_window, pkt.tcp_options);
+        let ja4t = parse_ja4t(tcp_flags.bits(), tcp_window, tcp_options);
         pipeline.flow_ja4t[flow_idx.as_usize()] = ja4t;
         if let Some(entry) = pipeline.flows.get_by_idx_mut(flow_idx) {
             entry.meta.ja4t_hash = ja4t.map_or(0, |j| j.hash);
@@ -296,8 +303,8 @@ pub fn track_tcp(
         now_sec,
         report,
     ) {
-        Stage2Slot::Ready(idx) => idx,
-        Stage2Slot::Exhausted(decision) => {
+        Stage2Acquire::Ready(idx) => idx,
+        Stage2Acquire::Exhausted(decision) => {
             return TrackOutcome {
                 decision: Some(decision),
                 ..TrackOutcome::none()
@@ -309,8 +316,8 @@ pub fn track_tcp(
     let mut truncated = false;
     let mut pool_failed = false;
     let copied = {
-        let stream = &mut pipeline.reasm_streams[stage2_idx.as_usize()];
-        match pipeline.reasm.push(stream, pkt.seq, pkt.l4_payload) {
+        let stream = &mut pipeline.stage2_slots[stage2_idx.as_usize()].reasm_stream;
+        match pipeline.reasm.push(stream, tcp_seq, pkt.l4_payload) {
             Ok(_) => {}
             Err(ReasmError::OverlapDetected) => overlap = true,
             Err(ReasmError::Truncated) => truncated = true,
@@ -373,7 +380,7 @@ impl InspectionPipeline {
             if dns.is_response() {
                 self.record_dns_response(meta, dns, now_sec, report);
             } else if let Some(key) =
-                PendingDnsKey::from_flow(meta.src_ip, meta.ip_version, pkt.src_port, dns.txid)
+                PendingDnsKey::from_flow(meta.src_ip, meta.ip_version, pkt.src_port(), dns.txid)
             {
                 let qname_hash = DomainHash::from_domain(dns.qname());
                 if self
@@ -466,7 +473,7 @@ impl InspectionPipeline {
                 .flows
                 .get_by_idx_mut(flow_idx)
                 .expect("flow slot must remain live");
-            entry.hot.stage2_idx = Stage2Idx::NONE;
+            entry.hot.stage2_idx = None;
             entry.hot.flags = FlowFlags::keepalive_http(pkt.is_forward).raw();
             entry.hot.matched_rule_id = decision
                 .matched_rule_id
@@ -477,7 +484,7 @@ impl InspectionPipeline {
 
         let keepalive_tcp_dns = decision.mode == RuleMode::Enforce
             && decision.action == RuleAction::Allow
-            && (pkt.dst_port == 53 || pkt.src_port == 53)
+            && (pkt.dst_port() == 53 || pkt.src_port() == 53)
             && (self.policy.all_needed_facts() & FACT_DNS) != 0;
         if keepalive_tcp_dns {
             // Keep TCP/53 DNS flows in L1 with FLOW_DECIDED cleared and stage2 released so
@@ -488,7 +495,7 @@ impl InspectionPipeline {
                 .flows
                 .get_by_idx_mut(flow_idx)
                 .expect("flow slot must remain live");
-            entry.hot.stage2_idx = Stage2Idx::NONE;
+            entry.hot.stage2_idx = None;
             entry.hot.flags = FlowFlags::EMPTY.raw();
             entry.hot.matched_rule_id = decision
                 .matched_rule_id
@@ -505,7 +512,7 @@ impl InspectionPipeline {
 
         if decision.mode == RuleMode::Enforce
             && decision.action == RuleAction::Allow
-            && pkt.tunnel.depth == 0
+            && pkt.tunnel.is_none()
         {
             // Iron rule #1: defer TCP ALLOW offload until a valid opposite-direction segment
             // acknowledges this deciding packet (or sends reverse payload) without RST.
@@ -589,14 +596,14 @@ impl InspectionPipeline {
     fn ensure_tcp_stage2_slot(
         &mut self,
         flow_idx: FlowIdx,
-        existing_stage2_idx: Stage2Idx,
+        existing_stage2_idx: Option<Stage2Idx>,
         pkt: &ParsedIp<'_>,
         meta: &PacketMeta,
         now_sec: MonotonicSec,
         report: &mut PipelineReport,
-    ) -> Stage2Slot {
-        if existing_stage2_idx.is_some() {
-            return Stage2Slot::Ready(existing_stage2_idx);
+    ) -> Stage2Acquire {
+        if let Some(s2_idx) = existing_stage2_idx {
+            return Stage2Acquire::Ready(s2_idx);
         }
         let Some(new_idx) = self.stage2.alloc() else {
             // Stage2Slab exhausted: fail-closed immediately without buffering.
@@ -619,18 +626,21 @@ impl InspectionPipeline {
             };
             report.decisions.push(decision);
             self.apply_tcp_decision(flow_idx, pkt, &decision);
-            return Stage2Slot::Exhausted(decision);
+            return Stage2Acquire::Exhausted(decision);
         };
         let src_id = fnv1a_64_ascii_lower(&meta.src_ip);
-        self.reasm_streams[new_idx.as_usize()] = ReasmStream::for_source(src_id);
-        self.stage2_owner[new_idx.as_usize()] = flow_idx;
-        self.stage2_alloc_sec[new_idx.as_usize()] = now_sec;
+        let slot = &mut self.stage2_slots[new_idx.as_usize()];
+        slot.reasm_stream = ReasmStream::for_source(src_id);
+        slot.state = Stage2Owner::Tcp {
+            flow_idx,
+            alloc_sec: now_sec,
+        };
         let entry = self
             .flows
             .get_by_idx_mut(flow_idx)
             .expect("flow slot must remain live");
-        entry.hot.stage2_idx = new_idx;
-        Stage2Slot::Ready(new_idx)
+        entry.hot.stage2_idx = Some(new_idx);
+        Stage2Acquire::Ready(new_idx)
     }
 
     fn eval_syn_default_deny(
@@ -656,11 +666,7 @@ impl InspectionPipeline {
                 mode: RuleMode::Enforce,
                 matched_rule_id: None,
                 facts_requested: 0,
-                tls_has_ech: false,
-                dns_valid_proto: false,
-                fet_yes: false,
-                tcp_overlap: false,
-                dpi_truncated: false,
+                flags: DecisionFlags::EMPTY,
                 sni_hash: 0,
                 etld1_hash: 0,
                 dns_qname_hash: 0,

@@ -31,7 +31,8 @@
 use std::num::NonZeroUsize;
 
 use thunderwall_common::{
-    AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FLOW_STATE_ALLOW, Ipv4Cidr, Ipv6Cidr,
+    AllowFlowVal, AppProtoId, BlockFlowVal, CanonicalFlowKey, DomainHash, Etld1Hash,
+    FLOW_STATE_ALLOW, Ipv4Cidr, Ipv6Cidr, Ja4Hash, MonotonicSec,
 };
 use thunderwall_policy::{EstablishedFingerprint, LiveDataSetStore, PolicySnapshot};
 
@@ -97,10 +98,10 @@ pub const fn fingerprint_from_allow(entry: &AllowEntry) -> EstablishedFingerprin
         src_port: entry.key.ep0_port,
         dst_port: entry.key.ep1_port,
         vlan_id: entry.key.vlan_id,
-        sni_hash: entry.val.sni_hash,
-        etld1_hash: entry.val.etld1_hash,
-        ja4_hash: entry.val.ja4_hash,
-        app_proto_id: entry.val.app_proto_id,
+        sni_hash: DomainHash::new(entry.val.sni_hash),
+        etld1_hash: Etld1Hash::new(entry.val.etld1_hash),
+        ja4_hash: Ja4Hash::new(entry.val.ja4_hash),
+        app_proto_id: AppProtoId::from_u16(entry.val.app_proto_id),
     }
 }
 
@@ -157,7 +158,9 @@ pub fn run_eviction_scan_with_datasets(
     let expire_sec = if block_ttl_sec == 0 {
         0
     } else {
-        now_sec.saturating_add(block_ttl_sec)
+        MonotonicSec::new(now_sec)
+            .saturating_add(block_ttl_sec)
+            .raw()
     };
 
     loop {
@@ -265,7 +268,9 @@ pub fn run_stage0_dataset_eviction_scan(
     let expire_sec = if block_ttl_sec == 0 {
         0
     } else {
-        now_sec.saturating_add(block_ttl_sec)
+        MonotonicSec::new(now_sec)
+            .saturating_add(block_ttl_sec)
+            .raw()
     };
 
     loop {

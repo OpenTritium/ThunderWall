@@ -12,8 +12,8 @@ use thunderwall_api::{OverrideTarget as ApiOverrideTarget, ValidatedOverride};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
     Action, ControlPlaneHook, DataSetDelta, DataSetEntry, DataSetKind, EngineState,
-    FirewallControlClient, FlowOverrideRequest, HookError, PortRange, Rule, RuleMode,
-    RuleSetSnapshot, StatusRequest, ThunderwallRpcService, build_router_for_service,
+    FirewallControlClient, FlowOverrideRequest, HookError, HookErrorCode, PortRange, Rule,
+    RuleMode, RuleSetSnapshot, StatusRequest, ThunderwallRpcService, build_router_for_service,
 };
 use tokio::sync::oneshot;
 
@@ -225,14 +225,30 @@ fn sample_delta(set_id: &str, keys: &[&str], deletes: &[&str]) -> DataSetDelta {
 
 #[test]
 fn hook_error_display_and_error_trait() {
-    let both = HookError::new("EBPF_MAP_FULL", "hash map exhausted");
-    assert_eq!(both.code, "EBPF_MAP_FULL");
+    let both = HookError::new(HookErrorCode::DataPlaneError, "hash map exhausted");
+    assert_eq!(both.code, HookErrorCode::DataPlaneError);
+    assert_eq!(both.code.as_str(), "DATA_PLANE_ERROR");
     assert_eq!(both.detail, "hash map exhausted");
-    assert_eq!(both.to_string(), "EBPF_MAP_FULL: hash map exhausted");
+    assert_eq!(both.to_string(), "DATA_PLANE_ERROR: hash map exhausted");
     let _: &dyn std::error::Error = &both;
 
-    assert_eq!(HookError::new("", "detail only").to_string(), "detail only");
-    assert_eq!(HookError::new("ONLY_CODE", "").to_string(), "ONLY_CODE");
+    assert_eq!(
+        HookError::new(HookErrorCode::Unavailable, "").to_string(),
+        "UNAVAILABLE"
+    );
+    for (code, wire) in [
+        (HookErrorCode::InvalidArgument, "INVALID_ARGUMENT"),
+        (HookErrorCode::DataPlaneError, "DATA_PLANE_ERROR"),
+        (HookErrorCode::Unavailable, "UNAVAILABLE"),
+        (HookErrorCode::DeadlineExceeded, "DEADLINE_EXCEEDED"),
+        (HookErrorCode::Unimplemented, "UNIMPLEMENTED"),
+        (HookErrorCode::FailedPrecondition, "FAILED_PRECONDITION"),
+        (HookErrorCode::PermissionDenied, "PERMISSION_DENIED"),
+        (HookErrorCode::Internal, "INTERNAL"),
+    ] {
+        assert_eq!(code.as_str(), wire);
+        assert_eq!(code.to_string(), wire);
+    }
 }
 
 #[tokio::test]
@@ -469,9 +485,18 @@ async fn hook_errors_preserve_lkg_state_and_validation_skips_hook() {
     let lkg_snapshot = seed_lkg_state(&control, &server.state).await;
     assert_invalid_inputs_skip_hook(&control, &hook).await;
 
-    hook.set_policy_result(Err(HookError::new("BPF_REJECTED", "verifier failure")));
-    hook.set_patch_result(Err(HookError::new("MAP_FULL", "dataset map capacity")));
-    hook.set_override_result(Err(HookError::new("MAP_IO", "override map busy")));
+    hook.set_policy_result(Err(HookError::new(
+        HookErrorCode::DataPlaneError,
+        "verifier failure",
+    )));
+    hook.set_patch_result(Err(HookError::new(
+        HookErrorCode::Unavailable,
+        "dataset map capacity",
+    )));
+    hook.set_override_result(Err(HookError::new(
+        HookErrorCode::DeadlineExceeded,
+        "override map busy",
+    )));
 
     let nack_policy = control
         .apply_rule_set(RuleSetSnapshot {
@@ -486,7 +511,7 @@ async fn hook_errors_preserve_lkg_state_and_validation_skips_hook() {
     assert!(!nack_policy.accepted);
     assert_eq!(nack_policy.active_version, "lkg-v1");
     assert_eq!(nack_policy.generation, 1);
-    assert_eq!(nack_policy.error_code, "BPF_REJECTED");
+    assert_eq!(nack_policy.error_code, "DATA_PLANE_ERROR");
     assert_eq!(nack_policy.error_detail, "verifier failure");
     assert_eq!(nack_policy.evicted_flows, 0);
     assert_eq!(server.state.active_policy_version(), "lkg-v1");
@@ -510,7 +535,7 @@ async fn hook_errors_preserve_lkg_state_and_validation_skips_hook() {
     assert_eq!(nack_patch_existing.revision, 1);
     assert_eq!(nack_patch_existing.applied_upserts, 0);
     assert_eq!(nack_patch_existing.applied_deletes, 0);
-    assert!(nack_patch_existing.error_detail.contains("MAP_FULL"));
+    assert!(nack_patch_existing.error_detail.contains("UNAVAILABLE"));
     assert!(
         nack_patch_existing
             .error_detail
@@ -535,7 +560,7 @@ async fn hook_errors_preserve_lkg_state_and_validation_skips_hook() {
     assert!(!nack_override.accepted);
     assert_eq!(nack_override.override_id, 0);
     assert_eq!(nack_override.expire_unix_sec, 0);
-    assert!(nack_override.error_detail.contains("MAP_IO"));
+    assert!(nack_override.error_detail.contains("DEADLINE_EXCEEDED"));
     assert!(nack_override.error_detail.contains("override map busy"));
     assert_eq!(server.state.override_count(), 1);
 

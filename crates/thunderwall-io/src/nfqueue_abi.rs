@@ -6,6 +6,7 @@
 //! - `nlattr` records are padded to 4-byte alignment.
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 /// `NETLINK_NETFILTER` protocol number (`<linux/netlink.h>`).
 pub const NETLINK_NETFILTER: i32 = 12;
@@ -97,21 +98,17 @@ pub const DEFAULT_NFQ_COPY_RANGE: u32 = 0xFFFF;
 /// Default per-queue kernel backlog before fail-open / drop kicks in.
 pub const DEFAULT_NFQ_QUEUE_MAXLEN: u32 = 4_096;
 /// Default netlink socket receive buffer (4 MiB, best-effort).
-pub const DEFAULT_NFQ_RCVBUF_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_NFQ_RCVBUF_BYTES: u32 = 4 * 1024 * 1024;
 
-/// Validation error for [`NfqueueConfig`].
+/// Encoding error for `NFQUEUE` netlink messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NfqueueConfigError {
-    ZeroCopyRange,
-    ZeroQueueMaxlen,
     BufferTooSmall,
 }
 
 impl fmt::Display for NfqueueConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ZeroCopyRange => f.write_str("NFQUEUE copy_range must be > 0"),
-            Self::ZeroQueueMaxlen => f.write_str("NFQUEUE queue_maxlen must be > 0"),
             Self::BufferTooSmall => f.write_str("NFQUEUE netlink encode buffer is too small"),
         }
     }
@@ -123,37 +120,38 @@ impl std::error::Error for NfqueueConfigError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NfqueueConfig {
     pub queue_num: u16,
-    pub copy_range: u32,
-    pub queue_maxlen: u32,
+    pub copy_range: NonZeroU32,
+    pub queue_maxlen: NonZeroU32,
     pub fail_open: bool,
-    pub rcvbuf_bytes: usize,
+    pub rcvbuf_bytes: NonZeroU32,
 }
 
 impl NfqueueConfig {
-    /// Creates a configuration for `queue_num` with safe defaults.
+    /// Creates a configuration for `queue_num` with safe non-zero defaults.
     #[inline]
     pub const fn new(queue_num: u16, fail_open: bool) -> Self {
         Self {
             queue_num,
-            copy_range: DEFAULT_NFQ_COPY_RANGE,
-            queue_maxlen: DEFAULT_NFQ_QUEUE_MAXLEN,
+            copy_range: const {
+                match NonZeroU32::new(DEFAULT_NFQ_COPY_RANGE) {
+                    Some(v) => v,
+                    None => panic!("DEFAULT_NFQ_COPY_RANGE must be non-zero"),
+                }
+            },
+            queue_maxlen: const {
+                match NonZeroU32::new(DEFAULT_NFQ_QUEUE_MAXLEN) {
+                    Some(v) => v,
+                    None => panic!("DEFAULT_NFQ_QUEUE_MAXLEN must be non-zero"),
+                }
+            },
             fail_open,
-            rcvbuf_bytes: DEFAULT_NFQ_RCVBUF_BYTES,
+            rcvbuf_bytes: const {
+                match NonZeroU32::new(DEFAULT_NFQ_RCVBUF_BYTES) {
+                    Some(v) => v,
+                    None => panic!("DEFAULT_NFQ_RCVBUF_BYTES must be non-zero"),
+                }
+            },
         }
-    }
-
-    /// Validates configuration invariants before issuing netlink syscalls.
-    ///
-    /// # Errors
-    /// Returns [`NfqueueConfigError`] when `copy_range` or `queue_maxlen` is zero.
-    pub const fn validate(&self) -> Result<(), NfqueueConfigError> {
-        if self.copy_range == 0 {
-            return Err(NfqueueConfigError::ZeroCopyRange);
-        }
-        if self.queue_maxlen == 0 {
-            return Err(NfqueueConfigError::ZeroQueueMaxlen);
-        }
-        Ok(())
     }
 }
 
@@ -283,18 +281,17 @@ pub fn encode_unbind_msg(
 /// delivery unless GSO is explicitly disabled on the interface.
 ///
 /// # Errors
-/// Returns [`NfqueueConfigError`] when `cfg` is invalid or `buf.len() < 64`.
+/// Returns [`NfqueueConfigError::BufferTooSmall`] if `buf.len() < 64`.
 pub fn encode_config_msg(
     buf: &mut [u8],
-    cfg: &NfqueueConfig,
+    cfg: NfqueueConfig,
     seq: u32,
 ) -> Result<usize, NfqueueConfigError> {
-    cfg.validate()?;
     if buf.len() < MIN_CONFIG_BUF_LEN {
         return Err(NfqueueConfigError::BufferTooSmall);
     }
     let mut params = [0u8; 5];
-    params[0..4].copy_from_slice(&cfg.copy_range.to_be_bytes());
+    params[0..4].copy_from_slice(&cfg.copy_range.get().to_be_bytes());
     params[4] = NFQNL_COPY_PACKET;
 
     let mut off = NLMSG_HDRLEN + NFGENMSG_LEN;
@@ -303,7 +300,7 @@ pub fn encode_config_msg(
         buf,
         off,
         NFQA_CFG_QUEUE_MAXLEN,
-        &cfg.queue_maxlen.to_be_bytes(),
+        &cfg.queue_maxlen.get().to_be_bytes(),
     );
     let flag_val: u32 = if cfg.fail_open {
         NFQA_CFG_F_FAIL_OPEN
@@ -506,17 +503,21 @@ mod tests {
     }
 
     #[test]
-    fn config_validation_and_message_encoders_match_kernel_layout() {
-        let mut bad = NfqueueConfig::new(7, true);
-        bad.copy_range = 0;
-        assert_eq!(bad.validate(), Err(NfqueueConfigError::ZeroCopyRange));
-        bad.copy_range = 1500;
-        bad.queue_maxlen = 0;
-        assert_eq!(bad.validate(), Err(NfqueueConfigError::ZeroQueueMaxlen));
+    fn config_defaults_and_message_encoders_match_kernel_layout() {
+        let defaults = NfqueueConfig::new(7, true);
+        assert_eq!(defaults.queue_num, 7);
+        assert_eq!(defaults.copy_range.get(), DEFAULT_NFQ_COPY_RANGE);
+        assert_eq!(defaults.queue_maxlen.get(), DEFAULT_NFQ_QUEUE_MAXLEN);
+        assert_eq!(defaults.rcvbuf_bytes.get(), DEFAULT_NFQ_RCVBUF_BYTES);
+        assert!(defaults.fail_open);
 
         let mut small = [0u8; 16];
         assert_eq!(
             encode_bind_msg(&mut small, 1, 1),
+            Err(NfqueueConfigError::BufferTooSmall)
+        );
+        assert_eq!(
+            encode_config_msg(&mut small, defaults, 1),
             Err(NfqueueConfigError::BufferTooSmall)
         );
         assert_eq!(
@@ -545,7 +546,7 @@ mod tests {
         assert_eq!(buf[24], NFQNL_CFG_CMD_UNBIND);
 
         let cfg = NfqueueConfig::new(3, true);
-        let cfg_len = encode_config_msg(&mut buf, &cfg, 13).unwrap();
+        let cfg_len = encode_config_msg(&mut buf, cfg, 13).unwrap();
         assert_eq!(cfg_len, 56);
         assert_eq!(
             u32::from_be_bytes([buf[24], buf[25], buf[26], buf[27]]),

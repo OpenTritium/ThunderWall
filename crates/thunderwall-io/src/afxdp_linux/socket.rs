@@ -10,7 +10,7 @@ use super::netdev::if_nametoindex;
 use super::umem::{MmapRing, UmemRegion};
 use super::{getsockopt_mmap_offsets, setsockopt};
 use crate::afxdp_abi::{
-    AF_XDP, AfXdpConfig, SockaddrXdp, XDP_PGOFF_RX_RING, XDP_PGOFF_TX_RING, XDP_RX_RING,
+    AF_XDP, SockaddrXdp, ValidatedAfXdpConfig, XDP_PGOFF_RX_RING, XDP_PGOFF_TX_RING, XDP_RX_RING,
     XDP_SHARED_UMEM, XDP_TX_RING, XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING,
     XDP_UMEM_PGOFF_COMPLETION_RING, XDP_UMEM_PGOFF_FILL_RING, XDP_UMEM_REG, XDP_USE_NEED_WAKEUP,
     XdpDesc, XdpUmemReg,
@@ -43,12 +43,10 @@ impl AfXdpSocket {
     pub fn bind(
         ifname: &str,
         queue_id: u32,
-        cfg: &AfXdpConfig,
+        cfg: &ValidatedAfXdpConfig,
         umem: Arc<UmemRegion>,
         shared_umem_fd: Option<RawFd>,
     ) -> io::Result<Self> {
-        cfg.validate()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let ifindex = if_nametoindex(ifname)?;
 
         // SAFETY: Standard POSIX socket creation for `AF_XDP`.
@@ -78,7 +76,8 @@ impl AfXdpSocket {
                 .map_err(|e| io::Error::new(e.kind(), format!("{tag} XDP_UMEM_REG: {e}")))?;
         }
 
-        let depth = cfg.ring_depth;
+        let ring_depth = cfg.ring_depth();
+        let depth = ring_depth.get();
         setsockopt(sock_fd, XDP_UMEM_FILL_RING, &depth)
             .map_err(|e| io::Error::new(e.kind(), format!("{tag} XDP_UMEM_FILL_RING: {e}")))?;
         setsockopt(sock_fd, XDP_UMEM_COMPLETION_RING, &depth).map_err(|e| {
@@ -91,14 +90,19 @@ impl AfXdpSocket {
 
         let offsets = getsockopt_mmap_offsets(sock_fd)
             .map_err(|e| io::Error::new(e.kind(), format!("{tag} XDP_MMAP_OFFSETS: {e}")))?;
-        let fill = MmapRing::mmap_socket_ring(sock_fd, XDP_UMEM_PGOFF_FILL_RING, depth, offsets.fr)
-            .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap fill: {e}")))?;
-        let comp =
-            MmapRing::mmap_socket_ring(sock_fd, XDP_UMEM_PGOFF_COMPLETION_RING, depth, offsets.cr)
-                .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap comp: {e}")))?;
-        let rx = MmapRing::mmap_socket_ring(sock_fd, XDP_PGOFF_RX_RING, depth, offsets.rx)
+        let fill =
+            MmapRing::mmap_socket_ring(sock_fd, XDP_UMEM_PGOFF_FILL_RING, ring_depth, offsets.fr)
+                .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap fill: {e}")))?;
+        let comp = MmapRing::mmap_socket_ring(
+            sock_fd,
+            XDP_UMEM_PGOFF_COMPLETION_RING,
+            ring_depth,
+            offsets.cr,
+        )
+        .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap comp: {e}")))?;
+        let rx = MmapRing::mmap_socket_ring(sock_fd, XDP_PGOFF_RX_RING, ring_depth, offsets.rx)
             .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap rx: {e}")))?;
-        let tx = MmapRing::mmap_socket_ring(sock_fd, XDP_PGOFF_TX_RING, depth, offsets.tx)
+        let tx = MmapRing::mmap_socket_ring(sock_fd, XDP_PGOFF_TX_RING, ring_depth, offsets.tx)
             .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap tx: {e}")))?;
 
         // On Linux 6.12 `net/xdp/xsk.c`, `XDP_SHARED_UMEM` inherits copy/need-wakeup mode
@@ -106,7 +110,7 @@ impl AfXdpSocket {
         let (flags, umem_fd_arg) = if let Some(primary_fd) = shared_umem_fd {
             (XDP_SHARED_UMEM, primary_fd.cast_unsigned())
         } else {
-            (cfg.bind_mode.sxdp_flag() | XDP_USE_NEED_WAKEUP, 0)
+            (cfg.bind_mode().sxdp_flag() | XDP_USE_NEED_WAKEUP, 0)
         };
         let addr = SockaddrXdp::new(flags, ifindex, queue_id, umem_fd_arg);
         // SAFETY: `addr` is a properly initialized `struct sockaddr_xdp` matching kernel ABI.

@@ -50,5 +50,6 @@ pub use transport::{build_router, build_router_for_service, serve_uds};
 #[cfg(feature = "server")]
 pub use types::{
     BindMode, BindValidationError, ControlPlaneHook, DEFAULT_ENGINE_VERSION,
-    DEFAULT_EVENT_CHANNEL_CAPACITY, HookError, MAX_OVERRIDE_TTL_SEC, PatchHookResult,
+    DEFAULT_EVENT_CHANNEL_CAPACITY, HookError, HookErrorCode, MAX_OVERRIDE_TTL_SEC,
+    PatchHookResult,
 };

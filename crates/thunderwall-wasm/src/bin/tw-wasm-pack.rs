@@ -15,11 +15,13 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
-use thunderwall_wasm::{PluginFilter, SandboxConfig, WasmPluginRuntime};
+use thunderwall_wasm::{
+    PluginFilter, PluginName, SandboxConfig, WasmFuel, WasmMemoryLimit, WasmPluginRuntime,
+};
 
-const DEFAULT_FUEL: u64 = 50_000;
-const DEFAULT_MAX_MEM_KIB: usize = 256;
-const MIN_MAX_MEM_KIB: usize = 64;
+const DEFAULT_FUEL: u64 = WasmFuel::DEFAULT.get();
+const DEFAULT_MAX_MEM_KIB: usize = WasmMemoryLimit::DEFAULT.get() / 1024;
+const MIN_MAX_MEM_KIB: usize = WasmMemoryLimit::MIN.get() / 1024;
 const MANIFEST_NAME: &str = "manifest.sha256";
 
 #[derive(Debug, Parser)]
@@ -51,10 +53,17 @@ struct RuntimeArgs {
 }
 
 impl RuntimeArgs {
-    fn max_mem_bytes(&self) -> Result<usize, String> {
-        self.max_mem_kib
+    fn fuel(&self) -> Result<WasmFuel, String> {
+        WasmFuel::new(self.fuel).ok_or_else(|| "--fuel must be >= 1".to_owned())
+    }
+
+    fn max_mem_bytes(&self) -> Result<WasmMemoryLimit, String> {
+        let bytes = self
+            .max_mem_kib
             .checked_mul(1024)
-            .ok_or_else(|| "--max-mem-kib overflow".to_owned())
+            .ok_or_else(|| "--max-mem-kib overflow".to_owned())?;
+        WasmMemoryLimit::new(bytes)
+            .ok_or_else(|| format!("--max-mem-kib must be >= {MIN_MAX_MEM_KIB}"))
     }
 }
 
@@ -139,8 +148,8 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 fn run_build(
     input_dir: &Path,
     out_dir: &Path,
-    fuel: u64,
-    max_mem_bytes: usize,
+    fuel: WasmFuel,
+    max_mem_bytes: WasmMemoryLimit,
     emit_wasm: bool,
 ) -> Result<(), String> {
     let mut sources: Vec<PathBuf> = Vec::new();
@@ -194,6 +203,8 @@ fn run_build(
                 input_dir.display()
             ));
         }
+        let plugin_name = PluginName::new(stem.as_str())
+            .map_err(|err| format!("invalid plugin name for {}: {err}", src.display()))?;
         let raw = fs::read(src).map_err(|err| format!("read {}: {err}", src.display()))?;
         let wasm_bytes = match src.extension().and_then(|e| e.to_str()) {
             Some("wat") => wat::parse_bytes(&raw)
@@ -208,7 +219,7 @@ fn run_build(
             .map_err(|err| format!("compile {}: {err}", src.display()))?;
         // Validate roundtrip deserialization and ABI v1 instantiation before writing artifacts.
         // SAFETY: `cwasm` was just produced in-process by `rt.precompile_to_cwasm`.
-        let compiled = unsafe { rt.load_cwasm(&stem, &cwasm) }
+        let compiled = unsafe { rt.load_cwasm(plugin_name, &cwasm) }
             .map_err(|err| format!("reload {}: {err}", src.display()))?;
         let _inst = compiled
             .instantiate(&rt, filter.clone())
@@ -236,7 +247,7 @@ fn run_build(
     Ok(())
 }
 
-fn run_verify(dir: &Path, fuel: u64, max_mem_bytes: usize) -> Result<(), String> {
+fn run_verify(dir: &Path, fuel: WasmFuel, max_mem_bytes: WasmMemoryLimit) -> Result<(), String> {
     let manifest_path = dir.join(MANIFEST_NAME);
     let text = fs::read_to_string(&manifest_path)
         .map_err(|err| format!("read {}: {err}", manifest_path.display()))?;
@@ -287,8 +298,10 @@ fn run_verify(dir: &Path, fuel: u64, max_mem_bytes: usize) -> Result<(), String>
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(file_name);
+        let plugin_name = PluginName::new(stem)
+            .map_err(|err| format!("invalid plugin name for {file_name}: {err}"))?;
         // SAFETY: Operator invoked `verify` on a local manifest-verified `.cwasm` bundle.
-        let compiled = unsafe { rt.load_cwasm(stem, &bytes) }
+        let compiled = unsafe { rt.load_cwasm(plugin_name, &bytes) }
             .map_err(|err| format!("deserialize {file_name}: {err}"))?;
         let _inst = compiled
             .instantiate(&rt, filter.clone())
@@ -317,12 +330,16 @@ fn main() -> ExitCode {
             out_dir,
             runtime,
             emit_wasm,
-        } => runtime.max_mem_bytes().and_then(|max_mem_bytes| {
-            run_build(&input_dir, &out_dir, runtime.fuel, max_mem_bytes, emit_wasm)
-        }),
+        } => runtime
+            .fuel()
+            .and_then(|fuel| runtime.max_mem_bytes().map(|mem| (fuel, mem)))
+            .and_then(|(fuel, max_mem_bytes)| {
+                run_build(&input_dir, &out_dir, fuel, max_mem_bytes, emit_wasm)
+            }),
         Command::Verify { dir, runtime } => runtime
-            .max_mem_bytes()
-            .and_then(|max_mem_bytes| run_verify(&dir, runtime.fuel, max_mem_bytes)),
+            .fuel()
+            .and_then(|fuel| runtime.max_mem_bytes().map(|mem| (fuel, mem)))
+            .and_then(|(fuel, max_mem_bytes)| run_verify(&dir, fuel, max_mem_bytes)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -357,10 +374,10 @@ mod tests {
             } => {
                 assert_eq!(input_dir, PathBuf::from("/in"));
                 assert_eq!(out_dir, PathBuf::from("/out"));
-                assert_eq!(runtime.fuel, DEFAULT_FUEL);
+                assert_eq!(runtime.fuel().expect("fuel").get(), DEFAULT_FUEL);
                 assert_eq!(runtime.max_mem_kib, DEFAULT_MAX_MEM_KIB);
                 assert_eq!(
-                    runtime.max_mem_bytes().expect("bytes"),
+                    runtime.max_mem_bytes().expect("bytes").get(),
                     DEFAULT_MAX_MEM_KIB * 1024
                 );
                 assert!(!emit_wasm);
@@ -386,9 +403,9 @@ mod tests {
             Command::Build {
                 runtime, emit_wasm, ..
             } => {
-                assert_eq!(runtime.fuel, 1234);
+                assert_eq!(runtime.fuel().expect("fuel").get(), 1234);
                 assert_eq!(runtime.max_mem_kib, 128);
-                assert_eq!(runtime.max_mem_bytes().expect("bytes"), 128 * 1024);
+                assert_eq!(runtime.max_mem_bytes().expect("bytes").get(), 128 * 1024);
                 assert!(emit_wasm);
             }
             Command::Verify { .. } => panic!("expected build subcommand"),
@@ -402,7 +419,7 @@ mod tests {
         match cli.command {
             Command::Verify { dir, runtime } => {
                 assert_eq!(dir, PathBuf::from("/bundle"));
-                assert_eq!(runtime.fuel, DEFAULT_FUEL);
+                assert_eq!(runtime.fuel().expect("fuel").get(), DEFAULT_FUEL);
                 assert_eq!(runtime.max_mem_kib, DEFAULT_MAX_MEM_KIB);
             }
             Command::Build { .. } => panic!("expected verify subcommand"),
@@ -421,9 +438,9 @@ mod tests {
         .expect("parse verify min bounds");
         match cli.command {
             Command::Verify { runtime, .. } => {
-                assert_eq!(runtime.fuel, 1);
+                assert_eq!(runtime.fuel().expect("fuel").get(), 1);
                 assert_eq!(runtime.max_mem_kib, 64);
-                assert_eq!(runtime.max_mem_bytes().expect("bytes"), 64 * 1024);
+                assert_eq!(runtime.max_mem_bytes().expect("bytes").get(), 64 * 1024);
             }
             Command::Build { .. } => panic!("expected verify subcommand"),
         }

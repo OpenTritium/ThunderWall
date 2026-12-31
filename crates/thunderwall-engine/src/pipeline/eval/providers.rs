@@ -20,7 +20,7 @@ use thunderwall_dpi::{AppPluginInput, AppPluginStatus, DnsEntry, classify_fet};
 use thunderwall_policy::FactEnsureOutcome;
 
 use super::{EvalRunner, PassFlags, QuicPhase};
-use crate::pipeline::fact_view::{DnsView, LiveFactView, copy_tls_fields_to_view};
+use crate::pipeline::fact_view::{DnsView, FactFlags, LiveFactView, copy_tls_fields_to_view};
 use crate::pipeline::quic::capture_client_initial_meta;
 
 impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
@@ -58,8 +58,8 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         }
         if (missing & FACT_NDP) != 0 {
             v.ndp = parse_ndp(
-                self.pkt.ip_version,
-                self.pkt.ip_proto,
+                self.pkt.ip_version.as_u8(),
+                self.pkt.ip_proto.raw(),
                 self.meta.src_ip,
                 self.meta.dst_ip,
                 self.pkt.hop_limit,
@@ -138,7 +138,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                 }
                 TlsParseStatus::NeedMore => self.mark_need_more(pass, FACT_TLS),
                 TlsParseStatus::Truncated => {
-                    v.dpi_truncated = true;
+                    v.flags.set(FactFlags::DPI_TRUNCATED, true);
                     pass.newly_flagged_truncated = true;
                     provided |= FACT_DPI_TRUNCATED | FACT_TLS;
                 }
@@ -146,9 +146,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             }
         }
         if (want & FACT_QUIC) != 0 {
-            v.quic_is_quic = false;
-            v.quic_version = 0;
-            v.quic_is_0rtt = false;
+            v.quic.set_non_quic();
             provided |= FACT_QUIC;
         }
         provided
@@ -163,9 +161,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         self.state.quic_phase = QuicPhase::Done;
         if self.quic_ctx.is_none() {
             if (missing & FACT_QUIC) != 0 {
-                v.quic_is_quic = false;
-                v.quic_version = 0;
-                v.quic_is_0rtt = false;
+                v.quic.set_non_quic();
                 return FACT_QUIC;
             }
             return 0;
@@ -180,9 +176,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                 kind: QuicLongKind::ZeroRtt,
                 version,
             } => {
-                v.quic_is_quic = true;
-                v.quic_version = version.as_u32();
-                v.quic_is_0rtt = true;
+                v.quic.set_quic(version.as_u32(), true);
                 self.state.quic_phase = QuicPhase::ZeroRtt;
                 pass.need_more = true;
                 self.report.quic_0rtt_held += 1;
@@ -192,15 +186,11 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                 kind: QuicLongKind::Handshake | QuicLongKind::Retry,
                 version,
             } => {
-                v.quic_is_quic = true;
-                v.quic_version = version.as_u32();
-                v.quic_is_0rtt = false;
+                v.quic.set_quic(version.as_u32(), false);
                 FACT_QUIC
             }
             QuicPacketClass::ShortOrOther | QuicPacketClass::NotQuic => {
-                v.quic_is_quic = false;
-                v.quic_version = 0;
-                v.quic_is_0rtt = false;
+                v.quic.set_non_quic();
                 FACT_QUIC
             }
         }
@@ -217,16 +207,14 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             .quic_ctx
             .as_deref_mut()
             .expect("checked Some before handle_quic_initial");
-        v.quic_is_quic = true;
-        v.quic_version = version.as_u32();
-        v.quic_is_0rtt = false;
+        v.quic.set_quic(version.as_u32(), false);
         match ctx.ensure_quic_slot(self.pkt.flow_key, self.now_sec, self.report) {
             Ok((flow_idx, stage2_idx)) => {
                 self.state.quic_slot = Some((flow_idx, Some(stage2_idx)));
-                let reasm = &mut ctx.quic_reasms[stage2_idx.as_usize()];
+                let reasm = &mut ctx.stage2_slots[stage2_idx.as_usize()].quic_reasm;
                 match reasm.process_initial(payload, self.tls_scratch) {
                     QuicInitialOutcome::Complete(quic) => {
-                        v.quic_version = quic.version.as_u32();
+                        v.quic.version = quic.version.as_u32();
                         copy_tls_fields_to_view(
                             v,
                             quic.has_sni,
@@ -246,14 +234,14 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                         FACT_QUIC
                     }
                     QuicInitialOutcome::ZeroRtt => {
-                        v.quic_is_0rtt = true;
+                        v.quic.set_quic(version.as_u32(), true);
                         self.state.quic_phase = QuicPhase::ZeroRtt;
                         pass.need_more = true;
                         self.report.quic_0rtt_held += 1;
                         FACT_QUIC
                     }
                     QuicInitialOutcome::OverlapDetected => {
-                        v.tcp_overlap = true;
+                        v.flags.set(FactFlags::TCP_OVERLAP, true);
                         pass.newly_flagged_overlap = true;
                         if let Some(hdr) = parse_quic_long_header(payload) {
                             self.state.quic_meta = Some(capture_client_initial_meta(hdr, v));
@@ -261,7 +249,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                         FACT_TCP_OVERLAP | FACT_TLS | FACT_QUIC
                     }
                     QuicInitialOutcome::Truncated => {
-                        v.dpi_truncated = true;
+                        v.flags.set(FactFlags::DPI_TRUNCATED, true);
                         pass.newly_flagged_truncated = true;
                         if let Some(hdr) = parse_quic_long_header(payload) {
                             self.state.quic_meta = Some(capture_client_initial_meta(hdr, v));
@@ -278,15 +266,14 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                         FACT_QUIC
                     }
                     QuicInitialOutcome::NotQuic => {
-                        v.quic_is_quic = false;
-                        v.quic_version = 0;
+                        v.quic.set_non_quic();
                         FACT_QUIC
                     }
                 }
             }
             Err(flow_idx) => {
                 self.state.quic_slot = Some((flow_idx, None));
-                v.dpi_truncated = true;
+                v.flags.set(FactFlags::DPI_TRUNCATED, true);
                 pass.newly_flagged_truncated = true;
                 FACT_DPI_TRUNCATED | FACT_TLS | FACT_QUIC
             }
@@ -312,7 +299,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                 }
                 HttpParseStatus::NeedMore => self.mark_need_more(pass, FACT_HTTP),
                 HttpParseStatus::Truncated => {
-                    v.dpi_truncated = true;
+                    v.flags.set(FactFlags::DPI_TRUNCATED, true);
                     pass.newly_flagged_truncated = true;
                     provided |= FACT_DPI_TRUNCATED | FACT_HTTP;
                 }
@@ -320,7 +307,8 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             }
         }
         if (missing & FACT_FET) != 0 {
-            v.fet_yes = classify_fet(payload).is_fully_encrypted;
+            v.flags
+                .set(FactFlags::FET_YES, classify_fet(payload).is_fully_encrypted);
             provided |= FACT_FET;
         }
         if (missing & FACT_SSH) != 0 {
@@ -351,56 +339,69 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             provided |= FACT_OPENVPN;
         }
         if (missing & FACT_PLUGIN) != 0 {
-            if let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() {
-                let input = AppPluginInput {
-                    src_port: self.meta.src_port,
-                    dst_port: self.meta.dst_port,
-                    ip_proto: self.meta.ip_proto,
-                    ip_version: self.meta.ip_version,
-                    is_reverse: !self.pkt.is_forward,
-                    call_index: 0,
-                };
-                match dispatcher.inspect_packet(self.spec.flow_slot, &input, payload) {
-                    (AppPluginStatus::Matched, facts) => {
-                        v.plugin = Some(facts);
-                        provided |= FACT_PLUGIN;
-                    }
-                    (AppPluginStatus::NeedMore, _) if is_tcp && !self.spec.truncated => {
-                        self.mark_need_more(pass, FACT_PLUGIN);
-                    }
-                    _ => {
-                        v.plugin = None;
-                        provided |= FACT_PLUGIN;
-                    }
-                }
-            } else {
-                v.plugin = None;
-                provided |= FACT_PLUGIN;
-            }
+            provided |= self.provide_plugin_fact(is_tcp, payload, v, pass);
         }
         if (missing & (FACT_DNS_CACHE_HIT | FACT_DNS_MISMATCH)) != 0 {
             if let Some(entry) = dns_entry {
-                v.dns_cache_hit = true;
+                v.flags.set(FactFlags::DNS_CACHE_HIT, true);
                 provided |= FACT_DNS_CACHE_HIT;
                 let domain = v.tls_sni().or_else(|| v.http.and_then(|h| h.host));
                 if let Some(dom) = domain {
                     let d_hash = DomainHash::from_domain(dom);
                     let e_hash = Etld1Hash::from_domain(dom);
-                    v.dns_mismatch = d_hash != entry.domain_hash && e_hash != entry.etld1_hash;
+                    v.flags.set(
+                        FactFlags::DNS_MISMATCH,
+                        d_hash != entry.domain_hash && e_hash != entry.etld1_hash,
+                    );
                     provided |= FACT_DNS_MISMATCH;
                 } else if !pass.need_more {
-                    v.dns_mismatch = false;
+                    v.flags.set(FactFlags::DNS_MISMATCH, false);
                     provided |= FACT_DNS_MISMATCH;
                 } else if !self.pending_suppressed(pass) {
                     pass.pending_facts |= FACT_DNS_MISMATCH;
                 }
             } else {
-                v.dns_cache_hit = false;
-                v.dns_mismatch = false;
+                v.flags.set(FactFlags::DNS_CACHE_HIT, false);
+                v.flags.set(FactFlags::DNS_MISMATCH, false);
                 provided |= FACT_DNS_CACHE_HIT | FACT_DNS_MISMATCH;
             }
         }
         provided
+    }
+
+    fn provide_plugin_fact(
+        &mut self,
+        is_tcp: bool,
+        payload: &[u8],
+        v: &mut LiveFactView<'a, '_>,
+        pass: &mut PassFlags,
+    ) -> u32 {
+        let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() else {
+            v.plugin = None;
+            return FACT_PLUGIN;
+        };
+        let input = AppPluginInput {
+            src_port: self.meta.src_port,
+            dst_port: self.meta.dst_port,
+            ip_proto: self.meta.ip_proto,
+            ip_version: self.meta.ip_version,
+            is_reverse: !self.pkt.is_forward,
+            call_index: 0,
+        };
+        match dispatcher.inspect_packet(self.spec.flow_slot, &input, payload) {
+            (AppPluginStatus::Matched, facts) => {
+                v.plugin = Some(facts);
+                FACT_PLUGIN
+            }
+            (AppPluginStatus::NeedMore, _) if is_tcp && !self.spec.truncated => {
+                self.mark_need_more(pass, FACT_PLUGIN);
+                0
+            }
+            _ => {
+                v.plugin = None;
+                FACT_PLUGIN
+            }
+        }
     }
 }
 

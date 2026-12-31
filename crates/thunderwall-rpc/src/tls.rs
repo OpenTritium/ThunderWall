@@ -39,13 +39,31 @@ pub struct TlsServerConfig {
     pub reload_interval: Duration,
 }
 
+/// Paired client certificate and private key PEM paths for mutual TLS authentication.
+///
+/// Pairing both paths makes it impossible to configure only one half of an mTLS identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientCertKeyPair {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+}
+
+impl ClientCertKeyPair {
+    /// Creates a paired client certificate and private key path descriptor.
+    pub fn new(cert_path: PathBuf, key_path: PathBuf) -> Self {
+        Self {
+            cert_path,
+            key_path,
+        }
+    }
+}
+
 /// Client-side TLS / optional mTLS configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsClientConfig {
     pub ca_path: PathBuf,
     pub server_name: Option<String>,
-    pub client_cert_path: Option<PathBuf>,
-    pub client_key_path: Option<PathBuf>,
+    pub client_auth: Option<ClientCertKeyPair>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,7 +281,7 @@ struct ClientFingerprints {
 fn build_client_config_from_bytes(
     cfg: &TlsClientConfig,
     ca_bytes: &[u8],
-    client_creds: Option<(&Path, &[u8], &Path, &[u8])>,
+    client_creds: Option<(&ClientCertKeyPair, &[u8], &[u8])>,
 ) -> Result<(Arc<rustls::ClientConfig>, ClientFingerprints), String> {
     let ca_certs = parse_certs(ca_bytes, &cfg.ca_path)?;
     let mut roots = RootCertStore::empty();
@@ -279,9 +297,9 @@ fn build_client_config_from_bytes(
         .with_root_certificates(roots);
 
     let (mut client_cfg, cert_fp, key_fp) = match client_creds {
-        Some((cert_path, cert_bytes, key_path, key_bytes)) => {
-            let certs = parse_certs(cert_bytes, cert_path)?;
-            let key = parse_private_key(key_bytes, key_path)?;
+        Some((pair, cert_bytes, key_bytes)) => {
+            let certs = parse_certs(cert_bytes, &pair.cert_path)?;
+            let key = parse_private_key(key_bytes, &pair.key_path)?;
             let built = builder
                 .with_client_auth_cert(certs, key)
                 .map_err(|err| format!("invalid client cert/key pair: {err}"))?;
@@ -304,14 +322,15 @@ fn build_client_config_from_bytes(
 
 type ClientPemPair = (Vec<u8>, Vec<u8>);
 
-fn read_client_credentials(cfg: &TlsClientConfig) -> Result<Option<ClientPemPair>, String> {
-    match (&cfg.client_cert_path, &cfg.client_key_path) {
-        (Some(cert_path), Some(key_path)) => Ok(Some((
-            read_bytes(cert_path, "client cert")?,
-            read_bytes(key_path, "client key")?,
+fn read_client_credentials(
+    client_auth: Option<&ClientCertKeyPair>,
+) -> Result<Option<ClientPemPair>, String> {
+    match client_auth {
+        Some(pair) => Ok(Some((
+            read_bytes(&pair.cert_path, "client cert")?,
+            read_bytes(&pair.key_path, "client key")?,
         ))),
-        (None, None) => Ok(None),
-        _ => Err("client cert path and client key path must be configured together".to_owned()),
+        None => Ok(None),
     }
 }
 
@@ -319,13 +338,9 @@ fn build_client_config(
     cfg: &TlsClientConfig,
 ) -> Result<(Arc<rustls::ClientConfig>, ClientFingerprints), String> {
     let ca_bytes = read_bytes(&cfg.ca_path, "CA cert")?;
-    let client_bytes = read_client_credentials(cfg)?;
-    let client_creds = match (
-        cfg.client_cert_path.as_deref(),
-        cfg.client_key_path.as_deref(),
-        client_bytes.as_ref(),
-    ) {
-        (Some(cp), Some(kp), Some((cb, kb))) => Some((cp, cb.as_slice(), kp, kb.as_slice())),
+    let client_bytes = read_client_credentials(cfg.client_auth.as_ref())?;
+    let client_creds = match (cfg.client_auth.as_ref(), client_bytes.as_ref()) {
+        (Some(pair), Some((cb, kb))) => Some((pair, cb.as_slice(), kb.as_slice())),
         _ => None,
     };
     build_client_config_from_bytes(cfg, &ca_bytes, client_creds)
@@ -372,7 +387,7 @@ impl HotReloadClientTls {
     /// Returns an error if the updated PEM bundle cannot be loaded or validated.
     pub fn reload_if_changed(&self) -> Result<bool, String> {
         let ca_bytes = read_bytes(&self.cfg.ca_path, "CA cert")?;
-        let client_bytes = read_client_credentials(&self.cfg)?;
+        let client_bytes = read_client_credentials(self.cfg.client_auth.as_ref())?;
         let next_fp = ClientFingerprints {
             ca: fingerprint_bytes(&ca_bytes),
             cert: client_bytes.as_ref().map(|(c, _)| fingerprint_bytes(c)),
@@ -384,12 +399,8 @@ impl HotReloadClientTls {
                 return Ok(false);
             }
         }
-        let client_creds = match (
-            self.cfg.client_cert_path.as_deref(),
-            self.cfg.client_key_path.as_deref(),
-            client_bytes.as_ref(),
-        ) {
-            (Some(cp), Some(kp), Some((cb, kb))) => Some((cp, cb.as_slice(), kp, kb.as_slice())),
+        let client_creds = match (self.cfg.client_auth.as_ref(), client_bytes.as_ref()) {
+            (Some(pair), Some((cb, kb))) => Some((pair, cb.as_slice(), kb.as_slice())),
             _ => None,
         };
         let (config, verified_fp) =

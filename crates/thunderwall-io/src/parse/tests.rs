@@ -154,15 +154,18 @@ fn ipv4_tcp_valid_checksum_and_canonical_key() {
     assert_ne!(p1.is_forward, p2.is_forward);
     assert!(p1.csum_valid);
     assert!(p2.csum_valid);
-    assert_eq!(p1.ip_version, 4);
-    assert_eq!(p1.ip_proto, IP_PROTO_TCP);
-    assert_eq!(p1.src_port, 50000);
-    assert_eq!(p1.dst_port, 443);
-    assert_eq!(p1.tcp_flags, TCP_PSH | TCP_ACK);
-    assert_eq!(p1.seq, 100);
-    assert_eq!(p1.ack, 200);
-    assert!(!p1.syn_with_payload);
-    assert!(!p1.is_fragment);
+    assert_eq!(p1.ip_version, IpVersion::V4);
+    assert_eq!(p1.ip_proto, IpProto::TCP);
+    assert_eq!(p1.src_port(), 50000);
+    assert_eq!(p1.dst_port(), 443);
+    assert_eq!(p1.tcp_flags(), TcpFlags::PSH.with(TcpFlags::ACK));
+    let L4Header::Tcp { seq, ack, .. } = p1.l4 else {
+        panic!("expected TCP header");
+    };
+    assert_eq!(seq, 100);
+    assert_eq!(ack, 200);
+    assert!(!p1.syn_with_payload());
+    assert!(!p1.is_fragment());
     assert_eq!(p1.l4_payload, b"hello");
     assert_eq!(p2.l4_payload, b"world");
 }
@@ -282,7 +285,7 @@ fn ipv4_tcp_syn_with_payload_and_ethernet_padding_trimmed() {
         panic!("expected IP frame");
     };
     assert!(p_pure.csum_valid);
-    assert!(!p_pure.syn_with_payload);
+    assert!(!p_pure.syn_with_payload());
     assert_eq!(p_pure.l4_payload, []);
 
     let tfo_syn = build_ipv4_tcp_frame(
@@ -298,7 +301,7 @@ fn ipv4_tcp_syn_with_payload_and_ethernet_padding_trimmed() {
         panic!("expected IP frame");
     };
     assert!(p_tfo.csum_valid);
-    assert!(p_tfo.syn_with_payload);
+    assert!(p_tfo.syn_with_payload());
     assert_eq!(p_tfo.l4_payload, b"X");
 }
 
@@ -323,8 +326,15 @@ fn ipv4_udp_valid_zero_and_bad_checksum() {
         panic!("expected IP");
     };
     assert!(pv.csum_valid);
-    assert_eq!(pv.src_port, 54321);
-    assert_eq!(pv.dst_port, 53);
+    assert!(matches!(
+        pv.l4,
+        L4Header::Udp {
+            src_port: 54321,
+            dst_port: 53
+        }
+    ));
+    assert_eq!(pv.src_port(), 54321);
+    assert_eq!(pv.dst_port(), 53);
     assert_eq!(pv.l4_payload, payload);
 
     let zero_f = build(true);
@@ -411,9 +421,10 @@ fn ipv4_icmp_sets_zero_ports_and_payload() {
     let ParsedFrame::Ip(p) = parse_frame(&f).unwrap() else {
         panic!("expected IP");
     };
-    assert_eq!(p.ip_proto, IP_PROTO_ICMP);
-    assert_eq!(p.src_port, 0);
-    assert_eq!(p.dst_port, 0);
+    assert_eq!(p.ip_proto, IpProto::ICMP);
+    assert_eq!(p.l4, L4Header::Other);
+    assert_eq!(p.src_port(), 0);
+    assert_eq!(p.dst_port(), 0);
     assert_eq!(p.l4_payload, &icmp[..]);
     assert!(p.csum_valid);
 }
@@ -435,11 +446,11 @@ fn ipv4_fragments_first_and_non_first() {
     let ParsedFrame::Ip(pf) = parse_frame(&first).unwrap() else {
         panic!("expected IP");
     };
-    assert!(pf.is_fragment);
-    assert!(pf.more_fragments);
-    assert_eq!(pf.frag_offset, 0);
-    assert_eq!(pf.src_port, 4444);
-    assert_eq!(pf.dst_port, 80);
+    assert!(pf.is_fragment());
+    assert!(pf.more_fragments());
+    assert_eq!(pf.frag_offset(), 0);
+    assert_eq!(pf.src_port(), 4444);
+    assert_eq!(pf.dst_port(), 80);
     assert!(pf.csum_valid);
 
     // Non-first fragment: MF=0, offset=185 (1480 bytes).
@@ -458,11 +469,11 @@ fn ipv4_fragments_first_and_non_first() {
     let ParsedFrame::Ip(ps) = parse_frame(&second).unwrap() else {
         panic!("expected IP");
     };
-    assert!(ps.is_fragment);
-    assert!(!ps.more_fragments);
-    assert_eq!(ps.frag_offset, 1480);
-    assert_eq!(ps.src_port, 0);
-    assert_eq!(ps.dst_port, 0);
+    assert!(ps.is_fragment());
+    assert!(!ps.more_fragments());
+    assert_eq!(ps.frag_offset(), 1480);
+    assert_eq!(ps.src_port(), 0);
+    assert_eq!(ps.dst_port(), 0);
     assert_eq!(ps.l4_payload, &body[..]);
     assert!(ps.csum_valid);
 }
@@ -522,7 +533,7 @@ fn single_vlan_qinq_and_three_vlans_rejected() {
     let ParsedFrame::Ip(ps) = parse_frame(&single).unwrap() else {
         panic!("expected IP");
     };
-    assert_eq!(ps.vlan_id, 42);
+    assert_eq!(ps.vlan_id, VlanId::new(42).unwrap());
     assert_eq!(ps.flow_key.vlan_id, 42);
 
     let qinq = build_ipv4_tcp_frame(
@@ -537,7 +548,7 @@ fn single_vlan_qinq_and_three_vlans_rejected() {
     let ParsedFrame::Ip(pq) = parse_frame(&qinq).unwrap() else {
         panic!("expected IP");
     };
-    assert_eq!(pq.vlan_id, 100);
+    assert_eq!(pq.vlan_id, VlanId::new(100).unwrap());
     assert_eq!(pq.flow_key.vlan_id, 100);
 
     let three = build_ipv4_tcp_frame(
@@ -625,10 +636,10 @@ fn ipv6_tcp_valid_bad_and_syn_with_payload() {
     let ParsedFrame::Ip(p) = parse_frame(&frame).unwrap() else {
         panic!("expected IPv6");
     };
-    assert_eq!(p.ip_version, 6);
+    assert_eq!(p.ip_version, IpVersion::V6);
     assert_eq!(p.flow_key.ip_version, 6);
     assert!(p.csum_valid);
-    assert!(p.syn_with_payload);
+    assert!(p.syn_with_payload());
     assert_eq!(p.l4_payload, payload);
 
     *frame.last_mut().unwrap() ^= 0x01;
@@ -688,9 +699,9 @@ fn ipv6_icmpv6_and_padding_trimmed() {
     let ParsedFrame::Ip(p) = parse_frame(&f).unwrap() else {
         panic!("expected IPv6");
     };
-    assert_eq!(p.ip_proto, IP_PROTO_ICMPV6);
-    assert_eq!(p.src_port, 0);
-    assert_eq!(p.dst_port, 0);
+    assert_eq!(p.ip_proto, IpProto::ICMPV6);
+    assert_eq!(p.src_port(), 0);
+    assert_eq!(p.dst_port(), 0);
     assert_eq!(p.l4_payload, &icmp6[..]);
 }
 
@@ -718,9 +729,9 @@ fn ipv6_ext_headers_four_accepted_five_rejected() {
         panic!("expected IPv6");
     };
     assert!(p4.csum_valid);
-    assert_eq!(p4.ip_proto, IP_PROTO_TCP);
-    assert_eq!(p4.src_port, 1000);
-    assert_eq!(p4.dst_port, 443);
+    assert_eq!(p4.ip_proto, IpProto::TCP);
+    assert_eq!(p4.src_port(), 1000);
+    assert_eq!(p4.dst_port(), 443);
 
     // 5 ext headers: prepend another HBH -> rejected.
     let mut body5 = vec![IP_PROTO_HOPOPT, 0, 0, 0, 0, 0, 0, 0];
@@ -766,11 +777,11 @@ fn ipv6_fragment_first_and_non_first() {
     let ParsedFrame::Ip(pf) = parse_frame(&f_first).unwrap() else {
         panic!("expected IPv6");
     };
-    assert!(pf.is_fragment);
-    assert!(pf.more_fragments);
-    assert_eq!(pf.frag_offset, 0);
-    assert_eq!(pf.src_port, 2222);
-    assert_eq!(pf.dst_port, 443);
+    assert!(pf.is_fragment());
+    assert!(pf.more_fragments());
+    assert_eq!(pf.frag_offset(), 0);
+    assert_eq!(pf.src_port(), 2222);
+    assert_eq!(pf.dst_port(), 443);
     assert!(pf.csum_valid);
 
     let mut body_next = vec![IP_PROTO_TCP, 0, 0x00, 0x10, 0, 0, 0, 9]; // offset=16, M=0
@@ -783,11 +794,11 @@ fn ipv6_fragment_first_and_non_first() {
     let ParsedFrame::Ip(pn) = parse_frame(&f_next).unwrap() else {
         panic!("expected IPv6");
     };
-    assert!(pn.is_fragment);
-    assert!(!pn.more_fragments);
-    assert_eq!(pn.frag_offset, 16);
-    assert_eq!(pn.src_port, 0);
-    assert_eq!(pn.dst_port, 0);
+    assert!(pn.is_fragment());
+    assert!(!pn.more_fragments());
+    assert_eq!(pn.frag_offset(), 16);
+    assert_eq!(pn.src_port(), 0);
+    assert_eq!(pn.dst_port(), 0);
     assert_eq!(pn.l4_payload, b"tail");
     assert!(pn.csum_valid);
 }
@@ -845,11 +856,11 @@ fn ipv4_udp_first_fragment_accepts_datagram_len_exceeding_fragment() {
     let ParsedFrame::Ip(p) = parse_frame(&frame).unwrap() else {
         panic!("expected IP");
     };
-    assert!(p.is_fragment);
-    assert!(p.more_fragments);
-    assert_eq!(p.frag_offset, 0);
-    assert_eq!(p.src_port, 5000);
-    assert_eq!(p.dst_port, 53);
+    assert!(p.is_fragment());
+    assert!(p.more_fragments());
+    assert_eq!(p.frag_offset(), 0);
+    assert_eq!(p.src_port(), 5000);
+    assert_eq!(p.dst_port(), 53);
     assert_eq!(p.l4_payload, &frag_body[..]);
     assert!(p.csum_valid);
 }
@@ -998,9 +1009,15 @@ fn parses_src_mac_hop_limit_tcp_window_and_options() {
     };
     assert_eq!(p4.src_mac, [0x52, 0x54, 0x00, 0x00, 0x00, 0x01]);
     assert_eq!(p4.hop_limit, 64);
-    assert_eq!(p4.tcp_window, 65535);
-    assert_eq!(p4.tcp_options, &opts);
-    assert_eq!(p4.tunnel.depth, 0);
+    let L4Header::Tcp {
+        window, options, ..
+    } = p4.l4
+    else {
+        panic!("expected TCP header");
+    };
+    assert_eq!(window, 65535);
+    assert_eq!(options, &opts);
+    assert!(p4.tunnel.is_none());
 
     let src6 = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     let dst6 = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
@@ -1017,9 +1034,15 @@ fn parses_src_mac_hop_limit_tcp_window_and_options() {
     };
     assert_eq!(p6.src_mac, [0x52, 0x54, 0x00, 0x00, 0x00, 0x02]);
     assert_eq!(p6.hop_limit, 255);
-    assert_eq!(p6.tcp_window, 65535);
-    assert_eq!(p6.tcp_options, &opts);
-    assert_eq!(p6.tunnel.depth, 0);
+    let L4Header::Tcp {
+        window, options, ..
+    } = p6.l4
+    else {
+        panic!("expected TCP header");
+    };
+    assert_eq!(window, 65535);
+    assert_eq!(options, &opts);
+    assert!(p6.tunnel.is_none());
 }
 
 #[test]
@@ -1044,13 +1067,14 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
         panic!("expected GRE inner IP");
     };
     assert!(p.csum_valid);
-    assert_eq!(p.tunnel.depth, 1);
-    assert_eq!(p.tunnel.outer_proto, IP_PROTO_GRE);
-    assert_eq!(p.tunnel.outer_ip_version, 4);
-    assert_eq!(&p.tunnel.outer_src_ip[..4], &outer_src);
-    assert_eq!(&p.tunnel.outer_dst_ip[..4], &outer_dst);
-    assert!(!p.tunnel.has_gre_key);
-    assert_eq!(p.dst_port, 443);
+    let t = p.tunnel.expect("expected GRE tunnel metadata");
+    assert_eq!(t.depth, 1);
+    assert_eq!(t.outer_proto, IpProto::GRE);
+    assert_eq!(t.outer_ip_version, IpVersion::V4);
+    assert_eq!(&t.outer_src_ip[..4], &outer_src);
+    assert_eq!(&t.outer_dst_ip[..4], &outer_dst);
+    assert_eq!(t.gre_key, None);
+    assert_eq!(p.dst_port(), 443);
     assert_eq!(p.l4_payload, b"inner");
 
     // GRE with C+K+S (valid checksum) and bad checksum
@@ -1074,8 +1098,7 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
         panic!("expected GRE CKS inner IP");
     };
     assert!(p_cks.csum_valid);
-    assert!(p_cks.tunnel.has_gre_key);
-    assert_eq!(p_cks.tunnel.gre_key, 42);
+    assert_eq!(p_cks.tunnel.unwrap().gre_key, Some(42));
 
     let gre_bad = build_gre_packet(
         0,
@@ -1117,8 +1140,8 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
     };
     assert!(p_teb.csum_valid);
     assert_eq!(p_teb.src_mac, [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]);
-    assert_eq!(p_teb.vlan_id, 55);
-    assert_eq!(p_teb.tunnel.gre_key, 9);
+    assert_eq!(p_teb.vlan_id, VlanId::new(55).unwrap());
+    assert_eq!(p_teb.tunnel.unwrap().gre_key, Some(9));
 
     // IPIP (4)
     let f_ipip = wrap_eth(
@@ -1131,8 +1154,9 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
         panic!("expected IPIP inner IP");
     };
     assert!(p_ipip.csum_valid);
-    assert_eq!(p_ipip.tunnel.depth, 1);
-    assert_eq!(p_ipip.tunnel.outer_proto, IP_PROTO_IPIP);
+    let t_ipip = p_ipip.tunnel.expect("expected IPIP tunnel metadata");
+    assert_eq!(t_ipip.depth, 1);
+    assert_eq!(t_ipip.outer_proto, IpProto::IPIP);
     assert_eq!(p_ipip.l4_payload, b"inner");
 
     // Bad outer IPv4 header checksum propagates
@@ -1157,9 +1181,10 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
         panic!("expected 6in4");
     };
     assert!(p_6in4.csum_valid);
-    assert_eq!(p_6in4.ip_version, 6);
-    assert_eq!(p_6in4.tunnel.outer_ip_version, 4);
-    assert_eq!(p_6in4.tunnel.outer_proto, IP_PROTO_IPV6_ENCAP);
+    assert_eq!(p_6in4.ip_version, IpVersion::V6);
+    let t_6in4 = p_6in4.tunnel.expect("expected 6in4 tunnel metadata");
+    assert_eq!(t_6in4.outer_ip_version, IpVersion::V4);
+    assert_eq!(t_6in4.outer_proto, IpProto::IP6IP);
     assert_eq!(p_6in4.l4_payload, b"v6in");
 
     let outer_src6 = [0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -1174,8 +1199,9 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
         panic!("expected 6in6");
     };
     assert!(p_6in6.csum_valid);
-    assert_eq!(p_6in6.tunnel.outer_ip_version, 6);
-    assert_eq!(p_6in6.tunnel.outer_src_ip, outer_src6);
+    let t_6in6 = p_6in6.tunnel.expect("expected 6in6 tunnel metadata");
+    assert_eq!(t_6in6.outer_ip_version, IpVersion::V6);
+    assert_eq!(t_6in6.outer_src_ip, outer_src6);
     assert_eq!(p_6in6.l4_payload, b"v6in");
 }
 
@@ -1197,10 +1223,11 @@ fn nested_tunnel_two_layers_allowed_three_rejected() {
     let ParsedFrame::Ip(p2) = parse_frame(&f2).unwrap() else {
         panic!("expected 2-layer tunnel");
     };
-    assert_eq!(p2.tunnel.depth, 2);
-    assert_eq!(p2.tunnel.outer_proto, IP_PROTO_IPIP);
-    assert_eq!(&p2.tunnel.outer_src_ip[..4], &[10, 1, 0, 1]);
-    assert!(!p2.tunnel.has_gre_key);
+    let t2 = p2.tunnel.expect("expected 2-layer tunnel metadata");
+    assert_eq!(t2.depth, 2);
+    assert_eq!(t2.outer_proto, IpProto::IPIP);
+    assert_eq!(&t2.outer_src_ip[..4], &[10, 1, 0, 1]);
+    assert_eq!(t2.gre_key, None);
     assert_eq!(p2.l4_payload, b"deep");
 
     // Layer 2: IPIP, Layer 1: GRE(key=88)
@@ -1215,10 +1242,10 @@ fn nested_tunnel_two_layers_allowed_three_rejected() {
     let ParsedFrame::Ip(p2b) = parse_frame(&f2b).unwrap() else {
         panic!("expected IPIP-in-GRE");
     };
-    assert_eq!(p2b.tunnel.depth, 2);
-    assert_eq!(p2b.tunnel.outer_proto, IP_PROTO_GRE);
-    assert!(p2b.tunnel.has_gre_key);
-    assert_eq!(p2b.tunnel.gre_key, 88);
+    let t2b = p2b.tunnel.expect("expected IPIP-in-GRE tunnel metadata");
+    assert_eq!(t2b.depth, 2);
+    assert_eq!(t2b.outer_proto, IpProto::GRE);
+    assert_eq!(t2b.gre_key, Some(88));
 
     // 3-layer IPIP-in-IPIP-in-IPIP rejected fail-closed
     let layer3 = build_ipv4_pkt([10, 3, 0, 1], [10, 3, 0, 2], IP_PROTO_IPIP, &inner);
@@ -1341,9 +1368,9 @@ fn malformed_gre_and_fragmented_outer_tunnel_handled() {
     let ParsedFrame::Ip(pf) = parse_frame(&f_frag).unwrap() else {
         panic!("expected fragmented outer GRE");
     };
-    assert!(pf.is_fragment);
-    assert_eq!(pf.ip_proto, IP_PROTO_GRE);
-    assert_eq!(pf.tunnel.depth, 0);
+    assert!(pf.is_fragment());
+    assert_eq!(pf.ip_proto, IpProto::GRE);
+    assert!(pf.tunnel.is_none());
 }
 
 #[test]
@@ -1364,11 +1391,11 @@ fn parse_ip_packet_handles_v4_v6_partial_l4_csum_and_errors() {
     assert!(!parse_ip_packet(&ipv4).unwrap().csum_valid);
     let partial = parse_ip_packet_with_l4_csum(&ipv4, true).unwrap();
     assert!(partial.csum_valid);
-    assert_eq!(partial.ip_version, 4);
-    assert_eq!(partial.src_port, 51234);
-    assert_eq!(partial.dst_port, 443);
+    assert_eq!(partial.ip_version, IpVersion::V4);
+    assert_eq!(partial.src_port(), 51234);
+    assert_eq!(partial.dst_port(), 443);
     assert_eq!(partial.src_mac, [0; 6]);
-    assert_eq!(partial.vlan_id, 0);
+    assert_eq!(partial.vlan_id, VlanId::UNTAGGED);
 
     // Corrupt IPv4 header checksum: MUST remain invalid even with trust_l4_csum = true.
     ipv4[10] ^= 0xff;
@@ -1391,8 +1418,8 @@ fn parse_ip_packet_handles_v4_v6_partial_l4_csum_and_errors() {
     ipv6[44..46].copy_from_slice(&8u16.to_be_bytes());
     let parsed_v6 = parse_ip_packet_with_l4_csum(&ipv6, true).unwrap();
     assert!(parsed_v6.csum_valid);
-    assert_eq!(parsed_v6.ip_version, 6);
-    assert_eq!(parsed_v6.dst_port, 53);
+    assert_eq!(parsed_v6.ip_version, IpVersion::V6);
+    assert_eq!(parsed_v6.dst_port(), 53);
 }
 
 fn build_ipv4_tcp_raw(
@@ -1442,33 +1469,34 @@ fn normalization_ipv4_options_source_route_and_malformed() {
     let ParsedFrame::Ip(p_ok) = parse_frame(&f_ok).unwrap() else {
         panic!("expected ip");
     };
-    assert_eq!(p_ok.norm_flags, 0);
+    assert!(p_ok.norm_flags.is_empty());
 
     // LSRR (0x83, len=7) and SSRR (0x89, len=7) with trailing EOOL.
     let f_lsrr = build_ipv4_tcp_raw(&[0x83, 7, 4, 1, 2, 3, 4, 0], 0, TCP_SYN, &[], &[]);
     let ParsedFrame::Ip(p_lsrr) = parse_frame(&f_lsrr).unwrap() else {
         panic!("expected ip");
     };
-    assert_ne!(p_lsrr.norm_flags & NORM_IPV4_SOURCE_ROUTE, 0);
+    assert!(p_lsrr.norm_flags.contains(NormFlags::IPV4_SOURCE_ROUTE));
+    assert!(p_lsrr.norm_flags.has_strict_violation());
 
     let f_strict = build_ipv4_tcp_raw(&[0x89, 7, 4, 1, 2, 3, 4, 0], 0, TCP_SYN, &[], &[]);
     let ParsedFrame::Ip(p_strict) = parse_frame(&f_strict).unwrap() else {
         panic!("expected ip");
     };
-    assert_ne!(p_strict.norm_flags & NORM_IPV4_SOURCE_ROUTE, 0);
+    assert!(p_strict.norm_flags.contains(NormFlags::IPV4_SOURCE_ROUTE));
 
     // Malformed TLV lengths: len=1 and len overflowing option slice.
     let f_short = build_ipv4_tcp_raw(&[0x07, 1, 0, 0], 0, TCP_SYN, &[], &[]);
     let ParsedFrame::Ip(p_short) = parse_frame(&f_short).unwrap() else {
         panic!("expected ip");
     };
-    assert_ne!(p_short.norm_flags & NORM_IPV4_MALFORMED_OPTS, 0);
+    assert!(p_short.norm_flags.contains(NormFlags::IPV4_MALFORMED_OPTS));
 
     let f_over = build_ipv4_tcp_raw(&[0x07, 8, 0, 0], 0, TCP_SYN, &[], &[]);
     let ParsedFrame::Ip(p_over) = parse_frame(&f_over).unwrap() else {
         panic!("expected ip");
     };
-    assert_ne!(p_over.norm_flags & NORM_IPV4_MALFORMED_OPTS, 0);
+    assert!(p_over.norm_flags.contains(NormFlags::IPV4_MALFORMED_OPTS));
 }
 
 #[test]
@@ -1479,13 +1507,16 @@ fn normalization_tcp_reserved_bits_flags_and_options() {
         let ParsedFrame::Ip(p) = parse_frame(&f).unwrap() else {
             panic!("expected ip");
         };
-        assert_ne!(p.norm_flags & NORM_TCP_RESERVED_BITS, 0, "bit=0x{bit:02x}");
+        assert!(
+            p.norm_flags.contains(NormFlags::TCP_RESERVED_BITS),
+            "bit=0x{bit:02x}"
+        );
     }
     let f_acc = build_ipv4_tcp_raw(&[], 0x01, 0xC2, &[], &[]);
     let ParsedFrame::Ip(p_acc) = parse_frame(&f_acc).unwrap() else {
         panic!("expected ip");
     };
-    assert_eq!(p_acc.norm_flags, 0);
+    assert!(p_acc.norm_flags.is_empty());
 
     // Invalid flag combos: NULL, SYN|FIN, SYN|RST, FIN|RST, FIN without ACK, Xmas (FIN|PSH|URG).
     let invalid = [
@@ -1501,9 +1532,8 @@ fn normalization_tcp_reserved_bits_flags_and_options() {
         let ParsedFrame::Ip(p) = parse_frame(&f).unwrap() else {
             panic!("expected ip");
         };
-        assert_ne!(
-            p.norm_flags & NORM_TCP_INVALID_FLAGS,
-            0,
+        assert!(
+            p.norm_flags.contains(NormFlags::TCP_INVALID_FLAGS),
             "flags=0x{flags:02x}"
         );
     }
@@ -1524,7 +1554,7 @@ fn normalization_tcp_reserved_bits_flags_and_options() {
         let ParsedFrame::Ip(p) = parse_frame(&f).unwrap() else {
             panic!("expected ip");
         };
-        assert_eq!(p.norm_flags, 0, "flags=0x{flags:02x}");
+        assert!(p.norm_flags.is_empty(), "flags=0x{flags:02x}");
     }
 
     // Valid TCP options: MSS(4) + SACKPerm(2) + NOP + WScale(3) + NOP + NOP + Timestamp(10) + EOL.
@@ -1535,7 +1565,7 @@ fn normalization_tcp_reserved_bits_flags_and_options() {
     let ParsedFrame::Ip(p_opts_ok) = parse_frame(&f_opts_ok).unwrap() else {
         panic!("expected ip");
     };
-    assert_eq!(p_opts_ok.norm_flags, 0);
+    assert!(p_opts_ok.norm_flags.is_empty());
 
     // Malformed TCP options: len=0, len overflow, and wrong MSS length (6).
     for bad_opts in [
@@ -1547,9 +1577,8 @@ fn normalization_tcp_reserved_bits_flags_and_options() {
         let ParsedFrame::Ip(p) = parse_frame(&f).unwrap() else {
             panic!("expected ip");
         };
-        assert_ne!(
-            p.norm_flags & NORM_TCP_MALFORMED_OPTS,
-            0,
+        assert!(
+            p.norm_flags.contains(NormFlags::TCP_MALFORMED_OPTS),
             "opts={bad_opts:?}"
         );
     }
@@ -1581,8 +1610,8 @@ fn normalization_propagates_outer_tunnel_ipv4_lsrr() {
     let ParsedFrame::Ip(p) = parse_frame(&frame).unwrap() else {
         panic!("expected ip");
     };
-    assert_eq!(p.tunnel.depth, 1);
-    assert_ne!(p.norm_flags & NORM_IPV4_SOURCE_ROUTE, 0);
+    assert_eq!(p.tunnel.unwrap().depth, 1);
+    assert!(p.norm_flags.contains(NormFlags::IPV4_SOURCE_ROUTE));
 }
 
 #[test]
@@ -1604,8 +1633,8 @@ fn parse_ip_packet_with_l4_csum_true_accepts_bad_csum_but_rejects_bad_udp_len() 
     );
     let trusted = parse_ip_packet_with_l4_csum(&pkt, true).unwrap();
     assert!(trusted.csum_valid);
-    assert_eq!(trusted.src_port, 40000);
-    assert_eq!(trusted.dst_port, 53);
+    assert_eq!(trusted.src_port(), 40000);
+    assert_eq!(trusted.dst_port(), 53);
     assert_eq!(trusted.l4_payload, payload);
 
     // Non-fragmented UDP with udp_len > available MUST still be rejected when trust_l4_csum == true.

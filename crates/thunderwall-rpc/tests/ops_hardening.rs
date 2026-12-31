@@ -12,10 +12,13 @@ use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SanType}
 use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry, ValidatedOverride};
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::metrics::{MetricsConfig, render_prometheus_metrics, serve_metrics_listener};
-use thunderwall_rpc::reverse::{ReverseAgentConfig, ReverseTunnelAcceptor, run_reverse_agent};
+use thunderwall_rpc::reverse::{
+    ControllerEndpoint, ReverseAgentConfig, ReverseAgentId, ReverseTunnelAcceptor,
+    run_reverse_agent,
+};
 use thunderwall_rpc::tls::{
-    HotReloadClientTls, HotReloadServerTls, TlsClientConfig, TlsServerConfig, connect_h2_tls,
-    serve_tls_listener,
+    ClientCertKeyPair, HotReloadClientTls, HotReloadServerTls, TlsClientConfig, TlsServerConfig,
+    connect_h2_tls, serve_tls_listener,
 };
 use thunderwall_rpc::{
     Action, ControlPlaneHook, DataSetDelta, EngineState, FirewallControlClient,
@@ -291,8 +294,7 @@ async fn mtls_hot_rotation_preserves_live_session_guards_lkg_and_swaps_ca() {
     let cli2_cfg = HotReloadClientTls::load(&TlsClientConfig {
         ca_path: s_ca1.clone(),
         server_name: Some("localhost".to_owned()),
-        client_cert_path: Some(c2_cert.clone()),
-        client_key_path: Some(c2_key.clone()),
+        client_auth: Some(ClientCertKeyPair::new(c2_cert.clone(), c2_key.clone())),
     })
     .expect("cli2 cfg");
     let bad_ok =
@@ -309,8 +311,7 @@ async fn mtls_hot_rotation_preserves_live_session_guards_lkg_and_swaps_ca() {
     let cli1_cfg = HotReloadClientTls::load(&TlsClientConfig {
         ca_path: s_ca1.clone(),
         server_name: Some("localhost".to_owned()),
-        client_cert_path: Some(c1_cert.clone()),
-        client_key_path: Some(c1_key.clone()),
+        client_auth: Some(ClientCertKeyPair::new(c1_cert.clone(), c1_key.clone())),
     })
     .expect("cli1 cfg");
     let live_conn = connect_h2_tls(addr, "localhost", cli1_cfg.current(), authority.clone())
@@ -385,8 +386,7 @@ async fn mtls_hot_rotation_preserves_live_session_guards_lkg_and_swaps_ca() {
     let cli2_new_cfg = HotReloadClientTls::load(&TlsClientConfig {
         ca_path: s_ca2,
         server_name: Some("localhost".to_owned()),
-        client_cert_path: Some(c2_cert),
-        client_key_path: Some(c2_key),
+        client_auth: Some(ClientCertKeyPair::new(c2_cert, c2_key)),
     })
     .expect("cli2 new cfg");
     let new_conn = connect_h2_tls(addr, "localhost", cli2_new_cfg.current(), authority.clone())
@@ -408,8 +408,8 @@ async fn mtls_hot_rotation_preserves_live_session_guards_lkg_and_swaps_ca() {
 #[expect(clippy::too_many_lines)]
 async fn reverse_connectrpc_tunnel_works_over_mtls_and_reconnects_after_drop() {
     let bad_remote = ReverseAgentConfig {
-        controller_addr: "203.0.113.10:443".to_owned(),
-        agent_id: "edge-1".to_owned(),
+        controller: ControllerEndpoint::parse("203.0.113.10:443").expect("valid controller"),
+        agent_id: ReverseAgentId::try_new("edge-1").expect("valid agent id"),
         tls: None,
         unsafe_allow_plaintext_remote: false,
         keepalive_interval: Duration::from_secs(15),
@@ -457,13 +457,12 @@ async fn reverse_connectrpc_tunnel_works_over_mtls_and_reconnects_after_drop() {
 
     let (sd_tx, sd_rx) = watch::channel(false);
     let agent_cfg = ReverseAgentConfig {
-        controller_addr: ctrl_addr.to_string(),
-        agent_id: "branch-nat-1".to_owned(),
+        controller: ControllerEndpoint::parse(&ctrl_addr.to_string()).expect("valid ctrl addr"),
+        agent_id: ReverseAgentId::try_new("branch-nat-1").expect("valid agent id"),
         tls: Some(TlsClientConfig {
             ca_path: ca_p,
             server_name: Some("localhost".to_owned()),
-            client_cert_path: Some(cli_cert_path),
-            client_key_path: Some(cli_key_path),
+            client_auth: Some(ClientCertKeyPair::new(cli_cert_path, cli_key_path)),
         }),
         unsafe_allow_plaintext_remote: false,
         keepalive_interval: Duration::from_secs(10),
@@ -482,7 +481,7 @@ async fn reverse_connectrpc_tunnel_works_over_mtls_and_reconnects_after_drop() {
         .accept(uri.clone(), Duration::from_secs(10), Duration::from_secs(5))
         .await
         .expect("accept1");
-    assert_eq!(accepted1.agent_id, "branch-nat-1");
+    assert_eq!(accepted1.agent_id.as_str(), "branch-nat-1");
     tokio::time::timeout(Duration::from_secs(2), async {
         while state.reverse_tunnel_connected() != 1 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -570,7 +569,7 @@ async fn reverse_connectrpc_tunnel_works_over_mtls_and_reconnects_after_drop() {
     .await
     .expect("reconnect timeout")
     .expect("accept2");
-    assert_eq!(accepted2.agent_id, "branch-nat-1");
+    assert_eq!(accepted2.agent_id.as_str(), "branch-nat-1");
     tokio::time::timeout(Duration::from_secs(2), async {
         while state.reverse_tunnel_reconnects() < 1 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -719,8 +718,7 @@ fn hot_reload_server_and_client_tls_reload_cleanly() {
     let client_tls = HotReloadClientTls::load(&TlsClientConfig {
         ca_path: ca.clone(),
         server_name: Some("localhost".to_owned()),
-        client_cert_path: Some(cli_cert.clone()),
-        client_key_path: Some(cli_key.clone()),
+        client_auth: Some(ClientCertKeyPair::new(cli_cert.clone(), cli_key.clone())),
     })
     .expect("load client tls");
 

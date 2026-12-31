@@ -7,7 +7,9 @@ mod control;
 mod file_watch;
 mod telemetry;
 
-pub use auth::{AuthError, ControlMethod, Scope, TokenAuthorizer, TokenEntry, constant_time_eq};
+pub use auth::{
+    AuthError, BearerSecret, ControlMethod, Scope, TokenAuthorizer, TokenEntry, constant_time_eq,
+};
 pub use control::{
     Action, ControlError, MAX_OVERRIDE_TTL_SEC, OverrideOp, OverrideTarget, OverrideTtl,
     ValidatedOverride,

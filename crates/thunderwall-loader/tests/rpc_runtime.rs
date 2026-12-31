@@ -1,6 +1,7 @@
 #![cfg(feature = "rpc")]
 
 use std::io;
+use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -11,17 +12,19 @@ use thunderwall_api::{
     FlowEventKind, FlowEventRecord, OverrideOp, OverrideTarget, OverrideTtl, TelemetryFlowKey,
     ValidatedOverride,
 };
-use thunderwall_common::CanonicalFlowKey;
+use thunderwall_common::{CanonicalFlowKey, IpCidr, Ipv4Cidr};
 use thunderwall_policy::{PolicyCompiler, RuleAction};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
+use thunderwall_rpc::reverse::{ControllerEndpoint, ReverseAgentId};
 use thunderwall_rpc::{
     Action as RpcAction, BindMode, ControlPlaneHook, DataSetDelta, DataSetEntry, DataSetKind,
-    EngineState, HookError, PatchHookResult,
+    EngineState, HookError, HookErrorCode, PatchHookResult,
 };
 
 use thunderwall_loader::rpc_runtime::{
-    ChannelControlHook, ControlCmd, DEFAULT_CMD_QUEUE_CAPACITY, DataSetPatchKind, RpcRuntimeConfig,
-    convert_event_batch, convert_event_batch_with_policy_version, spawn_rpc_runtime,
+    ChannelControlHook, ControlCmd, DEFAULT_CMD_QUEUE_CAPACITY, DataSetPatchPayload,
+    RpcRuntimeConfig, convert_event_batch, convert_event_batch_with_policy_version,
+    spawn_rpc_runtime,
 };
 
 fn make_hook(timeout: Duration) -> (ChannelControlHook, mpsc::Receiver<ControlCmd>) {
@@ -44,7 +47,7 @@ fn validated_override(target: OverrideTarget, op: OverrideOp, priority: u32) -> 
 }
 
 type RecordedOverride = (u64, OverrideTarget, OverrideOp, u32, u32);
-type RecordedPatch = (DataSetPatchKind, Vec<(String, u32)>, Vec<String>, bool);
+type RecordedPatch = (DataSetPatchPayload, bool);
 
 fn spawn_override_consumer(
     rx: mpsc::Receiver<ControlCmd>,
@@ -77,9 +80,7 @@ fn spawn_dataset_consumer(
         let mut cmds = Vec::new();
         while let Ok(cmd) = rx.recv() {
             let ControlCmd::PatchDataSet {
-                kind,
-                upserts,
-                deletes,
+                payload,
                 replace_all,
                 evict_existing: _,
                 reply,
@@ -87,13 +88,14 @@ fn spawn_dataset_consumer(
             else {
                 panic!("unexpected cmd: {cmd:?}");
             };
+            let (upserts, deletes) = payload.counts();
             let counts = PatchHookResult {
-                applied_upserts: u32::try_from(upserts.len()).unwrap(),
-                applied_deletes: u32::try_from(deletes.len()).unwrap(),
+                applied_upserts: u32::try_from(upserts).unwrap(),
+                applied_deletes: u32::try_from(deletes).unwrap(),
                 evicted_flows: 0,
             };
             let _ = reply.send(Ok(counts));
-            cmds.push((kind, upserts, deletes, replace_all));
+            cmds.push((payload, replace_all));
         }
         cmds
     })
@@ -198,7 +200,10 @@ fn on_upsert_override_returns_unavailable_when_channel_closed() {
         .expect_err("closed channel must fail");
     assert_eq!(
         err,
-        HookError::new("UNAVAILABLE", "data plane control channel closed")
+        HookError::new(
+            HookErrorCode::Unavailable,
+            "data plane control channel closed"
+        )
     );
 }
 
@@ -277,43 +282,52 @@ fn dataset_patch_conversions_accept_supported_targets() {
         worker.join().unwrap(),
         vec![
             (
-                DataSetPatchKind::IpTagV4,
-                vec![("198.51.100.1".to_owned(), 0x05)],
-                vec!["198.51.100.2".to_owned()],
+                DataSetPatchPayload::IpTagV4 {
+                    upserts: vec![([198, 51, 100, 1], NonZeroU32::new(0x05).unwrap())],
+                    deletes: vec![[198, 51, 100, 2]],
+                },
                 false,
             ),
             (
-                DataSetPatchKind::Stage0DenyCidr,
-                vec![("203.0.113.0/24".to_owned(), 0)],
-                Vec::new(),
+                DataSetPatchPayload::Stage0DenyCidr {
+                    upserts_v4: vec![Ipv4Cidr::parse("203.0.113.0/24").unwrap()],
+                    upserts_v6: Vec::new(),
+                    deletes_v4: Vec::new(),
+                    deletes_v6: Vec::new(),
+                },
                 false,
             ),
             (
-                DataSetPatchKind::Stage0BypassCidr,
-                vec![("10.20.0.0/16".to_owned(), u32::MAX)],
-                Vec::new(),
+                DataSetPatchPayload::Stage0BypassCidr {
+                    upserts: vec![(
+                        IpCidr::parse("10.20.0.0/16").unwrap(),
+                        NonZeroU32::new(u32::MAX).unwrap(),
+                    )],
+                    deletes: Vec::new(),
+                },
                 false,
             ),
             (
-                DataSetPatchKind::IpTagV4,
-                vec![("198.51.100.9".to_owned(), 0x09)],
-                Vec::new(),
+                DataSetPatchPayload::IpTagV4 {
+                    upserts: vec![([198, 51, 100, 9], NonZeroU32::new(0x09).unwrap())],
+                    deletes: Vec::new(),
+                },
                 true,
             ),
             (
-                DataSetPatchKind::Domain {
+                DataSetPatchPayload::Domain {
                     set_id: "domain_deny".to_owned(),
+                    upserts: vec!["evil.example".to_owned()],
+                    deletes: Vec::new(),
                 },
-                vec![("evil.example".to_owned(), 0)],
-                Vec::new(),
                 false,
             ),
             (
-                DataSetPatchKind::Ja4 {
+                DataSetPatchPayload::Ja4 {
                     set_id: "ja4_deny".to_owned(),
+                    upserts: vec!["t13d1516h2_8daaf6152771_e5627efa2ab1".to_owned()],
+                    deletes: Vec::new(),
                 },
-                vec![("t13d1516h2_8daaf6152771_e5627efa2ab1".to_owned(), 0)],
-                Vec::new(),
                 false,
             ),
         ]
@@ -344,7 +358,11 @@ fn dataset_patch_conversions_reject_unsupported_and_bad_tags() {
         let err = hook
             .on_patch_dataset(&req, 1)
             .expect_err("unsupported patch must fail");
-        assert_eq!(err.code, "UNIMPLEMENTED", "req={req:?} err={err:?}");
+        assert_eq!(
+            err.code,
+            HookErrorCode::Unimplemented,
+            "req={req:?} err={err:?}"
+        );
     }
 
     for (set_id, kind, tag_bits) in [
@@ -384,7 +402,7 @@ fn dataset_patch_conversions_reject_unsupported_and_bad_tags() {
                 2,
             )
             .expect_err("invalid tag_bits must fail atomically");
-        assert_eq!(err.code, "INVALID_ARGUMENT");
+        assert_eq!(err.code, HookErrorCode::InvalidArgument);
     }
 
     assert!(
@@ -431,7 +449,7 @@ fn apply_policy_forwards_snapshot_and_handles_closed_and_timeout_channels() {
     let timeout_err = hook
         .on_apply_policy("2026.12.30-r3", 5, &snapshot, false)
         .expect_err("stalled consumer must time out");
-    assert_eq!(timeout_err.code, "DEADLINE_EXCEEDED");
+    assert_eq!(timeout_err.code, HookErrorCode::DeadlineExceeded);
 
     consumer.join().unwrap();
 
@@ -441,7 +459,10 @@ fn apply_policy_forwards_snapshot_and_handles_closed_and_timeout_channels() {
         .expect_err("closed receiver must fail with UNAVAILABLE");
     assert_eq!(
         closed_err,
-        HookError::new("UNAVAILABLE", "data plane control channel closed")
+        HookError::new(
+            HookErrorCode::Unavailable,
+            "data plane control channel closed"
+        )
     );
 }
 
@@ -693,8 +714,8 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
             authorizer: None,
             metrics: None,
             reverse: Some(thunderwall_rpc::reverse::ReverseAgentConfig {
-                controller_addr: "203.0.113.10:443".to_owned(),
-                agent_id: "edge-test".to_owned(),
+                controller: ControllerEndpoint::parse("203.0.113.10:443").unwrap(),
+                agent_id: ReverseAgentId::try_new("edge-test").unwrap(),
                 tls: None,
                 unsafe_allow_plaintext_remote: false,
                 keepalive_interval: Duration::from_secs(15),

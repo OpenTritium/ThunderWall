@@ -4,6 +4,10 @@
 //! preserves zero-copy `AF_XDP` forwarding. Incomplete, malformed, overlapping, timed-out, or
 //! over-capacity fragments are held or dropped fail-closed without forwarding uninspected bytes.
 
+use std::fmt;
+
+#[cfg(test)]
+use thunderwall_common::L3Mtu;
 use thunderwall_dpi::frag::{
     DEFAULT_FRAG_TIMEOUT_MS, DEFAULT_MAX_DATAGRAM_BYTES, DEFAULT_MAX_DATAGRAMS, FragError,
     FragInput, FragKey, FragStatus, IpFragReasm,
@@ -28,10 +32,53 @@ const MAX_L2_L3_HDR_LEN: usize = ETH_HDR_LEN + (MAX_VLAN_TAGS * VLAN_HDR_LEN) + 
 
 /// Default L3 egress MTU used when re-fragmenting oversized reassembled datagrams.
 #[cfg(test)]
-pub const DEFAULT_EGRESS_L3_MTU: usize = 1500;
+pub const DEFAULT_EGRESS_L3_MTU: L3Mtu = L3Mtu::DEFAULT_ETHERNET;
 
 /// Maximum number of egress fragments permitted for a single reassembled datagram.
 pub const MAX_EGRESS_FRAGS: usize = 16;
+
+/// Typed fail-closed rejection reason for fragmented or oversized frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FragDropReason {
+    Malformed,
+    TooManyVlans,
+    TooManyExtHeaders,
+    InvalidOffset,
+    TooLarge,
+    Overlap,
+    TableFull,
+    Timeout,
+    OutBufTooSmall,
+    MtuTooLarge,
+    TooManyFrags,
+    UnsupportedEthertype,
+}
+
+impl FragDropReason {
+    /// Returns the stable lowercase diagnostic label emitted in worker trace logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed",
+            Self::TooManyVlans => "too_many_vlans",
+            Self::TooManyExtHeaders => "too_many_ext_headers",
+            Self::InvalidOffset => "invalid_offset",
+            Self::TooLarge => "too_large",
+            Self::Overlap => "overlap",
+            Self::TableFull => "table_full",
+            Self::Timeout => "timeout",
+            Self::OutBufTooSmall => "out_buf_too_small",
+            Self::MtuTooLarge => "mtu_too_large",
+            Self::TooManyFrags => "too_many_frags",
+            Self::UnsupportedEthertype => "unsupported_ethertype",
+        }
+    }
+}
+
+impl fmt::Display for FragDropReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Outcome of passing one raw Ethernet frame through [`FragBridge::process_frame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,8 +92,8 @@ pub enum FragBridgeResult {
         /// Total length of the rebuilt Ethernet frame in bytes.
         len: usize,
     },
-    /// Fragment was rejected fail-closed with a static diagnostic reason.
-    Dropped(&'static str),
+    /// Fragment was rejected fail-closed with a typed diagnostic reason.
+    Dropped(FragDropReason),
 }
 
 /// Fast zero-allocation check returning `true` when `frame` is an `IPv4` or `IPv6` fragment.
@@ -166,10 +213,10 @@ impl FragBridge {
 
         while ethertype == ETH_TYPE_VLAN || ethertype == ETH_TYPE_QINQ {
             if vlan_count >= MAX_VLAN_TAGS {
-                return FragBridgeResult::Dropped("too_many_vlans");
+                return FragBridgeResult::Dropped(FragDropReason::TooManyVlans);
             }
             if frame.len() < l3_off + VLAN_HDR_LEN {
-                return FragBridgeResult::Dropped("malformed");
+                return FragBridgeResult::Dropped(FragDropReason::Malformed);
             }
             let tci = u16::from_be_bytes([frame[l3_off], frame[l3_off + 1]]);
             if vlan_count == 0 {
@@ -197,18 +244,18 @@ impl FragBridge {
     ) -> FragBridgeResult {
         let ip = &frame[l3_off..];
         if ip.len() < IPV4_MIN_HDR_LEN {
-            return FragBridgeResult::Dropped("malformed");
+            return FragBridgeResult::Dropped(FragDropReason::Malformed);
         }
         if (ip[0] >> 4) != 4 {
-            return FragBridgeResult::Dropped("malformed");
+            return FragBridgeResult::Dropped(FragDropReason::Malformed);
         }
         let ihl = usize::from(ip[0] & 0x0F) * 4;
         if !(IPV4_MIN_HDR_LEN..=60).contains(&ihl) || ip.len() < ihl {
-            return FragBridgeResult::Dropped("malformed");
+            return FragBridgeResult::Dropped(FragDropReason::Malformed);
         }
         let total_len = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
         if total_len < ihl || total_len > ip.len() {
-            return FragBridgeResult::Dropped("malformed");
+            return FragBridgeResult::Dropped(FragDropReason::Malformed);
         }
 
         let flags_frag = u16::from_be_bytes([ip[6], ip[7]]);
@@ -242,7 +289,7 @@ impl FragBridge {
             FragStatus::Rejected(err) => FragBridgeResult::Dropped(map_frag_error(err)),
             FragStatus::Complete { len, .. } => {
                 let Ok(ip_total_len) = u16::try_from(IPV4_MIN_HDR_LEN + len) else {
-                    return FragBridgeResult::Dropped("too_large");
+                    return FragBridgeResult::Dropped(FragDropReason::TooLarge);
                 };
                 self.out_frame[..l3_off].copy_from_slice(&frame[..l3_off]);
                 let mut hdr = [0u8; IPV4_MIN_HDR_LEN];
@@ -269,15 +316,15 @@ impl FragBridge {
     ) -> FragBridgeResult {
         let ip = &frame[l3_off..];
         if ip.len() < IPV6_HDR_LEN {
-            return FragBridgeResult::Dropped("malformed");
+            return FragBridgeResult::Dropped(FragDropReason::Malformed);
         }
         if (ip[0] >> 4) != 6 {
-            return FragBridgeResult::Dropped("malformed");
+            return FragBridgeResult::Dropped(FragDropReason::Malformed);
         }
         let payload_len = usize::from(u16::from_be_bytes([ip[4], ip[5]]));
         let available = ip.len() - IPV6_HDR_LEN;
         if payload_len > available {
-            return FragBridgeResult::Dropped("malformed");
+            return FragBridgeResult::Dropped(FragDropReason::Malformed);
         }
 
         let frag = match find_ipv6_frag_header(ip[6], &ip[IPV6_HDR_LEN..IPV6_HDR_LEN + payload_len])
@@ -310,7 +357,7 @@ impl FragBridge {
             FragStatus::Rejected(err) => FragBridgeResult::Dropped(map_frag_error(err)),
             FragStatus::Complete { len, .. } => {
                 let Ok(ip_payload_len) = u16::try_from(len) else {
-                    return FragBridgeResult::Dropped("too_large");
+                    return FragBridgeResult::Dropped(FragDropReason::TooLarge);
                 };
                 self.last_ipv6_frag_id = frag.ident;
                 self.out_frame[..l3_off].copy_from_slice(&frame[..l3_off]);
@@ -337,7 +384,7 @@ struct Ipv6Frag<'a> {
 fn find_ipv6_frag_header(
     mut next_header: u8,
     mut rest: &[u8],
-) -> Result<Option<Ipv6Frag<'_>>, &'static str> {
+) -> Result<Option<Ipv6Frag<'_>>, FragDropReason> {
     let mut ext_count = 0usize;
 
     loop {
@@ -369,7 +416,7 @@ fn find_ipv6_frag_header(
         };
 
         if rest.len() < hdr_len {
-            return Err("malformed");
+            return Err(FragDropReason::Malformed);
         }
         next_header = rest[0];
         rest = &rest[hdr_len..];
@@ -377,24 +424,24 @@ fn find_ipv6_frag_header(
     }
 }
 
-fn check_ipv6_ext(ext_count: usize, rest: &[u8]) -> Result<(), &'static str> {
+fn check_ipv6_ext(ext_count: usize, rest: &[u8]) -> Result<(), FragDropReason> {
     if ext_count >= MAX_IPV6_EXT_HEADERS {
-        return Err("too_many_ext_headers");
+        return Err(FragDropReason::TooManyExtHeaders);
     }
     if rest.len() < IPV6_FRAG_HDR_LEN {
-        return Err("malformed");
+        return Err(FragDropReason::Malformed);
     }
     Ok(())
 }
 
-const fn map_frag_error(err: FragError) -> &'static str {
+const fn map_frag_error(err: FragError) -> FragDropReason {
     match err {
-        FragError::InvalidOffset => "invalid_offset",
-        FragError::TooLarge => "too_large",
-        FragError::OverlapDetected => "overlap",
-        FragError::Malformed => "malformed",
-        FragError::TableFull => "table_full",
-        FragError::TimedOut => "timeout",
-        FragError::OutBufTooSmall => "out_buf_too_small",
+        FragError::InvalidOffset => FragDropReason::InvalidOffset,
+        FragError::TooLarge => FragDropReason::TooLarge,
+        FragError::OverlapDetected => FragDropReason::Overlap,
+        FragError::Malformed => FragDropReason::Malformed,
+        FragError::TableFull => FragDropReason::TableFull,
+        FragError::TimedOut => FragDropReason::Timeout,
+        FragError::OutBufTooSmall => FragDropReason::OutBufTooSmall,
     }
 }

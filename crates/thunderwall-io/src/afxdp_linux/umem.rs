@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 use crate::afxdp_abi::{
-    AfXdpConfig, XDP_PACKET_HEADROOM, XDP_RING_NEED_WAKEUP, XdpDesc, XdpRingOffset,
+    RingDepth, ValidatedAfXdpConfig, XDP_PACKET_HEADROOM, XDP_RING_NEED_WAKEUP, XdpDesc,
+    XdpRingOffset,
 };
 
 /// Page-aligned contiguous memory region shared across paired `AF_XDP` sockets.
@@ -35,20 +36,23 @@ impl std::fmt::Debug for UmemRegion {
 }
 
 impl UmemRegion {
-    /// Allocates a page-aligned anonymous memory region for `cfg.umem_frames * cfg.chunk_size`.
+    /// Allocates a page-aligned anonymous memory region for `cfg.umem_frames() * cfg.chunk_size()`.
     ///
     /// # Errors
-    /// Returns [`io::Error`] if `cfg.validate()` fails, size overflows, or `mmap(2)` fails.
-    pub fn allocate(cfg: &AfXdpConfig) -> io::Result<Arc<Self>> {
-        cfg.validate()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let len = usize::try_from(cfg.umem_frames)
+    /// Returns [`io::Error`] if the region size overflows or `mmap(2)` fails.
+    pub fn allocate(cfg: &ValidatedAfXdpConfig) -> io::Result<Arc<Self>> {
+        let chunk_size_u64 = cfg.chunk_size().get();
+        let chunk_size = u32::try_from(chunk_size_u64)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "UMEM chunk size overflow"))?;
+        let chunk_size_usize = usize::try_from(chunk_size_u64)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "UMEM chunk size overflow"))?;
+        let len = usize::try_from(cfg.umem_frames().get())
             .ok()
-            .and_then(|n| n.checked_mul(cfg.chunk_size as usize))
+            .and_then(|n| n.checked_mul(chunk_size_usize))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "UMEM size overflow"))?;
 
         // SAFETY: `mmap` with `MAP_ANONYMOUS | MAP_PRIVATE` allocates zero-filled page-aligned
-        // memory of length `len` (> 0 because `cfg.validate()` enforces non-zero frames and chunk size).
+        // memory of length `len` (> 0 because `ValidatedAfXdpConfig` enforces non-zero frames and chunk size).
         let raw = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -67,7 +71,7 @@ impl UmemRegion {
         Ok(Arc::new(Self {
             ptr,
             len,
-            chunk_size: cfg.chunk_size,
+            chunk_size,
             headroom: XDP_PACKET_HEADROOM,
         }))
     }
@@ -199,17 +203,10 @@ impl Drop for MmapGuard {
 }
 
 pub fn validate_ring_offsets(
-    size: u32,
     map_len: usize,
     offsets: XdpRingOffset,
     t_align: usize,
 ) -> io::Result<(usize, usize, usize, usize)> {
-    if size == 0 || !size.is_power_of_two() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "ring size must be a non-zero power of two",
-        ));
-    }
     let prod_off = usize::try_from(offsets.producer)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ring producer offset overflow"))?;
     let cons_off = usize::try_from(offsets.consumer)
@@ -273,18 +270,23 @@ impl<T: Copy> MmapRing<T> {
     pub fn mmap_socket_ring(
         fd: RawFd,
         pgoff: u64,
-        size: u32,
+        size: RingDepth,
         offsets: XdpRingOffset,
     ) -> io::Result<Self> {
+        let size_u32 = size.get();
         let desc_off = usize::try_from(offsets.desc)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ring desc offset overflow"))?;
         let map_len = desc_off
-            .checked_add((size as usize).checked_mul(size_of::<T>()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "ring length overflow")
-            })?)
+            .checked_add(
+                (size_u32 as usize)
+                    .checked_mul(size_of::<T>())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "ring length overflow")
+                    })?,
+            )
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ring map_len overflow"))?;
         let (prod_off, cons_off, flags_off, desc_off) =
-            validate_ring_offsets(size, map_len, offsets, std::mem::align_of::<T>())?;
+            validate_ring_offsets(map_len, offsets, std::mem::align_of::<T>())?;
 
         // SAFETY: `fd` is a valid `AF_XDP` socket with the corresponding ring already configured
         // via `setsockopt`, and `pgoff`/`map_len` match Linux `net/xdp/xsk.c`.
@@ -321,8 +323,8 @@ impl<T: Copy> MmapRing<T> {
         Ok(Self {
             map_ptr: guard.into_raw(),
             map_len,
-            mask: size - 1,
-            size,
+            mask: size_u32 - 1,
+            size: size_u32,
             producer,
             consumer,
             flags,

@@ -1,5 +1,4 @@
-use thunderwall_common::PortRange;
-use thunderwall_common::hash::fnv1a_64_ascii_lower;
+use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash, PortRange};
 
 use super::*;
 
@@ -191,15 +190,17 @@ fn capacity_cap_hash_matching_and_wildcard_rule_count() {
     assert!(store.matches_domain("d1", "evil.example"));
 
     // Hash lookups: exact, wildcard subdomain (not bare apex), zero hash = false.
-    let evil_h = fnv1a_64_ascii_lower(b"evil.example");
-    let bad_h = fnv1a_64_ascii_lower(b"bad.org");
-    let sub_h = fnv1a_64_ascii_lower(b"x.bad.org");
-    assert!(store.matches_domain_hash("d1", evil_h, evil_h));
-    assert!(store.matches_domain_hash("d1", sub_h, bad_h));
-    assert!(!store.matches_domain_hash("d1", bad_h, bad_h));
-    assert!(store.matches_etld1_hash("d1", bad_h));
-    assert!(!store.matches_domain_hash("d1", 0, 0));
-    assert!(!store.matches_etld1_hash("d1", 0));
+    let evil_h = DomainHash::from_domain("evil.example");
+    let evil_etld1_h = Etld1Hash::from_etld1("evil.example");
+    let bad_sni_h = DomainHash::from_domain("bad.org");
+    let bad_etld1_h = Etld1Hash::from_etld1("bad.org");
+    let sub_h = DomainHash::from_domain("x.bad.org");
+    assert!(store.matches_domain_hash("d1", evil_h, evil_etld1_h));
+    assert!(store.matches_domain_hash("d1", sub_h, bad_etld1_h));
+    assert!(!store.matches_domain_hash("d1", bad_sni_h, bad_etld1_h));
+    assert!(store.matches_etld1_hash("d1", bad_etld1_h));
+    assert!(!store.matches_domain_hash("d1", DomainHash::ZERO, Etld1Hash::ZERO));
+    assert!(!store.matches_etld1_hash("d1", Etld1Hash::ZERO));
 
     // Deleting frees capacity for a JA4 set and verifies JA4 hash lookup.
     assert_eq!(
@@ -223,8 +224,8 @@ fn capacity_cap_hash_matching_and_wildcard_rule_count() {
         ),
         Ok((1, 0))
     );
-    assert!(store.matches_ja4_hash("j1", fnv1a_64_ascii_lower(fp.as_bytes())));
-    assert!(!store.matches_ja4_hash("j1", 0));
+    assert!(store.matches_ja4_hash("j1", Ja4Hash::from_ja4_bytes(fp.as_bytes())));
+    assert!(!store.matches_ja4_hash("j1", Ja4Hash::ZERO));
 }
 
 #[test]
@@ -365,13 +366,13 @@ fn incremental_patch_overlapping_upsert_and_delete_preserves_delete_wins() {
     assert!(!store.matches_domain("d1", "temp.example"));
     assert!(!store.matches_domain_hash(
         "d1",
-        fnv1a_64_ascii_lower(b"drop.example"),
-        fnv1a_64_ascii_lower(b"drop.example"),
+        DomainHash::from_domain("drop.example"),
+        Etld1Hash::from_etld1("drop.example"),
     ));
     assert!(!store.matches_domain_hash(
         "d1",
-        fnv1a_64_ascii_lower(b"temp.example"),
-        fnv1a_64_ascii_lower(b"temp.example"),
+        DomainHash::from_domain("temp.example"),
+        Etld1Hash::from_etld1("temp.example"),
     ));
 
     // Same semantics for a brand-new Domain set where upsert+delete cancels to empty.
@@ -418,6 +419,6 @@ fn incremental_patch_overlapping_upsert_and_delete_preserves_delete_wins() {
     assert!(ja4.matches_ja4("j1", &fp3));
     assert!(!ja4.matches_ja4("j1", &fp2));
     assert!(!ja4.matches_ja4("j1", &fp4));
-    assert!(!ja4.matches_ja4_hash("j1", fnv1a_64_ascii_lower(fp2.as_bytes())));
-    assert!(!ja4.matches_ja4_hash("j1", fnv1a_64_ascii_lower(fp4.as_bytes())));
+    assert!(!ja4.matches_ja4_hash("j1", Ja4Hash::from_ja4_bytes(fp2.as_bytes())));
+    assert!(!ja4.matches_ja4_hash("j1", Ja4Hash::from_ja4_bytes(fp4.as_bytes())));
 }

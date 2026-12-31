@@ -1,7 +1,8 @@
 use thunderwall_common::{
-    FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP,
-    FACT_JA4T, FACT_L3_L4, FACT_NDP, FACT_OPENVPN, FACT_PLUGIN, FACT_QUIC, FACT_SSH,
-    FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL, FACT_WIREGUARD,
+    AppProtoId, DomainHash, Etld1Hash, FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH,
+    FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP, FACT_JA4T, FACT_L3_L4, FACT_NDP, FACT_OPENVPN,
+    FACT_PLUGIN, FACT_QUIC, FACT_SSH, FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL, FACT_WIREGUARD,
+    Ja4Hash,
 };
 use thunderwall_policy::{
     CandidateMask2048, CompileErrorCode, EstablishedFingerprint, ExprArena, FactView, FieldId,
@@ -1497,10 +1498,10 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
         src_port: 50_000,
         dst_port: 443,
         vlan_id: 0,
-        sni_hash: 0,
-        etld1_hash: 0,
-        ja4_hash: 0,
-        app_proto_id: 0,
+        sni_hash: DomainHash::ZERO,
+        etld1_hash: Etld1Hash::ZERO,
+        ja4_hash: Ja4Hash::ZERO,
+        app_proto_id: AppProtoId::Unknown,
     };
     assert_eq!(evict_policy.should_evict_established(&fp), None);
 }

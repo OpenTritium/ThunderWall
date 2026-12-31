@@ -161,14 +161,14 @@ fn dns_query_and_nxdomain_response_enrich_decision_telemetry() {
     let _ = pipe.inspect_frame(&q_pkt, 10, &mut report);
     let q_dec = report.decisions.last().expect("DNS query decision");
     assert_eq!(q_dec.app_proto_id, 4);
-    assert!(q_dec.dns_valid_proto);
+    assert!(q_dec.flags.dns_valid_proto());
     assert_eq!(q_dec.dns_qname_hash, fnv1a_64_ascii_lower(fqdn.as_bytes()));
     assert_eq!(q_dec.dns_etld1_hash, fnv1a_64_ascii_lower(b"evil.test"));
     assert_eq!(q_dec.etld1_hash, 0);
     assert_eq!(q_dec.dns_qtype, 16);
     assert_eq!(q_dec.dns_label_max_len, 32);
     assert_eq!(q_dec.dns_rcode, 0);
-    assert!(!q_dec.fet_yes);
+    assert!(!q_dec.flags.fet_yes());
 
     report.decisions.clear();
     let r_pkt = build_udp_frame(
@@ -181,11 +181,11 @@ fn dns_query_and_nxdomain_response_enrich_decision_telemetry() {
     let _ = pipe.inspect_frame(&r_pkt, 11, &mut report);
     let r_dec = report.decisions.last().expect("DNS response decision");
     assert_eq!(r_dec.app_proto_id, 5);
-    assert!(r_dec.dns_valid_proto);
+    assert!(r_dec.flags.dns_valid_proto());
     assert_eq!(r_dec.dns_qname_hash, fnv1a_64_ascii_lower(fqdn.as_bytes()));
     assert_eq!(r_dec.dns_etld1_hash, fnv1a_64_ascii_lower(b"evil.test"));
     assert_eq!(r_dec.dns_rcode, 3);
-    assert!(!r_dec.fet_yes);
+    assert!(!r_dec.flags.fet_yes());
 }
 
 #[test]
@@ -205,13 +205,13 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
     let udp_pkt = build_udp_frame([10, 1, 0, 21], [10, 1, 0, 2], 42_000, 20_001, &rand_payload);
     let _ = eager_pipe.inspect_frame(&udp_pkt, 20, &mut report);
     let udp_dec = report.decisions.last().expect("UDP decision");
-    assert!(udp_dec.fet_yes);
+    assert!(udp_dec.flags.fet_yes());
     assert_eq!(udp_dec.app_proto_id, 0);
 
     report.decisions.clear();
     let _ = lazy_pipe.inspect_frame(&udp_pkt, 20, &mut report);
     let lazy_dec = report.decisions.last().expect("lazy UDP decision");
-    assert!(!lazy_dec.fet_yes);
+    assert!(!lazy_dec.flags.fet_yes());
 
     // Random encrypted TCP flow sets fet_yes=true and enters PendingAllow until peer ACK.
     report.decisions.clear();
@@ -227,7 +227,7 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
     );
     let _ = eager_pipe.inspect_frame(&tcp_enc, 21, &mut report);
     let tcp_dec = report.decisions.last().expect("TCP encrypted decision");
-    assert!(tcp_dec.fet_yes);
+    assert!(tcp_dec.flags.fet_yes());
     assert_eq!(tcp_dec.app_proto_id, 0);
     assert!(eager_pipe.is_flow_allow_pending(&tcp_dec.flow_key));
 
@@ -245,7 +245,7 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
     );
     let _ = eager_pipe.inspect_frame(&http_pkt, 22, &mut report);
     let http_dec = report.decisions.last().expect("HTTP decision");
-    assert!(!http_dec.fet_yes);
+    assert!(!http_dec.flags.fet_yes());
     assert_eq!(http_dec.app_proto_id, 3);
 
     // Ensure explicit drop rule with shadow mode does not trigger eager FET override of valid facts.
@@ -276,5 +276,5 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
     report.decisions.clear();
     let udp2 = build_udp_frame([10, 1, 0, 21], [10, 1, 0, 2], 42_001, 20_002, &rand_payload);
     let _ = shadow_pipe.inspect_frame(&udp2, 23, &mut report);
-    assert!(report.decisions.last().unwrap().fet_yes);
+    assert!(report.decisions.last().unwrap().flags.fet_yes());
 }

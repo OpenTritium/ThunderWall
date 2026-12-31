@@ -8,9 +8,9 @@ use std::sync::Arc;
 use clap::{ArgGroup, Parser};
 use thunderwall_api::MAX_OVERRIDE_TTL_SEC;
 use thunderwall_l2::{
-    AutoEscalator, ConnectRpcClient, ControlClient, EscalatorConfig, HeuristicConfig,
-    HeuristicEngine, IpAllowlist, RpcClientConfig, RpcEndpoint, WebhookConfig, run_telemetry_loop,
-    serve_webhook,
+    AutoEscalator, ConnectRpcClient, ControlClient, EscalatorConfig, ExactSetThreshold,
+    HeuristicConfig, HeuristicEngine, HeuristicMode, IpAllowlist, RpcClientConfig, RpcEndpoint,
+    WebhookConfig, run_telemetry_loop, serve_webhook,
 };
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -73,15 +73,15 @@ struct Cli {
     dns_tunnel_min_unique: u32,
     #[arg(long, default_value_t = HeuristicConfig::default().dns_tunnel_long_label)]
     dns_tunnel_long_label: u32,
-    #[arg(long, default_value_t = HeuristicConfig::default().hysteria2_min_ports)]
+    #[arg(long, default_value_t = HeuristicConfig::default().hysteria2_min_ports.get())]
     hysteria2_min_ports: u32,
-    #[arg(long, default_value_t = HeuristicConfig::default().pt_min_peers)]
+    #[arg(long, default_value_t = HeuristicConfig::default().pt_min_peers.get())]
     pt_min_peers: u32,
-    #[arg(long, default_value_t = HeuristicConfig::default().pt_min_ports)]
+    #[arg(long, default_value_t = HeuristicConfig::default().pt_min_ports.get())]
     pt_min_ports: u32,
-    #[arg(long, default_value_t = HeuristicConfig::default().opaque_tcp_min_flows)]
+    #[arg(long, default_value_t = HeuristicConfig::default().opaque_tcp_min_flows.get())]
     opaque_tcp_min_flows: u32,
-    #[arg(long, default_value_t = HeuristicConfig::default().stratum_min_flows)]
+    #[arg(long, default_value_t = HeuristicConfig::default().stratum_min_flows.get())]
     stratum_min_flows: u32,
     #[arg(long, requires = "webhook_bind")]
     no_telemetry: bool,
@@ -100,8 +100,13 @@ struct CliArgs {
     no_telemetry: bool,
 }
 
+fn parse_threshold(flag: &str, value: u32) -> Result<ExactSetThreshold, String> {
+    ExactSetThreshold::try_new(value)
+        .map_err(|err| format!("invalid --{flag} value: {err} when heuristics are enabled"))
+}
+
 impl Cli {
-    fn into_args(self) -> CliArgs {
+    fn into_args(self) -> Result<CliArgs, String> {
         let rpc_endpoint = match (self.rpc_uds, self.rpc_url) {
             (Some(path), None) => RpcEndpoint::Uds(path),
             (None, Some(url)) => RpcEndpoint::Url(url),
@@ -121,25 +126,47 @@ impl Cli {
             ..EscalatorConfig::default()
         };
 
-        let heuristics = HeuristicConfig {
-            enabled: self.heuristics || self.heuristics_shadow,
-            shadow_only: self.heuristics_shadow,
-            window_sec: self.heuristic_window_sec,
-            cooldown_sec: self.heuristic_cooldown_sec,
-            ban_ttl_sec: escalator.ban_ttl_sec,
-            send_rst: self.send_rst,
-            dns_tunnel_min_queries: self.dns_tunnel_min_queries,
-            dns_tunnel_min_unique: self.dns_tunnel_min_unique,
-            dns_tunnel_long_label: self.dns_tunnel_long_label,
-            hysteria2_min_ports: self.hysteria2_min_ports,
-            pt_min_peers: self.pt_min_peers,
-            pt_min_ports: self.pt_min_ports,
-            opaque_tcp_min_flows: self.opaque_tcp_min_flows,
-            stratum_min_flows: self.stratum_min_flows,
-            ..HeuristicConfig::default()
+        let mode = if self.heuristics_shadow {
+            HeuristicMode::Shadow
+        } else if self.heuristics {
+            HeuristicMode::Enforce
+        } else {
+            HeuristicMode::Disabled
         };
 
-        CliArgs {
+        let heuristics = if mode.is_enabled() {
+            HeuristicConfig {
+                mode,
+                window_sec: self.heuristic_window_sec,
+                cooldown_sec: self.heuristic_cooldown_sec,
+                ban_ttl_sec: escalator.ban_ttl_sec,
+                send_rst: self.send_rst,
+                dns_tunnel_min_queries: self.dns_tunnel_min_queries,
+                dns_tunnel_min_unique: self.dns_tunnel_min_unique,
+                dns_tunnel_long_label: self.dns_tunnel_long_label,
+                hysteria2_min_ports: parse_threshold(
+                    "hysteria2-min-ports",
+                    self.hysteria2_min_ports,
+                )?,
+                pt_min_peers: parse_threshold("pt-min-peers", self.pt_min_peers)?,
+                pt_min_ports: parse_threshold("pt-min-ports", self.pt_min_ports)?,
+                opaque_tcp_min_flows: parse_threshold(
+                    "opaque-tcp-min-flows",
+                    self.opaque_tcp_min_flows,
+                )?,
+                stratum_min_flows: parse_threshold("stratum-min-flows", self.stratum_min_flows)?,
+                ..HeuristicConfig::default()
+            }
+        } else {
+            HeuristicConfig {
+                mode: HeuristicMode::Disabled,
+                ban_ttl_sec: escalator.ban_ttl_sec,
+                send_rst: self.send_rst,
+                ..HeuristicConfig::default()
+            }
+        };
+
+        Ok(CliArgs {
             rpc_endpoint,
             rpc_token: self.rpc_token,
             webhook_bind: self.webhook_bind,
@@ -150,7 +177,7 @@ impl Cli {
             escalator,
             heuristics,
             no_telemetry: self.no_telemetry,
-        }
+        })
     }
 }
 
@@ -187,8 +214,7 @@ async fn main() {
 }
 
 async fn run() -> Result<(), String> {
-    let args = Cli::parse().into_args();
-    args.heuristics.validate()?;
+    let args = Cli::parse().into_args()?;
     let allowlist = Arc::new(IpAllowlist::from_strings(&args.allowlist_cidrs)?);
     let client = Arc::new(ConnectRpcClient::new(RpcClientConfig {
         endpoint: args.rpc_endpoint.clone(),
@@ -196,14 +222,14 @@ async fn run() -> Result<(), String> {
     })?);
 
     let webhook_cfg = if let Some(bind) = args.webhook_bind {
-        let cfg = WebhookConfig {
+        let cfg = WebhookConfig::new(
             bind,
-            unsafe_allow_non_loopback: args.unsafe_allow_webhook_non_loopback,
-            token: args.webhook_token,
-            default_ttl_sec: args.webhook_default_ttl_sec,
-            max_ttl_sec: MAX_OVERRIDE_TTL_SEC,
-        };
-        cfg.validate().map_err(|err| err.to_string())?;
+            args.unsafe_allow_webhook_non_loopback,
+            args.webhook_token,
+            args.webhook_default_ttl_sec,
+            MAX_OVERRIDE_TTL_SEC,
+        )
+        .map_err(|err| err.to_string())?;
         Some(cfg)
     } else {
         None
@@ -212,19 +238,21 @@ async fn run() -> Result<(), String> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut tasks = Vec::new();
 
-    let heuristics_mode = if args.no_telemetry || !args.heuristics.enabled {
+    let heuristics_mode = if args.no_telemetry {
         "off"
-    } else if args.heuristics.shadow_only {
-        "shadow"
     } else {
-        "enforce"
+        match args.heuristics.mode {
+            HeuristicMode::Disabled => "off",
+            HeuristicMode::Shadow => "shadow",
+            HeuristicMode::Enforce => "enforce",
+        }
     };
 
     if !args.no_telemetry {
         let escalator = AutoEscalator::new(args.escalator.clone(), (*allowlist).clone());
         let heuristics = args
             .heuristics
-            .enabled
+            .is_enabled()
             .then(|| HeuristicEngine::new(args.heuristics.clone(), (*allowlist).clone()));
         let tel_client = Arc::clone(&client);
         let tel_rx = shutdown_rx.clone();
@@ -291,7 +319,8 @@ mod tests {
             "180",
         ])
         .expect("valid UDS CLI")
-        .into_args();
+        .into_args()
+        .expect("valid UDS args");
         assert_eq!(
             uds.rpc_endpoint,
             RpcEndpoint::Uds(PathBuf::from("/run/tw.sock"))
@@ -299,8 +328,9 @@ mod tests {
         assert_eq!(uds.allowlist_cidrs, vec!["10.0.0.0/8", "192.168.0.0/16"]);
         assert!(uds.escalator.send_rst);
         assert!(uds.heuristics.send_rst);
-        assert!(uds.heuristics.enabled);
-        assert!(uds.heuristics.shadow_only);
+        assert_eq!(uds.heuristics.mode, HeuristicMode::Shadow);
+        assert!(uds.heuristics.is_enabled());
+        assert!(uds.heuristics.is_shadow_only());
         assert_eq!(uds.escalator.ban_ttl_sec, 180);
         assert_eq!(uds.heuristics.ban_ttl_sec, 180);
 
@@ -313,7 +343,8 @@ mod tests {
             "--no-telemetry",
         ])
         .expect("valid URL CLI")
-        .into_args();
+        .into_args()
+        .expect("valid URL args");
         assert_eq!(
             url.rpc_endpoint,
             RpcEndpoint::Url("http://127.0.0.1:9090".to_owned())
@@ -322,6 +353,30 @@ mod tests {
         assert!(url.no_telemetry);
         assert!(!url.escalator.send_rst);
         assert!(!url.heuristics.send_rst);
+
+        assert!(
+            Cli::try_parse_from([
+                "thunderwall-l2",
+                "--rpc-uds",
+                "/run/tw.sock",
+                "--hysteria2-min-ports",
+                "0",
+            ])
+            .expect("parses when disabled")
+            .into_args()
+            .is_ok()
+        );
+        let bad = Cli::try_parse_from([
+            "thunderwall-l2",
+            "--rpc-uds",
+            "/run/tw.sock",
+            "--heuristics",
+            "--hysteria2-min-ports",
+            "0",
+        ])
+        .expect("parses before threshold check")
+        .into_args();
+        assert!(bad.is_err());
     }
 
     #[test]

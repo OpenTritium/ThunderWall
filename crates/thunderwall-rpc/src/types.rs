@@ -62,6 +62,23 @@ impl fmt::Display for BindValidationError {
 impl std::error::Error for BindValidationError {}
 
 impl BindMode {
+    /// Constructs a validated plaintext TCP bind mode.
+    ///
+    /// # Errors
+    /// Returns [`BindValidationError::NonLoopbackPlaintextRefused`] when `bind` is non-loopback
+    /// and `unsafe_allow_plaintext_bind` is `false`.
+    pub fn tcp_plaintext(
+        bind: SocketAddr,
+        unsafe_allow_plaintext_bind: bool,
+    ) -> Result<Self, BindValidationError> {
+        let mode = Self::TcpPlaintext {
+            bind,
+            unsafe_allow_plaintext_bind,
+        };
+        mode.validate_bind()?;
+        Ok(mode)
+    }
+
     /// Validates bind safety before opening the control listener.
     ///
     /// # Errors
@@ -80,20 +97,63 @@ impl BindMode {
     }
 }
 
+/// Machine-readable error code returned by a [`ControlPlaneHook`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HookErrorCode {
+    /// Request failed hook-side argument or schema validation (`"INVALID_ARGUMENT"`).
+    InvalidArgument,
+    /// Data-plane mutation failed (`"DATA_PLANE_ERROR"`).
+    DataPlaneError,
+    /// Backing data-plane control channel or component is unavailable (`"UNAVAILABLE"`).
+    Unavailable,
+    /// Control-plane command timed out waiting for the data plane (`"DEADLINE_EXCEEDED"`).
+    DeadlineExceeded,
+    /// Operation is not supported in the active engine mode (`"UNIMPLEMENTED"`).
+    Unimplemented,
+    /// Engine state preconditions disallow the mutation (`"FAILED_PRECONDITION"`).
+    FailedPrecondition,
+    /// Caller lacks priority or permission to mutate the target (`"PERMISSION_DENIED"`).
+    PermissionDenied,
+    /// Unexpected internal hook failure (`"INTERNAL"`).
+    Internal,
+}
+
+impl HookErrorCode {
+    /// Returns the canonical uppercase wire string for this error code.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidArgument => "INVALID_ARGUMENT",
+            Self::DataPlaneError => "DATA_PLANE_ERROR",
+            Self::Unavailable => "UNAVAILABLE",
+            Self::DeadlineExceeded => "DEADLINE_EXCEEDED",
+            Self::Unimplemented => "UNIMPLEMENTED",
+            Self::FailedPrecondition => "FAILED_PRECONDITION",
+            Self::PermissionDenied => "PERMISSION_DENIED",
+            Self::Internal => "INTERNAL",
+        }
+    }
+}
+
+impl fmt::Display for HookErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Error returned by a [`ControlPlaneHook`] when a data-plane update fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookError {
-    /// Machine-readable error code (should be non-empty, for example `"DATA_PLANE_ERROR"`).
-    pub code: String,
+    /// Machine-readable error code.
+    pub code: HookErrorCode,
     /// Human-readable error detail explaining the failure.
     pub detail: String,
 }
 
 impl HookError {
     /// Creates a new hook error from a machine-readable code and detail message.
-    pub fn new(code: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub fn new(code: HookErrorCode, detail: impl Into<String>) -> Self {
         Self {
-            code: code.into(),
+            code,
             detail: detail.into(),
         }
     }
@@ -101,10 +161,8 @@ impl HookError {
 
 impl fmt::Display for HookError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.code.is_empty() {
-            f.write_str(&self.detail)
-        } else if self.detail.is_empty() {
-            f.write_str(&self.code)
+        if self.detail.is_empty() {
+            f.write_str(self.code.as_str())
         } else {
             write!(f, "{}: {}", self.code, self.detail)
         }

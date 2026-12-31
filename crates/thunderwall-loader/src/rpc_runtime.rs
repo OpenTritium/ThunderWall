@@ -5,6 +5,8 @@
 //! [`std::sync::mpsc`] command channel plus [`DualTelemetryRing`].
 
 use std::io;
+use std::net::Ipv4Addr;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -14,6 +16,7 @@ use thunderwall_api::{
     DualTelemetryRing, FlowEventKind, OverrideOp, OverrideTarget, TelemetryFlowKey,
     TokenAuthorizer, ValidatedOverride,
 };
+use thunderwall_common::{IpCidr, Ipv4Cidr, Ipv6Cidr};
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::metrics::{MetricsConfig, serve_metrics_listener};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
@@ -22,8 +25,8 @@ use thunderwall_rpc::tls::{HotReloadClientTls, HotReloadServerTls, serve_tls_lis
 use thunderwall_rpc::{
     Action as RpcAction, BindMode, ControlPlaneHook, DataSetDelta, DataSetKind, EngineState,
     FlowEvent, FlowEventBatch as RpcFlowEventBatch, FlowInterimUpdate, FlowKey, FlowSummary,
-    FlowVerdict, HookError, PatchHookResult, ThunderwallRpcService, build_router_for_service,
-    serve_uds,
+    FlowVerdict, HookError, HookErrorCode, PatchHookResult, ThunderwallRpcService,
+    build_router_for_service, serve_uds,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
@@ -40,14 +43,74 @@ pub const TELEMETRY_PUMP_INTERVAL: Duration = Duration::from_millis(25);
 /// Maximum number of telemetry events drained per pump tick.
 pub const TELEMETRY_MAX_BATCH: usize = 64;
 
-/// Stage 0/1 eBPF or live in-memory dataset target supported by incremental and full patches.
+/// Validated, target-specific dataset patch payload for Stage 0 eBPF or live in-memory datasets.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DataSetPatchKind {
-    IpTagV4,
-    Stage0DenyCidr,
-    Stage0BypassCidr,
-    Domain { set_id: String },
-    Ja4 { set_id: String },
+pub enum DataSetPatchPayload {
+    /// `IP_TAG_V4_MAP` updates pairing IPv4 octets with non-zero entity tags.
+    IpTagV4 {
+        upserts: Vec<([u8; 4], NonZeroU32)>,
+        deletes: Vec<[u8; 4]>,
+    },
+    /// `STAGE0_DENY_V4` and `STAGE0_DENY_V6` canonical masked CIDR updates.
+    Stage0DenyCidr {
+        upserts_v4: Vec<Ipv4Cidr>,
+        upserts_v6: Vec<Ipv6Cidr>,
+        deletes_v4: Vec<Ipv4Cidr>,
+        deletes_v6: Vec<Ipv6Cidr>,
+    },
+    /// `STAGE0_BYPASS_V4` and `STAGE0_BYPASS_V6` canonical masked CIDR updates with non-zero group masks.
+    Stage0BypassCidr {
+        upserts: Vec<(IpCidr, NonZeroU32)>,
+        deletes: Vec<IpCidr>,
+    },
+    /// Live in-memory `DOMAIN` set updates.
+    Domain {
+        set_id: String,
+        upserts: Vec<String>,
+        deletes: Vec<String>,
+    },
+    /// Live in-memory `JA4` set updates.
+    Ja4 {
+        set_id: String,
+        upserts: Vec<String>,
+        deletes: Vec<String>,
+    },
+}
+
+impl DataSetPatchPayload {
+    /// Returns a concise static label identifying the target dataset kind for logs.
+    pub const fn kind_label(&self) -> &'static str {
+        match self {
+            Self::IpTagV4 { .. } => "IpTagV4",
+            Self::Stage0DenyCidr { .. } => "Stage0DenyCidr",
+            Self::Stage0BypassCidr { .. } => "Stage0BypassCidr",
+            Self::Domain { .. } => "Domain",
+            Self::Ja4 { .. } => "Ja4",
+        }
+    }
+
+    /// Returns `(upsert_count, delete_count)` carried by this payload.
+    pub fn counts(&self) -> (usize, usize) {
+        match self {
+            Self::IpTagV4 { upserts, deletes } => (upserts.len(), deletes.len()),
+            Self::Stage0DenyCidr {
+                upserts_v4,
+                upserts_v6,
+                deletes_v4,
+                deletes_v6,
+            } => (
+                upserts_v4.len() + upserts_v6.len(),
+                deletes_v4.len() + deletes_v6.len(),
+            ),
+            Self::Stage0BypassCidr { upserts, deletes } => (upserts.len(), deletes.len()),
+            Self::Domain {
+                upserts, deletes, ..
+            }
+            | Self::Ja4 {
+                upserts, deletes, ..
+            } => (upserts.len(), deletes.len()),
+        }
+    }
 }
 
 /// Validated control-plane mutation sent from the RPC thread to the L1 data-plane loop.
@@ -69,9 +132,7 @@ pub enum ControlCmd {
         reply: mpsc::SyncSender<Result<(), HookError>>,
     },
     PatchDataSet {
-        kind: DataSetPatchKind,
-        upserts: Vec<(String, u32)>,
-        deletes: Vec<String>,
+        payload: DataSetPatchPayload,
         replace_all: bool,
         evict_existing: bool,
         reply: mpsc::SyncSender<Result<PatchHookResult, HookError>>,
@@ -108,21 +169,21 @@ impl ChannelControlHook {
         };
         if send_res.is_err() {
             return Err(HookError::new(
-                "UNAVAILABLE",
+                HookErrorCode::Unavailable,
                 "data plane control channel closed",
             ));
         }
         match reply_rx.recv_timeout(self.timeout) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(HookError::new(
-                "DEADLINE_EXCEEDED",
+                HookErrorCode::DeadlineExceeded,
                 format!(
                     "data plane control command timed out after {} ms",
                     self.timeout.as_millis()
                 ),
             )),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(HookError::new(
-                "UNAVAILABLE",
+                HookErrorCode::Unavailable,
                 "data plane control channel closed",
             )),
         }
@@ -180,12 +241,10 @@ impl ControlPlaneHook for ChannelControlHook {
         req: &DataSetDelta,
         _next_revision: u64,
     ) -> Result<PatchHookResult, HookError> {
-        let (kind, upserts, deletes, replace_all) = convert_dataset_delta(req)?;
+        let (payload, replace_all) = convert_dataset_delta(req)?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let cmd = ControlCmd::PatchDataSet {
-            kind,
-            upserts,
-            deletes,
+            payload,
             replace_all,
             evict_existing: req.evict_existing,
             reply: reply_tx,
@@ -194,32 +253,129 @@ impl ControlPlaneHook for ChannelControlHook {
     }
 }
 
-type ConvertedDataSetDelta = (DataSetPatchKind, Vec<(String, u32)>, Vec<String>, bool);
+fn parse_nonzero_tag_u32(
+    kind_label: &str,
+    key: &str,
+    tag_bits: u64,
+) -> Result<NonZeroU32, HookError> {
+    let tag = u32::try_from(tag_bits).map_err(|_| {
+        HookError::new(
+            HookErrorCode::InvalidArgument,
+            format!(
+                "tag_bits {tag_bits} exceeds {} for {kind_label} entry {key:?}",
+                u32::MAX
+            ),
+        )
+    })?;
+    NonZeroU32::new(tag).ok_or_else(|| {
+        HookError::new(
+            HookErrorCode::InvalidArgument,
+            format!("tag_bits must be non-zero for {kind_label} entry {key:?}"),
+        )
+    })
+}
 
-fn convert_dataset_delta(req: &DataSetDelta) -> Result<ConvertedDataSetDelta, HookError> {
-    let kind = match (req.kind, req.set_id.as_str()) {
+fn parse_cidr_arg(kind_label: &str, role: &str, raw: &str) -> Result<IpCidr, HookError> {
+    IpCidr::parse(raw).map_err(|err| {
+        HookError::new(
+            HookErrorCode::InvalidArgument,
+            format!("invalid CIDR {raw:?} for {kind_label}{role}: {err}"),
+        )
+    })
+}
+
+fn convert_ip_tag_v4_delta(req: &DataSetDelta) -> Result<DataSetPatchPayload, HookError> {
+    let mut upserts = Vec::with_capacity(req.upserts.len());
+    for entry in &req.upserts {
+        let tag = parse_nonzero_tag_u32("IpTagV4", &entry.key, entry.tag_bits)?;
+        let ip = entry.key.parse::<Ipv4Addr>().map_err(|err| {
+            HookError::new(
+                HookErrorCode::InvalidArgument,
+                format!("invalid IPv4 address {:?} for ip_tag_v4: {err}", entry.key),
+            )
+        })?;
+        upserts.push((ip.octets(), tag));
+    }
+    let mut deletes = Vec::with_capacity(req.deletes.len());
+    for ip_str in &req.deletes {
+        let ip = ip_str.parse::<Ipv4Addr>().map_err(|err| {
+            HookError::new(
+                HookErrorCode::InvalidArgument,
+                format!("invalid IPv4 address {ip_str:?} for ip_tag_v4 delete: {err}"),
+            )
+        })?;
+        deletes.push(ip.octets());
+    }
+    Ok(DataSetPatchPayload::IpTagV4 { upserts, deletes })
+}
+
+fn convert_stage0_deny_delta(req: &DataSetDelta) -> Result<DataSetPatchPayload, HookError> {
+    let mut upserts_v4 = Vec::new();
+    let mut upserts_v6 = Vec::new();
+    for entry in &req.upserts {
+        match parse_cidr_arg("stage0_deny", "", &entry.key)? {
+            IpCidr::V4(c) => upserts_v4.push(c),
+            IpCidr::V6(c) => upserts_v6.push(c),
+        }
+    }
+    let mut deletes_v4 = Vec::new();
+    let mut deletes_v6 = Vec::new();
+    for raw in &req.deletes {
+        match parse_cidr_arg("stage0_deny", " delete", raw)? {
+            IpCidr::V4(c) => deletes_v4.push(c),
+            IpCidr::V6(c) => deletes_v6.push(c),
+        }
+    }
+    Ok(DataSetPatchPayload::Stage0DenyCidr {
+        upserts_v4,
+        upserts_v6,
+        deletes_v4,
+        deletes_v6,
+    })
+}
+
+fn convert_stage0_bypass_delta(req: &DataSetDelta) -> Result<DataSetPatchPayload, HookError> {
+    let mut upserts = Vec::with_capacity(req.upserts.len());
+    for entry in &req.upserts {
+        let mask = parse_nonzero_tag_u32("Stage0BypassCidr", &entry.key, entry.tag_bits)?;
+        let cidr = parse_cidr_arg("stage0_bypass", "", &entry.key)?;
+        upserts.push((cidr, mask));
+    }
+    let mut deletes = Vec::with_capacity(req.deletes.len());
+    for raw in &req.deletes {
+        deletes.push(parse_cidr_arg("stage0_bypass", " delete", raw)?);
+    }
+    Ok(DataSetPatchPayload::Stage0BypassCidr { upserts, deletes })
+}
+
+fn convert_dataset_delta(req: &DataSetDelta) -> Result<(DataSetPatchPayload, bool), HookError> {
+    let payload = match (req.kind, req.set_id.as_str()) {
         (EnumValue::Known(DataSetKind::DATA_SET_KIND_ENTITY_TAG), "ip_tag_v4") => {
-            DataSetPatchKind::IpTagV4
+            convert_ip_tag_v4_delta(req)?
         }
         (EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR), "stage0_deny") => {
-            DataSetPatchKind::Stage0DenyCidr
+            convert_stage0_deny_delta(req)?
         }
         (EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR), "stage0_bypass") => {
-            DataSetPatchKind::Stage0BypassCidr
+            convert_stage0_bypass_delta(req)?
         }
         (EnumValue::Known(DataSetKind::DATA_SET_KIND_DOMAIN), id) if !id.is_empty() => {
-            DataSetPatchKind::Domain {
+            DataSetPatchPayload::Domain {
                 set_id: id.to_owned(),
+                upserts: req.upserts.iter().map(|e| e.key.clone()).collect(),
+                deletes: req.deletes.clone(),
             }
         }
         (EnumValue::Known(DataSetKind::DATA_SET_KIND_JA4), id) if !id.is_empty() => {
-            DataSetPatchKind::Ja4 {
+            DataSetPatchPayload::Ja4 {
                 set_id: id.to_owned(),
+                upserts: req.upserts.iter().map(|e| e.key.clone()).collect(),
+                deletes: req.deletes.clone(),
             }
         }
         _ => {
             return Err(HookError::new(
-                "UNIMPLEMENTED",
+                HookErrorCode::Unimplemented,
                 format!(
                     "unsupported dataset patch target ({:?}, {:?})",
                     req.kind, req.set_id
@@ -228,41 +384,7 @@ fn convert_dataset_delta(req: &DataSetDelta) -> Result<ConvertedDataSetDelta, Ho
         }
     };
 
-    let requires_tag = matches!(
-        kind,
-        DataSetPatchKind::IpTagV4 | DataSetPatchKind::Stage0BypassCidr
-    );
-    let mut upserts = Vec::with_capacity(req.upserts.len());
-    for entry in &req.upserts {
-        let tag = if requires_tag {
-            if entry.tag_bits == 0 {
-                return Err(HookError::new(
-                    "INVALID_ARGUMENT",
-                    format!(
-                        "tag_bits must be non-zero for {:?} entry {:?}",
-                        kind, entry.key
-                    ),
-                ));
-            }
-            u32::try_from(entry.tag_bits).map_err(|_| {
-                HookError::new(
-                    "INVALID_ARGUMENT",
-                    format!(
-                        "tag_bits {} exceeds {} for {:?} entry {:?}",
-                        entry.tag_bits,
-                        u32::MAX,
-                        kind,
-                        entry.key
-                    ),
-                )
-            })?
-        } else {
-            0
-        };
-        upserts.push((entry.key.clone(), tag));
-    }
-
-    Ok((kind, upserts, req.deletes.clone(), req.replace_all))
+    Ok((payload, req.replace_all))
 }
 
 const fn convert_action(action: thunderwall_api::Action) -> RpcAction {

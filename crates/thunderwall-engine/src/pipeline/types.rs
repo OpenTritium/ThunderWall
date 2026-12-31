@@ -3,11 +3,12 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use thunderwall_common::CanonicalFlowKey;
-use thunderwall_dpi::parsers::quic::{QuicCid, QuicVersion};
+use thunderwall_common::{CanonicalFlowKey, MonotonicSec};
+use thunderwall_dpi::parsers::quic::{QuicCid, QuicCryptoReasm, QuicVersion};
 use thunderwall_dpi::quic_cid::{
     DEFAULT_QUIC_CID_CAPACITY, DEFAULT_QUIC_CID_TTL_SEC, QuicCidEntry, ServerEndpoint,
 };
+use thunderwall_dpi::reasm::ReasmStream;
 use thunderwall_dpi::{FlowIdx, Stage2Idx};
 use thunderwall_policy::{PacketMeta, RuleAction, RuleMode};
 
@@ -129,16 +130,177 @@ impl FlowFlags {
     }
 }
 
+/// Ownership state and allocation timestamp for a unified `Stage2` reassembly slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stage2Owner {
+    #[default]
+    Free,
+    Tcp {
+        flow_idx: FlowIdx,
+        alloc_sec: MonotonicSec,
+    },
+    Quic {
+        flow_idx: FlowIdx,
+        alloc_sec: MonotonicSec,
+    },
+}
+
+impl Stage2Owner {
+    #[inline]
+    pub const fn is_quic(self) -> bool {
+        matches!(self, Self::Quic { .. })
+    }
+}
+
+/// Pre-allocated per-slot `Stage2` state unifying TCP and QUIC reassembly buffers.
+#[derive(Clone, Debug)]
+pub struct Stage2Slot {
+    pub state: Stage2Owner,
+    pub reasm_stream: ReasmStream,
+    pub quic_reasm: QuicCryptoReasm,
+}
+
+impl Default for Stage2Slot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Stage2Slot {
+    pub const fn new() -> Self {
+        Self {
+            state: Stage2Owner::Free,
+            reasm_stream: ReasmStream::new(),
+            quic_reasm: QuicCryptoReasm::new(),
+        }
+    }
+}
+
+/// L3/L4 packet normalization policy enforced before slab allocation or DPI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NormalizationConfig {
+    /// When `true` (default), drop unambiguous L3/L4 normalization anomalies before any slab or DPI state mutation.
+    pub strict: bool,
+    /// Minimum `IPv4` TTL / `IPv6` Hop Limit accepted on non-fragmented TCP segments with payload (`0` disables).
+    pub min_tcp_payload_ttl: u8,
+    /// When `true`, drop TCP `SYN` segments carrying payload (e.g., TFO). Defaults to `false`.
+    pub drop_syn_with_payload: bool,
+}
+
+impl Default for NormalizationConfig {
+    fn default() -> Self {
+        Self {
+            strict: true,
+            min_tcp_payload_ttl: 2,
+            drop_syn_with_payload: false,
+        }
+    }
+}
+
+/// Packed boolean attributes committed with a [`FlowDecision`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DecisionFlags(u8);
+
+impl DecisionFlags {
+    /// No boolean flags set.
+    pub const EMPTY: Self = Self(0);
+    /// TLS/QUIC `ClientHello` carried an `ECH` extension.
+    pub const TLS_HAS_ECH: Self = Self(1 << 0);
+    /// Packet carried a validly parsed `DNS` message.
+    pub const DNS_VALID_PROTO: Self = Self(1 << 1);
+    /// Flow matched the `FET` fully-encrypted-traffic heuristic.
+    pub const FET_YES: Self = Self(1 << 2);
+    /// Conflicting TCP or QUIC `CRYPTO` byte overlap was detected.
+    pub const TCP_OVERLAP: Self = Self(1 << 3);
+    /// Reassembly or DPI parsing truncated before reaching a full handshake/head.
+    pub const DPI_TRUNCATED: Self = Self(1 << 4);
+
+    const ALL_BITS: u8 = Self::TLS_HAS_ECH.0
+        | Self::DNS_VALID_PROTO.0
+        | Self::FET_YES.0
+        | Self::TCP_OVERLAP.0
+        | Self::DPI_TRUNCATED.0;
+
+    /// Constructs flags from raw bits, returning `None` if unknown bits are set.
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if (bits & !Self::ALL_BITS) == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the packed flag bits.
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns a copy with all bits in `other` set.
+    #[inline]
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns a copy with `flag` set or cleared according to `enabled`.
+    #[inline]
+    #[must_use]
+    pub const fn with_flag(self, flag: Self, enabled: bool) -> Self {
+        if enabled {
+            Self(self.0 | flag.0)
+        } else {
+            Self(self.0 & !flag.0)
+        }
+    }
+
+    /// Returns `true` when TLS/QUIC `ECH` was observed.
+    #[inline]
+    pub const fn tls_has_ech(self) -> bool {
+        self.contains(Self::TLS_HAS_ECH)
+    }
+
+    /// Returns `true` when valid `DNS` was decoded.
+    #[inline]
+    pub const fn dns_valid_proto(self) -> bool {
+        self.contains(Self::DNS_VALID_PROTO)
+    }
+
+    /// Returns `true` when `FET` classified the payload as fully encrypted.
+    #[inline]
+    pub const fn fet_yes(self) -> bool {
+        self.contains(Self::FET_YES)
+    }
+
+    /// Returns `true` when conflicting TCP/QUIC byte overlap was observed.
+    #[inline]
+    pub const fn tcp_overlap(self) -> bool {
+        self.contains(Self::TCP_OVERLAP)
+    }
+
+    /// Returns `true` when DPI or reassembly truncated.
+    #[inline]
+    pub const fn dpi_truncated(self) -> bool {
+        self.contains(Self::DPI_TRUNCATED)
+    }
+}
+
 /// Default independent idle timeout (seconds) for pending `Stage2` reassembly slots.
 pub const DEFAULT_STAGE2_REASM_TIMEOUT_SEC: u32 = 2;
 
 /// Configuration for [`crate::InspectionPipeline`].
 #[derive(Clone, Debug)]
-#[expect(clippy::struct_excessive_bools)]
 pub struct PipelineConfig {
     /// Fixed capacity of `FlowSlab` (128B `FlowEntry` records).
     pub flow_capacity: usize,
-    /// Fixed capacity of `Stage2Slab` index pool and paired `ReasmStream` slots.
+    /// Fixed capacity of `Stage2Slab` index pool and paired `Stage2` reassembly slots.
     pub stage2_capacity: usize,
     /// Total 1 KiB pages allocated in `ReasmSlab`.
     pub reasm_pages: usize,
@@ -166,12 +328,8 @@ pub struct PipelineConfig {
     pub quic_cid_ttl_sec: u32,
     /// Independent timeout (seconds) for undecided `Stage2` TCP/QUIC reassembly slots (`0` disables).
     pub stage2_reasm_timeout_sec: u32,
-    /// When `true` (default), drop unambiguous L3/L4 normalization anomalies before any slab or DPI state mutation.
-    pub strict_normalization: bool,
-    /// Minimum `IPv4` TTL / `IPv6` Hop Limit accepted on non-fragmented TCP segments with payload (`0` disables).
-    pub min_tcp_payload_ttl: u8,
-    /// When `true`, drop TCP `SYN` segments carrying payload (e.g., TFO). Defaults to `false`.
-    pub drop_syn_with_payload: bool,
+    /// L3/L4 packet normalization policy enforced prior to slab allocation and DPI.
+    pub normalization: NormalizationConfig,
 }
 
 impl Default for PipelineConfig {
@@ -190,27 +348,20 @@ impl Default for PipelineConfig {
             quic_cid_capacity: DEFAULT_QUIC_CID_CAPACITY,
             quic_cid_ttl_sec: DEFAULT_QUIC_CID_TTL_SEC,
             stage2_reasm_timeout_sec: DEFAULT_STAGE2_REASM_TIMEOUT_SEC,
-            strict_normalization: true,
-            min_tcp_payload_ttl: 2,
-            drop_syn_with_payload: false,
+            normalization: NormalizationConfig::default(),
         }
     }
 }
 
 /// Decision emitted for a single evaluated flow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(clippy::struct_excessive_bools)]
 pub struct FlowDecision {
     pub flow_key: CanonicalFlowKey,
     pub action: RuleAction,
     pub mode: RuleMode,
     pub matched_rule_id: Option<usize>,
     pub facts_requested: u32,
-    pub tls_has_ech: bool,
-    pub dns_valid_proto: bool,
-    pub fet_yes: bool,
-    pub tcp_overlap: bool,
-    pub dpi_truncated: bool,
+    pub flags: DecisionFlags,
     pub sni_hash: u64,
     pub etld1_hash: u64,
     pub dns_qname_hash: u64,
@@ -438,11 +589,7 @@ mod tests {
             mode,
             matched_rule_id: None,
             facts_requested: 0,
-            tls_has_ech: false,
-            dns_valid_proto: false,
-            fet_yes: false,
-            tcp_overlap: false,
-            dpi_truncated: false,
+            flags: DecisionFlags::EMPTY,
             sni_hash: 0,
             etld1_hash: 0,
             dns_qname_hash: 0,

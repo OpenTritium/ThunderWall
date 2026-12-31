@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use buffa::EnumValue;
 use thunderwall_api::{
-    OverrideOp, OverrideTarget, OverrideTtl, Scope, TokenAuthorizer, TokenEntry, ValidatedOverride,
+    Action as ApiAction, OverrideOp, OverrideTarget, OverrideTtl, Scope, TokenAuthorizer,
+    TokenEntry, ValidatedOverride,
 };
 use thunderwall_common::IpCidr;
 use thunderwall_l2::webhook::serve_webhook_listener;
@@ -94,7 +95,6 @@ fn allowlist_protects_cidrs_bare_ips_unspecified_and_multicast() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
     let al = IpAllowlist::from_strings(["10.1.0.99/32"]).expect("allowlist");
     let cfg = EscalatorConfig {
@@ -121,8 +121,7 @@ fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
                 VerdictSignal {
                     src_ip: attacker,
                     dst_port: Some(port),
-                    is_drop: false,
-                    is_shadow: true,
+                    action: ApiAction::ShadowLog,
                     evasion_signals: 0x20,
                 },
                 100
@@ -138,8 +137,7 @@ fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
                 VerdictSignal {
                     src_ip: safe,
                     dst_port: Some(80),
-                    is_drop: true,
-                    is_shadow: false,
+                    action: ApiAction::Drop,
                     evasion_signals: 0x30,
                 },
                 100
@@ -152,8 +150,7 @@ fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
     let hit = VerdictSignal {
         src_ip: attacker,
         dst_port: Some(80),
-        is_drop: true,
-        is_shadow: false,
+        action: ApiAction::Drop,
         evasion_signals: 0x20,
     };
     assert!(esc.observe(hit, 100).is_none());
@@ -175,8 +172,7 @@ fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
     let plain_drop = VerdictSignal {
         src_ip: attacker,
         dst_port: Some(80),
-        is_drop: true,
-        is_shadow: false,
+        action: ApiAction::Drop,
         evasion_signals: 0,
     };
     assert!(esc.observe(plain_drop, 240).is_none());
@@ -189,8 +185,7 @@ fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
             VerdictSignal {
                 src_ip: scanner,
                 dst_port: Some(port),
-                is_drop: true,
-                is_shadow: false,
+                action: ApiAction::Drop,
                 evasion_signals: 0,
             },
             300,
@@ -206,8 +201,7 @@ fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
         VerdictSignal {
             src_ip: third,
             dst_port: Some(443),
-            is_drop: true,
-            is_shadow: false,
+            action: ApiAction::Drop,
             evasion_signals: 0,
         },
         305,
@@ -217,28 +211,19 @@ fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
 
 #[test]
 fn webhook_config_refuses_unsafe_non_loopback_binds() {
-    let base = WebhookConfig {
-        bind: "0.0.0.0:18080".parse().unwrap(),
-        unsafe_allow_non_loopback: false,
-        token: Some("secret".to_owned()),
-        default_ttl_sec: 600,
-        max_ttl_sec: 86_400,
-    };
-    assert!(base.validate().is_err());
-
-    let no_tok = WebhookConfig {
-        unsafe_allow_non_loopback: true,
-        token: None,
-        ..base.clone()
-    };
-    assert!(no_tok.validate().is_err());
-
-    let ok = WebhookConfig {
-        unsafe_allow_non_loopback: true,
-        token: Some("secret".to_owned()),
-        ..base
-    };
-    assert!(ok.validate().is_ok());
+    let bind = "0.0.0.0:18080".parse().unwrap();
+    assert!(WebhookConfig::new(bind, false, Some("secret".to_owned()), 600, 86_400).is_err());
+    assert!(WebhookConfig::new(bind, true, None, 600, 86_400).is_err());
+    assert!(WebhookConfig::new(bind, true, Some(String::new()), 600, 86_400).is_err());
+    assert!(WebhookConfig::new("127.0.0.1:0".parse().unwrap(), false, None, 0, 86_400).is_err());
+    assert!(WebhookConfig::new("127.0.0.1:0".parse().unwrap(), false, None, 600, 0).is_err());
+    let ok = WebhookConfig::new(bind, true, Some("secret".to_owned()), 600, 86_400)
+        .expect("explicit opt-in with non-empty token must succeed");
+    assert_eq!(ok.bind(), bind);
+    assert!(ok.unsafe_allow_non_loopback());
+    assert_eq!(ok.token(), Some("secret"));
+    assert_eq!(ok.default_ttl_sec(), 600);
+    assert_eq!(ok.max_ttl_sec(), 86_400);
 }
 
 async fn send_raw_http(addr: std::net::SocketAddr, req: &str) -> (u16, String) {
@@ -393,13 +378,8 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
     let wh_task = tokio::spawn(async move {
         serve_webhook_listener(
             wh_listener,
-            WebhookConfig {
-                bind: wh_addr,
-                unsafe_allow_non_loopback: false,
-                token: Some("wh-secret".to_owned()),
-                default_ttl_sec: 600,
-                max_ttl_sec: 86_400,
-            },
+            WebhookConfig::new(wh_addr, false, Some("wh-secret".to_owned()), 600, 86_400)
+                .expect("valid webhook config"),
             allowlist,
             wh_client,
             async move {

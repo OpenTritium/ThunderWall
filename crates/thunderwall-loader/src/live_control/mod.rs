@@ -14,7 +14,7 @@ use thunderwall_common::CanonicalFlowKey;
 use thunderwall_policy::{PolicySnapshot, WILDCARD_RULE_WARN_THRESHOLD};
 
 #[cfg(feature = "rpc")]
-use crate::rpc_runtime::DataSetPatchKind;
+use crate::rpc_runtime::DataSetPatchPayload;
 
 mod coordinator;
 mod maps;
@@ -109,9 +109,7 @@ pub fn warn_policy_diagnostics(snapshot: &PolicySnapshot) {
 #[cfg(feature = "rpc")]
 #[derive(Debug)]
 pub struct PatchCmdArgs {
-    pub kind: DataSetPatchKind,
-    pub upserts: Vec<(String, u32)>,
-    pub deletes: Vec<String>,
+    pub payload: DataSetPatchPayload,
     pub replace_all: bool,
     pub evict_existing: bool,
 }

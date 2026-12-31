@@ -12,19 +12,20 @@ use aya::maps::{Array, HashMap, MapData};
 #[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
 use thunderwall_common::{
-    AllowFlowVal, BlockFlowVal, FLOW_STATE_ALLOW, FLOW_STATE_CLOSING, WorkerState,
+    AllowFlowVal, BlockFlowVal, FLOW_STATE_ALLOW, FLOW_STATE_CLOSING, IpProto, L3Mtu, WorkerState,
+    XdpDeployMode,
 };
 use thunderwall_engine::{
     FlowOffload, InspectionPipeline, PacketOutcome, PacketVerdict, PipelineReport,
 };
 use thunderwall_io::afxdp_linux::{AfXdpSocket, clock_monotonic_ns};
-use thunderwall_io::parse::{IP_PROTO_TCP, ParsedFrame, ParsedIp, parse_frame};
+use thunderwall_io::parse::{ParsedFrame, ParsedIp, parse_frame};
 use thunderwall_io::umem::FramePool;
 use thunderwall_policy::RuleAction;
 
 use crate::control_bridge::{PodAllow, PodBlock, PodKey};
 use crate::frag_bridge::FragBridge;
-use crate::lifecycle::{LifecycleAction, LifecycleTracker, TCP_FIN, TCP_RST, TCP_SYN};
+use crate::lifecycle::{LifecycleAction, LifecycleTracker};
 use crate::rst_inject::{RstFlowMeta, RstMetaCache, build_tcp_rst_pair};
 use crate::worker_common::{
     FLOW_IDLE_TIMEOUT_SEC, drain_worker_control, emit_allow_verdict_if_enabled,
@@ -117,17 +118,18 @@ fn handle_lifecycle_ctrl(
     if !was_offloaded_before {
         return;
     }
-    if pkt.ip_proto != IP_PROTO_TCP || !pkt.csum_valid || pkt.tunnel.depth > 0 {
+    let flags = pkt.tcp_flags();
+    if pkt.ip_proto != IpProto::TCP || !pkt.csum_valid || pkt.tunnel.is_some() {
         return;
     }
-    if (pkt.tcp_flags & (TCP_SYN | TCP_FIN | TCP_RST)) == 0 {
+    if !(flags.is_syn() || flags.is_fin() || flags.is_rst()) {
         return;
     }
     let key = PodKey(pkt.flow_key);
     let Ok(mut entry) = allow_map.get(&key, 0) else {
         return;
     };
-    match tracker.on_tcp_ctrl(pkt.flow_key, pkt.is_forward, pkt.tcp_flags, now_sec) {
+    match tracker.on_tcp_ctrl(pkt.flow_key, pkt.is_forward, flags, now_sec) {
         LifecycleAction::None => {}
         LifecycleAction::MarkClosing { ttl_sec, .. } => {
             entry.0.state = FLOW_STATE_CLOSING;
@@ -231,10 +233,10 @@ pub struct InspectedFrame {
 
 pub struct WorkerCore {
     worker_id: u32,
-    pub deploy_mode: u32,
+    pub deploy_mode: XdpDeployMode,
     send_rst: bool,
     pub trace_packets: bool,
-    pub egress_l3_mtu: usize,
+    pub egress_l3_mtu: L3Mtu,
     pub flow_capacity: usize,
     ws_map: Array<MapData, PodWorkerState>,
     allow_map: HashMap<MapData, PodKey, PodAllow>,
@@ -257,8 +259,8 @@ impl WorkerCore {
     pub fn init(
         common: &CommonWorkerConfig,
         maps_dir: &Path,
-        deploy_mode: u32,
-        egress_l3_mtu: usize,
+        deploy_mode: XdpDeployMode,
+        egress_l3_mtu: L3Mtu,
         pin_err_prefix: &str,
         counters: &WorkerCounters,
     ) -> Result<Self, String> {

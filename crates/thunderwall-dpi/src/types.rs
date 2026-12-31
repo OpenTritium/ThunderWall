@@ -1,59 +1,60 @@
-//! Zero-cost `#[repr(transparent)]` slab slot index newtypes for L1 tables.
+//! Niche-backed `#[repr(transparent)]` slab slot index newtypes for L1 tables.
 
+use core::cmp::Ordering;
+use core::fmt;
 use core::mem::{align_of, size_of};
+use core::num::NonZeroU32;
 
 macro_rules! define_slot_idx {
     ($name:ident, $doc:literal) => {
         #[doc = $doc]
         #[repr(transparent)]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(u32);
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        pub struct $name(NonZeroU32);
 
         impl $name {
-            /// Sentinel value (`u32::MAX`) indicating an unallocated or absent slot.
-            pub const NONE: Self = Self(u32::MAX);
-
-            /// Wraps a raw 32-bit slab slot index.
+            /// Wraps a raw 32-bit slab slot index, returning `None` when `raw == u32::MAX`.
+            ///
+            /// Internally stores `!raw` in [`NonZeroU32`] so `Option<Self>` uses the all-zero
+            /// bit pattern for `None` and remains 4 bytes.
             #[inline]
-            pub const fn new(raw: u32) -> Self {
-                Self(raw)
+            pub const fn new(raw: u32) -> Option<Self> {
+                match NonZeroU32::new(!raw) {
+                    Some(inner) => Some(Self(inner)),
+                    None => None,
+                }
             }
 
             /// Returns the underlying raw 32-bit slot index.
             #[inline]
             pub const fn raw(self) -> u32 {
-                self.0
+                !self.0.get()
             }
 
             /// Converts the raw slot index to `usize` for slice indexing.
             #[inline]
             pub const fn as_usize(self) -> usize {
-                self.0 as usize
-            }
-
-            /// Returns `true` when equal to [`Self::NONE`].
-            #[inline]
-            pub const fn is_none(self) -> bool {
-                self.0 == u32::MAX
-            }
-
-            /// Returns `true` when not equal to [`Self::NONE`].
-            #[inline]
-            pub const fn is_some(self) -> bool {
-                self.0 != u32::MAX
-            }
-
-            /// Converts this index into `Option<Self>`, mapping [`Self::NONE`] to `None`.
-            #[inline]
-            pub const fn into_option(self) -> Option<Self> {
-                if self.is_none() { None } else { Some(self) }
+                self.raw() as usize
             }
         }
 
-        impl Default for $name {
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_tuple(stringify!($name)).field(&self.raw()).finish()
+            }
+        }
+
+        impl PartialOrd for $name {
             #[inline]
-            fn default() -> Self {
-                Self::NONE
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for $name {
+            #[inline]
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.raw().cmp(&other.raw())
             }
         }
     };
@@ -61,12 +62,38 @@ macro_rules! define_slot_idx {
 
 define_slot_idx!(
     FlowIdx,
-    "Slot index inside [`crate::FlowSlab`] (`u32::MAX` = absent)."
+    "Niche-backed slot index inside [`crate::FlowSlab`] (`u32::MAX` reserved for `Option::None`)."
 );
 define_slot_idx!(
     Stage2Idx,
-    "Slot index inside [`crate::Stage2Slab`] (`u32::MAX` = absent)."
+    "Niche-backed slot index inside [`crate::Stage2Slab`] (`u32::MAX` reserved for `Option::None`)."
 );
 
 const _: () = assert!(size_of::<FlowIdx>() == 4 && align_of::<FlowIdx>() == 4);
+const _: () = assert!(size_of::<Option<FlowIdx>>() == 4 && align_of::<Option<FlowIdx>>() == 4);
 const _: () = assert!(size_of::<Stage2Idx>() == 4 && align_of::<Stage2Idx>() == 4);
+const _: () = assert!(size_of::<Option<Stage2Idx>>() == 4 && align_of::<Option<Stage2Idx>>() == 4);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_indices_preserve_raw_values_order_and_niche_representation() {
+        let zero = FlowIdx::new(0).expect("0 is valid");
+        let max_valid = FlowIdx::new(u32::MAX - 1).expect("u32::MAX - 1 is valid");
+        assert_eq!(zero.raw(), 0);
+        assert_eq!(zero.as_usize(), 0);
+        assert_eq!(max_valid.raw(), u32::MAX - 1);
+        assert_eq!(FlowIdx::new(u32::MAX), None);
+        assert_eq!(Stage2Idx::new(u32::MAX), None);
+        assert!(zero < max_valid);
+        assert_eq!(format!("{zero:?}"), "FlowIdx(0)");
+        assert_eq!(
+            format!("{:?}", Stage2Idx::new(7).expect("7 is valid")),
+            "Stage2Idx(7)"
+        );
+        assert_eq!(Option::<FlowIdx>::default(), None);
+        assert_eq!(Option::<Stage2Idx>::default(), None);
+    }
+}

@@ -1,14 +1,12 @@
 use thunderwall_common::{
     CanonicalFlowKey, DomainHash, Etld1Hash, FACT_TLS, Ja4Hash, MonotonicSec, PortRange,
 };
-use thunderwall_dpi::Stage2Idx;
-use thunderwall_io::parse::TCP_SYN;
+use thunderwall_io::parse::{TCP_ACK, TCP_SYN};
 use thunderwall_policy::{PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec};
 
+use super::super::types::DecisionFlags;
 use super::super::{InspectionPipeline, PipelineConfig, PipelineReport};
-use super::{
-    FlowDecision, FlowFlags, NO_MATCHED_RULE, PacketVerdict, TCP_ACK, record_flow_decision,
-};
+use super::{FlowDecision, FlowFlags, NO_MATCHED_RULE, PacketVerdict, record_flow_decision};
 
 #[test]
 fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
@@ -33,7 +31,7 @@ fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
     let mut pipeline = InspectionPipeline::new(policy, &PipelineConfig::default());
     let (idx, _) = pipeline.flows.insert_or_evict(key, MonotonicSec::new(1));
     let s2 = pipeline.stage2.alloc().expect("stage2 slot");
-    pipeline.flows.get_by_idx_mut(idx).unwrap().hot.stage2_idx = s2;
+    pipeline.flows.get_by_idx_mut(idx).unwrap().hot.stage2_idx = Some(s2);
 
     let decision = FlowDecision {
         flow_key: key,
@@ -41,11 +39,7 @@ fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
         mode: RuleMode::Enforce,
         matched_rule_id: Some(0),
         facts_requested: FACT_TLS,
-        tls_has_ech: false,
-        dns_valid_proto: false,
-        fet_yes: false,
-        tcp_overlap: false,
-        dpi_truncated: false,
+        flags: DecisionFlags::EMPTY,
         sni_hash: 0x11,
         etld1_hash: 0x22,
         dns_qname_hash: 0,
@@ -63,7 +57,7 @@ fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
     record_flow_decision(pipeline.flows.get_by_idx_mut(idx).unwrap(), &decision);
 
     let entry = pipeline.flows.get(&key).expect("flow remains in slab");
-    assert_eq!(entry.hot.stage2_idx, Stage2Idx::NONE);
+    assert_eq!(entry.hot.stage2_idx, None);
     let drop_flags = FlowFlags::from_raw(entry.hot.flags);
     assert!(drop_flags.is_decided());
     assert!(drop_flags.is_enforce());
@@ -261,11 +255,7 @@ fn sentinel_decision(action: RuleAction) -> FlowDecision {
         mode: RuleMode::Enforce,
         matched_rule_id: Some(999),
         facts_requested: 0,
-        tls_has_ech: false,
-        dns_valid_proto: false,
-        fet_yes: false,
-        tcp_overlap: false,
-        dpi_truncated: false,
+        flags: DecisionFlags::EMPTY,
         sni_hash: 0,
         etld1_hash: 0,
         dns_qname_hash: 0,
@@ -429,7 +419,7 @@ fn default_deny_syn_and_stage2_exhaustion_return_committed_decisions_only() {
     let ex_dec = ex_out
         .decision
         .expect("stage2 exhaustion decision returned");
-    assert!(ex_dec.dpi_truncated);
+    assert!(ex_dec.flags.dpi_truncated());
     assert_eq!(ex_out.offload.map(|o| o.decision), Some(ex_dec));
     assert_eq!(exhaust_rep.decisions.as_slice(), &[ex_dec]);
 }

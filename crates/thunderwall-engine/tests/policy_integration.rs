@@ -6,7 +6,7 @@
 
 use std::io::Cursor;
 
-use thunderwall_common::PortRange;
+use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, Ja4Hash, PortRange};
 use thunderwall_engine::{InspectionPipeline, PipelineConfig};
 use thunderwall_io::{PcapIo, write_pcap};
 use thunderwall_policy::{
@@ -298,16 +298,16 @@ fn split_sni_symbolic_dns_lkg_and_eviction_hash_parity() {
         src_port: 51001,
         dst_port: 443,
         vlan_id: 0,
-        sni_hash: d_evil.sni_hash,
-        etld1_hash: d_evil.etld1_hash,
-        ja4_hash: d_evil.ja4_hash,
-        app_proto_id: 0,
+        sni_hash: DomainHash::new(d_evil.sni_hash),
+        etld1_hash: Etld1Hash::new(d_evil.etld1_hash),
+        ja4_hash: Ja4Hash::new(d_evil.ja4_hash),
+        app_proto_id: AppProtoId::Unknown,
     };
     let fp_safe = EstablishedFingerprint {
         src_port: 51002,
-        sni_hash: d_safe.sni_hash,
-        etld1_hash: d_safe.etld1_hash,
-        ja4_hash: d_safe.ja4_hash,
+        sni_hash: DomainHash::new(d_safe.sni_hash),
+        etld1_hash: Etld1Hash::new(d_safe.etld1_hash),
+        ja4_hash: Ja4Hash::new(d_safe.ja4_hash),
         ..fp_evil
     };
 

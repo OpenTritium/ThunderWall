@@ -3,19 +3,13 @@
 //! Prevents single-packet spoofed `FIN`/`RST`/`SYN` packets from tearing down an offloaded
 //! `ALLOW_FLOW_MAP` entry: a state transition fires only after the opposite direction confirms.
 
-use thunderwall_common::CanonicalFlowKey;
+use thunderwall_common::{CanonicalFlowKey, TcpFlags};
 use thunderwall_dpi::FixedLruMap;
 
 /// Shortened TTL applied to `ALLOW_FLOW_MAP` once both peers confirm graceful close.
 pub const CLOSING_TTL_SEC: u32 = 5;
 /// Maximum lifetime of an unconfirmed one-sided `SYN`/`FIN`/`RST` marker.
 const PENDING_CTRL_TTL_SEC: u32 = 10;
-
-/// TCP flag bits relevant to lifecycle confirmation.
-pub const TCP_FIN: u8 = 0x01;
-pub const TCP_SYN: u8 = 0x02;
-pub const TCP_RST: u8 = 0x04;
-pub const TCP_ACK: u8 = 0x10;
 
 /// Action requested for L0 `ALLOW_FLOW_MAP` and L1 `InspectionPipeline`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,17 +59,12 @@ impl LifecycleTracker {
         &mut self,
         flow_key: CanonicalFlowKey,
         is_forward: bool,
-        tcp_flags: u8,
+        tcp_flags: TcpFlags,
         now_sec: u32,
     ) -> LifecycleAction {
-        let has_rst = (tcp_flags & TCP_RST) != 0;
-        let has_fin = (tcp_flags & TCP_FIN) != 0;
-        let has_syn = (tcp_flags & TCP_SYN) != 0;
-        let has_ack = (tcp_flags & TCP_ACK) != 0;
-
-        let incoming = if has_rst || has_fin {
+        let incoming = if tcp_flags.is_rst() || tcp_flags.is_fin() {
             Some(PendingKind::Close)
-        } else if has_syn {
+        } else if tcp_flags.is_syn() {
             Some(PendingKind::Syn)
         } else {
             None
@@ -83,12 +72,6 @@ impl LifecycleTracker {
         let Some(kind) = incoming else {
             return LifecycleAction::None;
         };
-
-        // Never treat a lone ACK-less `SYN` as confirming a previous `SYN` from the other side
-        // unless it matches a simultaneous open or `SYN-ACK`; both `SYN` and `SYN-ACK` from the
-        // opposite direction confirm 5-tuple reuse.
-        let is_syn_ack = has_syn && has_ack;
-        let _ = is_syn_ack;
 
         if let Some(prev) = self
             .entries
@@ -109,7 +92,7 @@ impl LifecycleTracker {
         }
 
         // Only a pure `SYN` initiates a `Syn` reuse probe; a lone unsolicited `SYN-ACK` is ignored.
-        if kind == PendingKind::Syn && has_ack {
+        if kind == PendingKind::Syn && tcp_flags.is_ack() {
             return LifecycleAction::None;
         }
 
@@ -169,12 +152,18 @@ mod tests {
     fn spoofed_one_sided_fin_or_rst_does_not_close_flow() {
         let mut tr = LifecycleTracker::new(16);
         let k = key(50000);
-        assert_eq!(tr.on_tcp_ctrl(k, true, TCP_FIN, 10), LifecycleAction::None);
         assert_eq!(
-            tr.on_tcp_ctrl(k, true, TCP_FIN | TCP_ACK, 11),
+            tr.on_tcp_ctrl(k, true, TcpFlags::FIN, 10),
             LifecycleAction::None
         );
-        assert_eq!(tr.on_tcp_ctrl(k, true, TCP_RST, 12), LifecycleAction::None);
+        assert_eq!(
+            tr.on_tcp_ctrl(k, true, TcpFlags::FIN.with(TcpFlags::ACK), 11),
+            LifecycleAction::None
+        );
+        assert_eq!(
+            tr.on_tcp_ctrl(k, true, TcpFlags::RST, 12),
+            LifecycleAction::None
+        );
         assert_eq!(tr.len(), 1);
     }
 
@@ -182,12 +171,10 @@ mod tests {
     fn bidirectional_fin_and_fin_ack_marks_closing_and_clears_tracker() {
         let mut tr = LifecycleTracker::new(16);
         let k = key(50001);
+        let fin_ack = TcpFlags::FIN.with(TcpFlags::ACK);
+        assert_eq!(tr.on_tcp_ctrl(k, true, fin_ack, 10), LifecycleAction::None);
         assert_eq!(
-            tr.on_tcp_ctrl(k, true, TCP_FIN | TCP_ACK, 10),
-            LifecycleAction::None
-        );
-        assert_eq!(
-            tr.on_tcp_ctrl(k, false, TCP_FIN | TCP_ACK, 11),
+            tr.on_tcp_ctrl(k, false, fin_ack, 11),
             LifecycleAction::MarkClosing {
                 flow_key: k,
                 ttl_sec: CLOSING_TTL_SEC,
@@ -200,17 +187,18 @@ mod tests {
     fn bidirectional_syn_and_syn_ack_resets_to_probing_while_unsolicited_syn_ack_ignored() {
         let mut tr = LifecycleTracker::new(16);
         let k = key(50002);
+        let syn_ack = TcpFlags::SYN.with(TcpFlags::ACK);
         // Unsolicited SYN-ACK must not arm or reset anything.
-        assert_eq!(
-            tr.on_tcp_ctrl(k, false, TCP_SYN | TCP_ACK, 10),
-            LifecycleAction::None
-        );
+        assert_eq!(tr.on_tcp_ctrl(k, false, syn_ack, 10), LifecycleAction::None);
         assert!(tr.is_empty());
 
         // Client pure SYN followed by server SYN-ACK confirms 5-tuple reuse.
-        assert_eq!(tr.on_tcp_ctrl(k, true, TCP_SYN, 10), LifecycleAction::None);
         assert_eq!(
-            tr.on_tcp_ctrl(k, false, TCP_SYN | TCP_ACK, 11),
+            tr.on_tcp_ctrl(k, true, TcpFlags::SYN, 10),
+            LifecycleAction::None
+        );
+        assert_eq!(
+            tr.on_tcp_ctrl(k, false, syn_ack, 11),
             LifecycleAction::ResetToProbing { flow_key: k }
         );
         assert!(tr.is_empty());
@@ -220,21 +208,23 @@ mod tests {
     fn mismatched_kind_or_expired_marker_does_not_confirm() {
         let mut tr = LifecycleTracker::new(16);
         let k = key(50003);
-        assert_eq!(tr.on_tcp_ctrl(k, true, TCP_FIN, 10), LifecycleAction::None);
+        let fin_ack = TcpFlags::FIN.with(TcpFlags::ACK);
+        let syn_ack = TcpFlags::SYN.with(TcpFlags::ACK);
+        assert_eq!(
+            tr.on_tcp_ctrl(k, true, TcpFlags::FIN, 10),
+            LifecycleAction::None
+        );
         // Opposite SYN-ACK must NOT confirm a pending FIN.
-        assert_eq!(
-            tr.on_tcp_ctrl(k, false, TCP_SYN | TCP_ACK, 11),
-            LifecycleAction::None
-        );
+        assert_eq!(tr.on_tcp_ctrl(k, false, syn_ack, 11), LifecycleAction::None);
         // Wait past 10s TTL: stale FIN must NOT confirm a later FIN.
-        assert_eq!(tr.on_tcp_ctrl(k, true, TCP_FIN, 10), LifecycleAction::None);
         assert_eq!(
-            tr.on_tcp_ctrl(k, false, TCP_FIN | TCP_ACK, 25),
+            tr.on_tcp_ctrl(k, true, TcpFlags::FIN, 10),
             LifecycleAction::None
         );
+        assert_eq!(tr.on_tcp_ctrl(k, false, fin_ack, 25), LifecycleAction::None);
         // New peer FIN armed at t=25 IS confirmed by reply at t=26.
         assert_eq!(
-            tr.on_tcp_ctrl(k, true, TCP_FIN | TCP_ACK, 26),
+            tr.on_tcp_ctrl(k, true, fin_ack, 26),
             LifecycleAction::MarkClosing {
                 flow_key: k,
                 ttl_sec: CLOSING_TTL_SEC,
@@ -248,13 +238,22 @@ mod tests {
         let k1 = key(1001);
         let k2 = key(1002);
         let k3 = key(1003);
-        assert_eq!(tr.on_tcp_ctrl(k1, true, TCP_FIN, 10), LifecycleAction::None);
-        assert_eq!(tr.on_tcp_ctrl(k2, true, TCP_FIN, 10), LifecycleAction::None);
-        assert_eq!(tr.on_tcp_ctrl(k3, true, TCP_FIN, 11), LifecycleAction::None);
+        assert_eq!(
+            tr.on_tcp_ctrl(k1, true, TcpFlags::FIN, 10),
+            LifecycleAction::None
+        );
+        assert_eq!(
+            tr.on_tcp_ctrl(k2, true, TcpFlags::FIN, 10),
+            LifecycleAction::None
+        );
+        assert_eq!(
+            tr.on_tcp_ctrl(k3, true, TcpFlags::FIN, 11),
+            LifecycleAction::None
+        );
         assert_eq!(tr.len(), 2);
         // k1 was evicted as oldest, so opposite FIN for k1 does not confirm.
         assert_eq!(
-            tr.on_tcp_ctrl(k1, false, TCP_FIN, 12),
+            tr.on_tcp_ctrl(k1, false, TcpFlags::FIN, 12),
             LifecycleAction::None
         );
     }

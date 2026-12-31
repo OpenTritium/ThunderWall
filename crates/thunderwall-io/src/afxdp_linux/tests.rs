@@ -6,42 +6,44 @@ use super::cpu::cpu_set_capacity;
 use super::netdev::{promisc_transition, validate_iface_name};
 use super::umem::validate_ring_offsets;
 use super::*;
-use crate::afxdp_abi::{AfXdpConfig, XdpDesc, XdpRingOffset};
+use crate::afxdp_abi::{AfXdpConfig, RingDepth, ValidatedAfXdpConfig, XdpDesc, XdpRingOffset};
 use crate::poller::POLLIN_BIT;
-use crate::umem::FramePool;
+use crate::umem::{CqFrameAddr, FramePool};
 
-fn test_config() -> AfXdpConfig {
-    AfXdpConfig {
+fn test_config() -> ValidatedAfXdpConfig {
+    ValidatedAfXdpConfig::new(AfXdpConfig {
         ring_depth: 64,
         total_rx_rings: 1,
         umem_frames: 256,
         ..AfXdpConfig::default()
-    }
+    })
+    .expect("valid test config")
 }
 
 #[test]
 fn write_chunk_roundtrips_at_headroom_and_returns_valid_desc() {
     let cfg = test_config();
     let umem = UmemRegion::allocate(&cfg).expect("allocate anonymous UMEM");
-    let mut pool = FramePool::new(cfg.umem_frames as usize, u64::from(cfg.chunk_size))
+    let mut pool = FramePool::new(cfg.umem_frames().get() as usize, cfg.chunk_size())
         .expect("valid frame pool");
 
     let headroom = umem.headroom();
-    assert_eq!(umem.max_frame_len(), (cfg.chunk_size - headroom) as usize);
+    let chunk_size = umem.chunk_size();
+    assert_eq!(umem.max_frame_len(), (chunk_size - headroom) as usize);
 
     let base = pool.alloc().expect("first chunk");
     let frame: Vec<u8> = (0u8..96).collect();
     // SAFETY: `base` was freshly allocated from the sole `FramePool` and is not shared with any ring.
-    let desc = unsafe { umem.write_chunk(base, &frame) }.expect("valid write");
+    let desc = unsafe { umem.write_chunk(base.raw(), &frame) }.expect("valid write");
 
-    assert_eq!(desc.addr, base + u64::from(headroom));
+    assert_eq!(desc.addr, base.raw() + u64::from(headroom));
     assert_eq!(desc.len, 96);
     assert_eq!(desc.options, 0);
     // SAFETY: `umem` is uniquely owned by this test with no kernel rings or concurrent writers.
     unsafe {
         assert_eq!(umem.slice(desc.addr, desc.len), Some(frame.as_slice()));
         assert_eq!(
-            umem.slice(base, headroom),
+            umem.slice(base.raw(), headroom),
             Some(vec![0u8; headroom as usize].as_slice())
         );
     }
@@ -49,9 +51,9 @@ fn write_chunk_roundtrips_at_headroom_and_returns_valid_desc() {
     let base2 = pool.alloc().expect("second chunk");
     let max_frame = vec![0x5Au8; umem.max_frame_len()];
     // SAFETY: `base2` is freshly allocated and disjoint from `base`.
-    let desc2 = unsafe { umem.write_chunk(base2, &max_frame) }.expect("max-length write");
-    assert_eq!(desc2.addr, base2 + u64::from(headroom));
-    assert_eq!(desc2.len, cfg.chunk_size - headroom);
+    let desc2 = unsafe { umem.write_chunk(base2.raw(), &max_frame) }.expect("max-length write");
+    assert_eq!(desc2.addr, base2.raw() + u64::from(headroom));
+    assert_eq!(desc2.len, chunk_size - headroom);
     assert_eq!(desc2.options, 0);
     // SAFETY: `umem` is uniquely owned by this test with no kernel rings or concurrent writers.
     assert_eq!(
@@ -59,8 +61,8 @@ fn write_chunk_roundtrips_at_headroom_and_returns_valid_desc() {
         Some(max_frame.as_slice())
     );
 
-    assert_eq!(pool.release_cq_addr(desc.addr), Ok(()));
-    assert_eq!(pool.release_cq_addr(desc2.addr), Ok(()));
+    assert_eq!(pool.release_cq_addr(CqFrameAddr::new(desc.addr)), Ok(()));
+    assert_eq!(pool.release_cq_addr(CqFrameAddr::new(desc2.addr)), Ok(()));
     assert_eq!(pool.alloc(), Some(base2));
     assert_eq!(pool.alloc(), Some(base));
 }
@@ -279,7 +281,7 @@ fn validate_ring_offsets_accepts_valid_and_rejects_invalid() {
         desc: 16,
     };
     assert_eq!(
-        validate_ring_offsets(64, 16 + 64 * 16, valid, std::mem::align_of::<XdpDesc>()).unwrap(),
+        validate_ring_offsets(16 + 64 * 16, valid, std::mem::align_of::<XdpDesc>()).unwrap(),
         (0, 4, 8, 16)
     );
     // Exact boundary for metadata words and desc_off == map_len.
@@ -290,19 +292,13 @@ fn validate_ring_offsets_accepts_valid_and_rejects_invalid() {
         desc: 16,
     };
     assert_eq!(
-        validate_ring_offsets(1, 16, boundary, std::mem::align_of::<u64>()).unwrap(),
+        validate_ring_offsets(16, boundary, std::mem::align_of::<u64>()).unwrap(),
         (12, 12, 12, 16)
     );
 
-    // Zero and non-power-of-two ring sizes.
+    // Zero and non-power-of-two ring sizes are rejected at RingDepth construction.
     for bad_size in [0, 3, 63, 96] {
-        assert_eq!(
-            validate_ring_offsets(bad_size, 4096, valid, 8)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData,
-            "size={bad_size}"
-        );
+        assert!(RingDepth::new(bad_size).is_none(), "size={bad_size}");
     }
 
     // OOB producer, consumer, flags, and desc offsets (including overflow).
@@ -340,7 +336,7 @@ fn validate_ring_offsets_accepts_valid_and_rejects_invalid() {
     ];
     for bad in oob_cases {
         assert_eq!(
-            validate_ring_offsets(64, 16, bad, 8).unwrap_err().kind(),
+            validate_ring_offsets(16, bad, 8).unwrap_err().kind(),
             io::ErrorKind::InvalidData,
             "bad={bad:?}"
         );
@@ -361,7 +357,7 @@ fn validate_ring_offsets_accepts_valid_and_rejects_invalid() {
     ];
     for bad in misaligned_cases {
         assert_eq!(
-            validate_ring_offsets(64, 4096, bad, 8).unwrap_err().kind(),
+            validate_ring_offsets(4096, bad, 8).unwrap_err().kind(),
             io::ErrorKind::InvalidData,
             "misaligned={bad:?}"
         );

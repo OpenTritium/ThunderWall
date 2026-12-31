@@ -68,33 +68,149 @@ impl DnsView {
     }
 }
 
+/// Packed boolean fact flags tracked inside [`LiveFactView`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FactFlags(u8);
+
+impl FactFlags {
+    pub const EMPTY: Self = Self(0);
+    pub const TLS_HAS_ECH: Self = Self(1 << 0);
+    pub const FET_YES: Self = Self(1 << 1);
+    pub const TCP_OVERLAP: Self = Self(1 << 2);
+    pub const DPI_TRUNCATED: Self = Self(1 << 3);
+    pub const DNS_CACHE_HIT: Self = Self(1 << 4);
+    pub const DNS_MISMATCH: Self = Self(1 << 5);
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn set(&mut self, flag: Self, enabled: bool) {
+        if enabled {
+            self.0 |= flag.0;
+        } else {
+            self.0 &= !flag.0;
+        }
+    }
+
+    #[inline]
+    pub const fn tls_has_ech(self) -> bool {
+        self.contains(Self::TLS_HAS_ECH)
+    }
+
+    #[inline]
+    pub const fn fet_yes(self) -> bool {
+        self.contains(Self::FET_YES)
+    }
+
+    #[inline]
+    pub const fn tcp_overlap(self) -> bool {
+        self.contains(Self::TCP_OVERLAP)
+    }
+
+    #[inline]
+    pub const fn dpi_truncated(self) -> bool {
+        self.contains(Self::DPI_TRUNCATED)
+    }
+
+    #[inline]
+    pub const fn dns_cache_hit(self) -> bool {
+        self.contains(Self::DNS_CACHE_HIT)
+    }
+
+    #[inline]
+    pub const fn dns_mismatch(self) -> bool {
+        self.contains(Self::DNS_MISMATCH)
+    }
+}
+
+/// Packed QUIC packet classification flags tracked inside [`QuicViewState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuicFlags(u8);
+
+impl QuicFlags {
+    pub const IS_QUIC: Self = Self(1 << 0);
+    pub const IS_0RTT: Self = Self(1 << 1);
+    pub const IS_SHORT_HEADER: Self = Self(1 << 2);
+    pub const MIGRATED: Self = Self(1 << 3);
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn set(&mut self, flag: Self, enabled: bool) {
+        if enabled {
+            self.0 |= flag.0;
+        } else {
+            self.0 &= !flag.0;
+        }
+    }
+}
+
+/// QUIC view state tracked inside [`LiveFactView`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuicViewState {
+    pub version: u32,
+    pub flags: QuicFlags,
+}
+
+impl QuicViewState {
+    #[inline]
+    pub const fn is_quic(self) -> bool {
+        self.flags.contains(QuicFlags::IS_QUIC)
+    }
+
+    #[inline]
+    pub const fn is_0rtt(self) -> bool {
+        self.flags.contains(QuicFlags::IS_0RTT)
+    }
+
+    #[inline]
+    pub const fn is_short_header(self) -> bool {
+        self.flags.contains(QuicFlags::IS_SHORT_HEADER)
+    }
+
+    #[inline]
+    pub const fn is_migrated(self) -> bool {
+        self.flags.contains(QuicFlags::MIGRATED)
+    }
+
+    #[inline]
+    pub const fn set_non_quic(&mut self) {
+        self.version = 0;
+        self.flags.set(QuicFlags::IS_QUIC, false);
+        self.flags.set(QuicFlags::IS_0RTT, false);
+    }
+
+    #[inline]
+    pub const fn set_quic(&mut self, version: u32, is_0rtt: bool) {
+        self.version = version;
+        self.flags.set(QuicFlags::IS_QUIC, true);
+        self.flags.set(QuicFlags::IS_0RTT, is_0rtt);
+    }
+}
+
 /// Zero-allocation, 100% safe fact view bridging `thunderwall-dpi` into `thunderwall-policy`.
-#[expect(clippy::struct_excessive_bools)]
 pub struct LiveFactView<'a, 'd> {
     pub datasets: Option<&'d LiveDataSetStore>,
     pub dns: DnsView,
     pub http: Option<HttpFacts<'a>>,
     pub tls_sni: SniField,
-    pub tls_has_ech: bool,
     pub tls_alpn: InlineStr<255>,
     pub tls_ja4: Option<Ja4Fingerprint>,
-    pub fet_yes: bool,
-    pub tcp_overlap: bool,
-    pub dpi_truncated: bool,
-    pub dns_cache_hit: bool,
-    pub dns_mismatch: bool,
-    pub quic_is_quic: bool,
-    pub quic_version: u32,
-    pub quic_is_0rtt: bool,
-    pub quic_is_short_header: bool,
-    pub quic_migrated: bool,
+    pub flags: FactFlags,
+    pub quic: QuicViewState,
     pub ssh: Option<SshFacts<'a>>,
     pub wg_kind: Option<WireGuardKind>,
     pub ovpn: Option<OpenVpnFacts>,
     pub plugin: Option<AppPluginFacts>,
     pub ja4t: Option<Ja4tFacts>,
     pub ndp: Option<NdpFacts>,
-    pub tunnel: TunnelMeta,
+    pub tunnel: Option<TunnelMeta>,
 }
 
 impl Default for LiveFactView<'_, '_> {
@@ -104,26 +220,17 @@ impl Default for LiveFactView<'_, '_> {
             dns: DnsView::Uninspected,
             http: None,
             tls_sni: SniField::Absent,
-            tls_has_ech: false,
             tls_alpn: InlineStr::EMPTY,
             tls_ja4: None,
-            fet_yes: false,
-            tcp_overlap: false,
-            dpi_truncated: false,
-            dns_cache_hit: false,
-            dns_mismatch: false,
-            quic_is_quic: false,
-            quic_version: 0,
-            quic_is_0rtt: false,
-            quic_is_short_header: false,
-            quic_migrated: false,
+            flags: FactFlags::EMPTY,
+            quic: QuicViewState::default(),
             ssh: None,
             wg_kind: None,
             ovpn: None,
             plugin: None,
             ja4t: None,
             ndp: None,
-            tunnel: TunnelMeta::default(),
+            tunnel: None,
         }
     }
 }
@@ -146,21 +253,25 @@ impl FactView for LiveFactView<'_, '_> {
             FieldId::DnsCd => self.dns.as_valid().is_some_and(|d| d.dnssec.is_cd()),
             FieldId::DnsDo => self.dns.as_valid().is_some_and(|d| d.dnssec.has_do()),
             FieldId::DnsHasRrsig => self.dns.as_valid().is_some_and(|d| d.dnssec.has_rrsig()),
-            FieldId::HttpHostConflict => self.http.is_some_and(|h| h.host_conflict),
-            FieldId::HttpClTeConflict => self.http.is_some_and(|h| h.cl_te_conflict),
-            FieldId::HttpInvalidCtl => self.http.is_some_and(|h| h.invalid_ctl),
-            FieldId::HttpPathTraversal => self.http.is_some_and(|h| h.path_traversal),
+            FieldId::HttpHostConflict => self.http.is_some_and(|h| h.anomalies.has_host_conflict()),
+            FieldId::HttpClTeConflict => {
+                self.http.is_some_and(|h| h.anomalies.has_cl_te_conflict())
+            }
+            FieldId::HttpInvalidCtl => self.http.is_some_and(|h| h.anomalies.has_invalid_ctl()),
+            FieldId::HttpPathTraversal => {
+                self.http.is_some_and(|h| h.anomalies.has_path_traversal())
+            }
             FieldId::TlsHasSni => self.tls_sni.is_present(),
-            FieldId::TlsHasEch => self.tls_has_ech,
-            FieldId::FetYes => self.fet_yes,
-            FieldId::TcpOverlap => self.tcp_overlap,
-            FieldId::DpiTruncated => self.dpi_truncated,
-            FieldId::DnsCacheHit => self.dns_cache_hit,
-            FieldId::DnsMismatch => self.dns_mismatch,
-            FieldId::QuicIsQuic => self.quic_is_quic,
-            FieldId::QuicIs0Rtt => self.quic_is_0rtt,
-            FieldId::QuicIsShortHeader => self.quic_is_short_header,
-            FieldId::QuicMigrated => self.quic_migrated,
+            FieldId::TlsHasEch => self.flags.tls_has_ech(),
+            FieldId::FetYes => self.flags.fet_yes(),
+            FieldId::TcpOverlap => self.flags.tcp_overlap(),
+            FieldId::DpiTruncated => self.flags.dpi_truncated(),
+            FieldId::DnsCacheHit => self.flags.dns_cache_hit(),
+            FieldId::DnsMismatch => self.flags.dns_mismatch(),
+            FieldId::QuicIsQuic => self.quic.is_quic(),
+            FieldId::QuicIs0Rtt => self.quic.is_0rtt(),
+            FieldId::QuicIsShortHeader => self.quic.is_short_header(),
+            FieldId::QuicMigrated => self.quic.is_migrated(),
             FieldId::SshPresent => self.ssh.is_some(),
             FieldId::WgPresent => self.wg_kind.is_some(),
             FieldId::OvpnPresent => self.ovpn.is_some(),
@@ -205,8 +316,10 @@ impl FactView for LiveFactView<'_, '_> {
                 )
             }),
             FieldId::NdpMacMismatch => self.ndp.is_some_and(|n| n.mac_mismatch),
-            FieldId::TunnelPresent => self.tunnel.depth > 0,
-            FieldId::TunnelHasGreKey => self.tunnel.has_gre_key,
+            FieldId::TunnelPresent => self.tunnel.is_some_and(|t| t.depth > 0),
+            FieldId::TunnelHasGreKey => self
+                .tunnel
+                .is_some_and(|t| t.depth > 0 && t.gre_key.is_some()),
             _ => false,
         }
     }
@@ -223,7 +336,7 @@ impl FactView for LiveFactView<'_, '_> {
                 .dns
                 .as_valid()
                 .map_or(0, |d| u64::try_from(d.qname().len()).unwrap_or(0)),
-            FieldId::QuicVersion => u64::from(self.quic_version),
+            FieldId::QuicVersion => u64::from(self.quic.version),
             FieldId::WgKind => match self.wg_kind {
                 None => 0,
                 Some(WireGuardKind::Initiation) => 1,
@@ -231,7 +344,7 @@ impl FactView for LiveFactView<'_, '_> {
                 Some(WireGuardKind::CookieReply) => 3,
                 Some(WireGuardKind::Transport) => 4,
             },
-            FieldId::OvpnOpcode => self.ovpn.map_or(0, |o| u64::from(o.opcode)),
+            FieldId::OvpnOpcode => self.ovpn.map_or(0, |o| u64::from(o.opcode.raw())),
             FieldId::PluginTag => self.plugin.map_or(0, |p| u64::from(p.tag_id)),
             FieldId::PluginAux => self.plugin.map_or(0, |p| u64::from(p.aux_u32)),
             FieldId::TcpWindow => self.ja4t.map_or(0, |j| u64::from(j.window)),
@@ -244,9 +357,9 @@ impl FactView for LiveFactView<'_, '_> {
                 } => u64::from(router_lifetime),
                 _ => 0,
             }),
-            FieldId::TunnelDepth => u64::from(self.tunnel.depth),
-            FieldId::TunnelProto => u64::from(self.tunnel.outer_proto),
-            FieldId::TunnelGreKey => u64::from(self.tunnel.gre_key),
+            FieldId::TunnelDepth => self.tunnel.map_or(0, |t| u64::from(t.depth)),
+            FieldId::TunnelProto => self.tunnel.map_or(0, |t| u64::from(t.outer_proto.raw())),
+            FieldId::TunnelGreKey => self.tunnel.and_then(|t| t.gre_key).map_or(0, u64::from),
             _ => 0,
         }
     }
@@ -262,7 +375,7 @@ impl FactView for LiveFactView<'_, '_> {
             FieldId::TlsEtld1 => self.tls_sni.as_str().map_or("", extract_etld1),
             FieldId::TlsAlpn => self.tls_alpn.as_str(),
             FieldId::TlsJa4 => self.tls_ja4.as_ref().map_or("", Ja4Fingerprint::as_str),
-            FieldId::SshVersion => self.ssh.map_or("", |s| s.proto_version),
+            FieldId::SshVersion => self.ssh.map_or("", |s| s.proto_version.as_str()),
             FieldId::SshSoftware => self.ssh.map_or("", |s| s.software),
             FieldId::PluginProto => self.plugin.as_ref().map_or("", AppPluginFacts::proto_name),
             FieldId::PluginDetail => self.plugin.as_ref().map_or("", AppPluginFacts::detail),
@@ -278,12 +391,18 @@ impl FactView for LiveFactView<'_, '_> {
                 .ndp
                 .and_then(|n| n.msg.target_ip())
                 .map_or(([0u8; 16], 0), |ip| (ip, 6)),
-            FieldId::TunnelOuterSrcIp if self.tunnel.depth > 0 => {
-                (self.tunnel.outer_src_ip, self.tunnel.outer_ip_version)
-            }
-            FieldId::TunnelOuterDstIp if self.tunnel.depth > 0 => {
-                (self.tunnel.outer_dst_ip, self.tunnel.outer_ip_version)
-            }
+            FieldId::TunnelOuterSrcIp => self
+                .tunnel
+                .filter(|t| t.depth > 0)
+                .map_or(([0u8; 16], 0), |t| {
+                    (t.outer_src_ip, t.outer_ip_version.as_u8())
+                }),
+            FieldId::TunnelOuterDstIp => self
+                .tunnel
+                .filter(|t| t.depth > 0)
+                .map_or(([0u8; 16], 0), |t| {
+                    (t.outer_dst_ip, t.outer_ip_version.as_u8())
+                }),
             _ => ([0u8; 16], 0),
         }
     }
@@ -321,7 +440,7 @@ pub fn copy_tls_fields_to_view(
     } else {
         SniField::Absent
     };
-    view.tls_has_ech = has_ech;
+    view.flags.set(FactFlags::TLS_HAS_ECH, has_ech);
     view.tls_alpn = alpn
         .and_then(InlineStr::try_from_str)
         .unwrap_or(InlineStr::EMPTY);

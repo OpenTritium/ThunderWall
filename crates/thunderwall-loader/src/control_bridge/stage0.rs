@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::num::NonZeroU32;
 
 use aya::maps::{HashMap, MapData, PerCpuHashMap};
 use thunderwall_common::{
@@ -209,16 +210,13 @@ fn parse_cidr_list(cidrs: &[&str]) -> Result<Vec<IpCidr>, String> {
         .collect()
 }
 
-fn parse_bypass_upserts(upserts: &[(&str, u32)]) -> Result<Vec<(IpCidr, u32)>, String> {
+fn parse_bypass_upserts(upserts: &[(&str, u32)]) -> Result<Vec<(IpCidr, NonZeroU32)>, String> {
     let mut parsed = Vec::with_capacity(upserts.len());
     for &(s, group_mask) in upserts {
-        if group_mask == 0 {
-            return Err(format!(
-                "stage0 bypass group_mask must be non-zero for '{s}'"
-            ));
-        }
+        let mask = NonZeroU32::new(group_mask)
+            .ok_or_else(|| format!("stage0 bypass group_mask must be non-zero for '{s}'"))?;
         let cidr = IpCidr::parse(s).map_err(|err| format!("invalid CIDR '{s}': {err}"))?;
-        parsed.push((cidr, group_mask));
+        parsed.push((cidr, mask));
     }
     Ok(parsed)
 }
@@ -351,6 +349,33 @@ pub fn apply_stage0_deny_cidr_delta(
     apply_deny_delta(ops, &parsed_upserts, &parsed_deletes)
 }
 
+/// Applies pre-parsed IPv4/IPv6 bypass CIDRs and non-zero group masks to `STAGE0_BYPASS_V4/V6`,
+/// toggling `CFG_FLAG_STAGE0_BYPASS_ACTIVE`.
+///
+/// # Errors
+/// Returns an error if a map or `GLOBAL_CFG.l2_flags` operation fails.
+pub fn apply_stage0_bypass_parsed_delta(
+    ops: &mut impl DataSetMapOps,
+    upserts: &[(IpCidr, NonZeroU32)],
+    deletes: &[IpCidr],
+) -> Result<DeltaSummary, String> {
+    let summary = execute_delta(
+        ops,
+        upserts,
+        deletes,
+        |o, cidr, &group_mask| match *cidr {
+            IpCidr::V4(c) => o.upsert_bypass_v4(c.prefix_len(), &c.octets(), group_mask.get()),
+            IpCidr::V6(c) => o.upsert_bypass_v6(c.prefix_len(), &c.octets(), group_mask.get()),
+        },
+        |o, cidr| match *cidr {
+            IpCidr::V4(c) => o.delete_bypass_v4(c.prefix_len(), &c.octets()),
+            IpCidr::V6(c) => o.delete_bypass_v6(c.prefix_len(), &c.octets()),
+        },
+    )?;
+    toggle_l2_flag(ops, CFG_FLAG_STAGE0_BYPASS_ACTIVE, ops.bypass_len() > 0)?;
+    Ok(summary)
+}
+
 /// Parses and validates all IPv4/IPv6 bypass CIDRs and non-zero group masks before applying
 /// upserts then deletes to `STAGE0_BYPASS_V4/V6`, toggling `CFG_FLAG_STAGE0_BYPASS_ACTIVE`.
 ///
@@ -364,21 +389,7 @@ pub fn apply_stage0_bypass_cidr_delta(
 ) -> Result<DeltaSummary, String> {
     let parsed_upserts = parse_bypass_upserts(upserts)?;
     let parsed_deletes = parse_cidr_list(deletes)?;
-    let summary = execute_delta(
-        ops,
-        &parsed_upserts,
-        &parsed_deletes,
-        |o, cidr, &group_mask| match *cidr {
-            IpCidr::V4(c) => o.upsert_bypass_v4(c.prefix_len(), &c.octets(), group_mask),
-            IpCidr::V6(c) => o.upsert_bypass_v6(c.prefix_len(), &c.octets(), group_mask),
-        },
-        |o, cidr| match *cidr {
-            IpCidr::V4(c) => o.delete_bypass_v4(c.prefix_len(), &c.octets()),
-            IpCidr::V6(c) => o.delete_bypass_v6(c.prefix_len(), &c.octets()),
-        },
-    )?;
-    toggle_l2_flag(ops, CFG_FLAG_STAGE0_BYPASS_ACTIVE, ops.bypass_len() > 0)?;
-    Ok(summary)
+    apply_stage0_bypass_parsed_delta(ops, &parsed_upserts, &parsed_deletes)
 }
 
 /// Replaces `IP_TAG_V4_MAP` with zero blind spot: validates all inputs first, upserts every new
@@ -443,6 +454,35 @@ pub fn apply_stage0_deny_cidr_replace(
     apply_deny_replace(ops, &parsed_upserts, &parsed_deletes)
 }
 
+/// Replaces `STAGE0_BYPASS_V4` and `STAGE0_BYPASS_V6` from pre-parsed CIDRs and non-zero group
+/// masks with zero blind spot, then toggles `CFG_FLAG_STAGE0_BYPASS_ACTIVE`.
+///
+/// # Errors
+/// Returns an error if a map or `GLOBAL_CFG.l2_flags` operation fails.
+pub fn apply_stage0_bypass_parsed_replace(
+    ops: &mut impl DataSetMapOps,
+    upserts: &[(IpCidr, NonZeroU32)],
+    deletes: &[IpCidr],
+) -> Result<DeltaSummary, String> {
+    let existing = existing_cidr_keys(ops.bypass_v4_keys(), ops.bypass_v6_keys());
+    let summary = execute_replace(
+        ops,
+        existing,
+        upserts,
+        deletes,
+        |o, cidr, &group_mask| match *cidr {
+            IpCidr::V4(c) => o.upsert_bypass_v4(c.prefix_len(), &c.octets(), group_mask.get()),
+            IpCidr::V6(c) => o.upsert_bypass_v6(c.prefix_len(), &c.octets(), group_mask.get()),
+        },
+        |o, cidr| match *cidr {
+            IpCidr::V4(c) => o.delete_bypass_v4(c.prefix_len(), &c.octets()),
+            IpCidr::V6(c) => o.delete_bypass_v6(c.prefix_len(), &c.octets()),
+        },
+    )?;
+    toggle_l2_flag(ops, CFG_FLAG_STAGE0_BYPASS_ACTIVE, ops.bypass_len() > 0)?;
+    Ok(summary)
+}
+
 /// Replaces `STAGE0_BYPASS_V4` and `STAGE0_BYPASS_V6` with zero blind spot: validates all CIDRs
 /// and non-zero group masks first, upserts every new entry before pruning stale keys and explicit
 /// `deletes`, then toggles `CFG_FLAG_STAGE0_BYPASS_ACTIVE`.
@@ -457,23 +497,7 @@ pub fn apply_stage0_bypass_cidr_replace(
 ) -> Result<DeltaSummary, String> {
     let parsed_upserts = parse_bypass_upserts(upserts)?;
     let parsed_deletes = parse_cidr_list(deletes)?;
-    let existing = existing_cidr_keys(ops.bypass_v4_keys(), ops.bypass_v6_keys());
-    let summary = execute_replace(
-        ops,
-        existing,
-        &parsed_upserts,
-        &parsed_deletes,
-        |o, cidr, &group_mask| match *cidr {
-            IpCidr::V4(c) => o.upsert_bypass_v4(c.prefix_len(), &c.octets(), group_mask),
-            IpCidr::V6(c) => o.upsert_bypass_v6(c.prefix_len(), &c.octets(), group_mask),
-        },
-        |o, cidr| match *cidr {
-            IpCidr::V4(c) => o.delete_bypass_v4(c.prefix_len(), &c.octets()),
-            IpCidr::V6(c) => o.delete_bypass_v6(c.prefix_len(), &c.octets()),
-        },
-    )?;
-    toggle_l2_flag(ops, CFG_FLAG_STAGE0_BYPASS_ACTIVE, ops.bypass_len() > 0)?;
-    Ok(summary)
+    apply_stage0_bypass_parsed_replace(ops, &parsed_upserts, &parsed_deletes)
 }
 
 /// [`EvictMapOps`] adapter over live `aya` `ALLOW_FLOW_MAP` and `BLOCK_FLOW_MAP` handles.

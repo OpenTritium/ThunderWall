@@ -2,6 +2,22 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use buffa::EnumValue;
+use thunderwall_api::Action as ApiAction;
+use thunderwall_rpc::Action;
+
+/// Maps a wire `proto::Action` enum value onto [`thunderwall_api::Action`].
+pub fn proto_action_to_api(action: EnumValue<Action>) -> ApiAction {
+    match action {
+        EnumValue::Known(Action::ACTION_ALLOW) => ApiAction::Allow,
+        EnumValue::Known(Action::ACTION_DROP) => ApiAction::Drop,
+        EnumValue::Known(Action::ACTION_SHADOW_LOG) => ApiAction::ShadowLog,
+        EnumValue::Known(Action::ACTION_UNSPECIFIED) | EnumValue::Unknown(_) => {
+            ApiAction::Unspecified
+        }
+    }
+}
+
 /// Parses a raw 4-byte IPv4 or 16-byte IPv6 slice into an [`IpAddr`].
 pub fn parse_ip_bytes(bytes: &[u8]) -> Option<IpAddr> {
     match bytes.len() {
@@ -17,6 +33,11 @@ pub fn parse_ip_bytes(bytes: &[u8]) -> Option<IpAddr> {
         }
         _ => None,
     }
+}
+
+/// Parses a raw `(src, dst)` IP byte-slice pair into `(IpAddr, IpAddr)`.
+pub fn parse_ip_pair(src: &[u8], dst: &[u8]) -> Option<(IpAddr, IpAddr)> {
+    Some((parse_ip_bytes(src)?, parse_ip_bytes(dst)?))
 }
 
 /// Fixed-size two-bucket sliding window retaining the current and immediately preceding bucket.
@@ -107,5 +128,20 @@ mod tests {
         assert_eq!(parse_ip_bytes(&v6.octets()), Some(IpAddr::V6(v6)));
         assert_eq!(parse_ip_bytes(&[]), None);
         assert_eq!(parse_ip_bytes(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn parse_ip_pair_requires_both_endpoints_valid() {
+        let v4_a = [192, 0, 2, 1];
+        let v4_b = [198, 51, 100, 2];
+        assert_eq!(
+            parse_ip_pair(&v4_a, &v4_b),
+            Some((
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+            ))
+        );
+        assert_eq!(parse_ip_pair(&[1, 2, 3], &v4_b), None);
+        assert_eq!(parse_ip_pair(&v4_a, &[]), None);
     }
 }

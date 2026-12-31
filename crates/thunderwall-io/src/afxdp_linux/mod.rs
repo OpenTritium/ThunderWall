@@ -11,6 +11,7 @@ mod umem;
 #[cfg(test)]
 mod tests;
 
+pub use crate::afxdp_abi::{RingDepth, ValidatedAfXdpConfig};
 pub use cpu::{current_thread_allowed_cpus, parse_cpu_list, pin_current_thread};
 pub use netdev::{
     PromiscGuard, clock_monotonic_ns, if_nametoindex, iface_mtu, is_promisc, poll_fds,

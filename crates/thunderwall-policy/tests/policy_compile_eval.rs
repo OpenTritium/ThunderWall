@@ -2,8 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use thunderwall_common::FACT_L3_L4;
 use thunderwall_common::hash::{fnv1a_64, fnv1a_64_ascii_lower};
+use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, FACT_L3_L4, Ja4Hash};
 use thunderwall_policy::{
     EstablishedFingerprint, FactView, FieldId, LKG_FORMAT_VERSION, LKG_MAGIC, LkgError, PacketMeta,
     ParseErrorKind, PolicyCompiler, PortRange, RuleAction, RuleMode, RuleSpec, decode_lkg,
@@ -68,10 +68,10 @@ fn fp_v4(
         src_port: meta.src_port,
         dst_port: meta.dst_port,
         vlan_id: meta.vlan_id,
-        sni_hash: sni.map_or(0, |s| fnv1a_64_ascii_lower(s.as_bytes())),
-        etld1_hash: etld1.map_or(0, |e| fnv1a_64_ascii_lower(e.as_bytes())),
-        ja4_hash: ja4.map_or(0, |j| fnv1a_64_ascii_lower(j.as_bytes())),
-        app_proto_id: 0,
+        sni_hash: sni.map_or(DomainHash::ZERO, DomainHash::from_domain),
+        etld1_hash: etld1.map_or(Etld1Hash::ZERO, Etld1Hash::from_etld1),
+        ja4_hash: ja4.map_or(Ja4Hash::ZERO, |j| Ja4Hash::from_ja4_bytes(j.as_bytes())),
+        app_proto_id: AppProtoId::Unknown,
     }
 }
 

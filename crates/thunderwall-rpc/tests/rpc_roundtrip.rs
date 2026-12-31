@@ -638,11 +638,17 @@ fn bind_mode_refuses_non_loopback_plaintext_by_default() {
     };
     assert!(any_v6.validate_bind().is_err());
 
-    let override_ok = BindMode::TcpPlaintext {
-        bind: "192.168.1.10:9443".parse().expect("valid addr"),
-        unsafe_allow_plaintext_bind: true,
-    };
+    let override_ok =
+        BindMode::tcp_plaintext("192.168.1.10:9443".parse().expect("valid addr"), true)
+            .expect("override allows non-loopback");
     assert!(override_ok.validate_bind().is_ok());
+
+    assert_eq!(
+        BindMode::tcp_plaintext("0.0.0.0:9443".parse().expect("valid addr"), false),
+        Err(BindValidationError::NonLoopbackPlaintextRefused {
+            bind: "0.0.0.0:9443".parse().expect("valid addr")
+        })
+    );
 
     let uds = BindMode::Uds {
         socket_path: "/run/thunderwall/control.sock".into(),

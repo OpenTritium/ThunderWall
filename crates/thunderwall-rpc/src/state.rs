@@ -445,7 +445,7 @@ pub fn apply_rule_set(state: &EngineState, req: RuleSetSnapshot) -> ApplyReceipt
                     accepted: false,
                     active_version,
                     generation: active_generation,
-                    error_code: err.code,
+                    error_code: err.code.as_str().to_owned(),
                     error_detail: err.detail,
                     evicted_flows: 0,
                     ..ApplyReceipt::default()

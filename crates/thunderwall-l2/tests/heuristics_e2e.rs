@@ -6,7 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use buffa::EnumValue;
 use thunderwall_api::{OverrideTarget, Scope, TokenAuthorizer, TokenEntry, ValidatedOverride};
-use thunderwall_l2::heuristics::{HeuristicConfig, HeuristicEngine, HeuristicKind, Hll64};
+use thunderwall_l2::heuristics::{
+    ExactSetThreshold, HeuristicConfig, HeuristicEngine, HeuristicKind, HeuristicMode, Hll64,
+};
 use thunderwall_l2::{
     AutoEscalator, ConnectRpcClient, EscalatorConfig, IpAllowlist, RpcClientConfig, RpcEndpoint,
     run_telemetry_loop,
@@ -89,7 +91,7 @@ fn make_verdict_event(
 
 fn enabled_cfg() -> HeuristicConfig {
     HeuristicConfig {
-        enabled: true,
+        mode: HeuristicMode::Enforce,
         ..HeuristicConfig::default()
     }
 }
@@ -341,10 +343,9 @@ fn hysteria2_pt_vless_mtproto_and_stratum_detectors_separate_attack_from_benign(
 #[test]
 fn heuristic_engine_enforces_capacity_and_shadow_flag() {
     let cfg = HeuristicConfig {
-        enabled: true,
-        shadow_only: true,
+        mode: HeuristicMode::Shadow,
         max_entries: 2,
-        stratum_min_flows: 2,
+        stratum_min_flows: ExactSetThreshold::try_new(2).expect("valid threshold"),
         ..HeuristicConfig::default()
     };
     let mut eng = HeuristicEngine::new(cfg, IpAllowlist::default());
@@ -412,9 +413,8 @@ async fn end_to_end_heuristics_subscribe_allow_verdicts_and_respect_shadow_mode(
     let (sh_tx, sh_rx) = watch::channel(false);
     let sh_engine = HeuristicEngine::new(
         HeuristicConfig {
-            enabled: true,
-            shadow_only: true,
-            stratum_min_flows: 2,
+            mode: HeuristicMode::Shadow,
+            stratum_min_flows: ExactSetThreshold::try_new(2).expect("valid threshold"),
             ..HeuristicConfig::default()
         },
         IpAllowlist::default(),
@@ -457,9 +457,8 @@ async fn end_to_end_heuristics_subscribe_allow_verdicts_and_respect_shadow_mode(
     let (en_tx, en_rx) = watch::channel(false);
     let en_engine = HeuristicEngine::new(
         HeuristicConfig {
-            enabled: true,
-            shadow_only: false,
-            stratum_min_flows: 2,
+            mode: HeuristicMode::Enforce,
+            stratum_min_flows: ExactSetThreshold::try_new(2).expect("valid threshold"),
             ban_ttl_sec: 90,
             ..HeuristicConfig::default()
         },

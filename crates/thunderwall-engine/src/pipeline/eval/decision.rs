@@ -1,15 +1,14 @@
 //! Post-evaluation dataset overrides, eager TLS/FET enrichment, and decision construction.
 
 use thunderwall_common::{
-    AppProtoId, EVASION_SIGNAL_DNS_INVALID_PROTO, EVASION_SIGNAL_DNS_MISMATCH,
+    AppProtoId, DomainHash, EVASION_SIGNAL_DNS_INVALID_PROTO, EVASION_SIGNAL_DNS_MISMATCH,
     EVASION_SIGNAL_DPI_TRUNCATED, EVASION_SIGNAL_HTTP_CL_TE_CONFLICT,
     EVASION_SIGNAL_HTTP_HOST_CONFLICT, EVASION_SIGNAL_HTTP_INVALID_CTL,
     EVASION_SIGNAL_HTTP_PATH_TRAVERSAL, EVASION_SIGNAL_NDP_MAC_MISMATCH,
-    EVASION_SIGNAL_TCP_OVERLAP, FACT_DNS, FACT_DPI_TRUNCATED, FACT_FET, FACT_L3_L4, FACT_QUIC,
-    FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL,
+    EVASION_SIGNAL_TCP_OVERLAP, Etld1Hash, FACT_DNS, FACT_DPI_TRUNCATED, FACT_FET, FACT_L3_L4,
+    FACT_QUIC, FACT_TCP_OVERLAP, FACT_TLS, FACT_TUNNEL, Ja4Hash,
 };
 use thunderwall_dpi::classify_fet;
-use thunderwall_dpi::hash::{extract_etld1, fnv1a_64_ascii_lower};
 use thunderwall_dpi::parsers::quic::{
     QuicInitialOutcome, QuicLongKind, QuicPacketClass, classify_quic_packet, parse_quic_long_header,
 };
@@ -18,9 +17,9 @@ use thunderwall_io::parse::ParsedIp;
 use thunderwall_policy::{EvalOutcome, LiveDataSetStore, PolicySnapshot, RuleAction, RuleMode};
 
 use super::{EvalRunner, EvalSpec, EvalState, QuicPhase, classify_clear_proto_prefix};
-use crate::pipeline::fact_view::{LiveFactView, copy_tls_fields_to_view};
+use crate::pipeline::fact_view::{FactFlags, LiveFactView, QuicFlags, copy_tls_fields_to_view};
 use crate::pipeline::quic::{QuicEvalMeta, capture_client_initial_meta};
-use crate::pipeline::types::{EvalResult, FlowDecision};
+use crate::pipeline::types::{DecisionFlags, EvalResult, FlowDecision};
 
 pub fn init_eval_view<'a, 'd>(
     datasets: &'d LiveDataSetStore,
@@ -30,14 +29,18 @@ pub fn init_eval_view<'a, 'd>(
 ) -> (LiveFactView<'a, 'd>, u32) {
     let mut view = LiveFactView {
         datasets: Some(datasets),
-        tcp_overlap: spec.overlap,
-        dpi_truncated: spec.truncated,
         ja4t: spec.pre_ja4t,
         tunnel: pkt.tunnel,
-        quic_is_short_header: spec.is_short_hint,
-        quic_migrated: spec.migrated_entry.is_some(),
         ..LiveFactView::default()
     };
+    view.flags.set(FactFlags::TCP_OVERLAP, spec.overlap);
+    view.flags.set(FactFlags::DPI_TRUNCATED, spec.truncated);
+    view.quic
+        .flags
+        .set(QuicFlags::IS_SHORT_HEADER, spec.is_short_hint);
+    view.quic
+        .flags
+        .set(QuicFlags::MIGRATED, spec.migrated_entry.is_some());
     let mut initial_bits = FACT_L3_L4 | FACT_TUNNEL;
     if spec.transport.is_tcp() {
         // TCP reassembly has already run, so overlap/truncation booleans are ready at zero extra cost.
@@ -55,12 +58,11 @@ pub fn init_eval_view<'a, 'd>(
         initial_bits |= FACT_DNS;
     }
     if let Some(entry) = spec.migrated_entry {
-        view.quic_is_quic = true;
-        view.quic_version = entry.version;
-        view.quic_is_short_header = true;
-        view.quic_migrated = true;
+        view.quic.set_quic(entry.version, false);
+        view.quic.flags.set(QuicFlags::IS_SHORT_HEADER, true);
+        view.quic.flags.set(QuicFlags::MIGRATED, true);
         view.tls_sni = entry.sni;
-        view.tls_has_ech = entry.has_ech;
+        view.flags.set(FactFlags::TLS_HAS_ECH, entry.has_ech);
         view.tls_alpn = entry.alpn;
         view.tls_ja4 = entry.ja4;
         initial_bits |= FACT_TLS | FACT_QUIC;
@@ -119,11 +121,10 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                     qctx.ensure_quic_slot(self.pkt.flow_key, self.now_sec, self.report)
             {
                 self.state.quic_slot = Some((flow_idx, Some(stage2_idx)));
-                let reasm = &mut qctx.quic_reasms[stage2_idx.as_usize()];
+                let reasm = &mut qctx.stage2_slots[stage2_idx.as_usize()].quic_reasm;
                 match reasm.process_initial(payload, self.tls_scratch) {
                     QuicInitialOutcome::Complete(quic) => {
-                        view.quic_is_quic = true;
-                        view.quic_version = quic.version.as_u32();
+                        view.quic.set_quic(quic.version.as_u32(), false);
                         copy_tls_fields_to_view(
                             view,
                             quic.has_sni,
@@ -147,8 +148,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                 if let QuicInitialOutcome::Complete(quic) =
                     self.eager_quic.process_initial(payload, self.tls_scratch)
                 {
-                    view.quic_is_quic = true;
-                    view.quic_version = quic.version.as_u32();
+                    view.quic.set_quic(quic.version.as_u32(), false);
                     copy_tls_fields_to_view(
                         view,
                         quic.has_sni,
@@ -230,28 +230,29 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         mode: RuleMode,
         matched_rule_id: Option<usize>,
     ) -> FlowDecision {
-        let (sni_hash, etld1_hash) = view.tls_sni().map_or((0, 0), |sni| {
-            (
-                fnv1a_64_ascii_lower(sni.as_bytes()),
-                fnv1a_64_ascii_lower(extract_etld1(sni).as_bytes()),
-            )
-        });
+        let (sni_hash, etld1_hash) = view
+            .tls_sni()
+            .map_or((DomainHash::ZERO, Etld1Hash::ZERO), |sni| {
+                (DomainHash::from_domain(sni), Etld1Hash::from_domain(sni))
+            });
         let ja4_hash = view
             .tls_ja4
-            .map_or(0, |ja4| fnv1a_64_ascii_lower(ja4.as_bytes()));
-        let (dns_qname_hash, dns_etld1_hash, dns_qtype, dns_label_max_len, dns_rcode) =
-            view.dns.as_valid().map_or((0, 0, 0, 0, 0), |dns| {
+            .map_or(Ja4Hash::ZERO, |ja4| Ja4Hash::from_ja4_bytes(ja4.as_bytes()));
+        let (dns_qname_hash, dns_etld1_hash, dns_qtype, dns_label_max_len, dns_rcode) = view
+            .dns
+            .as_valid()
+            .map_or((DomainHash::ZERO, Etld1Hash::ZERO, 0, 0, 0), |dns| {
                 let q = dns.qname();
                 let e = dns.etld1();
                 let qname_hash = if q.is_empty() {
-                    0
+                    DomainHash::ZERO
                 } else {
-                    fnv1a_64_ascii_lower(q.as_bytes())
+                    DomainHash::from_domain(q)
                 };
                 let etld1_hash = if e.is_empty() {
-                    0
+                    Etld1Hash::ZERO
                 } else {
-                    fnv1a_64_ascii_lower(e.as_bytes())
+                    Etld1Hash::from_etld1(e)
                 };
                 (
                     qname_hash,
@@ -261,40 +262,43 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                     dns.rcode,
                 )
             });
-        let mut app_proto_id = classify_app_proto_id(view);
+        let mut app_proto = classify_app_proto_id(view);
         if eager_fet_telemetry
             && !self.spec.transport.is_syn_no_payload()
             && !self.spec.payload.is_empty()
         {
-            if app_proto_id == 0 {
-                app_proto_id = classify_clear_proto_prefix(self.spec.payload);
+            if app_proto == AppProtoId::Unknown {
+                app_proto = classify_clear_proto_prefix(self.spec.payload);
             }
             if (self.state.total_facts_requested & FACT_FET) == 0
-                && app_proto_id == 0
+                && app_proto == AppProtoId::Unknown
                 && !view.dns.is_inspected()
             {
                 let sample = &self.spec.payload[..self.spec.payload.len().min(256)];
-                view.fet_yes = classify_fet(sample).is_fully_encrypted;
+                view.flags
+                    .set(FactFlags::FET_YES, classify_fet(sample).is_fully_encrypted);
             }
         }
+        let flags = DecisionFlags::EMPTY
+            .with_flag(DecisionFlags::TLS_HAS_ECH, view.flags.tls_has_ech())
+            .with_flag(DecisionFlags::DNS_VALID_PROTO, view.dns.is_valid())
+            .with_flag(DecisionFlags::FET_YES, view.flags.fet_yes())
+            .with_flag(DecisionFlags::TCP_OVERLAP, view.flags.tcp_overlap())
+            .with_flag(DecisionFlags::DPI_TRUNCATED, view.flags.dpi_truncated());
         FlowDecision {
             flow_key: self.pkt.flow_key,
             action,
             mode,
             matched_rule_id,
             facts_requested: self.state.total_facts_requested,
-            tls_has_ech: view.tls_has_ech,
-            dns_valid_proto: view.dns.is_valid(),
-            fet_yes: view.fet_yes,
-            tcp_overlap: view.tcp_overlap,
-            dpi_truncated: view.dpi_truncated,
-            sni_hash,
-            etld1_hash,
-            dns_qname_hash,
-            dns_etld1_hash,
-            ja4_hash,
+            flags,
+            sni_hash: sni_hash.raw(),
+            etld1_hash: etld1_hash.raw(),
+            dns_qname_hash: dns_qname_hash.raw(),
+            dns_etld1_hash: dns_etld1_hash.raw(),
+            ja4_hash: ja4_hash.raw(),
             ja4t_hash: self.spec.pre_ja4t.map_or(0, |j| j.hash),
-            app_proto_id,
+            app_proto_id: app_proto.as_u16(),
             dns_qtype,
             dns_label_max_len,
             dns_rcode,
@@ -373,29 +377,29 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
 
 fn collect_evasion_signals(view: &LiveFactView<'_, '_>) -> u32 {
     let mut signals = 0u32;
-    if view.tcp_overlap {
+    if view.flags.tcp_overlap() {
         signals |= EVASION_SIGNAL_TCP_OVERLAP;
     }
-    if view.dpi_truncated {
+    if view.flags.dpi_truncated() {
         signals |= EVASION_SIGNAL_DPI_TRUNCATED;
     }
-    if view.dns_mismatch {
+    if view.flags.dns_mismatch() {
         signals |= EVASION_SIGNAL_DNS_MISMATCH;
     }
     if view.ndp.is_some_and(|n| n.mac_mismatch) {
         signals |= EVASION_SIGNAL_NDP_MAC_MISMATCH;
     }
     if let Some(http) = view.http {
-        if http.host_conflict {
+        if http.anomalies.has_host_conflict() {
             signals |= EVASION_SIGNAL_HTTP_HOST_CONFLICT;
         }
-        if http.cl_te_conflict {
+        if http.anomalies.has_cl_te_conflict() {
             signals |= EVASION_SIGNAL_HTTP_CL_TE_CONFLICT;
         }
-        if http.invalid_ctl {
+        if http.anomalies.has_invalid_ctl() {
             signals |= EVASION_SIGNAL_HTTP_INVALID_CTL;
         }
-        if http.path_traversal {
+        if http.anomalies.has_path_traversal() {
             signals |= EVASION_SIGNAL_HTTP_PATH_TRAVERSAL;
         }
     }
@@ -405,14 +409,14 @@ fn collect_evasion_signals(view: &LiveFactView<'_, '_>) -> u32 {
     signals
 }
 
-fn classify_app_proto_id(view: &LiveFactView<'_, '_>) -> u16 {
-    let proto = if let Some(dns) = view.dns.as_valid() {
+fn classify_app_proto_id(view: &LiveFactView<'_, '_>) -> AppProtoId {
+    if let Some(dns) = view.dns.as_valid() {
         if dns.is_response() {
             AppProtoId::DnsResponse
         } else {
             AppProtoId::DnsQuery
         }
-    } else if view.quic_is_quic {
+    } else if view.quic.is_quic() {
         AppProtoId::Quic
     } else if view.tls_ja4.is_some() {
         AppProtoId::Tls
@@ -426,6 +430,5 @@ fn classify_app_proto_id(view: &LiveFactView<'_, '_>) -> u16 {
         AppProtoId::OpenVpn
     } else {
         AppProtoId::Unknown
-    };
-    proto.as_u16()
+    }
 }

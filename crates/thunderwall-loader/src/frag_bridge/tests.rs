@@ -1,7 +1,7 @@
 use super::egress::ipv4_header_checksum;
 use super::*;
 use thunderwall_common::checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_checksum};
-use thunderwall_io::parse::{IP_PROTO_TCP, ParsedFrame, parse_frame};
+use thunderwall_io::parse::{IP_PROTO_TCP, IpVersion, ParsedFrame, parse_frame};
 
 const SRC_V4: [u8; 4] = [10, 0, 0, 1];
 const DST_V4: [u8; 4] = [10, 0, 0, 2];
@@ -161,9 +161,9 @@ fn out_of_order_ipv4_fragments_reassemble_with_valid_checksum_and_zero_flags() {
     let ParsedFrame::Ip(parsed) = parse_frame(out).expect("parse rebuilt IPv4 frame") else {
         panic!("expected IP frame");
     };
-    assert!(!parsed.is_fragment);
-    assert_eq!(parsed.frag_offset, 0);
-    assert!(!parsed.more_fragments);
+    assert!(!parsed.is_fragment());
+    assert_eq!(parsed.frag_offset(), 0);
+    assert!(!parsed.more_fragments());
     assert!(parsed.csum_valid);
     assert_eq!(parsed.l4_payload, payload);
 }
@@ -202,8 +202,8 @@ fn ipv6_fragments_with_32bit_ident_reassemble_cleanly() {
     else {
         panic!("expected IP frame");
     };
-    assert_eq!(parsed.ip_version, 6);
-    assert!(!parsed.is_fragment);
+    assert_eq!(parsed.ip_version, IpVersion::V6);
+    assert!(!parsed.is_fragment());
     assert!(parsed.csum_valid);
     assert_eq!(parsed.l4_payload, payload);
 }
@@ -222,7 +222,7 @@ fn conflicting_one_byte_ipv4_overlap_returns_drop_overlap() {
     );
     assert_eq!(
         bridge.process_frame(&frag2, 31_000_000),
-        FragBridgeResult::Dropped("overlap")
+        FragBridgeResult::Dropped(FragDropReason::Overlap)
     );
     assert_eq!(bridge.active_datagrams(), 0);
 }
@@ -240,7 +240,7 @@ fn timeout_over_50ms_returns_drop_timeout_and_frees_slot() {
     assert_eq!(bridge.active_datagrams(), 1);
     assert_eq!(
         bridge.process_frame(&frag2, 151_000_000),
-        FragBridgeResult::Dropped("timeout")
+        FragBridgeResult::Dropped(FragDropReason::Timeout)
     );
     assert_eq!(bridge.active_datagrams(), 0);
 
@@ -279,8 +279,8 @@ fn vlan_tagged_ipv4_fragments_preserve_vlan_header() {
     let ParsedFrame::Ip(parsed) = parse_frame(out).expect("parse VLAN IPv4 frame") else {
         panic!("expected IP frame");
     };
-    assert_eq!(parsed.vlan_id, 42);
-    assert!(!parsed.is_fragment);
+    assert_eq!(parsed.vlan_id.raw(), 42);
+    assert!(!parsed.is_fragment());
     assert!(parsed.csum_valid);
     assert_eq!(parsed.l4_payload, payload);
 }
@@ -337,7 +337,7 @@ fn fragment_egress_ipv4_roundtrips_oversize_untagged_and_vlan() {
         let mut reasm = FragBridge::new();
         let mut completed = None;
         for (idx, frag) in frags.iter().enumerate() {
-            assert!(frag.len() <= l3_off + DEFAULT_EGRESS_L3_MTU);
+            assert!(frag.len() <= l3_off + usize::from(DEFAULT_EGRESS_L3_MTU.get()));
             let hdr: [u8; IPV4_MIN_HDR_LEN] =
                 frag[l3_off..l3_off + IPV4_MIN_HDR_LEN].try_into().unwrap();
             assert_eq!(ipv4_header_checksum(&hdr), 0);
@@ -378,7 +378,7 @@ fn fragment_egress_ipv6_roundtrips_oversize_untagged_and_vlan_preserving_id() {
         let mut reasm = FragBridge::new();
         let mut completed = None;
         for (idx, frag) in frags.iter().enumerate() {
-            assert!(frag.len() <= l3_off + DEFAULT_EGRESS_L3_MTU);
+            assert!(frag.len() <= l3_off + usize::from(DEFAULT_EGRESS_L3_MTU.get()));
             assert_eq!(frag[l3_off + 6], IP_PROTO_FRAGMENT);
             assert_eq!(frag[l3_off + IPV6_HDR_LEN], IP_PROTO_TCP);
             let frag_id = u32::from_be_bytes(
@@ -404,49 +404,52 @@ fn fragment_egress_ipv6_roundtrips_oversize_untagged_and_vlan_preserving_id() {
 
 #[test]
 fn fragment_egress_frame_rejects_invalid_inputs_and_excess_fragments() {
+    assert!(L3Mtu::new(27).is_none());
+    assert!(L3Mtu::new(55).is_none());
+    assert!(L3Mtu::new(67).is_none());
+
     let tcp4 = build_tcp_segment_v4(SRC_V4, DST_V4, &build_pattern(2000));
     let v4 = build_ipv4_frame(None, 0x1010, 0, false, IP_PROTO_TCP, &tcp4);
     assert_eq!(
-        fragment_egress_frame(&v4, 27, 0, |_| {}),
-        Err("mtu_too_small")
+        fragment_egress_frame(&v4, L3Mtu::new(L3Mtu::MIN).unwrap(), 0, |_| {}),
+        Err(FragDropReason::TooManyFrags)
     );
-    assert_eq!(fragment_egress_frame(&v4, 150, 0, |_| {}), Ok(16));
     assert_eq!(
-        fragment_egress_frame(&v4, 120, 0, |_| {}),
-        Err("too_many_frags")
+        fragment_egress_frame(&v4, L3Mtu::new(150).unwrap(), 0, |_| {}),
+        Ok(16)
+    );
+    assert_eq!(
+        fragment_egress_frame(&v4, L3Mtu::new(120).unwrap(), 0, |_| {}),
+        Err(FragDropReason::TooManyFrags)
     );
     let tcp4_big = build_tcp_segment_v4(SRC_V4, DST_V4, &build_pattern(2500));
     let v4_big = build_ipv4_frame(None, 0x1011, 0, false, IP_PROTO_TCP, &tcp4_big);
     assert_eq!(
-        fragment_egress_frame(&v4_big, 2040, 0, |_| {}),
-        Err("mtu_too_large")
+        fragment_egress_frame(&v4_big, L3Mtu::new(2040).unwrap(), 0, |_| {}),
+        Err(FragDropReason::MtuTooLarge)
     );
     let mut malformed_v4 = v4.clone();
     malformed_v4[ETH_HDR_LEN + 2..ETH_HDR_LEN + 4].copy_from_slice(&0xFFFFu16.to_be_bytes());
     assert_eq!(
         fragment_egress_frame(&malformed_v4, DEFAULT_EGRESS_L3_MTU, 0, |_| {}),
-        Err("malformed")
+        Err(FragDropReason::Malformed)
     );
 
     let tcp6 = build_tcp_segment_v6(SRC_V6, DST_V6, &build_pattern(2000));
     let v6 = build_ipv6_frame(None, IP_PROTO_TCP, None, &tcp6);
     assert_eq!(
-        fragment_egress_frame(&v6, 55, 1, |_| {}),
-        Err("mtu_too_small")
-    );
-    assert_eq!(
-        fragment_egress_frame(&v6, 150, 1, |_| {}),
-        Err("too_many_frags")
+        fragment_egress_frame(&v6, L3Mtu::new(150).unwrap(), 1, |_| {}),
+        Err(FragDropReason::TooManyFrags)
     );
 
     let mut arp = vec![0u8; 1600];
     arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
     assert_eq!(
         fragment_egress_frame(&arp, DEFAULT_EGRESS_L3_MTU, 0, |_| {}),
-        Err("unsupported_ethertype")
+        Err(FragDropReason::UnsupportedEthertype)
     );
     assert_eq!(
         fragment_egress_frame(&[0u8; 10], DEFAULT_EGRESS_L3_MTU, 0, |_| {}),
-        Err("malformed")
+        Err(FragDropReason::Malformed)
     );
 }

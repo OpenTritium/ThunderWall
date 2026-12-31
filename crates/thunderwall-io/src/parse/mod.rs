@@ -3,6 +3,7 @@
 use std::fmt;
 
 use thunderwall_common::CanonicalFlowKey;
+pub use thunderwall_common::{IpProto, NormFlags, TcpFlags, VlanId};
 
 /// `EtherType` for `IPv4`.
 pub const ETH_TYPE_IPV4: u16 = 0x0800;
@@ -79,6 +80,61 @@ pub const NORM_STRICT_REJECT_MASK: u16 = NORM_IPV4_SOURCE_ROUTE
     | NORM_TCP_INVALID_FLAGS
     | NORM_TCP_MALFORMED_OPTS;
 
+/// IP header version discriminator (`IPv4` or `IPv6`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IpVersion {
+    V4 = 4,
+    V6 = 6,
+}
+
+impl IpVersion {
+    /// Returns the numeric wire IP version (`4` or `6`).
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+impl fmt::Display for IpVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::V4 => f.write_str("IPv4"),
+            Self::V6 => f.write_str("IPv6"),
+        }
+    }
+}
+
+/// Fragmentation metadata present only on fragmented `IPv4`/`IPv6` packets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IpFragInfo {
+    /// Fragment offset in bytes (always a multiple of 8).
+    pub offset: u16,
+    /// `true` when the `MF` (More Fragments) flag is set.
+    pub more_fragments: bool,
+}
+
+/// Parsed L4 header fields discriminated by transport protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum L4Header<'a> {
+    Tcp {
+        src_port: u16,
+        dst_port: u16,
+        flags: TcpFlags,
+        window: u16,
+        options: &'a [u8],
+        seq: u32,
+        ack: u32,
+        /// `true` when `TCP` `SYN` is set and the segment carries non-empty payload (e.g., TFO).
+        syn_with_payload: bool,
+    },
+    Udp {
+        src_port: u16,
+        dst_port: u16,
+    },
+    Other,
+}
+
 /// Decoded Ethernet frame returned by [`parse_frame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParsedFrame<'a> {
@@ -87,52 +143,105 @@ pub enum ParsedFrame<'a> {
 }
 
 /// Outer tunnel metadata captured from layer 1 when decapsulating `GRE` / `IPIP` / `IPv6-in-IP`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TunnelMeta {
     pub depth: u8,
-    pub outer_proto: u8,
-    pub outer_ip_version: u8,
+    pub outer_proto: IpProto,
+    pub outer_ip_version: IpVersion,
     pub outer_src_ip: [u8; 16],
     pub outer_dst_ip: [u8; 16],
-    pub gre_key: u32,
-    pub has_gre_key: bool,
+    pub gre_key: Option<u32>,
 }
 
 /// Decoded `IPv4` or `IPv6` packet with zero-copy L4 payload slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(clippy::struct_excessive_bools)]
 pub struct ParsedIp<'a> {
     pub flow_key: CanonicalFlowKey,
     pub is_forward: bool,
     /// Source MAC from outer Ethernet II (or inner Ethernet II for `GRETAP`).
     pub src_mac: [u8; 6],
-    /// Outermost VLAN ID (`0` when untagged).
-    pub vlan_id: u16,
-    pub ip_version: u8,
-    pub ip_proto: u8,
+    /// Outermost `VLAN` ID ([`VlanId::UNTAGGED`] when untagged).
+    pub vlan_id: VlanId,
+    pub ip_version: IpVersion,
+    pub ip_proto: IpProto,
     /// `IPv4` TTL or `IPv6` Hop Limit.
     pub hop_limit: u8,
-    pub src_port: u16,
-    pub dst_port: u16,
-    pub tcp_flags: u8,
-    pub tcp_window: u16,
-    pub tcp_options: &'a [u8],
-    pub seq: u32,
-    pub ack: u32,
-    /// `true` when `TCP` `SYN` is set and the segment carries non-empty payload (e.g., TFO).
-    pub syn_with_payload: bool,
-    pub is_fragment: bool,
-    pub frag_offset: u16,
-    pub more_fragments: bool,
+    pub l4: L4Header<'a>,
+    pub fragment: Option<IpFragInfo>,
     /// Strict L3 (`IPv4` header), optional `GRE`, and L4 (`TCP`/`UDP` pseudo-header) checksum validity.
     ///
     /// For fragmented packets with `MF == 1` or `frag_offset > 0`, L4 checksum cannot be
     /// verified per fragment so `csum_valid` reflects the L3 header check only.
     pub csum_valid: bool,
-    /// Bitmask of `NORM_*` L3/L4 normalization anomalies observed across outer and inner layers.
-    pub norm_flags: u16,
-    pub tunnel: TunnelMeta,
+    /// Bitmask of L3/L4 normalization anomalies observed across outer and inner layers.
+    pub norm_flags: NormFlags,
+    pub tunnel: Option<TunnelMeta>,
     pub l4_payload: &'a [u8],
+}
+
+impl ParsedIp<'_> {
+    /// Returns the L4 source port (`0` for non-`TCP`/`UDP` protocols or non-first fragments).
+    #[inline]
+    pub const fn src_port(&self) -> u16 {
+        match self.l4 {
+            L4Header::Tcp { src_port, .. } | L4Header::Udp { src_port, .. } => src_port,
+            L4Header::Other => 0,
+        }
+    }
+
+    /// Returns the L4 destination port (`0` for non-`TCP`/`UDP` protocols or non-first fragments).
+    #[inline]
+    pub const fn dst_port(&self) -> u16 {
+        match self.l4 {
+            L4Header::Tcp { dst_port, .. } | L4Header::Udp { dst_port, .. } => dst_port,
+            L4Header::Other => 0,
+        }
+    }
+
+    /// Returns parsed `TCP` control flags ([`TcpFlags::EMPTY`] for non-`TCP` or non-first fragments).
+    #[inline]
+    pub const fn tcp_flags(&self) -> TcpFlags {
+        match self.l4 {
+            L4Header::Tcp { flags, .. } => flags,
+            L4Header::Udp { .. } | L4Header::Other => TcpFlags::EMPTY,
+        }
+    }
+
+    /// Returns `true` when this packet is an `IPv4` or `IPv6` fragment.
+    #[inline]
+    pub const fn is_fragment(&self) -> bool {
+        self.fragment.is_some()
+    }
+
+    /// Returns the fragment offset in bytes (`0` when unfragmented or first fragment).
+    #[inline]
+    pub const fn frag_offset(&self) -> u16 {
+        match self.fragment {
+            Some(frag) => frag.offset,
+            None => 0,
+        }
+    }
+
+    /// Returns `true` when the `MF` (More Fragments) bit is set.
+    #[inline]
+    pub const fn more_fragments(&self) -> bool {
+        match self.fragment {
+            Some(frag) => frag.more_fragments,
+            None => false,
+        }
+    }
+
+    /// Returns `true` when `TCP` `SYN` is set and the segment carries non-empty payload.
+    #[inline]
+    pub const fn syn_with_payload(&self) -> bool {
+        matches!(
+            self.l4,
+            L4Header::Tcp {
+                syn_with_payload: true,
+                ..
+            }
+        )
+    }
 }
 
 /// Decoded Ethernet/`IPv4` `ARP` summary.
@@ -251,7 +360,7 @@ pub fn parse_frame(frame: &[u8]) -> Result<ParsedFrame<'_>, ParseError> {
             parse_ip_bounded(eth.src_mac, eth.vlan_id, eth.ethertype, eth.payload, false)
                 .map(ParsedFrame::Ip)
         }
-        ETH_TYPE_ARP => parse_arp(eth.payload, eth.vlan_id).map(ParsedFrame::Arp),
+        ETH_TYPE_ARP => parse_arp(eth.payload, eth.vlan_id.raw()).map(ParsedFrame::Arp),
         other => Err(ParseError::UnsupportedEtherType(other)),
     }
 }
@@ -286,7 +395,7 @@ pub fn parse_ip_packet_with_l4_csum(
         6 => ETH_TYPE_IPV6,
         other => return Err(ParseError::InvalidIpv4Version(other)),
     };
-    parse_ip_bounded([0; 6], 0, ethertype, ip, trust_l4_csum)
+    parse_ip_bounded([0; 6], VlanId::UNTAGGED, ethertype, ip, trust_l4_csum)
 }
 
 mod ip;
@@ -295,7 +404,7 @@ mod l4;
 use ip::parse_ip_bounded;
 struct EthHeader<'a> {
     src_mac: [u8; 6],
-    vlan_id: u16,
+    vlan_id: VlanId,
     ethertype: u16,
     payload: &'a [u8],
 }
@@ -309,7 +418,7 @@ fn parse_eth_header(frame: &[u8]) -> Result<EthHeader<'_>, ParseError> {
     src_mac.copy_from_slice(&frame[6..12]);
     let mut ethertype = u16::from_be_bytes([frame[12], frame[13]]);
     let mut offset = 14usize;
-    let mut vlan_id = 0u16;
+    let mut vlan_id = VlanId::UNTAGGED;
     let mut vlan_count = 0usize;
 
     while ethertype == ETH_TYPE_VLAN || ethertype == ETH_TYPE_QINQ {
@@ -321,7 +430,7 @@ fn parse_eth_header(frame: &[u8]) -> Result<EthHeader<'_>, ParseError> {
         }
         let tci = u16::from_be_bytes([frame[offset], frame[offset + 1]]);
         if vlan_count == 0 {
-            vlan_id = tci & 0x0FFF;
+            vlan_id = VlanId::new(tci & 0x0FFF).unwrap_or(VlanId::UNTAGGED);
         }
         ethertype = u16::from_be_bytes([frame[offset + 2], frame[offset + 3]]);
         offset += 4;

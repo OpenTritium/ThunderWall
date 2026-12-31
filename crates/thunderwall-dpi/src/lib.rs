@@ -45,7 +45,10 @@ pub use hash::{
 };
 pub use lru_map::{FixedLruIter, FixedLruMap};
 pub use parsers::dns::{DnsAnswer, DnsFacts, DnsKind, DnssecFlags, parse_dns, parse_dns_tcp};
-pub use parsers::http::{HttpFacts, HttpParseStatus, MAX_HTTP_HEADER_BYTES, parse_http1_request};
+pub use parsers::http::{
+    Http1Version, HttpAnomalies, HttpFacts, HttpParseStatus, MAX_HTTP_HEADER_BYTES,
+    parse_http1_request,
+};
 pub use parsers::ja4t::{Ja4tFacts, MAX_JA4T_LEN, parse_ja4t};
 pub use parsers::ndp::{
     FormattedMac, ICMPV6_NDP_NA, ICMPV6_NDP_NS, ICMPV6_NDP_RA, ICMPV6_NDP_REDIRECT, ICMPV6_NDP_RS,
@@ -63,8 +66,8 @@ pub use parsers::tls::{
     TlsScratch, parse_client_hello_body, parse_tls_client_hello_buffered,
 };
 pub use parsers::tunnels::{
-    OpenVpnFacts, SshFacts, WireGuardKind, parse_openvpn_outer, parse_ssh_banner,
-    parse_wireguard_outer,
+    OpenVpnFacts, OpenVpnKeyId, OpenVpnOpcode, SshFacts, SshProtoVersion, WireGuardKind,
+    parse_openvpn_outer, parse_ssh_banner, parse_wireguard_outer,
 };
 pub use plugin::{
     AppPluginDispatcher, AppPluginFacts, AppPluginInput, AppPluginStatus, MAX_PLUGIN_DETAIL_LEN,

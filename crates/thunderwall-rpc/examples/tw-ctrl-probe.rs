@@ -12,7 +12,8 @@ use connectrpc::client::ClientConfig;
 use connectrpc::http::Uri;
 use thunderwall_rpc::reverse::ReverseTunnelAcceptor;
 use thunderwall_rpc::tls::{
-    HotReloadClientTls, HotReloadServerTls, TlsClientConfig, TlsServerConfig, connect_h2_tls,
+    ClientCertKeyPair, HotReloadClientTls, HotReloadServerTls, TlsClientConfig, TlsServerConfig,
+    connect_h2_tls,
 };
 use thunderwall_rpc::{
     Action, FirewallControlClient, FirewallTelemetryClient, FlowEventBatch, FlowOverrideRequest,
@@ -96,11 +97,15 @@ async fn run_mtls_probe(args: MtlsProbeArgs) -> Result<(), String> {
         hold_stream,
         expect_verdict,
     } = args;
+    let client_auth = match (cert, key) {
+        (Some(c), Some(k)) => Some(ClientCertKeyPair::new(c, k)),
+        (None, None) => None,
+        _ => return Err("both --cert and --key must be provided together".to_owned()),
+    };
     let tls = HotReloadClientTls::load(&TlsClientConfig {
         ca_path: ca,
         server_name: Some(sni.clone()),
-        client_cert_path: cert,
-        client_key_path: key,
+        client_auth,
     })?;
     let authority: Uri = format!("https://{sni}:{}", addr.port())
         .parse()

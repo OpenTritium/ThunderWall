@@ -465,8 +465,11 @@ fn wasm_flags_parse_and_validate_min_memory() {
     )
     .unwrap();
     assert_eq!(wasm_cfg.wasm_plugins.len(), 1);
-    assert_eq!(wasm_cfg.wasm_fuel, 12_345);
-    assert_eq!(wasm_cfg.wasm_max_mem_bytes, 128 * 1024);
+    assert_eq!(wasm_cfg.wasm_fuel, WasmFuel::new(12_345).unwrap());
+    assert_eq!(
+        wasm_cfg.wasm_max_mem_bytes,
+        WasmMemoryLimit::new(128 * 1024).unwrap()
+    );
     assert!(
         parse_args_from(
             base.into_iter()

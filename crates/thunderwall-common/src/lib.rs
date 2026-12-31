@@ -87,7 +87,10 @@ pub use hash::{
     fnv1a_64, fnv1a_64_ascii_lower, fnv1a_64_update,
 };
 pub use inline::{InlineStr, InlineVec};
-pub use types::{DomainHash, Etld1Hash, Ja4Hash, MonotonicNs, MonotonicSec, PortRange, VlanId};
+pub use types::{
+    DomainHash, Etld1Hash, IpProto, Ja4Hash, L3Mtu, MonotonicNs, MonotonicSec, NormFlags,
+    PortRange, TcpFlags, VlanId,
+};
 
 /// Override map activity bitmask flags stored in L0 global config.
 pub const OVERRIDE_MASK_FLOW: u32 = 1 << 0;

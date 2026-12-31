@@ -5,7 +5,8 @@
 //! HTTP/2 role on that same socket so the controller can invoke `FirewallControl` and
 //! `FirewallTelemetry` directly without opening inbound ports on the edge firewall.
 
-use std::net::IpAddr;
+use std::fmt;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,11 +33,123 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
+/// Validated reverse-tunnel agent identifier (`1..=64` printable ASCII bytes without whitespace).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ReverseAgentId(String);
+
+impl ReverseAgentId {
+    /// Validates and wraps a reverse-tunnel agent identifier.
+    ///
+    /// # Errors
+    /// Returns an error if `raw` is empty, longer than `64` bytes, or contains any byte outside
+    /// printable ASCII (`0x21..=0x7e`).
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, String> {
+        let value = raw.into();
+        if value.is_empty()
+            || value.len() > MAX_AGENT_ID_LEN
+            || !value.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(format!(
+                "invalid reverse agent_id {value:?}: must be 1..={MAX_AGENT_ID_LEN} printable ASCII bytes without whitespace"
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the validated agent identifier string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ReverseAgentId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Pre-parsed and validated outbound reverse-tunnel controller endpoint (`host:port` or `[ipv6]:port`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ControllerEndpoint {
+    raw: String,
+    host: String,
+    port: u16,
+}
+
+impl ControllerEndpoint {
+    /// Parses and validates a controller endpoint in `host:port` or `[ipv6]:port` form.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the address lacks a valid host, uses an invalid or zero
+    /// port, uses non-IPv6 bracket notation, or contains forbidden URI delimiters or whitespace.
+    pub fn parse(addr: &str) -> Result<Self, String> {
+        let (host, port_part, bracketed) = if let Some(rest) = addr.strip_prefix('[') {
+            let (h, p) = rest
+                .split_once("]:")
+                .ok_or_else(|| format!("invalid controller address {addr:?}"))?;
+            (h, p, true)
+        } else {
+            let (h, p) = addr.rsplit_once(':').ok_or_else(|| {
+                format!("invalid controller address {addr:?}: expected host:port")
+            })?;
+            (h, p, false)
+        };
+        if host.is_empty()
+            || host
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'@'))
+            || (bracketed && host.parse::<Ipv6Addr>().is_err())
+            || (!bracketed && host.contains(':'))
+        {
+            return Err(format!("invalid controller address {addr:?}"));
+        }
+        let port = port_part
+            .parse::<u16>()
+            .map_err(|_| format!("invalid controller address {addr:?}"))?;
+        if port == 0 {
+            return Err(format!(
+                "invalid controller address {addr:?}: port must be non-zero"
+            ));
+        }
+        Ok(Self {
+            raw: addr.to_owned(),
+            host: host.to_owned(),
+            port,
+        })
+    }
+
+    /// Returns the original `host:port` (or `[ipv6]:port`) string.
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    /// Returns the validated host component (without brackets for IPv6 literals).
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Returns the validated TCP port.
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Returns `true` when the host is `localhost` or a loopback IP literal.
+    pub fn is_loopback(&self) -> bool {
+        is_loopback_host(&self.host)
+    }
+}
+
+impl fmt::Display for ControllerEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
 /// Configuration for the edge-side outbound reverse management agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReverseAgentConfig {
-    pub controller_addr: String,
-    pub agent_id: String,
+    pub controller: ControllerEndpoint,
+    pub agent_id: ReverseAgentId,
     pub tls: Option<TlsClientConfig>,
     pub unsafe_allow_plaintext_remote: bool,
     pub keepalive_interval: Duration,
@@ -44,49 +157,23 @@ pub struct ReverseAgentConfig {
 }
 
 impl ReverseAgentConfig {
-    /// Validates `agent_id` and rejects non-loopback plaintext controller addresses unless opted in.
+    /// Rejects non-loopback plaintext controller endpoints unless explicitly opted in.
     ///
     /// # Errors
     /// Returns a human-readable validation failure.
     pub fn validate(&self) -> Result<(), String> {
-        if self.agent_id.is_empty()
-            || self.agent_id.len() > MAX_AGENT_ID_LEN
-            || !self.agent_id.bytes().all(|b| b.is_ascii_graphic())
+        if self.tls.is_none()
+            && !self.unsafe_allow_plaintext_remote
+            && !self.controller.is_loopback()
         {
-            return Err(format!(
-                "invalid reverse agent_id {:?}: must be 1..={MAX_AGENT_ID_LEN} printable ASCII bytes without whitespace",
-                self.agent_id
-            ));
-        }
-        let host = extract_host(&self.controller_addr)?;
-        if self.tls.is_none() && !self.unsafe_allow_plaintext_remote && !is_loopback_host(host) {
             return Err(format!(
                 "refusing plaintext reverse tunnel to non-loopback controller {}; \
                  configure --reverse-tls-ca or pass --unsafe-allow-plaintext-reverse",
-                self.controller_addr
+                self.controller
             ));
         }
         Ok(())
     }
-}
-
-fn extract_host(addr: &str) -> Result<&str, String> {
-    if let Some(rest) = addr.strip_prefix('[') {
-        let (host, port_part) = rest
-            .split_once("]:")
-            .ok_or_else(|| format!("invalid controller address {addr:?}"))?;
-        if host.is_empty() || port_part.parse::<u16>().is_err() {
-            return Err(format!("invalid controller address {addr:?}"));
-        }
-        return Ok(host);
-    }
-    let (host, port_part) = addr
-        .rsplit_once(':')
-        .ok_or_else(|| format!("invalid controller address {addr:?}: expected host:port"))?;
-    if host.is_empty() || port_part.parse::<u16>().is_err() {
-        return Err(format!("invalid controller address {addr:?}"));
-    }
-    Ok(host)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -129,7 +216,10 @@ where
     String::from_utf8(buf).map_err(|_| "preamble is not valid UTF-8".to_owned())
 }
 
-async fn client_preamble<S>(stream: &mut BufReader<S>, agent_id: &str) -> Result<(), String>
+async fn client_preamble<S>(
+    stream: &mut BufReader<S>,
+    agent_id: &ReverseAgentId,
+) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -156,12 +246,12 @@ where
 /// Accepted outbound reverse tunnel on the controller side.
 #[derive(Clone)]
 pub struct ReverseAcceptedAgent {
-    pub agent_id: String,
+    pub agent_id: ReverseAgentId,
     pub conn: SharedHttp2Connection,
 }
 
-impl std::fmt::Debug for ReverseAcceptedAgent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for ReverseAcceptedAgent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReverseAcceptedAgent")
             .field("agent_id", &self.agent_id)
             .finish_non_exhaustive()
@@ -188,10 +278,7 @@ where
         let Some(id) = line.strip_prefix(PREAMBLE_PREFIX) else {
             return Err(format!("invalid reverse preamble {line:?}"));
         };
-        if id.is_empty() || id.len() > MAX_AGENT_ID_LEN || !id.bytes().all(|b| b.is_ascii_graphic())
-        {
-            return Err(format!("invalid reverse agent_id {id:?}"));
-        }
+        let agent_id = ReverseAgentId::try_new(id)?;
         stream
             .write_all(PREAMBLE_OK)
             .await
@@ -200,7 +287,7 @@ where
             .flush()
             .await
             .map_err(|err| format!("flush TW-REV-OK: {err}"))?;
-        Ok(id.to_owned())
+        Ok(agent_id)
     })
     .await
     .map_err(|_| "reverse accept preamble timed out".to_owned())??;
@@ -291,23 +378,15 @@ pub async fn run_reverse_agent(
             state.set_reverse_tunnel_connected(false);
             return;
         }
-        let host = match extract_host(&cfg.controller_addr) {
-            Ok(h) => h.to_owned(),
-            Err(err) => {
-                tracing::error!(error = %err, "REVERSE_TUNNEL invalid controller address");
-                return;
-            }
-        };
-
         let connect_res: Result<MaybeTls, String> = tokio::select! {
             _ = shutdown.changed() => {
                 state.set_reverse_tunnel_connected(false);
                 return;
             }
             res = async {
-                let tcp = TcpStream::connect(&cfg.controller_addr)
+                let tcp = TcpStream::connect(cfg.controller.as_str())
                     .await
-                    .map_err(|err| format!("connect {}: {err}", cfg.controller_addr))?;
+                    .map_err(|err| format!("connect {}: {err}", cfg.controller))?;
                 if let (Some(tls_cfg), Some(hot_tls)) = (&cfg.tls, &client_tls) {
                     if let Err(err) = hot_tls.reload_if_changed() {
                         tracing::warn!(
@@ -315,7 +394,10 @@ pub async fn run_reverse_agent(
                             "REVERSE_TUNNEL TLS reload failed; keeping LKG"
                         );
                     }
-                    let sni_str = tls_cfg.server_name.clone().unwrap_or(host);
+                    let sni_str = tls_cfg
+                        .server_name
+                        .clone()
+                        .unwrap_or_else(|| cfg.controller.host().to_owned());
                     let sni = ServerName::try_from(sni_str.clone())
                         .map_err(|err| format!("invalid SNI {sni_str:?}: {err}"))?;
                     let tls_stream = tokio::time::timeout(
@@ -347,7 +429,7 @@ pub async fn run_reverse_agent(
                 tracing::info!(
                     state = "connected",
                     agent = %cfg.agent_id,
-                    addr = %cfg.controller_addr,
+                    addr = %cfg.controller,
                     "REVERSE_TUNNEL connected"
                 );
 
@@ -376,7 +458,7 @@ pub async fn run_reverse_agent(
                 tracing::info!(
                     state = "disconnected",
                     agent = %cfg.agent_id,
-                    addr = %cfg.controller_addr,
+                    addr = %cfg.controller,
                     "REVERSE_TUNNEL disconnected"
                 );
             }
@@ -409,6 +491,51 @@ enum MaybeTls {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn reverse_agent_id_and_controller_endpoint_validate_once() {
+        let id = ReverseAgentId::try_new("edge-nat-1").expect("valid agent id");
+        assert_eq!(id.as_str(), "edge-nat-1");
+        assert_eq!(id.to_string(), "edge-nat-1");
+        assert!(ReverseAgentId::try_new("").is_err());
+        assert!(ReverseAgentId::try_new("a".repeat(MAX_AGENT_ID_LEN + 1)).is_err());
+        assert!(ReverseAgentId::try_new("bad id").is_err());
+        assert!(ReverseAgentId::try_new("bad\nid").is_err());
+
+        let v4 = ControllerEndpoint::parse("127.0.0.1:9443").expect("valid v4");
+        assert_eq!(v4.as_str(), "127.0.0.1:9443");
+        assert_eq!(v4.host(), "127.0.0.1");
+        assert_eq!(v4.port(), 9443);
+        assert!(v4.is_loopback());
+
+        let v6 = ControllerEndpoint::parse("[::1]:9443").expect("valid v6");
+        assert_eq!(v6.as_str(), "[::1]:9443");
+        assert_eq!(v6.host(), "::1");
+        assert_eq!(v6.port(), 9443);
+        assert!(v6.is_loopback());
+
+        let remote = ControllerEndpoint::parse("ctrl.example:443").expect("valid hostname");
+        assert!(!remote.is_loopback());
+
+        for bad in [
+            "",
+            "127.0.0.1",
+            "127.0.0.1:0",
+            "127.0.0.1:99999",
+            "::1:9443",
+            "[not-ipv6]:443",
+            "[127.0.0.1]:443",
+            "https://ctrl.example:443",
+            "ctrl example:443",
+            "ctrl.example/path:443",
+            ":443",
+        ] {
+            assert!(
+                ControllerEndpoint::parse(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn read_line_bounded_preserves_pipelined_bytes_and_enforces_bounds() {

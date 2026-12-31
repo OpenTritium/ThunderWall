@@ -4,33 +4,110 @@
 //! long-label ratios), `Hysteria2` UDP port-hopping correlation, `PT` peer/port fan-out, opaque
 //! encrypted TCP (`VLESS`/`MTProto`), and `Stratum` mining heuristics.
 
+use std::fmt;
 use std::net::IpAddr;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 
-use buffa::EnumValue;
 use lru::LruCache;
+use thunderwall_api::Action as ApiAction;
+use thunderwall_common::AppProtoId;
+use thunderwall_rpc::FlowEvent;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
-use thunderwall_rpc::{Action, FlowEvent};
 
 use crate::allowlist::IpAllowlist;
-use crate::window::{DualBucket, parse_ip_bytes};
+use crate::window::{DualBucket, parse_ip_pair, proto_action_to_api};
 
 const HLL_REGISTERS: usize = 64;
 const HLL_ALPHA_64: f64 = 0.709;
 const STRATUM_PORTS: [u16; 8] = [3333, 4444, 5555, 7777, 14_433, 14_444, 45_560, 45_700];
 
+/// Capacity of fixed exact-set correlation buckets (`Set32`).
+pub const EXACT_SET_CAP: usize = 32;
+
+/// Operating mode for [`HeuristicEngine`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HeuristicMode {
+    /// Heuristics disabled (`StreamFlowEvents` skips allow verdicts).
+    #[default]
+    Disabled,
+    /// Emit shadow alerts without issuing `UpsertFlowOverride` bans.
+    Shadow,
+    /// Enforce triggered heuristics via `UpsertFlowOverride` TTL bans.
+    Enforce,
+}
+
+impl HeuristicMode {
+    /// Returns `true` when heuristics are active (`Shadow` or `Enforce`).
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    /// Returns `true` when heuristics only log shadow alerts without issuing overrides.
+    pub const fn is_shadow_only(self) -> bool {
+        matches!(self, Self::Shadow)
+    }
+}
+
+/// Validated non-zero exact-set detector threshold in `1..=32` ([`EXACT_SET_CAP`]).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExactSetThreshold(NonZeroU32);
+
+impl ExactSetThreshold {
+    /// Maximum permitted threshold value matching [`EXACT_SET_CAP`].
+    pub const MAX: u32 = EXACT_SET_CAP as u32;
+
+    /// Validates that `value` lies in `1..=Self::MAX`.
+    ///
+    /// # Errors
+    /// Returns a descriptive error when `value` is `0` or exceeds [`Self::MAX`].
+    pub fn try_new(value: u32) -> Result<Self, String> {
+        let Some(nz) = NonZeroU32::new(value) else {
+            return Err(format!("threshold must be in 1..={}, got 0", Self::MAX));
+        };
+        if value > Self::MAX {
+            return Err(format!(
+                "threshold must be in 1..={}, got {value}",
+                Self::MAX
+            ));
+        }
+        Ok(Self(nz))
+    }
+
+    const fn from_const(value: u32) -> Self {
+        match NonZeroU32::new(value) {
+            Some(nz) if value <= Self::MAX => Self(nz),
+            _ => panic!("default ExactSetThreshold must be in 1..=32"),
+        }
+    }
+
+    /// Returns the validated threshold as `u32`.
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    /// Returns the inner [`NonZeroU32`].
+    pub const fn as_non_zero(self) -> NonZeroU32 {
+        self.0
+    }
+}
+
+impl fmt::Display for ExactSetThreshold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// Tunable thresholds and memory bounds for [`HeuristicEngine`].
 #[derive(Clone, Debug)]
 pub struct HeuristicConfig {
-    /// Master enable switch (controls `include_allow_verdicts` subscription).
-    pub enabled: bool,
-    /// When `true`, emit shadow alerts without calling `UpsertFlowOverride`.
-    pub shadow_only: bool,
+    /// Operating mode controlling subscription and shadow vs enforce behavior.
+    pub mode: HeuristicMode,
     /// Sliding-window bucket width in seconds.
     pub window_sec: u64,
     /// Per-`(ip, kind)` cooldown duration in seconds after emitting an action.
     pub cooldown_sec: u64,
-    /// Override TTL in seconds written to L0 `OVERRIDE_*` maps when not in shadow mode.
+    /// Override TTL in seconds written to L0 `OVERRIDE_*` maps when enforcing.
     pub ban_ttl_sec: u32,
     /// Whether escalated overrides also trigger active TCP `RST|ACK` teardown.
     pub send_rst: bool,
@@ -45,22 +122,21 @@ pub struct HeuristicConfig {
     /// Label length threshold counted toward long-label tunneling ratio.
     pub dns_tunnel_long_label: u32,
     /// Minimum distinct UDP `fet_yes` destination ports to one `dst_ip` for `Hysteria2`.
-    pub hysteria2_min_ports: u32,
+    pub hysteria2_min_ports: ExactSetThreshold,
     /// Minimum distinct peer IPs for `PT` fan-out.
-    pub pt_min_peers: u32,
+    pub pt_min_peers: ExactSetThreshold,
     /// Minimum distinct high destination ports for `PT` fan-out.
-    pub pt_min_ports: u32,
+    pub pt_min_ports: ExactSetThreshold,
     /// Minimum distinct `src_port` opaque encrypted TCP flows to one `(dst_ip, dst_port)`.
-    pub opaque_tcp_min_flows: u32,
+    pub opaque_tcp_min_flows: ExactSetThreshold,
     /// Minimum distinct `src_port` non-HTTP/non-TLS TCP flows to a `Stratum` port.
-    pub stratum_min_flows: u32,
+    pub stratum_min_flows: ExactSetThreshold,
 }
 
 impl Default for HeuristicConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            shadow_only: false,
+            mode: HeuristicMode::Disabled,
             window_sec: 120,
             cooldown_sec: 120,
             ban_ttl_sec: 300,
@@ -70,41 +146,24 @@ impl Default for HeuristicConfig {
             dns_tunnel_min_unique: 16,
             dns_tunnel_min_unique_ratio_pct: 60,
             dns_tunnel_long_label: 28,
-            hysteria2_min_ports: 8,
-            pt_min_peers: 12,
-            pt_min_ports: 8,
-            opaque_tcp_min_flows: 10,
-            stratum_min_flows: 5,
+            hysteria2_min_ports: ExactSetThreshold::from_const(8),
+            pt_min_peers: ExactSetThreshold::from_const(12),
+            pt_min_ports: ExactSetThreshold::from_const(8),
+            opaque_tcp_min_flows: ExactSetThreshold::from_const(10),
+            stratum_min_flows: ExactSetThreshold::from_const(5),
         }
     }
 }
 
 impl HeuristicConfig {
-    /// Validates exact-set detector thresholds when heuristics are enabled.
-    ///
-    /// # Errors
-    /// Returns an error if `self.enabled` is `true` and any of `hysteria2_min_ports`,
-    /// `pt_min_peers`, `pt_min_ports`, `opaque_tcp_min_flows`, or `stratum_min_flows` is `0` or
-    /// exceeds `EXACT_SET_CAP` (`32`).
-    pub fn validate(&self) -> Result<(), String> {
-        if !self.enabled {
-            return Ok(());
-        }
-        let max = u32::try_from(EXACT_SET_CAP).unwrap_or(u32::MAX);
-        for (name, val) in [
-            ("hysteria2-min-ports", self.hysteria2_min_ports),
-            ("pt-min-peers", self.pt_min_peers),
-            ("pt-min-ports", self.pt_min_ports),
-            ("opaque-tcp-min-flows", self.opaque_tcp_min_flows),
-            ("stratum-min-flows", self.stratum_min_flows),
-        ] {
-            if val == 0 || val > max {
-                return Err(format!(
-                    "invalid --{name} value {val}: must be in 1..={max} when heuristics are enabled"
-                ));
-            }
-        }
-        Ok(())
+    /// Returns `true` when heuristics are active (`Shadow` or `Enforce`).
+    pub const fn is_enabled(&self) -> bool {
+        self.mode.is_enabled()
+    }
+
+    /// Returns `true` when heuristics only log shadow alerts without issuing overrides.
+    pub const fn is_shadow_only(&self) -> bool {
+        self.mode.is_shadow_only()
     }
 }
 
@@ -131,23 +190,26 @@ impl HeuristicKind {
     }
 }
 
+/// Direction of a validated DNS message carried by a flow verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DnsMessageKind {
+    Query,
+    Response,
+}
+
 /// Extracted directional verdict metadata consumed by [`HeuristicEngine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(clippy::struct_excessive_bools)]
 pub struct HeuristicSignal<'a> {
     pub src_ip: IpAddr,
     pub dst_ip: IpAddr,
     pub src_port: u16,
     pub dst_port: u16,
     pub ip_proto: u8,
-    pub is_allow: bool,
-    pub is_drop: bool,
-    pub is_shadow: bool,
-    pub app_proto: &'a str,
+    pub action: ApiAction,
+    pub app_proto: AppProtoId,
     pub has_tls_sni: bool,
     pub has_tls_ja4: bool,
-    pub dns_valid_proto: bool,
-    pub dns_is_response: bool,
+    pub dns_kind: Option<DnsMessageKind>,
     pub dns_qname: &'a str,
     pub dns_etld1: &'a str,
     pub dns_qtype: u16,
@@ -267,8 +329,8 @@ const fn is_suspect_dns_qtype(qtype: u16) -> bool {
     matches!(qtype, 5 | 10 | 15 | 16 | 255)
 }
 
-fn is_known_clear_app_proto(app_proto: &str) -> bool {
-    matches!(app_proto, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8")
+const fn is_known_clear_app_proto(app_proto: AppProtoId) -> bool {
+    !matches!(app_proto, AppProtoId::Unknown)
 }
 
 /// Extracts a directional [`HeuristicSignal`] from a `FlowEvent` carrying a `FlowVerdict`.
@@ -277,30 +339,36 @@ pub fn extract_heuristic_signal(event: &FlowEvent) -> Option<HeuristicSignal<'_>
         return None;
     };
     let key = verdict.key.as_option()?;
-    let src_ip = parse_ip_bytes(&key.src_ip)?;
-    let dst_ip = parse_ip_bytes(&key.dst_ip)?;
+    let (src_ip, dst_ip) = parse_ip_pair(&key.src_ip, &key.dst_ip)?;
     let src_port = u16::try_from(key.src_port).ok()?;
     let dst_port = u16::try_from(key.dst_port).ok()?;
     let ip_proto = u8::try_from(key.ip_proto).ok()?;
     let dns_qtype = u16::try_from(verdict.dns_qtype).unwrap_or(0);
     let dns_label_max_len = u8::try_from(verdict.dns_label_max_len).unwrap_or(u8::MAX);
     let dns_rcode = u8::try_from(verdict.dns_rcode).unwrap_or(0);
-    let app_proto = verdict.app_proto.as_str();
-    let dns_is_response = verdict.dns_valid_proto && (app_proto == "5" || src_port == 53);
+    let app_proto = verdict
+        .app_proto
+        .parse::<u16>()
+        .ok()
+        .map_or(AppProtoId::Unknown, AppProtoId::from_u16);
+    let dns_kind = verdict.dns_valid_proto.then_some(
+        if app_proto == AppProtoId::DnsResponse || src_port == 53 {
+            DnsMessageKind::Response
+        } else {
+            DnsMessageKind::Query
+        },
+    );
     Some(HeuristicSignal {
         src_ip,
         dst_ip,
         src_port,
         dst_port,
         ip_proto,
-        is_allow: verdict.action == EnumValue::Known(Action::ACTION_ALLOW),
-        is_drop: verdict.action == EnumValue::Known(Action::ACTION_DROP),
-        is_shadow: verdict.action == EnumValue::Known(Action::ACTION_SHADOW_LOG),
+        action: proto_action_to_api(verdict.action),
         app_proto,
         has_tls_sni: !verdict.tls_sni.is_empty(),
         has_tls_ja4: !verdict.tls_ja4.is_empty(),
-        dns_valid_proto: verdict.dns_valid_proto,
-        dns_is_response,
+        dns_kind,
         dns_qname: verdict.dns_qname.as_str(),
         dns_etld1: verdict.dns_etld1.as_str(),
         dns_qtype,
@@ -309,8 +377,6 @@ pub fn extract_heuristic_signal(event: &FlowEvent) -> Option<HeuristicSignal<'_>
         fet_yes: verdict.fet_yes,
     })
 }
-
-const EXACT_SET_CAP: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Set32 {
@@ -413,12 +479,12 @@ impl HeuristicEngine {
 
     /// Returns `true` when heuristics are enabled.
     pub const fn is_enabled(&self) -> bool {
-        self.config.enabled
+        self.config.is_enabled()
     }
 
     /// Returns `true` when heuristics only log shadow alerts without issuing overrides.
     pub const fn is_shadow_only(&self) -> bool {
-        self.config.shadow_only
+        self.config.is_shadow_only()
     }
 
     /// Returns the number of tracked `(client_ip, etld1)` DNS buckets.
@@ -448,7 +514,7 @@ impl HeuristicEngine {
 
     /// Evaluates a single `FlowEvent` at `now_sec`, returning any triggered [`HeuristicAction`]s.
     pub fn observe_event(&mut self, event: &FlowEvent, now_sec: u64) -> Vec<HeuristicAction> {
-        if !self.config.enabled {
+        if !self.config.is_enabled() {
             return Vec::new();
         }
         let Some(signal) = extract_heuristic_signal(event) else {
@@ -493,30 +559,28 @@ impl HeuristicEngine {
             ip,
             ttl_sec: self.config.ban_ttl_sec,
             send_rst: self.config.send_rst,
-            shadow_only: self.config.shadow_only,
+            shadow_only: self.config.is_shadow_only(),
             reason,
         }
     }
 
     fn observe_dns(&mut self, sig: &HeuristicSignal<'_>, now_sec: u64) -> Option<HeuristicAction> {
-        if !sig.dns_valid_proto || sig.dns_etld1.is_empty() || sig.is_drop {
+        let dns_kind = sig.dns_kind?;
+        if sig.dns_etld1.is_empty() || sig.action == ApiAction::Drop {
             return None;
         }
+        let is_response = dns_kind == DnsMessageKind::Response;
         // Attribute DNS responses (e.g., NXDOMAIN) to the client `dst_ip`, never the resolver.
-        let client_ip = if sig.dns_is_response {
-            sig.dst_ip
-        } else {
-            sig.src_ip
-        };
+        let client_ip = if is_response { sig.dst_ip } else { sig.src_ip };
         if self.allowlist.is_protected_ip(client_ip)
             || self.is_cooling_down(client_ip, HeuristicKind::DnsTunnel, now_sec)
         {
             return None;
         }
-        if sig.dns_is_response && sig.dns_rcode != 3 {
+        if is_response && sig.dns_rcode != 3 {
             return None;
         }
-        if !sig.dns_is_response && sig.dns_qname.is_empty() {
+        if !is_response && sig.dns_qname.is_empty() {
             return None;
         }
 
@@ -530,7 +594,7 @@ impl HeuristicEngine {
             return None;
         }
 
-        if sig.dns_is_response {
+        if is_response {
             entry.cur.nxdomain = entry.cur.nxdomain.saturating_add(1);
         } else {
             entry.cur.queries = entry.cur.queries.saturating_add(1);
@@ -593,7 +657,7 @@ impl HeuristicEngine {
             || sig.has_tls_ja4
             || sig.dst_port == 53
             || (sig.dst_port < 1024 && sig.dst_port != 443)
-            || sig.is_drop
+            || sig.action == ApiAction::Drop
         {
             return None;
         }
@@ -607,7 +671,7 @@ impl HeuristicEngine {
             self.config.window_sec,
             (sig.src_ip, sig.dst_ip),
             u64::from(sig.dst_port),
-            self.config.hysteria2_min_ports,
+            self.config.hysteria2_min_ports.get(),
             now_sec,
         )?;
         let reason = format!("dst={},ports={distinct_ports}", sig.dst_ip);
@@ -620,7 +684,7 @@ impl HeuristicEngine {
             || sig.has_tls_sni
             || sig.has_tls_ja4
             || sig.dst_port < 1024
-            || sig.is_drop
+            || sig.action == ApiAction::Drop
         {
             return None;
         }
@@ -640,7 +704,9 @@ impl HeuristicEngine {
         entry.cur.ports.insert(u64::from(sig.dst_port));
         let distinct_peers = entry.cur.peers.union_len(&entry.prev.peers);
         let distinct_ports = entry.cur.ports.union_len(&entry.prev.ports);
-        if distinct_peers < self.config.pt_min_peers || distinct_ports < self.config.pt_min_ports {
+        if distinct_peers < self.config.pt_min_peers.get()
+            || distinct_ports < self.config.pt_min_ports.get()
+        {
             return None;
         }
         entry.clear();
@@ -658,7 +724,7 @@ impl HeuristicEngine {
             || sig.has_tls_sni
             || sig.has_tls_ja4
             || is_known_clear_app_proto(sig.app_proto)
-            || sig.is_drop
+            || sig.action == ApiAction::Drop
         {
             return None;
         }
@@ -672,7 +738,7 @@ impl HeuristicEngine {
             self.config.window_sec,
             (sig.src_ip, sig.dst_ip, sig.dst_port),
             u64::from(sig.src_port),
-            self.config.opaque_tcp_min_flows,
+            self.config.opaque_tcp_min_flows.get(),
             now_sec,
         )?;
         let reason = format!("dst={}:{},flows={flows}", sig.dst_ip, sig.dst_port);
@@ -689,7 +755,7 @@ impl HeuristicEngine {
             || sig.has_tls_sni
             || sig.has_tls_ja4
             || is_known_clear_app_proto(sig.app_proto)
-            || sig.is_drop
+            || sig.action == ApiAction::Drop
         {
             return None;
         }
@@ -703,7 +769,7 @@ impl HeuristicEngine {
             self.config.window_sec,
             (sig.src_ip, sig.dst_ip, sig.dst_port),
             u64::from(sig.src_port),
-            self.config.stratum_min_flows,
+            self.config.stratum_min_flows.get(),
             now_sec,
         )?;
         let reason = format!("pool={}:{},flows={flows}", sig.dst_ip, sig.dst_port);
@@ -716,82 +782,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn heuristic_config_validate_rejects_zero_and_above_exact_set_cap() {
-        let disabled = HeuristicConfig {
-            enabled: false,
-            hysteria2_min_ports: 0,
-            pt_min_peers: 99,
-            pt_min_ports: 0,
-            opaque_tcp_min_flows: 99,
-            stratum_min_flows: 0,
-            ..HeuristicConfig::default()
-        };
-        assert!(disabled.validate().is_ok());
+    fn exact_set_threshold_and_heuristic_mode_enforce_invariants() {
+        assert!(!HeuristicMode::Disabled.is_enabled());
+        assert!(!HeuristicMode::Disabled.is_shadow_only());
+        assert!(HeuristicMode::Shadow.is_enabled());
+        assert!(HeuristicMode::Shadow.is_shadow_only());
+        assert!(HeuristicMode::Enforce.is_enabled());
+        assert!(!HeuristicMode::Enforce.is_shadow_only());
 
-        let valid_default = HeuristicConfig {
-            enabled: true,
-            ..HeuristicConfig::default()
-        };
-        assert!(valid_default.validate().is_ok());
+        assert_eq!(ExactSetThreshold::try_new(1).expect("1").get(), 1);
+        assert_eq!(
+            ExactSetThreshold::try_new(ExactSetThreshold::MAX)
+                .expect("32")
+                .get(),
+            32
+        );
+        assert!(ExactSetThreshold::try_new(0).is_err());
+        assert!(ExactSetThreshold::try_new(ExactSetThreshold::MAX + 1).is_err());
 
-        let valid_edges = HeuristicConfig {
-            enabled: true,
-            hysteria2_min_ports: 1,
-            pt_min_peers: 32,
-            pt_min_ports: 1,
-            opaque_tcp_min_flows: 32,
-            stratum_min_flows: 32,
-            ..HeuristicConfig::default()
-        };
-        assert!(valid_edges.validate().is_ok());
-
-        for bad_val in [0u32, 33u32] {
-            let cases = [
-                (
-                    "hysteria2-min-ports",
-                    HeuristicConfig {
-                        enabled: true,
-                        hysteria2_min_ports: bad_val,
-                        ..HeuristicConfig::default()
-                    },
-                ),
-                (
-                    "pt-min-peers",
-                    HeuristicConfig {
-                        enabled: true,
-                        pt_min_peers: bad_val,
-                        ..HeuristicConfig::default()
-                    },
-                ),
-                (
-                    "pt-min-ports",
-                    HeuristicConfig {
-                        enabled: true,
-                        pt_min_ports: bad_val,
-                        ..HeuristicConfig::default()
-                    },
-                ),
-                (
-                    "opaque-tcp-min-flows",
-                    HeuristicConfig {
-                        enabled: true,
-                        opaque_tcp_min_flows: bad_val,
-                        ..HeuristicConfig::default()
-                    },
-                ),
-                (
-                    "stratum-min-flows",
-                    HeuristicConfig {
-                        enabled: true,
-                        stratum_min_flows: bad_val,
-                        ..HeuristicConfig::default()
-                    },
-                ),
-            ];
-            for (flag, cfg) in cases {
-                let err = cfg.validate().expect_err("invalid threshold must fail");
-                assert!(err.contains(flag), "expected {flag} in error: {err}");
-            }
-        }
+        let default_cfg = HeuristicConfig::default();
+        assert_eq!(default_cfg.mode, HeuristicMode::Disabled);
+        assert!(!default_cfg.is_enabled());
+        assert_eq!(default_cfg.hysteria2_min_ports.get(), 8);
+        assert_eq!(default_cfg.pt_min_peers.get(), 12);
+        assert_eq!(default_cfg.pt_min_ports.get(), 8);
+        assert_eq!(default_cfg.opaque_tcp_min_flows.get(), 10);
+        assert_eq!(default_cfg.stratum_min_flows.get(), 5);
     }
 }

@@ -19,7 +19,7 @@ pub use compiler::{
     CompileError, CompileErrorCode, PolicyCompiler, PolicySnapshot, RuleSpec,
     WILDCARD_RULE_WARN_THRESHOLD,
 };
-pub use dataset::{DEFAULT_MAX_DATASET_ENTRIES, LiveDataSetKind, LiveDataSetStore};
+pub use dataset::{DEFAULT_MAX_DATASET_ENTRIES, DomainPattern, LiveDataSetKind, LiveDataSetStore};
 pub use eval::{EvalOutcome, FactEnsureOutcome};
 pub use evict::{EstablishedFingerprint, EvictionIndex};
 pub use index::{BitVectorIndex, PacketMeta};
@@ -32,7 +32,10 @@ pub use lkg::{
 pub use parser::{
     MAX_EXPR_DEPTH, MAX_EXPR_NODES, ParseError, ParseErrorKind, ParsedExpr, parse_expr,
 };
-pub use thunderwall_common::{CidrParseError, IpCidr, Ipv4Cidr, Ipv6Cidr, PortRange};
+pub use thunderwall_common::{
+    AppProtoId, CidrParseError, DomainHash, Etld1Hash, IpCidr, Ipv4Cidr, Ipv6Cidr, Ja4Hash,
+    PortRange,
+};
 pub use verify::{
     InvariantExpectation, InvariantResult, MAX_VERIFICATION_CELLS, PolicyAnalysis,
     PolicyCounterexample, PolicyInvariant, ShadowedRule, UnreachableReason,

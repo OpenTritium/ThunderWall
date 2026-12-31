@@ -60,7 +60,7 @@ pub fn spawn_nfq_worker(params: NfqWorkerParams) -> Result<WorkerHandle, String>
     let worker_id = params.common.worker_id;
     let queue_num = params.queue_num;
     let fail_open = params.fail_mode == FailMode::Open;
-    let sock = NfqueueSocket::open(&NfqueueConfig::new(queue_num, fail_open))
+    let sock = NfqueueSocket::open(NfqueueConfig::new(queue_num, fail_open))
         .map_err(|e| format!("open NFQUEUE queue {queue_num}: {e}"))?;
 
     let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(64);
@@ -242,11 +242,7 @@ mod tests {
                 mode: RuleMode::Enforce,
                 matched_rule_id: Some(1),
                 facts_requested: 0,
-                tls_has_ech: false,
-                dns_valid_proto: false,
-                fet_yes: false,
-                tcp_overlap: false,
-                dpi_truncated: false,
+                flags: thunderwall_engine::DecisionFlags::EMPTY,
                 sni_hash: 0,
                 etld1_hash: 0,
                 dns_qname_hash: 0,

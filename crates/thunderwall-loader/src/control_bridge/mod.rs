@@ -20,8 +20,9 @@ pub use pod::{
 };
 pub use stage0::{
     DataSetMapOps, DeltaSummary, EbpfEvictOps, apply_ip_tag_v4_delta, apply_ip_tag_v4_replace,
-    apply_stage0_bypass_cidr_delta, apply_stage0_bypass_cidr_replace, apply_stage0_deny_cidr_delta,
-    apply_stage0_deny_cidr_replace, apply_stage0_deny_parsed_delta,
+    apply_stage0_bypass_cidr_delta, apply_stage0_bypass_cidr_replace,
+    apply_stage0_bypass_parsed_delta, apply_stage0_bypass_parsed_replace,
+    apply_stage0_deny_cidr_delta, apply_stage0_deny_cidr_replace, apply_stage0_deny_parsed_delta,
     apply_stage0_deny_parsed_replace,
 };
 

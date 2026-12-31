@@ -4,11 +4,12 @@ use std::io::Write;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
+use thunderwall_common::XdpDeployMode;
 use thunderwall_engine::{BackpressureMonitor, FlowOffload, Occupancy};
 use thunderwall_io::afxdp_abi::XdpDesc;
 use thunderwall_io::afxdp_linux::{AfXdpSocket, clock_monotonic_ns, poll_fds};
 use thunderwall_io::poller::{AdaptivePoller, POLLIN_BIT, PollAction};
-use thunderwall_io::umem::FramePool;
+use thunderwall_io::umem::{ChunkBaseAddr, CqFrameAddr, FramePool};
 
 use crate::frag_bridge::{
     FragBridgeResult, MAX_EGRESS_FRAGS, fragment_egress_frame, is_ip_fragment,
@@ -26,14 +27,18 @@ fn refill_fill_queue(sock: &mut AfXdpSocket, pool: &mut FramePool, in_flight: &m
         return;
     }
     let need = (FILL_TARGET - *in_flight).min(BURST);
-    let mut addrs = [0u64; BURST];
+    let mut addrs = [ChunkBaseAddr::default(); BURST];
     let got = pool.alloc_batch(&mut addrs[..need]);
     if got == 0 {
         return;
     }
-    let pushed = sock.fill_push(&addrs[..got]);
+    let mut raw_addrs = [0u64; BURST];
+    for (dst, &src) in raw_addrs[..got].iter_mut().zip(&addrs[..got]) {
+        *dst = src.raw();
+    }
+    let pushed = sock.fill_push(&raw_addrs[..got]);
     for &addr in &addrs[pushed..got] {
-        let _ = pool.release_cq_addr(addr);
+        let _ = pool.release_cq_addr(CqFrameAddr::new(addr.raw()));
     }
     *in_flight += pushed;
     sock.wakeup_rx_if_needed();
@@ -43,7 +48,7 @@ fn drain_tx_cq(sock: &mut AfXdpSocket, pool: &mut FramePool) -> usize {
     let mut cq = [0u64; BURST];
     let n = sock.drain_completion(&mut cq);
     for &addr in &cq[..n] {
-        let _ = pool.release_cq_addr(addr);
+        let _ = pool.release_cq_addr(CqFrameAddr::new(addr));
     }
     n
 }
@@ -52,7 +57,7 @@ fn inject_raw_batch(sock_tx: &mut AfXdpSocket, pool: &mut FramePool, frames: &[V
     if frames.is_empty() || frames.len() > MAX_EGRESS_FRAGS {
         return 0;
     }
-    let mut alloc_addrs = [0u64; MAX_EGRESS_FRAGS];
+    let mut alloc_addrs = [ChunkBaseAddr::default(); MAX_EGRESS_FRAGS];
     let mut tx_descs = [XdpDesc::default(); MAX_EGRESS_FRAGS];
     let mut count = 0usize;
     let mut ok = true;
@@ -66,8 +71,8 @@ fn inject_raw_batch(sock_tx: &mut AfXdpSocket, pool: &mut FramePool, frames: &[V
             break;
         };
         // SAFETY: `base_addr` was freshly allocated from this worker's exclusive `FramePool`.
-        let Some(tx_desc) = (unsafe { sock_tx.umem().write_chunk(base_addr, frame) }) else {
-            let _ = pool.release_cq_addr(base_addr);
+        let Some(tx_desc) = (unsafe { sock_tx.umem().write_chunk(base_addr.raw(), frame) }) else {
+            let _ = pool.release_cq_addr(CqFrameAddr::new(base_addr.raw()));
             ok = false;
             break;
         };
@@ -80,7 +85,7 @@ fn inject_raw_batch(sock_tx: &mut AfXdpSocket, pool: &mut FramePool, frames: &[V
         count
     } else {
         for &addr in &alloc_addrs[..count] {
-            let _ = pool.release_cq_addr(addr);
+            let _ = pool.release_cq_addr(CqFrameAddr::new(addr.raw()));
         }
         0
     }
@@ -94,15 +99,15 @@ fn inject_single_frame(sock_tx: &mut AfXdpSocket, pool: &mut FramePool, frame: &
         return false;
     };
     // SAFETY: `base_addr` was freshly allocated from this worker's exclusive `FramePool`.
-    let Some(tx_desc) = (unsafe { sock_tx.umem().write_chunk(base_addr, frame) }) else {
-        let _ = pool.release_cq_addr(base_addr);
+    let Some(tx_desc) = (unsafe { sock_tx.umem().write_chunk(base_addr.raw(), frame) }) else {
+        let _ = pool.release_cq_addr(CqFrameAddr::new(base_addr.raw()));
         return false;
     };
     if sock_tx.tx_enqueue(tx_desc) {
         sock_tx.wakeup_tx_if_needed();
         true
     } else {
-        let _ = pool.release_cq_addr(base_addr);
+        let _ = pool.release_cq_addr(CqFrameAddr::new(base_addr.raw()));
         false
     }
 }
@@ -161,8 +166,8 @@ fn forward_reassembled_l1(
 ) {
     let ipv6_frag_id = core.frag_bridge.last_ipv6_frag_id();
     let inspected = core.inspect_reassembled(len, now_sec, None);
-    if inspected.should_forward && core.deploy_mode == 0 {
-        let mut alloc_addrs = [0u64; MAX_EGRESS_FRAGS];
+    if inspected.should_forward && core.deploy_mode == XdpDeployMode::Inline {
+        let mut alloc_addrs = [ChunkBaseAddr::default(); MAX_EGRESS_FRAGS];
         let mut tx_descs = [XdpDesc::default(); MAX_EGRESS_FRAGS];
         let mut frag_count = 0usize;
         let mut write_failed = false;
@@ -182,8 +187,9 @@ fn forward_reassembled_l1(
                     return;
                 };
                 // SAFETY: freshly allocated exclusive chunk from this worker's pool.
-                let Some(tx_desc) = (unsafe { sock_tx.umem().write_chunk(base_addr, frag) }) else {
-                    let _ = pool.release_cq_addr(base_addr);
+                let Some(tx_desc) = (unsafe { sock_tx.umem().write_chunk(base_addr.raw(), frag) })
+                else {
+                    let _ = pool.release_cq_addr(CqFrameAddr::new(base_addr.raw()));
                     write_failed = true;
                     return;
                 };
@@ -212,7 +218,7 @@ fn forward_reassembled_l1(
             return;
         }
         for &addr in &alloc_addrs[..frag_count] {
-            let _ = pool.release_cq_addr(addr);
+            let _ = pool.release_cq_addr(CqFrameAddr::new(addr.raw()));
         }
     }
     core.drop_total += 1;
@@ -252,7 +258,7 @@ fn try_offload_l1_frag(
             let _ = std::io::stdout().flush();
         }
     }
-    let _ = pool.release_cq_addr(desc.addr);
+    let _ = pool.release_cq_addr(CqFrameAddr::new(desc.addr));
     true
 }
 
@@ -276,7 +282,7 @@ fn process_l1_rx_desc(
     // until handed back via `tx_enqueue` or `release_cq_addr` (after the last use of `frame`).
     let Some(frame) = (unsafe { sock_rx.umem().slice(desc.addr, desc.len) }) else {
         core.drop_total += 1;
-        let _ = params.pool.release_cq_addr(desc.addr);
+        let _ = params.pool.release_cq_addr(CqFrameAddr::new(desc.addr));
         if core.trace_packets {
             println!("L1_PKT dir={dir} len={} verdict=oob", desc.len);
             let _ = std::io::stdout().flush();
@@ -299,7 +305,10 @@ fn process_l1_rx_desc(
         FragBridgeResult::NotFragment => {
             let inspected = core.inspect_and_classify(frame, now_sec, Some(dir_is_a));
             let mut deferred_dropped = false;
-            if inspected.should_forward && core.deploy_mode == 0 && sock_tx.tx_enqueue(desc) {
+            if inspected.should_forward
+                && core.deploy_mode == XdpDeployMode::Inline
+                && sock_tx.tx_enqueue(desc)
+            {
                 core.tx_total += 1;
                 burst.tx_enqueued = true;
                 if let Some(off) = inspected.deferred_allow
@@ -310,7 +319,7 @@ fn process_l1_rx_desc(
             } else {
                 deferred_dropped = inspected.deferred_allow.is_some();
                 core.drop_total += 1;
-                let _ = params.pool.release_cq_addr(desc.addr);
+                let _ = params.pool.release_cq_addr(CqFrameAddr::new(desc.addr));
                 let mut emitter = DirectSocketRstEmitter {
                     sock_a: &mut params.sock_a,
                     sock_b: &mut params.sock_b,
@@ -334,14 +343,14 @@ fn process_l1_rx_desc(
         }
         FragBridgeResult::Pending => {
             core.drop_total += 1;
-            let _ = params.pool.release_cq_addr(desc.addr);
+            let _ = params.pool.release_cq_addr(CqFrameAddr::new(desc.addr));
             if core.trace_packets {
                 println!("L1_FRAG status=pending dir={dir} len={}", desc.len);
             }
         }
         FragBridgeResult::Dropped(reason) => {
             core.drop_total += 1;
-            let _ = params.pool.release_cq_addr(desc.addr);
+            let _ = params.pool.release_cq_addr(CqFrameAddr::new(desc.addr));
             if core.trace_packets {
                 println!(
                     "L1_FRAG status=drop reason={reason} dir={dir} len={}",
@@ -350,7 +359,7 @@ fn process_l1_rx_desc(
             }
         }
         FragBridgeResult::Reassembled { len } => {
-            let _ = params.pool.release_cq_addr(desc.addr);
+            let _ = params.pool.release_cq_addr(CqFrameAddr::new(desc.addr));
             forward_reassembled_l1(core, len, dir, now_sec, sock_tx, &mut params.pool, burst);
         }
     }

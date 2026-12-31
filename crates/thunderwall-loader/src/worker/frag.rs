@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use thunderwall_common::XdpDeployMode;
 use thunderwall_io::afxdp_linux::clock_monotonic_ns;
 
 use crate::frag_bridge::{FragBridgeResult, fragment_egress_frame};
@@ -47,7 +48,7 @@ fn process_frag_job(
             let ipv6_frag_id = core.frag_bridge.last_ipv6_frag_id();
             let inspected = core.inspect_reassembled(len, now_sec, Some(job.ingress_is_a));
             let mut forwarded = false;
-            if inspected.should_forward && core.deploy_mode == 0 {
+            if inspected.should_forward && core.deploy_mode == XdpDeployMode::Inline {
                 let mut frames = Vec::new();
                 let reasm_frame = &core.frag_bridge.out_frame()[..len];
                 let ok =
@@ -78,7 +79,7 @@ fn process_frag_job(
             }
             if !forwarded {
                 core.drop_total += 1;
-                if !inspected.should_forward || core.deploy_mode != 0 {
+                if !inspected.should_forward || core.deploy_mode != XdpDeployMode::Inline {
                     let mut emitter = ChannelRstEmitter { tx_inject_tx };
                     core.maybe_emit_policy_rst(
                         &inspected.outcome,

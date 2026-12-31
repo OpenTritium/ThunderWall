@@ -477,7 +477,7 @@ fn multi_packet_pq_quic_v1_initial_blocked_by_sni_and_ja4_and_persists_hashes() 
     let d = &r2.decisions[0];
     assert_eq!(d.action, RuleAction::Drop);
     assert_eq!(d.matched_rule_id, Some(0));
-    assert!(d.tls_has_ech);
+    assert!(d.flags.tls_has_ech());
     assert_eq!(d.sni_hash, fnv1a_64_ascii_lower(b"pq.blocked.example"));
     assert_eq!(
         d.etld1_hash,
@@ -744,7 +744,7 @@ fn quic_conflicting_crypto_overlap_sets_tcp_overlap_and_drops() {
     let d = &report.decisions[0];
     assert_eq!(d.action, RuleAction::Drop);
     assert_eq!(d.matched_rule_id, Some(0));
-    assert!(d.tcp_overlap);
+    assert!(d.flags.tcp_overlap());
     assert_eq!(pipeline.free_stage2_slots(), cfg.stage2_capacity);
 }
 
@@ -1213,7 +1213,7 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
         r_tail
             .decisions
             .iter()
-            .all(|d| d.action == RuleAction::Allow && !d.dpi_truncated)
+            .all(|d| d.action == RuleAction::Allow && !d.flags.dpi_truncated())
     );
     assert_eq!(lru_pipe.free_stage2_slots(), lru_cfg.stage2_capacity);
 
@@ -1260,7 +1260,7 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
     assert_eq!(r_exh.decisions.len(), 1);
     assert_eq!(r_exh.decisions[0].action, RuleAction::Drop);
     assert_eq!(r_exh.decisions[0].matched_rule_id, Some(0));
-    assert!(r_exh.decisions[0].dpi_truncated);
+    assert!(r_exh.decisions[0].flags.dpi_truncated());
     assert_eq!(exh_pipe.free_stage2_slots(), 0);
 
     // Completing flow 1 returns the sole Stage2 slot.
@@ -1438,7 +1438,7 @@ fn quic_retry_dcid_change_resets_crypto_buffer_in_pipeline() {
     assert_eq!(report.decisions.len(), 1);
     assert_eq!(report.decisions[0].action, RuleAction::Drop);
     assert_eq!(report.decisions[0].matched_rule_id, Some(0));
-    assert!(!report.decisions[0].tcp_overlap);
+    assert!(!report.decisions[0].flags.tcp_overlap());
     assert_eq!(pipe.free_stage2_slots(), cfg.stage2_capacity);
 }
 

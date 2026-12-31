@@ -5,6 +5,7 @@
 
 use core::fmt;
 use core::mem::{align_of, size_of};
+use core::num::NonZeroU16;
 
 use crate::hash::{extract_etld1, fnv1a_64_ascii_lower};
 
@@ -300,6 +301,300 @@ impl fmt::Display for VlanId {
 const _: () = assert!(size_of::<PortRange>() == 4 && align_of::<PortRange>() == 2);
 const _: () = assert!(size_of::<VlanId>() == 2 && align_of::<VlanId>() == 2);
 
+/// Validated Layer-3 MTU in bytes (`68..=65_535`, RFC 791 minimum `IPv4` MTU is `68`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct L3Mtu(NonZeroU16);
+
+impl L3Mtu {
+    /// Minimum valid `IPv4` L3 MTU per RFC 791 (`68` bytes).
+    pub const MIN: u16 = 68;
+    /// Standard Ethernet L3 MTU (`1500` bytes).
+    pub const DEFAULT_ETHERNET: Self = match NonZeroU16::new(1500) {
+        Some(v) => Self(v),
+        None => panic!("1500 is non-zero"),
+    };
+
+    /// Wraps `raw` if it lies within `68..=65_535`.
+    #[inline]
+    pub const fn new(raw: u16) -> Option<Self> {
+        if raw < Self::MIN {
+            return None;
+        }
+        match NonZeroU16::new(raw) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    /// Returns the validated MTU value in bytes.
+    #[inline]
+    pub const fn get(self) -> u16 {
+        self.0.get()
+    }
+}
+
+impl Default for L3Mtu {
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT_ETHERNET
+    }
+}
+
+impl fmt::Display for L3Mtu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Strong newtype for an `IP` protocol / `IPv6` Next Header number (`0..=255`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IpProto(u8);
+
+impl IpProto {
+    /// `IPv6` Hop-by-Hop Options extension header (`0`).
+    pub const HOPOPT: Self = Self(0);
+    /// `ICMP` (`1`).
+    pub const ICMP: Self = Self(1);
+    /// `IPv4`-in-`IP` (`IPIP`) encapsulation (`4`).
+    pub const IPIP: Self = Self(4);
+    /// `TCP` (`6`).
+    pub const TCP: Self = Self(6);
+    /// `UDP` (`17`).
+    pub const UDP: Self = Self(17);
+    /// `IPv6` encapsulation (`6in4` / `6in6`, `41`).
+    pub const IP6IP: Self = Self(41);
+    /// `IPv6` Routing extension header (`43`).
+    pub const ROUTING: Self = Self(43);
+    /// `IPv6` Fragment extension header (`44`).
+    pub const FRAGMENT: Self = Self(44);
+    /// Generic Routing Encapsulation (`GRE`, `47`).
+    pub const GRE: Self = Self(47);
+    /// Encapsulating Security Payload (`ESP`, `50`).
+    pub const ESP: Self = Self(50);
+    /// Authentication Header (`AH`, `51`).
+    pub const AH: Self = Self(51);
+    /// `ICMPv6` (`58`).
+    pub const ICMPV6: Self = Self(58);
+    /// `IPv6` Destination Options extension header (`60`).
+    pub const DSTOPT: Self = Self(60);
+
+    /// Wraps a raw 8-bit protocol number.
+    #[inline]
+    pub const fn new(raw: u8) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the underlying 8-bit protocol number.
+    #[inline]
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+}
+
+impl fmt::Display for IpProto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::HOPOPT => f.write_str("HOPOPT"),
+            Self::ICMP => f.write_str("ICMP"),
+            Self::IPIP => f.write_str("IPIP"),
+            Self::TCP => f.write_str("TCP"),
+            Self::UDP => f.write_str("UDP"),
+            Self::IP6IP => f.write_str("IP6IP"),
+            Self::ROUTING => f.write_str("ROUTING"),
+            Self::FRAGMENT => f.write_str("FRAGMENT"),
+            Self::GRE => f.write_str("GRE"),
+            Self::ESP => f.write_str("ESP"),
+            Self::AH => f.write_str("AH"),
+            Self::ICMPV6 => f.write_str("ICMPv6"),
+            Self::DSTOPT => f.write_str("DSTOPT"),
+            Self(other) => write!(f, "{other}"),
+        }
+    }
+}
+
+/// Bitflag wrapper for the `TCP` control-flags byte (header byte `13`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TcpFlags(u8);
+
+impl TcpFlags {
+    /// Mask covering the six core control flags (`FIN|SYN|RST|PSH|ACK|URG`), ignoring `ECE`/`CWR`.
+    const CORE_MASK: u8 = 0x3F;
+
+    /// Empty flag set (`0x00`).
+    pub const EMPTY: Self = Self(0);
+    /// `FIN` flag (`0x01`).
+    pub const FIN: Self = Self(0x01);
+    /// `SYN` flag (`0x02`).
+    pub const SYN: Self = Self(0x02);
+    /// `RST` flag (`0x04`).
+    pub const RST: Self = Self(0x04);
+    /// `PSH` flag (`0x08`).
+    pub const PSH: Self = Self(0x08);
+    /// `ACK` flag (`0x10`).
+    pub const ACK: Self = Self(0x10);
+    /// `URG` flag (`0x20`).
+    pub const URG: Self = Self(0x20);
+
+    /// Wraps raw `TCP` flag bits from header byte `13`.
+    #[inline]
+    pub const fn from_bits(raw: u8) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the underlying raw flag bits.
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` when every bit in `other` is also set in `self`.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns `true` when `FIN` is set.
+    #[inline]
+    pub const fn is_fin(self) -> bool {
+        self.contains(Self::FIN)
+    }
+
+    /// Returns `true` when `SYN` is set.
+    #[inline]
+    pub const fn is_syn(self) -> bool {
+        self.contains(Self::SYN)
+    }
+
+    /// Returns `true` when `RST` is set.
+    #[inline]
+    pub const fn is_rst(self) -> bool {
+        self.contains(Self::RST)
+    }
+
+    /// Returns `true` when `PSH` is set.
+    #[inline]
+    pub const fn is_psh(self) -> bool {
+        self.contains(Self::PSH)
+    }
+
+    /// Returns `true` when `ACK` is set.
+    #[inline]
+    pub const fn is_ack(self) -> bool {
+        self.contains(Self::ACK)
+    }
+
+    /// Returns `true` when `URG` is set.
+    #[inline]
+    pub const fn is_urg(self) -> bool {
+        self.contains(Self::URG)
+    }
+
+    /// Returns `true` when `SYN` is the sole core control flag set (ignores `ECE`/`CWR`).
+    #[inline]
+    pub const fn is_syn_only(self) -> bool {
+        (self.0 & Self::CORE_MASK) == Self::SYN.0
+    }
+
+    /// Returns `true` when `SYN` and `ACK` are the sole core control flags set (ignores `ECE`/`CWR`).
+    #[inline]
+    pub const fn is_syn_ack(self) -> bool {
+        (self.0 & Self::CORE_MASK) == (Self::SYN.0 | Self::ACK.0)
+    }
+
+    /// Returns the union of `self` and `other`.
+    #[inline]
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns `self` with all bits in `other` cleared.
+    #[inline]
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
+/// Bitmask of L3/L4 normalization anomalies observed during packet decoding.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct NormFlags(u8);
+
+impl NormFlags {
+    /// No normalization anomalies detected (`0x00`).
+    pub const EMPTY: Self = Self(0);
+    /// `IPv4` options contain Loose or Strict Source Routing (`LSRR` `0x83` / `SSRR` `0x89`).
+    pub const IPV4_SOURCE_ROUTE: Self = Self(1 << 0);
+    /// `IPv4` options are truncated or contain an invalid `TLV` length.
+    pub const IPV4_MALFORMED_OPTS: Self = Self(1 << 1);
+    /// `TCP` header reserved bits (`byte[12] & 0x0E`) are non-zero (preserves `0x01` `AccECN`).
+    pub const TCP_RESERVED_BITS: Self = Self(1 << 2);
+    /// `TCP` control flags form an invalid or evasion combination.
+    pub const TCP_INVALID_FLAGS: Self = Self(1 << 3);
+    /// `TCP` options are truncated, out-of-bounds, or violate fixed RFC option lengths.
+    pub const TCP_MALFORMED_OPTS: Self = Self(1 << 4);
+    /// Bitmask of unambiguous L3/L4 normalization violations rejected in strict mode.
+    pub const STRICT_REJECT_MASK: Self = Self(
+        Self::IPV4_SOURCE_ROUTE.0
+            | Self::IPV4_MALFORMED_OPTS.0
+            | Self::TCP_RESERVED_BITS.0
+            | Self::TCP_INVALID_FLAGS.0
+            | Self::TCP_MALFORMED_OPTS.0,
+    );
+
+    /// Wraps raw normalization anomaly bits.
+    #[inline]
+    pub const fn from_bits(raw: u8) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the underlying raw bitmask.
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` when every bit in `other` is also set in `self`.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns `true` when `self` and `other` share at least one set bit.
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Returns `true` when no anomaly bits are set.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns the union of `self` and `other`.
+    #[inline]
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns `true` when any bit in [`Self::STRICT_REJECT_MASK`] is set.
+    #[inline]
+    pub const fn has_strict_violation(self) -> bool {
+        self.intersects(Self::STRICT_REJECT_MASK)
+    }
+}
+
+const _: () = assert!(size_of::<L3Mtu>() == 2 && align_of::<L3Mtu>() == 2);
+const _: () = assert!(size_of::<IpProto>() == 1 && align_of::<IpProto>() == 1);
+const _: () = assert!(size_of::<TcpFlags>() == 1 && align_of::<TcpFlags>() == 1);
+const _: () = assert!(size_of::<NormFlags>() == 1 && align_of::<NormFlags>() == 1);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,5 +654,85 @@ mod tests {
         assert!(VlanId::UNTAGGED.is_untagged());
         assert_eq!(VlanId::new(4095).unwrap().raw(), 4095);
         assert!(VlanId::new(4096).is_none());
+    }
+
+    #[test]
+    fn l3_mtu_enforces_rfc791_bounds() {
+        assert_eq!(L3Mtu::MIN, 68);
+        assert_eq!(L3Mtu::default(), L3Mtu::DEFAULT_ETHERNET);
+        assert_eq!(L3Mtu::DEFAULT_ETHERNET.get(), 1500);
+        assert!(L3Mtu::new(0).is_none());
+        assert!(L3Mtu::new(67).is_none());
+        assert_eq!(L3Mtu::new(68).unwrap().get(), 68);
+        assert_eq!(L3Mtu::new(u16::MAX).unwrap().get(), u16::MAX);
+        assert!(L3Mtu::new(68).unwrap() < L3Mtu::DEFAULT_ETHERNET);
+    }
+
+    #[test]
+    fn ip_proto_roundtrips_and_orders() {
+        assert_eq!(IpProto::HOPOPT.raw(), 0);
+        assert_eq!(IpProto::ICMP.raw(), 1);
+        assert_eq!(IpProto::IPIP.raw(), 4);
+        assert_eq!(IpProto::TCP.raw(), 6);
+        assert_eq!(IpProto::UDP.raw(), 17);
+        assert_eq!(IpProto::IP6IP.raw(), 41);
+        assert_eq!(IpProto::ROUTING.raw(), 43);
+        assert_eq!(IpProto::FRAGMENT.raw(), 44);
+        assert_eq!(IpProto::GRE.raw(), 47);
+        assert_eq!(IpProto::ESP.raw(), 50);
+        assert_eq!(IpProto::AH.raw(), 51);
+        assert_eq!(IpProto::ICMPV6.raw(), 58);
+        assert_eq!(IpProto::DSTOPT.raw(), 60);
+        assert_eq!(IpProto::new(132).raw(), 132);
+        assert!(IpProto::TCP < IpProto::UDP);
+    }
+
+    #[test]
+    fn tcp_flags_operations_and_ecn_handling() {
+        let syn_ack = TcpFlags::SYN.with(TcpFlags::ACK);
+        assert!(syn_ack.is_syn());
+        assert!(syn_ack.is_ack());
+        assert!(syn_ack.is_syn_ack());
+        assert!(!syn_ack.is_syn_only());
+        assert!(!syn_ack.is_rst());
+        assert!(!syn_ack.is_fin());
+        assert!(!syn_ack.is_psh());
+        assert!(!syn_ack.is_urg());
+
+        let syn_only = syn_ack.without(TcpFlags::ACK);
+        assert_eq!(syn_only, TcpFlags::SYN);
+        assert!(syn_only.is_syn_only());
+        assert!(TcpFlags::from_bits(0xC2).is_syn_only());
+        assert!(TcpFlags::from_bits(0x52).is_syn_ack());
+        assert!(!syn_ack.with(TcpFlags::RST).is_syn_ack());
+        assert!(!TcpFlags::SYN.with(TcpFlags::FIN).is_syn_only());
+        assert!(!TcpFlags::EMPTY.is_syn_only());
+        assert_eq!(TcpFlags::from_bits(0x3F).bits(), 0x3F);
+        assert!(
+            TcpFlags::FIN
+                .with(TcpFlags::PSH)
+                .with(TcpFlags::URG)
+                .contains(TcpFlags::FIN.with(TcpFlags::URG))
+        );
+    }
+
+    #[test]
+    fn norm_flags_bitmask_and_strict_violation() {
+        assert!(NormFlags::EMPTY.is_empty());
+        assert!(!NormFlags::EMPTY.has_strict_violation());
+        assert_eq!(NormFlags::STRICT_REJECT_MASK.bits(), 0b0001_1111);
+
+        let combined = NormFlags::IPV4_SOURCE_ROUTE.with(NormFlags::TCP_MALFORMED_OPTS);
+        assert!(!combined.is_empty());
+        assert!(combined.contains(NormFlags::IPV4_SOURCE_ROUTE));
+        assert!(combined.contains(NormFlags::TCP_MALFORMED_OPTS));
+        assert!(!combined.contains(NormFlags::TCP_INVALID_FLAGS));
+        assert!(combined.intersects(NormFlags::TCP_MALFORMED_OPTS));
+        assert!(!combined.intersects(NormFlags::IPV4_MALFORMED_OPTS));
+        assert!(combined.has_strict_violation());
+
+        let unknown_only = NormFlags::from_bits(1 << 7);
+        assert!(!unknown_only.is_empty());
+        assert!(!unknown_only.has_strict_violation());
     }
 }

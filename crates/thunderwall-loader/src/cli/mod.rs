@@ -18,6 +18,8 @@ use crate::nft::{IfaceName, NfqueueRange, NftTableName, NonLoopbackIface, QueueC
 use crate::rpc_runtime::RpcRuntimeConfig;
 #[cfg(feature = "wasm-aot")]
 use crate::wasm_bridge;
+#[cfg(feature = "wasm-aot")]
+use thunderwall_wasm::{WasmFuel, WasmMemoryLimit};
 
 #[cfg(feature = "rpc")]
 mod rpc_args;
@@ -181,9 +183,9 @@ pub struct Config {
     #[cfg(feature = "wasm-aot")]
     pub wasm_plugins: Vec<wasm_bridge::WasmPluginSpec>,
     #[cfg(feature = "wasm-aot")]
-    pub wasm_fuel: u64,
+    pub wasm_fuel: WasmFuel,
     #[cfg(feature = "wasm-aot")]
-    pub wasm_max_mem_bytes: usize,
+    pub wasm_max_mem_bytes: WasmMemoryLimit,
 }
 
 #[derive(Parser, Debug)]
@@ -343,36 +345,32 @@ struct RawWasmArgs {
     #[arg(long = "wasm-plugin")]
     plugin_raws: Vec<String>,
     #[arg(long = "wasm-fuel", default_value = "50000", value_parser = parse_wasm_fuel)]
-    fuel: u64,
+    fuel: WasmFuel,
     #[arg(
         long = "wasm-max-mem-kib",
         default_value = "256",
         value_parser = parse_wasm_max_mem_kib
     )]
-    max_mem_bytes: usize,
+    max_mem_bytes: WasmMemoryLimit,
 }
 
 #[cfg(feature = "wasm-aot")]
-fn parse_wasm_fuel(raw: &str) -> Result<u64, String> {
+fn parse_wasm_fuel(raw: &str) -> Result<WasmFuel, String> {
     let fuel = raw
         .parse::<u64>()
         .map_err(|e| format!("bad --wasm-fuel: {e}"))?;
-    if fuel == 0 {
-        return Err("--wasm-fuel must be > 0".to_owned());
-    }
-    Ok(fuel)
+    WasmFuel::new(fuel).ok_or_else(|| "--wasm-fuel must be > 0".to_owned())
 }
 
 #[cfg(feature = "wasm-aot")]
-fn parse_wasm_max_mem_kib(raw: &str) -> Result<usize, String> {
+fn parse_wasm_max_mem_kib(raw: &str) -> Result<WasmMemoryLimit, String> {
     let kib = raw
         .parse::<usize>()
         .map_err(|e| format!("bad --wasm-max-mem-kib: {e}"))?;
-    if kib < 64 {
-        return Err("--wasm-max-mem-kib must be >= 64".to_owned());
-    }
-    kib.checked_mul(1024)
-        .ok_or_else(|| "--wasm-max-mem-kib overflow".to_owned())
+    let bytes = kib
+        .checked_mul(1024)
+        .ok_or_else(|| "--wasm-max-mem-kib overflow".to_owned())?;
+    WasmMemoryLimit::new(bytes).ok_or_else(|| "--wasm-max-mem-kib must be >= 64".to_owned())
 }
 
 fn parse_nonzero_port(raw: &str) -> Result<NonZeroU16, String> {

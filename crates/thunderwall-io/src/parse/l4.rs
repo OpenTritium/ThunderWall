@@ -1,48 +1,32 @@
 //! L4 (`TCP`/`UDP`) parsing and Internet checksum validation.
 
 use thunderwall_common::checksum::ones_complement_valid;
+use thunderwall_common::{IpProto, NormFlags, TcpFlags};
 
 use super::ip::IpAddrPair;
-use super::{
-    IP_PROTO_TCP, IP_PROTO_UDP, NORM_TCP_INVALID_FLAGS, NORM_TCP_MALFORMED_OPTS,
-    NORM_TCP_RESERVED_BITS, ParseError, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, TCP_URG,
-};
+use super::{L4Header, ParseError};
 
 pub struct L4Info<'a> {
-    pub src_port: u16,
-    pub dst_port: u16,
-    pub tcp_flags: u8,
-    pub tcp_window: u16,
-    pub tcp_options: &'a [u8],
-    pub seq: u32,
-    pub ack: u32,
-    pub syn_with_payload: bool,
+    pub header: L4Header<'a>,
     pub csum_valid: bool,
-    pub norm_flags: u16,
+    pub norm_flags: NormFlags,
     pub l4_payload: &'a [u8],
 }
 
 pub fn parse_l4<'a>(
-    proto: u8,
+    proto: IpProto,
     payload: &'a [u8],
     addrs: &IpAddrPair,
     is_fragment: bool,
     verify_l4_csum: bool,
 ) -> Result<L4Info<'a>, ParseError> {
     match proto {
-        IP_PROTO_TCP => parse_tcp(payload, addrs, verify_l4_csum),
-        IP_PROTO_UDP => parse_udp(payload, addrs, is_fragment, verify_l4_csum),
+        IpProto::TCP => parse_tcp(payload, addrs, verify_l4_csum),
+        IpProto::UDP => parse_udp(payload, addrs, is_fragment, verify_l4_csum),
         _ => Ok(L4Info {
-            src_port: 0,
-            dst_port: 0,
-            tcp_flags: 0,
-            tcp_window: 0,
-            tcp_options: &[],
-            seq: 0,
-            ack: 0,
-            syn_with_payload: false,
+            header: L4Header::Other,
             csum_valid: true,
-            norm_flags: 0,
+            norm_flags: NormFlags::EMPTY,
             l4_payload: payload,
         }),
     }
@@ -69,50 +53,52 @@ fn parse_tcp<'a>(
     let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
     let seq = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
     let ack = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]);
-    let tcp_flags = payload[13];
-    let tcp_window = u16::from_be_bytes([payload[14], payload[15]]);
-    let tcp_options = &payload[20..data_offset];
+    let flags = TcpFlags::from_bits(payload[13]);
+    let window = u16::from_be_bytes([payload[14], payload[15]]);
+    let options = &payload[20..data_offset];
     let l4_payload = &payload[data_offset..];
-    let syn_with_payload = (tcp_flags & TCP_SYN) != 0 && !l4_payload.is_empty();
-    let norm_flags = validate_tcp_norm(payload[12], tcp_flags, tcp_options);
+    let syn_with_payload = flags.is_syn() && !l4_payload.is_empty();
+    let norm_flags = validate_tcp_norm(payload[12], flags, options);
 
     let csum_valid = if verify_l4_csum {
-        let pseudo = addrs.pseudo_sum(IP_PROTO_TCP, payload.len() as u32);
+        let pseudo = addrs.pseudo_sum(IpProto::TCP, payload.len() as u32);
         ones_complement_valid(pseudo, payload)
     } else {
         true
     };
 
     Ok(L4Info {
-        src_port,
-        dst_port,
-        tcp_flags,
-        tcp_window,
-        tcp_options,
-        seq,
-        ack,
-        syn_with_payload,
+        header: L4Header::Tcp {
+            src_port,
+            dst_port,
+            flags,
+            window,
+            options,
+            seq,
+            ack,
+            syn_with_payload,
+        },
         csum_valid,
         norm_flags,
         l4_payload,
     })
 }
 
-fn validate_tcp_norm(data_offset_byte: u8, tcp_flags: u8, tcp_options: &[u8]) -> u16 {
-    let mut flags = 0u16;
+fn validate_tcp_norm(data_offset_byte: u8, tcp_flags: TcpFlags, tcp_options: &[u8]) -> NormFlags {
+    let mut flags = NormFlags::EMPTY;
     // RFC 3540 / RFC 9331 preserve bit 0x01 (NS/AccECN); only 0x0E are strictly reserved.
     if (data_offset_byte & 0x0E) != 0 {
-        flags |= NORM_TCP_RESERVED_BITS;
+        flags = flags.with(NormFlags::TCP_RESERVED_BITS);
     }
 
-    let null_flags = tcp_flags.trailing_zeros() >= 6;
-    let syn_fin = (tcp_flags & (TCP_SYN | TCP_FIN)) == (TCP_SYN | TCP_FIN);
-    let syn_rst = (tcp_flags & (TCP_SYN | TCP_RST)) == (TCP_SYN | TCP_RST);
-    let fin_rst = (tcp_flags & (TCP_FIN | TCP_RST)) == (TCP_FIN | TCP_RST);
-    let fin_no_ack = (tcp_flags & TCP_FIN) != 0 && (tcp_flags & TCP_ACK) == 0;
-    let urg_no_ack = (tcp_flags & TCP_URG) != 0 && (tcp_flags & TCP_ACK) == 0;
+    let null_flags = tcp_flags.bits().trailing_zeros() >= 6;
+    let syn_fin = tcp_flags.contains(TcpFlags::SYN.with(TcpFlags::FIN));
+    let syn_rst = tcp_flags.contains(TcpFlags::SYN.with(TcpFlags::RST));
+    let fin_rst = tcp_flags.contains(TcpFlags::FIN.with(TcpFlags::RST));
+    let fin_no_ack = tcp_flags.is_fin() && !tcp_flags.is_ack();
+    let urg_no_ack = tcp_flags.is_urg() && !tcp_flags.is_ack();
     if null_flags || syn_fin || syn_rst || fin_rst || fin_no_ack || urg_no_ack {
-        flags |= NORM_TCP_INVALID_FLAGS;
+        flags = flags.with(NormFlags::TCP_INVALID_FLAGS);
     }
 
     let mut pos = 0usize;
@@ -126,7 +112,7 @@ fn validate_tcp_norm(data_offset_byte: u8, tcp_flags: u8, tcp_options: &[u8]) ->
             continue;
         }
         if pos + 1 >= tcp_options.len() {
-            flags |= NORM_TCP_MALFORMED_OPTS;
+            flags = flags.with(NormFlags::TCP_MALFORMED_OPTS);
             break;
         }
         let len = usize::from(tcp_options[pos + 1]);
@@ -135,7 +121,7 @@ fn validate_tcp_norm(data_offset_byte: u8, tcp_flags: u8, tcp_options: &[u8]) ->
             || (kind == 4 && len != 2)
             || (kind == 8 && len != 10);
         if len < 2 || pos + len > tcp_options.len() || bad_fixed {
-            flags |= NORM_TCP_MALFORMED_OPTS;
+            flags = flags.with(NormFlags::TCP_MALFORMED_OPTS);
             break;
         }
         pos += len;
@@ -170,21 +156,14 @@ fn parse_udp<'a>(
     } else if udp_csum == 0 {
         addrs.is_ipv4()
     } else {
-        let pseudo = addrs.pseudo_sum(IP_PROTO_UDP, u32::from(udp_len));
+        let pseudo = addrs.pseudo_sum(IpProto::UDP, u32::from(udp_len));
         ones_complement_valid(pseudo, udp_pkt)
     };
 
     Ok(L4Info {
-        src_port,
-        dst_port,
-        tcp_flags: 0,
-        tcp_window: 0,
-        tcp_options: &[],
-        seq: 0,
-        ack: 0,
-        syn_with_payload: false,
+        header: L4Header::Udp { src_port, dst_port },
         csum_valid,
-        norm_flags: 0,
+        norm_flags: NormFlags::EMPTY,
         l4_payload: &udp_pkt[8..],
     })
 }

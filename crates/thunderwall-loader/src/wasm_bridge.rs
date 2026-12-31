@@ -5,14 +5,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use thunderwall_wasm::{
-    CompiledPlugin, PluginFilter, PluginRegistry, SandboxConfig, WasmPluginDispatcher,
-    WasmPluginRuntime, load_plugin_file,
+    CompiledPlugin, PluginFilter, PluginName, PluginRegistry, SandboxConfig, WasmFuel,
+    WasmMemoryLimit, WasmPluginDispatcher, WasmPluginRuntime, load_plugin_file,
 };
 
 /// Parsed `--wasm-plugin <NAME>:<PATH>[:tcp|udp][:PORT1,PORT2]` specification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WasmPluginSpec {
-    pub name: String,
+    pub name: PluginName,
     pub path: PathBuf,
     pub filter: PluginFilter,
 }
@@ -29,8 +29,8 @@ pub struct WasmPluginSpec {
 /// Returns a descriptive error string when the specification is malformed.
 pub fn parse_wasm_plugin_arg(
     raw: &str,
-    default_fuel: u64,
-    default_max_memory_bytes: usize,
+    default_fuel: WasmFuel,
+    default_max_memory_bytes: WasmMemoryLimit,
 ) -> Result<WasmPluginSpec, String> {
     let parts: Vec<&str> = raw.split(':').collect();
     if parts.len() < 2 || parts.len() > 4 {
@@ -38,14 +38,16 @@ pub fn parse_wasm_plugin_arg(
             "invalid --wasm-plugin {raw:?}: expected <NAME>:<PATH>[:tcp|udp][:PORT1,PORT2]"
         ));
     }
-    let name = parts[0].trim();
-    if name.is_empty()
-        || !name
+    let name_raw = parts[0].trim();
+    if name_raw.is_empty()
+        || !name_raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return Err(format!("invalid --wasm-plugin name {name:?}"));
+        return Err(format!("invalid --wasm-plugin name {name_raw:?}"));
     }
+    let name = PluginName::new(name_raw)
+        .map_err(|e| format!("invalid --wasm-plugin name {name_raw:?}: {e}"))?;
     let path_str = parts[1].trim();
     if path_str.is_empty() {
         return Err(format!("invalid --wasm-plugin path in {raw:?}"));
@@ -93,7 +95,7 @@ pub fn parse_wasm_plugin_arg(
     }
 
     Ok(WasmPluginSpec {
-        name: name.to_owned(),
+        name,
         path: PathBuf::from(path_str),
         filter,
     })
@@ -125,8 +127,8 @@ impl WasmPluginBundle {
     /// the plugin count exceeds `thunderwall_wasm::MAX_PLUGINS`.
     pub unsafe fn load_bundle(
         specs: &[WasmPluginSpec],
-        max_memory_bytes: usize,
-        default_fuel: u64,
+        max_memory_bytes: WasmMemoryLimit,
+        default_fuel: WasmFuel,
     ) -> Result<Arc<Self>, String> {
         let runtime = Arc::new(
             WasmPluginRuntime::new(SandboxConfig {
@@ -173,20 +175,28 @@ mod tests {
 
     #[test]
     fn parse_wasm_plugin_arg_accepts_valid_and_rejects_invalid_specs() {
-        let full = parse_wasm_plugin_arg("zerotier:/opt/zt.wasm:udp:9993,41234", 40_000, 262_144)
-            .expect("full spec");
+        let fuel_40k = WasmFuel::new(40_000).unwrap();
+        let mem_default = WasmMemoryLimit::DEFAULT;
+        let full = parse_wasm_plugin_arg(
+            "zerotier:/opt/zt.wasm:udp:9993,41234",
+            fuel_40k,
+            mem_default,
+        )
+        .expect("full spec");
         assert_eq!(full.name, "zerotier");
         assert_eq!(full.path, PathBuf::from("/opt/zt.wasm"));
         assert_eq!(full.filter.ip_proto, Some(17));
         assert_eq!(full.filter.ports, vec![9993, 41234]);
-        assert_eq!(full.filter.fuel_per_call, 40_000);
+        assert_eq!(full.filter.fuel_per_call, fuel_40k);
 
-        let min = parse_wasm_plugin_arg("h2c:/tmp/h2c.cwasm", 50_000, 262_144).expect("min spec");
+        let min = parse_wasm_plugin_arg("h2c:/tmp/h2c.cwasm", WasmFuel::DEFAULT, mem_default)
+            .expect("min spec");
         assert_eq!(min.filter.ip_proto, None);
         assert_eq!(min.filter.ports, [] as [u16; 0]);
 
         let ports_only =
-            parse_wasm_plugin_arg("socks5:/tmp/s5.wasm:1080", 50_000, 262_144).expect("ports only");
+            parse_wasm_plugin_arg("socks5:/tmp/s5.wasm:1080", WasmFuel::DEFAULT, mem_default)
+                .expect("ports only");
         assert_eq!(ports_only.filter.ip_proto, None);
         assert_eq!(ports_only.filter.ports, vec![1080]);
 
@@ -202,7 +212,7 @@ mod tests {
             "zt:/tmp/a.wasm:tcp:80:443",
         ] {
             assert!(
-                parse_wasm_plugin_arg(bad, 50_000, 262_144).is_err(),
+                parse_wasm_plugin_arg(bad, WasmFuel::DEFAULT, mem_default).is_err(),
                 "expected error for {bad:?}"
             );
         }
@@ -215,13 +225,15 @@ mod tests {
             std::env::temp_dir().join(format!("tw-wasm-aot-test-{}.wasm", std::process::id()));
         std::fs::write(&tmp, b"\x00asm\x01\x00\x00\x00").expect("write dummy wasm");
         let spec = WasmPluginSpec {
-            name: "dummy".to_owned(),
+            name: PluginName::new("dummy").unwrap(),
             path: tmp.clone(),
             filter: PluginFilter::default(),
         };
         // SAFETY: Test passes a `.wasm` path (never hits `.cwasm` deserialization).
-        let err = unsafe { WasmPluginBundle::load_bundle(&[spec], 262_144, 50_000) }
-            .expect_err("raw .wasm must fail in wasm-aot mode");
+        let err = unsafe {
+            WasmPluginBundle::load_bundle(&[spec], WasmMemoryLimit::DEFAULT, WasmFuel::DEFAULT)
+        }
+        .expect_err("raw .wasm must fail in wasm-aot mode");
         let _ = std::fs::remove_file(&tmp);
         assert!(
             err.contains("without 'compile' feature"),

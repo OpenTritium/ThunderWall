@@ -1,7 +1,9 @@
 //! Live-path contract of `InspectionPipeline::inspect_frame`: per-frame verdict + L0 offload hint.
 
 use thunderwall_common::{CanonicalFlowKey, PortRange};
-use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
+use thunderwall_engine::{
+    InspectionPipeline, NormalizationConfig, PacketVerdict, PipelineConfig, PipelineReport,
+};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
 fn internet_checksum(bytes: &[u8]) -> u16 {
@@ -2294,7 +2296,10 @@ fn strict_normalization_tfo_and_disable_knobs() {
     let mut p_drop_tfo = InspectionPipeline::new(
         allow_all.clone(),
         &PipelineConfig {
-            drop_syn_with_payload: true,
+            normalization: NormalizationConfig {
+                drop_syn_with_payload: true,
+                ..NormalizationConfig::default()
+            },
             ..PipelineConfig::default()
         },
     );
@@ -2305,13 +2310,16 @@ fn strict_normalization_tfo_and_disable_knobs() {
     );
     assert_eq!(rep_tfo.dropped_normalized, 1);
 
-    // strict_normalization = false bypasses all normalization checks (including invalid flags).
+    // normalization.strict = false bypasses all normalization checks (including invalid flags).
     let syn_fin = custom_tcp_frame((CLIENT, SERVER), (53011, 443), 64, &[], (0, 0x03, &[]), &[]);
     let mut p_off = InspectionPipeline::new(
         allow_all,
         &PipelineConfig {
-            strict_normalization: false,
-            drop_syn_with_payload: true,
+            normalization: NormalizationConfig {
+                strict: false,
+                drop_syn_with_payload: true,
+                ..NormalizationConfig::default()
+            },
             ..PipelineConfig::default()
         },
     );

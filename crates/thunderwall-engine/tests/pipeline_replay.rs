@@ -500,7 +500,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
 
     let d_benign = by_port(50002);
     assert_eq!(d_benign.action, RuleAction::Allow);
-    assert!(d_benign.tls_has_ech);
+    assert!(d_benign.flags.tls_has_ech());
     assert_ne!(d_benign.facts_requested & FACT_TLS, 0);
     assert_eq!(d_benign.facts_requested & FACT_DNS, 0);
 
@@ -510,8 +510,8 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
 
     let d_port53 = by_port(51000);
     assert_eq!(d_port53.action, RuleAction::Drop);
-    assert!(!d_port53.dns_valid_proto);
-    assert!(d_port53.fet_yes);
+    assert!(!d_port53.flags.dns_valid_proto());
+    assert!(d_port53.flags.fet_yes());
     assert_ne!(d_port53.facts_requested & FACT_FET, 0);
 
     let d_mismatch = by_port(52001);
@@ -520,7 +520,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
 
     let d_overlap = by_port(53000);
     assert_eq!(d_overlap.action, RuleAction::Drop);
-    assert!(d_overlap.tcp_overlap);
+    assert!(d_overlap.flags.tcp_overlap());
 
     let d_http = by_port(54000);
     assert_eq!(d_http.action, RuleAction::Drop);
@@ -528,7 +528,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
 
     let d_trunc = by_port(55000);
     assert_eq!(d_trunc.action, RuleAction::Drop);
-    assert!(d_trunc.dpi_truncated);
+    assert!(d_trunc.flags.dpi_truncated());
 
     let d_l4 = by_port(56000);
     assert_eq!(d_l4.action, RuleAction::Drop);

@@ -8,8 +8,8 @@ use std::process::Command;
 use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 use thunderwall_wasm::{
-    PluginFilter, PluginInputMeta, PluginInstance, PluginRegistry, PluginStatus, SandboxConfig,
-    WasmPluginDispatcher, WasmPluginRuntime,
+    PluginFilter, PluginInputMeta, PluginInstance, PluginName, PluginRegistry, PluginStatus,
+    SandboxConfig, WasmFuel, WasmPluginDispatcher, WasmPluginRuntime,
 };
 
 const PLUGIN_NAMES: [&str; 10] = [
@@ -35,7 +35,9 @@ fn load_official_plugin(rt: &WasmPluginRuntime, name: &str) -> PluginInstance {
     let wasm = wat::parse_str(&src).expect("parse official .wat");
     let cwasm = rt.precompile_to_cwasm(&wasm).expect("precompile .cwasm");
     // SAFETY: `cwasm` was just produced in-process by `rt.precompile_to_cwasm`.
-    let compiled = unsafe { rt.load_cwasm(name, &cwasm) }.expect("load .cwasm");
+    let compiled =
+        unsafe { rt.load_cwasm(PluginName::new(name).expect("valid plugin name"), &cwasm) }
+            .expect("load .cwasm");
     compiled
         .instantiate(rt, PluginFilter::default())
         .expect("instantiate .cwasm")
@@ -622,16 +624,22 @@ fn hostile_fuel_and_trap_plugins_never_crash_or_block_sibling_official_plugins()
     let rt = WasmPluginRuntime::new(SandboxConfig::default()).expect("runtime");
     let mut reg = PluginRegistry::new();
     let spin = rt
-        .compile_wasm("spin_loop", &wat::parse_str(SPIN_WAT).unwrap())
+        .compile_wasm(
+            PluginName::new("spin_loop").expect("valid plugin name"),
+            &wat::parse_str(SPIN_WAT).unwrap(),
+        )
         .unwrap();
     let trap = rt
-        .compile_wasm("trap_abort", &wat::parse_str(TRAP_WAT).unwrap())
+        .compile_wasm(
+            PluginName::new("trap_abort").expect("valid plugin name"),
+            &wat::parse_str(TRAP_WAT).unwrap(),
+        )
         .unwrap();
     reg.register(
         spin.instantiate(
             &rt,
             PluginFilter {
-                fuel_per_call: 2_000,
+                fuel_per_call: WasmFuel::new(2_000).expect("non-zero fuel"),
                 ..PluginFilter::default()
             },
         )
