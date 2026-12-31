@@ -163,6 +163,36 @@ fn benign_duplicate_identical_fragment_does_not_double_count() {
 }
 
 #[test]
+fn overlapping_fragment_bridges_multiple_gaps_across_bitmap_words() {
+    let data: [u8; 211] = core::array::from_fn(|i| i as u8);
+    let mut out = [0; 211];
+    let mut reasm = IpFragReasm::with_config(1, data.len(), 50);
+    let key = v4_key(0x3334);
+
+    // Reuse the same slot after a conflict in the already received suffix.
+    for conflict in [true, false] {
+        assert_eq!(reasm.push(frag(key, 0, true, &data[..72], 1), &mut out), FragStatus::Pending);
+        assert_eq!(reasm.push(frag(key, 136, false, &data[136..], 2), &mut out), FragStatus::Pending);
+        assert_eq!(reasm.push(frag(key, 8, true, &data[8..72], 3), &mut out), FragStatus::Pending);
+        assert_eq!(reasm.push(frag(key, 96, true, &data[96..104], 4), &mut out), FragStatus::Pending);
+        assert_eq!(reasm.push(frag(key, 112, true, &data[112..120], 5), &mut out), FragStatus::Pending);
+
+        let mut bridge = data[56..152].to_vec();
+        if conflict {
+            bridge[144 - 56] ^= 1;
+        }
+        let status = reasm.push(frag(key, 56, true, &bridge, 6), &mut out);
+        if conflict {
+            assert_eq!(status, FragStatus::Rejected(FragError::OverlapDetected));
+        } else {
+            assert_eq!(status, FragStatus::Complete { key, len: data.len() });
+            assert_eq!(out, data);
+        }
+        assert_eq!(reasm.active_datagrams(), 0);
+    }
+}
+
+#[test]
 fn conflicting_byte_overlap_drops_slot_and_rejects() {
     let mut reasm = IpFragReasm::new();
     let mut out = [0u8; 64];

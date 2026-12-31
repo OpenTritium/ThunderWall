@@ -423,24 +423,20 @@ impl IpFragReasm {
             return Err(FragError::TooLarge);
         }
         let base_word = slot_idx * self.bitmap_words;
-        let mut newly_present = 0usize;
-
-        for (i, &byte) in input.payload.iter().enumerate() {
-            let pos = offset + i;
-            let (word, bit) = presence::location(pos);
-            let word_idx = base_word + word;
-            if (self.bitmaps[word_idx] & bit) != 0 {
-                if self.buffers[base_byte + pos] != byte {
-                    return Err(FragError::OverlapDetected);
-                }
-            } else {
-                self.buffers[base_byte + pos] = byte;
-                self.bitmaps[word_idx] |= bit;
-                newly_present += 1;
-            }
+        let words = &mut self.bitmaps[base_word..base_word + self.bitmap_words];
+        let dst = &mut self.buffers[base_byte + offset..base_byte + end];
+        // At or beyond the high-water mark the entire fragment is new, even if earlier gaps remain.
+        let overlap = if offset >= slot.max_end {
+            0
+        } else {
+            let len = end.min(slot.max_end) - offset;
+            matching_overlap(words, offset, &dst[..len], &input.payload[..len])?
+        };
+        if overlap < input.payload.len() {
+            presence::mark_range(words, offset, end);
+            dst.copy_from_slice(input.payload);
+            slot.present_bytes += input.payload.len() - overlap;
         }
-
-        slot.present_bytes += newly_present;
         if !input.more_fragments {
             slot.total_len = Some(end);
         }
@@ -476,4 +472,21 @@ impl IpFragReasm {
         self.bitmaps[word_start..word_start + self.bitmap_words].fill(0);
         self.active_count -= 1;
     }
+}
+
+/// Validate all covered spans before writing anything, and count bytes already present.
+fn matching_overlap(words: &[u64], offset: usize, stored: &[u8], payload: &[u8]) -> Result<usize, FragError> {
+    let end = offset + payload.len();
+    let mut start = presence::first_present(words, offset, end);
+    let mut overlap = 0;
+    while start < end {
+        let gap = presence::first_gap(words, start, end);
+        let range = start - offset..gap - offset;
+        if stored[range.clone()] != payload[range] {
+            return Err(FragError::OverlapDetected);
+        }
+        overlap += gap - start;
+        start = presence::first_present(words, gap, end);
+    }
+    Ok(overlap)
 }
