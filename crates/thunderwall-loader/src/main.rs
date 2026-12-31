@@ -34,7 +34,9 @@ use thunderwall_loader::control_bridge::{
     OverrideTracker, ParsedCidr, PodGlobalCfg, PodKey, parse_cidr,
 };
 use thunderwall_loader::file_reload::DirReloader;
-use thunderwall_loader::live_control::{self, LiveControlMaps};
+#[cfg(feature = "rpc")]
+use thunderwall_loader::live_control;
+use thunderwall_loader::live_control::{Core0ControlCtx, LiveControlMaps};
 use thunderwall_loader::map_pin::{self, required_map, required_map_mut, take_required_map};
 #[cfg(feature = "rpc")]
 use thunderwall_loader::rpc_runtime::{
@@ -488,20 +490,7 @@ fn update_rpc_metrics(
 
 fn init_dir_reloader(
     watch_dir: Option<PathBuf>,
-    control_maps: &mut LiveControlMaps,
-    evict_policy: &mut PolicySnapshot,
-    workers: &[WorkerHandle],
-    syscall_evict: Option<&SyscallEvictProg>,
-    allow_map: &mut HashMap<
-        aya::maps::MapData,
-        PodKey,
-        thunderwall_loader::control_bridge::PodAllow,
-    >,
-    block_map: &mut HashMap<
-        aya::maps::MapData,
-        PodKey,
-        thunderwall_loader::control_bridge::PodBlock,
-    >,
+    ctrl: &mut Core0ControlCtx<'_>,
 ) -> Result<Option<DirReloader>, Box<dyn std::error::Error>> {
     let Some(dir) = watch_dir else {
         return Ok(None);
@@ -509,17 +498,7 @@ fn init_dir_reloader(
     let mut reloader = DirReloader::new(dir, WATCH_POLL_INTERVAL)?;
     if let Some(event) = reloader.poll()? {
         let watch_sec = (clock_monotonic_ns()? / 1_000_000_000) as u32;
-        live_control::apply_file_reload_event(
-            event,
-            control_maps,
-            evict_policy,
-            workers,
-            syscall_evict,
-            allow_map,
-            block_map,
-            watch_sec,
-            FLOW_IDLE_TIMEOUT_SEC,
-        );
+        ctrl.apply_file_reload_event(event, watch_sec);
     }
     Ok(Some(reloader))
 }
@@ -656,18 +635,20 @@ fn run_coordinator_loop(
 
         #[cfg(feature = "rpc")]
         if let Some(session) = ctx.rpc_session.as_mut() {
-            let _ = live_control::drain_control_cmds(
+            let mut ctrl = Core0ControlCtx {
+                maps: &mut ctx.live.control_maps,
+                evict_policy: &mut ctx.evict_policy,
+                workers: &ctx.workers,
+                syscall_prog: ctx.syscall_evict.as_ref(),
+                allow_map: &mut ctx.live.allow_map,
+                block_map: &mut ctx.live.block_map,
+                block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
+            };
+            let _ = ctrl.drain_control_cmds(
                 &session.cmd_rx,
-                &mut ctx.live.control_maps,
                 &mut ctx.override_tracker,
-                &mut ctx.evict_policy,
                 &mut ctx.datasets_store,
-                &ctx.workers,
-                ctx.syscall_evict.as_ref(),
-                &mut ctx.live.allow_map,
-                &mut ctx.live.block_map,
                 now_sec,
-                FLOW_IDLE_TIMEOUT_SEC,
             );
         }
 
@@ -676,17 +657,16 @@ fn run_coordinator_loop(
         {
             match reloader.poll() {
                 Ok(Some(event)) => {
-                    live_control::apply_file_reload_event(
-                        event,
-                        &mut ctx.live.control_maps,
-                        &mut ctx.evict_policy,
-                        &ctx.workers,
-                        ctx.syscall_evict.as_ref(),
-                        &mut ctx.live.allow_map,
-                        &mut ctx.live.block_map,
-                        now_sec,
-                        FLOW_IDLE_TIMEOUT_SEC,
-                    );
+                    let mut ctrl = Core0ControlCtx {
+                        maps: &mut ctx.live.control_maps,
+                        evict_policy: &mut ctx.evict_policy,
+                        workers: &ctx.workers,
+                        syscall_prog: ctx.syscall_evict.as_ref(),
+                        allow_map: &mut ctx.live.allow_map,
+                        block_map: &mut ctx.live.block_map,
+                        block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
+                    };
+                    ctrl.apply_file_reload_event(event, now_sec);
                 }
                 Ok(None) => {}
                 Err(err) => eprintln!("WARN WATCH_POLL err={err}"),
@@ -900,15 +880,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     print_ready(&cfg, ifindex_a, ifindex_b, &pin_a, &pin_b);
 
-    let dir_reloader = init_dir_reloader(
-        cfg.watch_dir,
-        &mut live.control_maps,
-        &mut evict_policy,
-        &workers,
-        syscall_evict.as_ref(),
-        &mut live.allow_map,
-        &mut live.block_map,
-    )?;
+    let dir_reloader = {
+        let mut ctrl = Core0ControlCtx {
+            maps: &mut live.control_maps,
+            evict_policy: &mut evict_policy,
+            workers: &workers,
+            syscall_prog: syscall_evict.as_ref(),
+            allow_map: &mut live.allow_map,
+            block_map: &mut live.block_map,
+            block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
+        };
+        init_dir_reloader(cfg.watch_dir, &mut ctrl)?
+    };
 
     let mut ctx = CoordinatorCtx {
         max_seconds: cfg.max_seconds,

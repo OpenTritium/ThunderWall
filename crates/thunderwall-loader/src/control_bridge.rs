@@ -92,8 +92,59 @@ pub enum OverrideTargetSpec {
     CidrV6 { prefix_len: u8, addr: [u8; 16] },
 }
 
+/// Validated and CIDR-masked canonical target key for L0 emergency override maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CanonicalOverrideKey {
+    Flow(CanonicalFlowKey),
+    Ipv4([u8; 4]),
+    Ipv6([u8; 16]),
+    CidrV4 { prefix_len: u8, addr: [u8; 4] },
+    CidrV6 { prefix_len: u8, addr: [u8; 16] },
+}
+
+impl CanonicalOverrideKey {
+    /// Validates prefix bounds and masks CIDR host bits to construct a canonical override key.
+    ///
+    /// # Errors
+    /// Returns an error if a CIDR prefix length exceeds its address-family maximum.
+    pub fn try_from_spec(target: OverrideTargetSpec) -> Result<Self, String> {
+        Ok(match target {
+            OverrideTargetSpec::Flow(key) => Self::Flow(key),
+            OverrideTargetSpec::Ipv4(ip) => Self::Ipv4(ip),
+            OverrideTargetSpec::Ipv6(ip) => Self::Ipv6(ip),
+            OverrideTargetSpec::CidrV4 { prefix_len, addr } => Self::CidrV4 {
+                prefix_len,
+                addr: mask_ipv4(addr, prefix_len)?,
+            },
+            OverrideTargetSpec::CidrV6 { prefix_len, addr } => Self::CidrV6 {
+                prefix_len,
+                addr: mask_ipv6(addr, prefix_len)?,
+            },
+        })
+    }
+
+    /// Returns the `OVERRIDE_MASK_*` bit corresponding to this override target family.
+    pub const fn mask_bit(self) -> u32 {
+        match self {
+            Self::Flow(_) => OVERRIDE_MASK_FLOW,
+            Self::Ipv4(_) => OVERRIDE_MASK_IPV4,
+            Self::Ipv6(_) => OVERRIDE_MASK_IPV6,
+            Self::CidrV4 { .. } | Self::CidrV6 { .. } => OVERRIDE_MASK_CIDR,
+        }
+    }
+
+    const fn category_slot(self) -> usize {
+        match self {
+            Self::Flow(_) => 0,
+            Self::Ipv4(_) => 1,
+            Self::Ipv6(_) => 2,
+            Self::CidrV4 { .. } | Self::CidrV6 { .. } => 3,
+        }
+    }
+}
+
 /// Parsed IPv4 or IPv6 CIDR prefix with masked host bits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParsedCidr {
     V4(u8, [u8; 4]),
     V6(u8, [u8; 16]),
@@ -171,75 +222,21 @@ pub fn parse_cidr(s: &str) -> Result<ParsedCidr, String> {
 
 /// Abstraction over L0 emergency override maps and `GLOBAL_CFG.override_active_mask`.
 pub trait OverrideOps {
-    /// Writes a flow-level override entry into `OVERRIDE_FLOW_MAP`.
+    /// Writes a canonical emergency override entry into its corresponding L0 override map.
     ///
     /// # Errors
     /// Returns an error if the underlying map write fails.
-    fn put_flow(&mut self, key: &CanonicalFlowKey, val: &BlockFlowVal) -> Result<(), String>;
-
-    /// Writes an IPv4 override entry into `OVERRIDE_IPV4_MAP`.
-    ///
-    /// # Errors
-    /// Returns an error if the underlying map write fails.
-    fn put_ipv4(&mut self, ip: &[u8; 4], val: &BlockFlowVal) -> Result<(), String>;
-
-    /// Writes an IPv6 override entry into `OVERRIDE_IPV6_MAP`.
-    ///
-    /// # Errors
-    /// Returns an error if the underlying map write fails.
-    fn put_ipv6(&mut self, ip: &[u8; 16], val: &BlockFlowVal) -> Result<(), String>;
-
-    /// Writes a canonical IPv4 CIDR override entry into `OVERRIDE_CIDR_V4`.
-    ///
-    /// # Errors
-    /// Returns an error if the underlying map write fails.
-    fn put_cidr_v4(
+    fn put_override(
         &mut self,
-        prefix_len: u8,
-        addr: &[u8; 4],
+        key: &CanonicalOverrideKey,
         val: &BlockFlowVal,
     ) -> Result<(), String>;
 
-    /// Writes a canonical IPv6 CIDR override entry into `OVERRIDE_CIDR_V6`.
-    ///
-    /// # Errors
-    /// Returns an error if the underlying map write fails.
-    fn put_cidr_v6(
-        &mut self,
-        prefix_len: u8,
-        addr: &[u8; 16],
-        val: &BlockFlowVal,
-    ) -> Result<(), String>;
-
-    /// Deletes a flow-level override entry from `OVERRIDE_FLOW_MAP`, returning `true` if it existed.
+    /// Deletes a canonical emergency override entry, returning `true` if it existed.
     ///
     /// # Errors
     /// Returns an error if the underlying map delete fails unexpectedly.
-    fn delete_flow(&mut self, key: &CanonicalFlowKey) -> Result<bool, String>;
-
-    /// Deletes an IPv4 override entry from `OVERRIDE_IPV4_MAP`, returning `true` if it existed.
-    ///
-    /// # Errors
-    /// Returns an error if the underlying map delete fails unexpectedly.
-    fn delete_ipv4(&mut self, ip: &[u8; 4]) -> Result<bool, String>;
-
-    /// Deletes an IPv6 override entry from `OVERRIDE_IPV6_MAP`, returning `true` if it existed.
-    ///
-    /// # Errors
-    /// Returns an error if the underlying map delete fails unexpectedly.
-    fn delete_ipv6(&mut self, ip: &[u8; 16]) -> Result<bool, String>;
-
-    /// Deletes a canonical IPv4 CIDR override entry from `OVERRIDE_CIDR_V4`, returning `true` if it existed.
-    ///
-    /// # Errors
-    /// Returns an error if the underlying map delete fails unexpectedly.
-    fn delete_cidr_v4(&mut self, prefix_len: u8, addr: &[u8; 4]) -> Result<bool, String>;
-
-    /// Deletes a canonical IPv6 CIDR override entry from `OVERRIDE_CIDR_V6`, returning `true` if it existed.
-    ///
-    /// # Errors
-    /// Returns an error if the underlying map delete fails unexpectedly.
-    fn delete_cidr_v6(&mut self, prefix_len: u8, addr: &[u8; 16]) -> Result<bool, String>;
+    fn delete_override(&mut self, key: &CanonicalOverrideKey) -> Result<bool, String>;
 
     /// Reads the current `GLOBAL_CFG.override_active_mask`.
     ///
@@ -307,32 +304,9 @@ pub fn apply_override(
         flags: if bypass { OVERRIDE_FLAG_BYPASS } else { 0 },
     };
 
-    let bit = match target {
-        OverrideTargetSpec::Flow(key) => {
-            ops.put_flow(&key, &val)?;
-            OVERRIDE_MASK_FLOW
-        }
-        OverrideTargetSpec::Ipv4(ip) => {
-            ops.put_ipv4(&ip, &val)?;
-            OVERRIDE_MASK_IPV4
-        }
-        OverrideTargetSpec::Ipv6(ip) => {
-            ops.put_ipv6(&ip, &val)?;
-            OVERRIDE_MASK_IPV6
-        }
-        OverrideTargetSpec::CidrV4 { prefix_len, addr } => {
-            let masked = mask_ipv4(addr, prefix_len)?;
-            ops.put_cidr_v4(prefix_len, &masked, &val)?;
-            OVERRIDE_MASK_CIDR
-        }
-        OverrideTargetSpec::CidrV6 { prefix_len, addr } => {
-            let masked = mask_ipv6(addr, prefix_len)?;
-            ops.put_cidr_v6(prefix_len, &masked, &val)?;
-            OVERRIDE_MASK_CIDR
-        }
-    };
-
-    let new_mask = ops.get_override_mask()? | bit;
+    let key = CanonicalOverrideKey::try_from_spec(target)?;
+    ops.put_override(&key, &val)?;
+    let new_mask = ops.get_override_mask()? | key.mask_bit();
     ops.set_override_mask(new_mask)?;
     Ok(new_mask)
 }
@@ -345,11 +319,8 @@ const fn is_override_expired(expire_sec: u32, now_mono_sec: u32) -> bool {
 /// can be deleted and `GLOBAL_CFG.override_active_mask` bits cleared once a map empties.
 #[derive(Debug, Default)]
 pub struct OverrideTracker {
-    flows: StdHashMap<CanonicalFlowKey, u32>,
-    ipv4: StdHashMap<[u8; 4], u32>,
-    ipv6: StdHashMap<[u8; 16], u32>,
-    cidr_v4: StdHashMap<(u8, [u8; 4]), u32>,
-    cidr_v6: StdHashMap<(u8, [u8; 16]), u32>,
+    entries: StdHashMap<CanonicalOverrideKey, u32>,
+    category_counts: [usize; 4],
 }
 
 impl OverrideTracker {
@@ -358,57 +329,43 @@ impl OverrideTracker {
         Self::default()
     }
 
+    fn track(&mut self, key: CanonicalOverrideKey, expire_sec: u32) {
+        if self.entries.insert(key, expire_sec).is_none() {
+            self.category_counts[key.category_slot()] += 1;
+        }
+    }
+
+    fn untrack(&mut self, key: &CanonicalOverrideKey) {
+        if self.entries.remove(key).is_some() {
+            self.category_counts[key.category_slot()] -= 1;
+        }
+    }
+
     /// Returns the total number of tracked override entries across all target maps.
     pub fn len(&self) -> usize {
-        self.flows.len()
-            + self.ipv4.len()
-            + self.ipv6.len()
-            + self.cidr_v4.len()
-            + self.cidr_v6.len()
+        self.entries.len()
     }
 
     /// Returns `true` when no override entries are tracked.
     pub fn is_empty(&self) -> bool {
-        self.flows.is_empty()
-            && self.ipv4.is_empty()
-            && self.ipv6.is_empty()
-            && self.cidr_v4.is_empty()
-            && self.cidr_v6.is_empty()
+        self.entries.is_empty()
     }
 
     /// Computes `GLOBAL_CFG.override_active_mask` from the tracker's per-map occupancy.
-    pub fn active_mask(&self) -> u32 {
+    pub const fn active_mask(&self) -> u32 {
         recompute_override_mask(
-            !self.flows.is_empty(),
-            !self.ipv4.is_empty(),
-            !self.ipv6.is_empty(),
-            !(self.cidr_v4.is_empty() && self.cidr_v6.is_empty()),
+            self.category_counts[0] > 0,
+            self.category_counts[1] > 0,
+            self.category_counts[2] > 0,
+            self.category_counts[3] > 0,
         )
     }
 
     /// Seeds an already-installed kernel override entry into the tracker without issuing map
     /// writes, allowing hot-restart rehydration before calling [`Self::reap_expired`].
     pub fn seed_existing(&mut self, target: OverrideTargetSpec, expire_sec: u32) {
-        match target {
-            OverrideTargetSpec::Flow(key) => {
-                self.flows.insert(key, expire_sec);
-            }
-            OverrideTargetSpec::Ipv4(ip) => {
-                self.ipv4.insert(ip, expire_sec);
-            }
-            OverrideTargetSpec::Ipv6(ip) => {
-                self.ipv6.insert(ip, expire_sec);
-            }
-            OverrideTargetSpec::CidrV4 { prefix_len, addr } => {
-                if let Ok(masked) = mask_ipv4(addr, prefix_len) {
-                    self.cidr_v4.insert((prefix_len, masked), expire_sec);
-                }
-            }
-            OverrideTargetSpec::CidrV6 { prefix_len, addr } => {
-                if let Ok(masked) = mask_ipv6(addr, prefix_len) {
-                    self.cidr_v6.insert((prefix_len, masked), expire_sec);
-                }
-            }
+        if let Ok(key) = CanonicalOverrideKey::try_from_spec(target) {
+            self.track(key, expire_sec);
         }
     }
 
@@ -428,26 +385,8 @@ impl OverrideTracker {
         rule_id: u32,
     ) -> Result<u32, String> {
         let mask = apply_override(ops, target, bypass, ttl_sec, now_mono_sec, rule_id)?;
-        let expire_sec = now_mono_sec.saturating_add(ttl_sec);
-        match target {
-            OverrideTargetSpec::Flow(key) => {
-                self.flows.insert(key, expire_sec);
-            }
-            OverrideTargetSpec::Ipv4(ip) => {
-                self.ipv4.insert(ip, expire_sec);
-            }
-            OverrideTargetSpec::Ipv6(ip) => {
-                self.ipv6.insert(ip, expire_sec);
-            }
-            OverrideTargetSpec::CidrV4 { prefix_len, addr } => {
-                let masked = mask_ipv4(addr, prefix_len)?;
-                self.cidr_v4.insert((prefix_len, masked), expire_sec);
-            }
-            OverrideTargetSpec::CidrV6 { prefix_len, addr } => {
-                let masked = mask_ipv6(addr, prefix_len)?;
-                self.cidr_v6.insert((prefix_len, masked), expire_sec);
-            }
-        }
+        let key = CanonicalOverrideKey::try_from_spec(target)?;
+        self.track(key, now_mono_sec.saturating_add(ttl_sec));
         Ok(mask)
     }
 
@@ -467,56 +406,16 @@ impl OverrideTracker {
         ops: &mut impl OverrideOps,
         now_mono_sec: u32,
     ) -> Result<(usize, u32), String> {
-        let expired_flows: Vec<CanonicalFlowKey> = self
-            .flows
-            .iter()
-            .filter_map(|(&key, &exp)| is_override_expired(exp, now_mono_sec).then_some(key))
-            .collect();
-        let expired_ipv4: Vec<[u8; 4]> = self
-            .ipv4
-            .iter()
-            .filter_map(|(&ip, &exp)| is_override_expired(exp, now_mono_sec).then_some(ip))
-            .collect();
-        let expired_ipv6: Vec<[u8; 16]> = self
-            .ipv6
-            .iter()
-            .filter_map(|(&ip, &exp)| is_override_expired(exp, now_mono_sec).then_some(ip))
-            .collect();
-        let expired_cidr_v4: Vec<(u8, [u8; 4])> = self
-            .cidr_v4
-            .iter()
-            .filter_map(|(&key, &exp)| is_override_expired(exp, now_mono_sec).then_some(key))
-            .collect();
-        let expired_cidr_v6: Vec<(u8, [u8; 16])> = self
-            .cidr_v6
+        let expired: Vec<CanonicalOverrideKey> = self
+            .entries
             .iter()
             .filter_map(|(&key, &exp)| is_override_expired(exp, now_mono_sec).then_some(key))
             .collect();
 
         let mut reaped = 0usize;
-        for key in expired_flows {
-            ops.delete_flow(&key)?;
-            self.flows.remove(&key);
-            reaped = reaped.saturating_add(1);
-        }
-        for ip in expired_ipv4 {
-            ops.delete_ipv4(&ip)?;
-            self.ipv4.remove(&ip);
-            reaped = reaped.saturating_add(1);
-        }
-        for ip in expired_ipv6 {
-            ops.delete_ipv6(&ip)?;
-            self.ipv6.remove(&ip);
-            reaped = reaped.saturating_add(1);
-        }
-        for (prefix_len, addr) in expired_cidr_v4 {
-            ops.delete_cidr_v4(prefix_len, &addr)?;
-            self.cidr_v4.remove(&(prefix_len, addr));
-            reaped = reaped.saturating_add(1);
-        }
-        for (prefix_len, addr) in expired_cidr_v6 {
-            ops.delete_cidr_v6(prefix_len, &addr)?;
-            self.cidr_v6.remove(&(prefix_len, addr));
+        for key in expired {
+            ops.delete_override(&key)?;
+            self.untrack(&key);
             reaped = reaped.saturating_add(1);
         }
 
@@ -651,6 +550,97 @@ fn toggle_l2_flag(ops: &mut impl DataSetMapOps, flag: u32, active: bool) -> Resu
     Ok(())
 }
 
+fn execute_delta<O, K, V>(
+    ops: &mut O,
+    upserts: &[(K, V)],
+    deletes: &[K],
+    mut upsert: impl FnMut(&mut O, &K, &V) -> Result<(), String>,
+    mut delete: impl FnMut(&mut O, &K) -> Result<bool, String>,
+) -> Result<DeltaSummary, String> {
+    let mut applied_upserts = 0u32;
+    for (key, val) in upserts {
+        upsert(ops, key, val)?;
+        applied_upserts = applied_upserts.saturating_add(1);
+    }
+    let mut applied_deletes = 0u32;
+    for key in deletes {
+        if delete(ops, key)? {
+            applied_deletes = applied_deletes.saturating_add(1);
+        }
+    }
+    Ok(DeltaSummary {
+        applied_upserts,
+        applied_deletes,
+    })
+}
+
+fn execute_replace<O, K: Copy + Eq + std::hash::Hash, V>(
+    ops: &mut O,
+    existing: Vec<K>,
+    upserts: &[(K, V)],
+    deletes: &[K],
+    mut upsert: impl FnMut(&mut O, &K, &V) -> Result<(), String>,
+    mut delete: impl FnMut(&mut O, &K) -> Result<bool, String>,
+) -> Result<DeltaSummary, String> {
+    let keep: HashSet<K> = upserts.iter().map(|(k, _)| *k).collect();
+    let mut applied_upserts = 0u32;
+    for (key, val) in upserts {
+        upsert(ops, key, val)?;
+        applied_upserts = applied_upserts.saturating_add(1);
+    }
+    let mut seen_deletes = HashSet::new();
+    let mut applied_deletes = 0u32;
+    for key in existing
+        .into_iter()
+        .filter(|k| !keep.contains(k))
+        .chain(deletes.iter().copied())
+    {
+        if seen_deletes.insert(key) && delete(ops, &key)? {
+            applied_deletes = applied_deletes.saturating_add(1);
+        }
+    }
+    Ok(DeltaSummary {
+        applied_upserts,
+        applied_deletes,
+    })
+}
+
+fn validate_ip_tags(upserts: &[([u8; 4], u32)]) -> Result<(), String> {
+    for &(ip, tag) in upserts {
+        if tag == 0 {
+            return Err(format!(
+                "ip_tag_v4 tag must be non-zero for {}.{}.{}.{}",
+                ip[0], ip[1], ip[2], ip[3]
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_cidr_list(cidrs: &[&str]) -> Result<Vec<ParsedCidr>, String> {
+    cidrs.iter().map(|s| parse_cidr(s)).collect()
+}
+
+fn parse_bypass_upserts(upserts: &[(&str, u32)]) -> Result<Vec<(ParsedCidr, u32)>, String> {
+    let mut parsed = Vec::with_capacity(upserts.len());
+    for &(s, group_mask) in upserts {
+        if group_mask == 0 {
+            return Err(format!(
+                "stage0 bypass group_mask must be non-zero for '{s}'"
+            ));
+        }
+        parsed.push((parse_cidr(s)?, group_mask));
+    }
+    Ok(parsed)
+}
+
+fn existing_cidr_keys(v4: Vec<(u8, [u8; 4])>, v6: Vec<(u8, [u8; 16])>) -> Vec<ParsedCidr> {
+    v4.into_iter()
+        .map(|(p, a)| ParsedCidr::V4(p, a))
+        .chain(v6.into_iter().map(|(p, a)| ParsedCidr::V6(p, a)))
+        .collect()
+}
+
 /// Applies an all-or-nothing validated delta to `IP_TAG_V4_MAP` and toggles
 /// `CFG_FLAG_IP_TAG_ACTIVE` to match non-empty occupancy.
 ///
@@ -664,33 +654,16 @@ pub fn apply_ip_tag_v4_delta(
     upserts: &[([u8; 4], u32)],
     deletes: &[[u8; 4]],
 ) -> Result<DeltaSummary, String> {
-    for &(ip, tag) in upserts {
-        if tag == 0 {
-            return Err(format!(
-                "ip_tag_v4 tag must be non-zero for {}.{}.{}.{}",
-                ip[0], ip[1], ip[2], ip[3]
-            ));
-        }
-    }
-
-    let mut applied_upserts = 0u32;
-    for &(ip, tag) in upserts {
-        ops.upsert_ip_tag_v4(&ip, tag)?;
-        applied_upserts = applied_upserts.saturating_add(1);
-    }
-
-    let mut applied_deletes = 0u32;
-    for ip in deletes {
-        if ops.delete_ip_tag_v4(ip)? {
-            applied_deletes = applied_deletes.saturating_add(1);
-        }
-    }
-
+    validate_ip_tags(upserts)?;
+    let summary = execute_delta(
+        ops,
+        upserts,
+        deletes,
+        |o, ip, &tag| o.upsert_ip_tag_v4(ip, tag),
+        DataSetMapOps::delete_ip_tag_v4,
+    )?;
     toggle_l2_flag(ops, CFG_FLAG_IP_TAG_ACTIVE, ops.ip_tag_v4_len() > 0)?;
-    Ok(DeltaSummary {
-        applied_upserts,
-        applied_deletes,
-    })
+    Ok(summary)
 }
 
 /// Parses and validates all IPv4/IPv6 CIDRs before applying upserts then deletes to
@@ -704,39 +677,24 @@ pub fn apply_stage0_deny_cidr_delta(
     upserts: &[&str],
     deletes: &[&str],
 ) -> Result<DeltaSummary, String> {
-    let parsed_upserts = upserts
-        .iter()
-        .map(|s| parse_cidr(s))
-        .collect::<Result<Vec<_>, _>>()?;
-    let parsed_deletes = deletes
-        .iter()
-        .map(|s| parse_cidr(s))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut applied_upserts = 0u32;
-    for cidr in &parsed_upserts {
-        match cidr {
-            ParsedCidr::V4(plen, addr) => ops.upsert_deny_v4(*plen, addr)?,
-            ParsedCidr::V6(plen, addr) => ops.upsert_deny_v6(*plen, addr)?,
-        }
-        applied_upserts = applied_upserts.saturating_add(1);
-    }
-
-    let mut applied_deletes = 0u32;
-    for cidr in &parsed_deletes {
-        let removed = match cidr {
-            ParsedCidr::V4(plen, addr) => ops.delete_deny_v4(*plen, addr)?,
-            ParsedCidr::V6(plen, addr) => ops.delete_deny_v6(*plen, addr)?,
-        };
-        if removed {
-            applied_deletes = applied_deletes.saturating_add(1);
-        }
-    }
-
-    Ok(DeltaSummary {
-        applied_upserts,
-        applied_deletes,
-    })
+    let parsed_upserts: Vec<(ParsedCidr, ())> = parse_cidr_list(upserts)?
+        .into_iter()
+        .map(|c| (c, ()))
+        .collect();
+    let parsed_deletes = parse_cidr_list(deletes)?;
+    execute_delta(
+        ops,
+        &parsed_upserts,
+        &parsed_deletes,
+        |o, cidr, ()| match cidr {
+            ParsedCidr::V4(plen, addr) => o.upsert_deny_v4(*plen, addr),
+            ParsedCidr::V6(plen, addr) => o.upsert_deny_v6(*plen, addr),
+        },
+        |o, cidr| match cidr {
+            ParsedCidr::V4(plen, addr) => o.delete_deny_v4(*plen, addr),
+            ParsedCidr::V6(plen, addr) => o.delete_deny_v6(*plen, addr),
+        },
+    )
 }
 
 /// Parses and validates all IPv4/IPv6 bypass CIDRs and non-zero group masks before applying
@@ -750,45 +708,23 @@ pub fn apply_stage0_bypass_cidr_delta(
     upserts: &[(&str, u32)],
     deletes: &[&str],
 ) -> Result<DeltaSummary, String> {
-    let mut parsed_upserts = Vec::with_capacity(upserts.len());
-    for &(s, group_mask) in upserts {
-        if group_mask == 0 {
-            return Err(format!(
-                "stage0 bypass group_mask must be non-zero for '{s}'"
-            ));
-        }
-        parsed_upserts.push((parse_cidr(s)?, group_mask));
-    }
-    let parsed_deletes = deletes
-        .iter()
-        .map(|s| parse_cidr(s))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut applied_upserts = 0u32;
-    for (cidr, group_mask) in &parsed_upserts {
-        match cidr {
-            ParsedCidr::V4(plen, addr) => ops.upsert_bypass_v4(*plen, addr, *group_mask)?,
-            ParsedCidr::V6(plen, addr) => ops.upsert_bypass_v6(*plen, addr, *group_mask)?,
-        }
-        applied_upserts = applied_upserts.saturating_add(1);
-    }
-
-    let mut applied_deletes = 0u32;
-    for cidr in &parsed_deletes {
-        let removed = match cidr {
-            ParsedCidr::V4(plen, addr) => ops.delete_bypass_v4(*plen, addr)?,
-            ParsedCidr::V6(plen, addr) => ops.delete_bypass_v6(*plen, addr)?,
-        };
-        if removed {
-            applied_deletes = applied_deletes.saturating_add(1);
-        }
-    }
-
+    let parsed_upserts = parse_bypass_upserts(upserts)?;
+    let parsed_deletes = parse_cidr_list(deletes)?;
+    let summary = execute_delta(
+        ops,
+        &parsed_upserts,
+        &parsed_deletes,
+        |o, cidr, &group_mask| match cidr {
+            ParsedCidr::V4(plen, addr) => o.upsert_bypass_v4(*plen, addr, group_mask),
+            ParsedCidr::V6(plen, addr) => o.upsert_bypass_v6(*plen, addr, group_mask),
+        },
+        |o, cidr| match cidr {
+            ParsedCidr::V4(plen, addr) => o.delete_bypass_v4(*plen, addr),
+            ParsedCidr::V6(plen, addr) => o.delete_bypass_v6(*plen, addr),
+        },
+    )?;
     toggle_l2_flag(ops, CFG_FLAG_STAGE0_BYPASS_ACTIVE, ops.bypass_len() > 0)?;
-    Ok(DeltaSummary {
-        applied_upserts,
-        applied_deletes,
-    })
+    Ok(summary)
 }
 
 /// Replaces `IP_TAG_V4_MAP` with zero blind spot: validates all inputs first, upserts every new
@@ -803,41 +739,18 @@ pub fn apply_ip_tag_v4_replace(
     upserts: &[([u8; 4], u32)],
     deletes: &[[u8; 4]],
 ) -> Result<DeltaSummary, String> {
-    for &(ip, tag) in upserts {
-        if tag == 0 {
-            return Err(format!(
-                "ip_tag_v4 tag must be non-zero for {}.{}.{}.{}",
-                ip[0], ip[1], ip[2], ip[3]
-            ));
-        }
-    }
-
+    validate_ip_tags(upserts)?;
     let existing = ops.ip_tag_v4_keys();
-    let keep: HashSet<[u8; 4]> = upserts.iter().map(|&(ip, _)| ip).collect();
-
-    let mut applied_upserts = 0u32;
-    for &(ip, tag) in upserts {
-        ops.upsert_ip_tag_v4(&ip, tag)?;
-        applied_upserts = applied_upserts.saturating_add(1);
-    }
-
-    let mut seen_deletes = HashSet::new();
-    let mut applied_deletes = 0u32;
-    for ip in existing
-        .into_iter()
-        .filter(|ip| !keep.contains(ip))
-        .chain(deletes.iter().copied())
-    {
-        if seen_deletes.insert(ip) && ops.delete_ip_tag_v4(&ip)? {
-            applied_deletes = applied_deletes.saturating_add(1);
-        }
-    }
-
+    let summary = execute_replace(
+        ops,
+        existing,
+        upserts,
+        deletes,
+        |o, ip, &tag| o.upsert_ip_tag_v4(ip, tag),
+        DataSetMapOps::delete_ip_tag_v4,
+    )?;
     toggle_l2_flag(ops, CFG_FLAG_IP_TAG_ACTIVE, ops.ip_tag_v4_len() > 0)?;
-    Ok(DeltaSummary {
-        applied_upserts,
-        applied_deletes,
-    })
+    Ok(summary)
 }
 
 /// Replaces `STAGE0_DENY_V4` and `STAGE0_DENY_V6` with zero blind spot: validates all CIDRs
@@ -851,70 +764,26 @@ pub fn apply_stage0_deny_cidr_replace(
     upserts: &[&str],
     deletes: &[&str],
 ) -> Result<DeltaSummary, String> {
-    let parsed_upserts = upserts
-        .iter()
-        .map(|s| parse_cidr(s))
-        .collect::<Result<Vec<_>, _>>()?;
-    let parsed_deletes = deletes
-        .iter()
-        .map(|s| parse_cidr(s))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let existing_v4 = ops.deny_v4_keys();
-    let existing_v6 = ops.deny_v6_keys();
-    let mut keep_v4 = HashSet::new();
-    let mut keep_v6 = HashSet::new();
-    for cidr in &parsed_upserts {
-        match cidr {
-            ParsedCidr::V4(plen, addr) => {
-                keep_v4.insert((*plen, *addr));
-            }
-            ParsedCidr::V6(plen, addr) => {
-                keep_v6.insert((*plen, *addr));
-            }
-        }
-    }
-
-    let mut applied_upserts = 0u32;
-    for cidr in &parsed_upserts {
-        match cidr {
-            ParsedCidr::V4(plen, addr) => ops.upsert_deny_v4(*plen, addr)?,
-            ParsedCidr::V6(plen, addr) => ops.upsert_deny_v6(*plen, addr)?,
-        }
-        applied_upserts = applied_upserts.saturating_add(1);
-    }
-
-    let mut seen_v4 = HashSet::new();
-    let mut seen_v6 = HashSet::new();
-    let mut applied_deletes = 0u32;
-    for key in existing_v4.into_iter().filter(|k| !keep_v4.contains(k)) {
-        if seen_v4.insert(key) && ops.delete_deny_v4(key.0, &key.1)? {
-            applied_deletes = applied_deletes.saturating_add(1);
-        }
-    }
-    for key in existing_v6.into_iter().filter(|k| !keep_v6.contains(k)) {
-        if seen_v6.insert(key) && ops.delete_deny_v6(key.0, &key.1)? {
-            applied_deletes = applied_deletes.saturating_add(1);
-        }
-    }
-    for cidr in &parsed_deletes {
-        let removed = match cidr {
-            ParsedCidr::V4(plen, addr) => {
-                seen_v4.insert((*plen, *addr)) && ops.delete_deny_v4(*plen, addr)?
-            }
-            ParsedCidr::V6(plen, addr) => {
-                seen_v6.insert((*plen, *addr)) && ops.delete_deny_v6(*plen, addr)?
-            }
-        };
-        if removed {
-            applied_deletes = applied_deletes.saturating_add(1);
-        }
-    }
-
-    Ok(DeltaSummary {
-        applied_upserts,
-        applied_deletes,
-    })
+    let parsed_upserts: Vec<(ParsedCidr, ())> = parse_cidr_list(upserts)?
+        .into_iter()
+        .map(|c| (c, ()))
+        .collect();
+    let parsed_deletes = parse_cidr_list(deletes)?;
+    let existing = existing_cidr_keys(ops.deny_v4_keys(), ops.deny_v6_keys());
+    execute_replace(
+        ops,
+        existing,
+        &parsed_upserts,
+        &parsed_deletes,
+        |o, cidr, ()| match cidr {
+            ParsedCidr::V4(plen, addr) => o.upsert_deny_v4(*plen, addr),
+            ParsedCidr::V6(plen, addr) => o.upsert_deny_v6(*plen, addr),
+        },
+        |o, cidr| match cidr {
+            ParsedCidr::V4(plen, addr) => o.delete_deny_v4(*plen, addr),
+            ParsedCidr::V6(plen, addr) => o.delete_deny_v6(*plen, addr),
+        },
+    )
 }
 
 /// Replaces `STAGE0_BYPASS_V4` and `STAGE0_BYPASS_V6` with zero blind spot: validates all CIDRs
@@ -929,76 +798,25 @@ pub fn apply_stage0_bypass_cidr_replace(
     upserts: &[(&str, u32)],
     deletes: &[&str],
 ) -> Result<DeltaSummary, String> {
-    let mut parsed_upserts = Vec::with_capacity(upserts.len());
-    for &(s, group_mask) in upserts {
-        if group_mask == 0 {
-            return Err(format!(
-                "stage0 bypass group_mask must be non-zero for '{s}'"
-            ));
-        }
-        parsed_upserts.push((parse_cidr(s)?, group_mask));
-    }
-    let parsed_deletes = deletes
-        .iter()
-        .map(|s| parse_cidr(s))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let existing_v4 = ops.bypass_v4_keys();
-    let existing_v6 = ops.bypass_v6_keys();
-    let mut keep_v4 = HashSet::new();
-    let mut keep_v6 = HashSet::new();
-    for (cidr, _) in &parsed_upserts {
-        match cidr {
-            ParsedCidr::V4(plen, addr) => {
-                keep_v4.insert((*plen, *addr));
-            }
-            ParsedCidr::V6(plen, addr) => {
-                keep_v6.insert((*plen, *addr));
-            }
-        }
-    }
-
-    let mut applied_upserts = 0u32;
-    for (cidr, group_mask) in &parsed_upserts {
-        match cidr {
-            ParsedCidr::V4(plen, addr) => ops.upsert_bypass_v4(*plen, addr, *group_mask)?,
-            ParsedCidr::V6(plen, addr) => ops.upsert_bypass_v6(*plen, addr, *group_mask)?,
-        }
-        applied_upserts = applied_upserts.saturating_add(1);
-    }
-
-    let mut seen_v4 = HashSet::new();
-    let mut seen_v6 = HashSet::new();
-    let mut applied_deletes = 0u32;
-    for key in existing_v4.into_iter().filter(|k| !keep_v4.contains(k)) {
-        if seen_v4.insert(key) && ops.delete_bypass_v4(key.0, &key.1)? {
-            applied_deletes = applied_deletes.saturating_add(1);
-        }
-    }
-    for key in existing_v6.into_iter().filter(|k| !keep_v6.contains(k)) {
-        if seen_v6.insert(key) && ops.delete_bypass_v6(key.0, &key.1)? {
-            applied_deletes = applied_deletes.saturating_add(1);
-        }
-    }
-    for cidr in &parsed_deletes {
-        let removed = match cidr {
-            ParsedCidr::V4(plen, addr) => {
-                seen_v4.insert((*plen, *addr)) && ops.delete_bypass_v4(*plen, addr)?
-            }
-            ParsedCidr::V6(plen, addr) => {
-                seen_v6.insert((*plen, *addr)) && ops.delete_bypass_v6(*plen, addr)?
-            }
-        };
-        if removed {
-            applied_deletes = applied_deletes.saturating_add(1);
-        }
-    }
-
+    let parsed_upserts = parse_bypass_upserts(upserts)?;
+    let parsed_deletes = parse_cidr_list(deletes)?;
+    let existing = existing_cidr_keys(ops.bypass_v4_keys(), ops.bypass_v6_keys());
+    let summary = execute_replace(
+        ops,
+        existing,
+        &parsed_upserts,
+        &parsed_deletes,
+        |o, cidr, &group_mask| match cidr {
+            ParsedCidr::V4(plen, addr) => o.upsert_bypass_v4(*plen, addr, group_mask),
+            ParsedCidr::V6(plen, addr) => o.upsert_bypass_v6(*plen, addr, group_mask),
+        },
+        |o, cidr| match cidr {
+            ParsedCidr::V4(plen, addr) => o.delete_bypass_v4(*plen, addr),
+            ParsedCidr::V6(plen, addr) => o.delete_bypass_v6(*plen, addr),
+        },
+    )?;
     toggle_l2_flag(ops, CFG_FLAG_STAGE0_BYPASS_ACTIVE, ops.bypass_len() > 0)?;
-    Ok(DeltaSummary {
-        applied_upserts,
-        applied_deletes,
-    })
+    Ok(summary)
 }
 
 /// [`EvictMapOps`] adapter over live `aya` `ALLOW_FLOW_MAP` and `BLOCK_FLOW_MAP` handles.

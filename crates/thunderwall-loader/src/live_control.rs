@@ -26,7 +26,9 @@ use thunderwall_api::{
     Action as ApiAction, DualTelemetryRing, FlowEventKind, FlowEventRecord, StatsDeltaTracker,
     TelemetryFlowKey,
 };
-use thunderwall_common::{BlockFlowVal, CanonicalFlowKey};
+use thunderwall_common::BlockFlowVal;
+#[cfg(feature = "rpc")]
+use thunderwall_common::CanonicalFlowKey;
 use thunderwall_engine::run_eviction_scan;
 #[cfg(feature = "rpc")]
 use thunderwall_engine::{FlowDecision, FlowOffload};
@@ -37,8 +39,9 @@ use thunderwall_policy::{PolicySnapshot, RuleAction};
 use thunderwall_rpc::HookError;
 
 use crate::control_bridge::{
-    DataSetMapOps, EbpfEvictOps, OverrideOps, OverrideTargetSpec, OverrideTracker, PodAllow,
-    PodBlock, PodGlobalCfg, PodKey, apply_ip_tag_v4_delta, apply_stage0_deny_cidr_delta,
+    CanonicalOverrideKey, DataSetMapOps, EbpfEvictOps, OverrideOps, OverrideTargetSpec,
+    OverrideTracker, PodAllow, PodBlock, PodGlobalCfg, PodKey, apply_ip_tag_v4_delta,
+    apply_stage0_deny_cidr_delta,
 };
 #[cfg(feature = "rpc")]
 use crate::control_bridge::{
@@ -387,98 +390,79 @@ impl LiveControlMaps {
     }
 }
 
+fn remove_or_enoent(res: Result<(), MapError>, ctx: &str) -> Result<bool, String> {
+    match res {
+        Ok(()) => Ok(true),
+        Err(ref e) if is_enoent(e) => Ok(false),
+        Err(e) => Err(map_err_string(ctx, &e)),
+    }
+}
+
+fn remove_lpm_tracked<K: aya::Pod + Copy + Eq + std::hash::Hash, V: aya::Pod>(
+    map: &mut LpmTrie<MapData, K, V>,
+    keys: &mut HashSet<(u8, K)>,
+    prefix_len: u8,
+    addr: &K,
+    ctx: &str,
+) -> Result<bool, String> {
+    let removed = remove_or_enoent(map.remove(&LpmKey::new(u32::from(prefix_len), *addr)), ctx)?;
+    keys.remove(&(prefix_len, *addr));
+    Ok(removed)
+}
+
 impl OverrideOps for LiveControlMaps {
-    fn put_flow(&mut self, key: &CanonicalFlowKey, val: &BlockFlowVal) -> Result<(), String> {
-        self.override_flow
-            .insert(&PodKey(*key), &PodBlock(*val), 0)
-            .map_err(|e| map_err_string("insert OVERRIDE_FLOW_MAP", &e))
-    }
-
-    fn put_ipv4(&mut self, ip: &[u8; 4], val: &BlockFlowVal) -> Result<(), String> {
-        self.override_ipv4
-            .insert(ip, &PodBlock(*val), 0)
-            .map_err(|e| map_err_string("insert OVERRIDE_IPV4_MAP", &e))
-    }
-
-    fn put_ipv6(&mut self, ip: &[u8; 16], val: &BlockFlowVal) -> Result<(), String> {
-        self.override_ipv6
-            .insert(ip, &PodBlock(*val), 0)
-            .map_err(|e| map_err_string("insert OVERRIDE_IPV6_MAP", &e))
-    }
-
-    fn put_cidr_v4(
+    fn put_override(
         &mut self,
-        prefix_len: u8,
-        addr: &[u8; 4],
+        key: &CanonicalOverrideKey,
         val: &BlockFlowVal,
     ) -> Result<(), String> {
-        self.override_cidr_v4
-            .insert(
-                &LpmKey::new(u32::from(prefix_len), *addr),
-                &PodBlock(*val),
-                0,
-            )
-            .map_err(|e| map_err_string("insert OVERRIDE_CIDR_V4", &e))
-    }
-
-    fn put_cidr_v6(
-        &mut self,
-        prefix_len: u8,
-        addr: &[u8; 16],
-        val: &BlockFlowVal,
-    ) -> Result<(), String> {
-        self.override_cidr_v6
-            .insert(
-                &LpmKey::new(u32::from(prefix_len), *addr),
-                &PodBlock(*val),
-                0,
-            )
-            .map_err(|e| map_err_string("insert OVERRIDE_CIDR_V6", &e))
-    }
-
-    fn delete_flow(&mut self, key: &CanonicalFlowKey) -> Result<bool, String> {
-        match self.override_flow.remove(&PodKey(*key)) {
-            Ok(()) => Ok(true),
-            Err(ref e) if is_enoent(e) => Ok(false),
-            Err(e) => Err(map_err_string("remove OVERRIDE_FLOW_MAP", &e)),
+        let pod_val = PodBlock(*val);
+        match *key {
+            CanonicalOverrideKey::Flow(k) => self
+                .override_flow
+                .insert(&PodKey(k), &pod_val, 0)
+                .map_err(|e| map_err_string("insert OVERRIDE_FLOW_MAP", &e)),
+            CanonicalOverrideKey::Ipv4(ip) => self
+                .override_ipv4
+                .insert(&ip, &pod_val, 0)
+                .map_err(|e| map_err_string("insert OVERRIDE_IPV4_MAP", &e)),
+            CanonicalOverrideKey::Ipv6(ip) => self
+                .override_ipv6
+                .insert(&ip, &pod_val, 0)
+                .map_err(|e| map_err_string("insert OVERRIDE_IPV6_MAP", &e)),
+            CanonicalOverrideKey::CidrV4 { prefix_len, addr } => self
+                .override_cidr_v4
+                .insert(&LpmKey::new(u32::from(prefix_len), addr), &pod_val, 0)
+                .map_err(|e| map_err_string("insert OVERRIDE_CIDR_V4", &e)),
+            CanonicalOverrideKey::CidrV6 { prefix_len, addr } => self
+                .override_cidr_v6
+                .insert(&LpmKey::new(u32::from(prefix_len), addr), &pod_val, 0)
+                .map_err(|e| map_err_string("insert OVERRIDE_CIDR_V6", &e)),
         }
     }
 
-    fn delete_ipv4(&mut self, ip: &[u8; 4]) -> Result<bool, String> {
-        match self.override_ipv4.remove(ip) {
-            Ok(()) => Ok(true),
-            Err(ref e) if is_enoent(e) => Ok(false),
-            Err(e) => Err(map_err_string("remove OVERRIDE_IPV4_MAP", &e)),
-        }
-    }
-
-    fn delete_ipv6(&mut self, ip: &[u8; 16]) -> Result<bool, String> {
-        match self.override_ipv6.remove(ip) {
-            Ok(()) => Ok(true),
-            Err(ref e) if is_enoent(e) => Ok(false),
-            Err(e) => Err(map_err_string("remove OVERRIDE_IPV6_MAP", &e)),
-        }
-    }
-
-    fn delete_cidr_v4(&mut self, prefix_len: u8, addr: &[u8; 4]) -> Result<bool, String> {
-        match self
-            .override_cidr_v4
-            .remove(&LpmKey::new(u32::from(prefix_len), *addr))
-        {
-            Ok(()) => Ok(true),
-            Err(ref e) if is_enoent(e) => Ok(false),
-            Err(e) => Err(map_err_string("remove OVERRIDE_CIDR_V4", &e)),
-        }
-    }
-
-    fn delete_cidr_v6(&mut self, prefix_len: u8, addr: &[u8; 16]) -> Result<bool, String> {
-        match self
-            .override_cidr_v6
-            .remove(&LpmKey::new(u32::from(prefix_len), *addr))
-        {
-            Ok(()) => Ok(true),
-            Err(ref e) if is_enoent(e) => Ok(false),
-            Err(e) => Err(map_err_string("remove OVERRIDE_CIDR_V6", &e)),
+    fn delete_override(&mut self, key: &CanonicalOverrideKey) -> Result<bool, String> {
+        match *key {
+            CanonicalOverrideKey::Flow(k) => remove_or_enoent(
+                self.override_flow.remove(&PodKey(k)),
+                "remove OVERRIDE_FLOW_MAP",
+            ),
+            CanonicalOverrideKey::Ipv4(ip) => {
+                remove_or_enoent(self.override_ipv4.remove(&ip), "remove OVERRIDE_IPV4_MAP")
+            }
+            CanonicalOverrideKey::Ipv6(ip) => {
+                remove_or_enoent(self.override_ipv6.remove(&ip), "remove OVERRIDE_IPV6_MAP")
+            }
+            CanonicalOverrideKey::CidrV4 { prefix_len, addr } => remove_or_enoent(
+                self.override_cidr_v4
+                    .remove(&LpmKey::new(u32::from(prefix_len), addr)),
+                "remove OVERRIDE_CIDR_V4",
+            ),
+            CanonicalOverrideKey::CidrV6 { prefix_len, addr } => remove_or_enoent(
+                self.override_cidr_v6
+                    .remove(&LpmKey::new(u32::from(prefix_len), addr)),
+                "remove OVERRIDE_CIDR_V6",
+            ),
         }
     }
 
@@ -503,17 +487,9 @@ impl DataSetMapOps for LiveControlMaps {
     }
 
     fn delete_ip_tag_v4(&mut self, ip: &[u8; 4]) -> Result<bool, String> {
-        match self.ip_tag_v4.remove(ip) {
-            Ok(()) => {
-                self.ip_tag_v4_keys.remove(ip);
-                Ok(true)
-            }
-            Err(ref e) if is_enoent(e) => {
-                self.ip_tag_v4_keys.remove(ip);
-                Ok(false)
-            }
-            Err(e) => Err(map_err_string("remove IP_TAG_V4_MAP", &e)),
-        }
+        let removed = remove_or_enoent(self.ip_tag_v4.remove(ip), "remove IP_TAG_V4_MAP")?;
+        self.ip_tag_v4_keys.remove(ip);
+        Ok(removed)
     }
 
     fn ip_tag_v4_len(&self) -> usize {
@@ -549,20 +525,13 @@ impl DataSetMapOps for LiveControlMaps {
     }
 
     fn delete_deny_v4(&mut self, prefix_len: u8, addr: &[u8; 4]) -> Result<bool, String> {
-        match self
-            .deny_v4
-            .remove(&LpmKey::new(u32::from(prefix_len), *addr))
-        {
-            Ok(()) => {
-                self.deny_v4_keys.remove(&(prefix_len, *addr));
-                Ok(true)
-            }
-            Err(ref e) if is_enoent(e) => {
-                self.deny_v4_keys.remove(&(prefix_len, *addr));
-                Ok(false)
-            }
-            Err(e) => Err(map_err_string("remove STAGE0_DENY_V4", &e)),
-        }
+        remove_lpm_tracked(
+            &mut self.deny_v4,
+            &mut self.deny_v4_keys,
+            prefix_len,
+            addr,
+            "remove STAGE0_DENY_V4",
+        )
     }
 
     fn upsert_deny_v6(&mut self, prefix_len: u8, addr: &[u8; 16]) -> Result<(), String> {
@@ -574,20 +543,13 @@ impl DataSetMapOps for LiveControlMaps {
     }
 
     fn delete_deny_v6(&mut self, prefix_len: u8, addr: &[u8; 16]) -> Result<bool, String> {
-        match self
-            .deny_v6
-            .remove(&LpmKey::new(u32::from(prefix_len), *addr))
-        {
-            Ok(()) => {
-                self.deny_v6_keys.remove(&(prefix_len, *addr));
-                Ok(true)
-            }
-            Err(ref e) if is_enoent(e) => {
-                self.deny_v6_keys.remove(&(prefix_len, *addr));
-                Ok(false)
-            }
-            Err(e) => Err(map_err_string("remove STAGE0_DENY_V6", &e)),
-        }
+        remove_lpm_tracked(
+            &mut self.deny_v6,
+            &mut self.deny_v6_keys,
+            prefix_len,
+            addr,
+            "remove STAGE0_DENY_V6",
+        )
     }
 
     fn upsert_bypass_v4(
@@ -604,20 +566,13 @@ impl DataSetMapOps for LiveControlMaps {
     }
 
     fn delete_bypass_v4(&mut self, prefix_len: u8, addr: &[u8; 4]) -> Result<bool, String> {
-        match self
-            .bypass_v4
-            .remove(&LpmKey::new(u32::from(prefix_len), *addr))
-        {
-            Ok(()) => {
-                self.bypass_v4_keys.remove(&(prefix_len, *addr));
-                Ok(true)
-            }
-            Err(ref e) if is_enoent(e) => {
-                self.bypass_v4_keys.remove(&(prefix_len, *addr));
-                Ok(false)
-            }
-            Err(e) => Err(map_err_string("remove STAGE0_BYPASS_V4", &e)),
-        }
+        remove_lpm_tracked(
+            &mut self.bypass_v4,
+            &mut self.bypass_v4_keys,
+            prefix_len,
+            addr,
+            "remove STAGE0_BYPASS_V4",
+        )
     }
 
     fn upsert_bypass_v6(
@@ -634,20 +589,13 @@ impl DataSetMapOps for LiveControlMaps {
     }
 
     fn delete_bypass_v6(&mut self, prefix_len: u8, addr: &[u8; 16]) -> Result<bool, String> {
-        match self
-            .bypass_v6
-            .remove(&LpmKey::new(u32::from(prefix_len), *addr))
-        {
-            Ok(()) => {
-                self.bypass_v6_keys.remove(&(prefix_len, *addr));
-                Ok(true)
-            }
-            Err(ref e) if is_enoent(e) => {
-                self.bypass_v6_keys.remove(&(prefix_len, *addr));
-                Ok(false)
-            }
-            Err(e) => Err(map_err_string("remove STAGE0_BYPASS_V6", &e)),
-        }
+        remove_lpm_tracked(
+            &mut self.bypass_v6,
+            &mut self.bypass_v6_keys,
+            prefix_len,
+            addr,
+            "remove STAGE0_BYPASS_V6",
+        )
     }
 
     fn bypass_len(&self) -> usize {
@@ -665,83 +613,186 @@ impl DataSetMapOps for LiveControlMaps {
     }
 }
 
-/// Applies a validated [`FileReloadEvent`] on Core 0 and broadcasts policy updates to workers.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Core 0 coordinator borrows distinct map, policy, worker, and syscall handles directly"
-)]
-pub fn apply_file_reload_event(
-    event: FileReloadEvent,
-    maps: &mut LiveControlMaps,
-    evict_policy: &mut PolicySnapshot,
-    workers: &[WorkerHandle],
-    syscall_prog: Option<&SyscallEvictProg>,
-    allow_map: &mut HashMap<MapData, PodKey, PodAllow>,
-    block_map: &mut HashMap<MapData, PodKey, PodBlock>,
-    now_sec: u32,
-    block_ttl_sec: u32,
-) {
-    for warning in event.warnings {
-        eprintln!("WARN WATCH_RELOAD {warning}");
+/// Facade bundling Core 0 live map, policy, worker, and eviction handles.
+pub struct Core0ControlCtx<'a> {
+    pub maps: &'a mut LiveControlMaps,
+    pub evict_policy: &'a mut PolicySnapshot,
+    pub workers: &'a [WorkerHandle],
+    pub syscall_prog: Option<&'a SyscallEvictProg>,
+    pub allow_map: &'a mut HashMap<MapData, PodKey, PodAllow>,
+    pub block_map: &'a mut HashMap<MapData, PodKey, PodBlock>,
+    pub block_ttl_sec: u32,
+}
+
+impl std::fmt::Debug for Core0ControlCtx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Core0ControlCtx")
+            .field("workers", &self.workers.len())
+            .field("syscall_prog", &self.syscall_prog.is_some())
+            .field("block_ttl_sec", &self.block_ttl_sec)
+            .finish_non_exhaustive()
     }
-    if let Some(parsed) = event.rules {
-        let rule_count = parsed.snapshot.rule_count();
-        let snap_arc = Arc::new(parsed.snapshot.clone());
-        *evict_policy = parsed.snapshot;
-        worker::broadcast_policy(workers, &snap_arc, WORKER_ACK_TIMEOUT);
-        let evicted = if parsed.evict_existing {
-            let mut evict_ops = EbpfEvictOps::new(allow_map, block_map, syscall_prog);
+}
+
+impl Core0ControlCtx<'_> {
+    fn swap_policy_and_evict(
+        &mut self,
+        snapshot: &Arc<PolicySnapshot>,
+        evict_existing: bool,
+        now_sec: u32,
+    ) -> u64 {
+        *self.evict_policy = (**snapshot).clone();
+        worker::broadcast_policy(self.workers, snapshot, WORKER_ACK_TIMEOUT);
+        if evict_existing {
+            let mut evict_ops =
+                EbpfEvictOps::new(self.allow_map, self.block_map, self.syscall_prog);
             run_eviction_scan(
-                evict_policy,
+                self.evict_policy,
                 &mut evict_ops,
                 EVICT_BATCH_SIZE,
                 now_sec,
-                block_ttl_sec,
+                self.block_ttl_sec,
             )
             .evicted
         } else {
             0
-        };
-        let default_label = match evict_policy.default_action() {
-            RuleAction::Allow => "allow",
-            RuleAction::Drop => "drop",
-            RuleAction::ShadowLog => "shadow",
-        };
-        println!(
-            "WATCH_POLICY rules={rule_count} default={default_label} evict={} evicted={evicted}",
-            parsed.evict_existing
-        );
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
     }
-    if let Some((upserts, deletes)) = event.ip_tag_v4 {
-        match apply_ip_tag_v4_delta(maps, &upserts, &deletes) {
-            Ok(summary) => {
-                println!(
-                    "WATCH_DATASET kind=IpTagV4 upserts={} deletes={}",
-                    summary.applied_upserts, summary.applied_deletes
-                );
-                let _ = std::io::Write::flush(&mut std::io::stdout());
+
+    /// Applies a validated [`FileReloadEvent`] on Core 0 and broadcasts policy updates to workers.
+    pub fn apply_file_reload_event(&mut self, event: FileReloadEvent, now_sec: u32) {
+        for warning in event.warnings {
+            eprintln!("WARN WATCH_RELOAD {warning}");
+        }
+        if let Some(parsed) = event.rules {
+            let rule_count = parsed.snapshot.rule_count();
+            let snap_arc = Arc::new(parsed.snapshot);
+            let evicted = self.swap_policy_and_evict(&snap_arc, parsed.evict_existing, now_sec);
+            let default_label = match self.evict_policy.default_action() {
+                RuleAction::Allow => "allow",
+                RuleAction::Drop => "drop",
+                RuleAction::ShadowLog => "shadow",
+            };
+            println!(
+                "WATCH_POLICY rules={rule_count} default={default_label} evict={} evicted={evicted}",
+                parsed.evict_existing
+            );
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+        if let Some((upserts, deletes)) = event.ip_tag_v4 {
+            match apply_ip_tag_v4_delta(self.maps, &upserts, &deletes) {
+                Ok(summary) => {
+                    println!(
+                        "WATCH_DATASET kind=IpTagV4 upserts={} deletes={}",
+                        summary.applied_upserts, summary.applied_deletes
+                    );
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                }
+                Err(err) => {
+                    eprintln!("WARN WATCH_DATASET kind=IpTagV4 err={err}");
+                }
             }
-            Err(err) => {
-                eprintln!("WARN WATCH_DATASET kind=IpTagV4 err={err}");
+        }
+        if let Some((upserts, deletes)) = event.stage0_deny {
+            let u: Vec<&str> = upserts.iter().map(String::as_str).collect();
+            let d: Vec<&str> = deletes.iter().map(String::as_str).collect();
+            match apply_stage0_deny_cidr_delta(self.maps, &u, &d) {
+                Ok(summary) => {
+                    println!(
+                        "WATCH_DATASET kind=Stage0DenyCidr upserts={} deletes={}",
+                        summary.applied_upserts, summary.applied_deletes
+                    );
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                }
+                Err(err) => {
+                    eprintln!("WARN WATCH_DATASET kind=Stage0DenyCidr err={err}");
+                }
             }
         }
     }
-    if let Some((upserts, deletes)) = event.stage0_deny {
-        let u: Vec<&str> = upserts.iter().map(String::as_str).collect();
-        let d: Vec<&str> = deletes.iter().map(String::as_str).collect();
-        match apply_stage0_deny_cidr_delta(maps, &u, &d) {
-            Ok(summary) => {
-                println!(
-                    "WATCH_DATASET kind=Stage0DenyCidr upserts={} deletes={}",
-                    summary.applied_upserts, summary.applied_deletes
-                );
-                let _ = std::io::Write::flush(&mut std::io::stdout());
-            }
-            Err(err) => {
-                eprintln!("WARN WATCH_DATASET kind=Stage0DenyCidr err={err}");
+
+    /// Drains all queued Core 0 control commands, broadcasts updates to workers, and replies.
+    #[cfg(feature = "rpc")]
+    pub fn drain_control_cmds(
+        &mut self,
+        cmd_rx: &mpsc::Receiver<ControlCmd>,
+        override_tracker: &mut OverrideTracker,
+        datasets: &mut LiveDataSetStore,
+        now_sec: u32,
+    ) -> usize {
+        let mut processed = 0usize;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            processed += 1;
+            match cmd {
+                ControlCmd::ApplyPolicy {
+                    version,
+                    generation,
+                    snapshot,
+                    evict_existing,
+                    reply,
+                } => {
+                    let evicted = self.swap_policy_and_evict(&snapshot, evict_existing, now_sec);
+                    println!(
+                        "RPC_POLICY version={version} gen={generation} evict={evict_existing} evicted={evicted}"
+                    );
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    let _ = reply.send(Ok(evicted));
+                }
+                ControlCmd::UpsertOverride {
+                    override_id,
+                    target,
+                    bypass,
+                    ttl_sec,
+                    rule_id,
+                    send_rst,
+                    reply,
+                } => {
+                    let result = override_tracker
+                        .apply_and_track(self.maps, target, bypass, ttl_sec, now_sec, rule_id);
+                    match &result {
+                        Ok(mask) => {
+                            if send_rst {
+                                let _ = worker::broadcast_inject_rst(
+                                    self.workers,
+                                    target,
+                                    WORKER_ACK_TIMEOUT,
+                                );
+                            }
+                            println!(
+                                "RPC_OVERRIDE id={override_id} bypass={bypass} send_rst={send_rst} ttl={ttl_sec} mask=0x{mask:x}"
+                            );
+                            let _ = std::io::Write::flush(&mut std::io::stdout());
+                        }
+                        Err(err) => {
+                            eprintln!("WARN RPC_OVERRIDE id={override_id} err={err}");
+                        }
+                    }
+                    let _ = reply.send(
+                        result
+                            .map(|_| ())
+                            .map_err(|err| HookError::new("DATA_PLANE_ERROR", err)),
+                    );
+                }
+                ControlCmd::PatchDataSet {
+                    kind,
+                    upserts,
+                    deletes,
+                    replace_all,
+                    reply,
+                } => {
+                    let _ = reply.send(handle_patch_dataset(
+                        self.maps,
+                        datasets,
+                        self.workers,
+                        &kind,
+                        &upserts,
+                        &deletes,
+                        replace_all,
+                    ));
+                }
             }
         }
+        processed
     }
 }
 
@@ -852,109 +903,4 @@ fn handle_patch_dataset(
         }
     }
     result.map(|s| (s.applied_upserts, s.applied_deletes))
-}
-
-/// Drains all queued Core 0 control commands, broadcasts updates to workers, and replies.
-#[cfg(feature = "rpc")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Core 0 coordinator borrows distinct map, policy, dataset, worker, and syscall handles"
-)]
-pub fn drain_control_cmds(
-    cmd_rx: &mpsc::Receiver<ControlCmd>,
-    maps: &mut LiveControlMaps,
-    override_tracker: &mut OverrideTracker,
-    evict_policy: &mut PolicySnapshot,
-    datasets: &mut LiveDataSetStore,
-    workers: &[WorkerHandle],
-    syscall_prog: Option<&SyscallEvictProg>,
-    allow_map: &mut HashMap<MapData, PodKey, PodAllow>,
-    block_map: &mut HashMap<MapData, PodKey, PodBlock>,
-    now_sec: u32,
-    block_ttl_sec: u32,
-) -> usize {
-    let mut processed = 0usize;
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        processed += 1;
-        match cmd {
-            ControlCmd::ApplyPolicy {
-                version,
-                generation,
-                snapshot,
-                evict_existing,
-                reply,
-            } => {
-                *evict_policy = (*snapshot).clone();
-                worker::broadcast_policy(workers, &snapshot, WORKER_ACK_TIMEOUT);
-                let evicted = if evict_existing {
-                    let mut evict_ops = EbpfEvictOps::new(allow_map, block_map, syscall_prog);
-                    run_eviction_scan(
-                        evict_policy,
-                        &mut evict_ops,
-                        EVICT_BATCH_SIZE,
-                        now_sec,
-                        block_ttl_sec,
-                    )
-                    .evicted
-                } else {
-                    0
-                };
-                println!(
-                    "RPC_POLICY version={version} gen={generation} evict={evict_existing} evicted={evicted}"
-                );
-                let _ = std::io::Write::flush(&mut std::io::stdout());
-                let _ = reply.send(Ok(evicted));
-            }
-            ControlCmd::UpsertOverride {
-                override_id,
-                target,
-                bypass,
-                ttl_sec,
-                rule_id,
-                send_rst,
-                reply,
-            } => {
-                let result = override_tracker
-                    .apply_and_track(maps, target, bypass, ttl_sec, now_sec, rule_id);
-                match &result {
-                    Ok(mask) => {
-                        if send_rst {
-                            let _ =
-                                worker::broadcast_inject_rst(workers, target, WORKER_ACK_TIMEOUT);
-                        }
-                        println!(
-                            "RPC_OVERRIDE id={override_id} bypass={bypass} send_rst={send_rst} ttl={ttl_sec} mask=0x{mask:x}"
-                        );
-                        let _ = std::io::Write::flush(&mut std::io::stdout());
-                    }
-                    Err(err) => {
-                        eprintln!("WARN RPC_OVERRIDE id={override_id} err={err}");
-                    }
-                }
-                let _ = reply.send(
-                    result
-                        .map(|_| ())
-                        .map_err(|err| HookError::new("DATA_PLANE_ERROR", err)),
-                );
-            }
-            ControlCmd::PatchDataSet {
-                kind,
-                upserts,
-                deletes,
-                replace_all,
-                reply,
-            } => {
-                let _ = reply.send(handle_patch_dataset(
-                    maps,
-                    datasets,
-                    workers,
-                    &kind,
-                    &upserts,
-                    &deletes,
-                    replace_all,
-                ));
-            }
-        }
-    }
-    processed
 }

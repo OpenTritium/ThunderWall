@@ -10,11 +10,11 @@ use thunderwall_common::{
     OVERRIDE_MASK_IPV4, OVERRIDE_MASK_IPV6,
 };
 use thunderwall_loader::control_bridge::{
-    DataSetMapOps, DeltaSummary, OVERRIDE_REASON_CONTROL, OverrideOps, OverrideTargetSpec,
-    OverrideTracker, PodFlowStats, apply_ip_tag_v4_delta, apply_ip_tag_v4_replace, apply_override,
-    apply_stage0_bypass_cidr_delta, apply_stage0_bypass_cidr_replace, apply_stage0_deny_cidr_delta,
-    apply_stage0_deny_cidr_replace, parse_cidr_v4, parse_cidr_v6, recompute_override_mask,
-    record_stats_sample, sum_per_cpu_stats,
+    CanonicalOverrideKey, DataSetMapOps, DeltaSummary, OVERRIDE_REASON_CONTROL, OverrideOps,
+    OverrideTargetSpec, OverrideTracker, PodFlowStats, apply_ip_tag_v4_delta,
+    apply_ip_tag_v4_replace, apply_override, apply_stage0_bypass_cidr_delta,
+    apply_stage0_bypass_cidr_replace, apply_stage0_deny_cidr_delta, apply_stage0_deny_cidr_replace,
+    parse_cidr_v4, parse_cidr_v6, recompute_override_mask, record_stats_sample, sum_per_cpu_stats,
 };
 
 #[derive(Default)]
@@ -31,89 +31,51 @@ struct FakeOverrideOps {
 }
 
 impl OverrideOps for FakeOverrideOps {
-    fn put_flow(
+    fn put_override(
         &mut self,
-        key: &CanonicalFlowKey,
+        key: &CanonicalOverrideKey,
         val: &thunderwall_common::BlockFlowVal,
     ) -> Result<(), String> {
         if self.fail_put {
-            return Err("injected flow put failure".to_owned());
+            return Err("injected override put failure".to_owned());
         }
-        self.flows.insert(*key, *val);
+        match *key {
+            CanonicalOverrideKey::Flow(k) => {
+                self.flows.insert(k, *val);
+            }
+            CanonicalOverrideKey::Ipv4(ip) => {
+                self.ipv4.insert(ip, *val);
+            }
+            CanonicalOverrideKey::Ipv6(ip) => {
+                self.ipv6.insert(ip, *val);
+            }
+            CanonicalOverrideKey::CidrV4 { prefix_len, addr } => {
+                self.cidr_v4.insert((prefix_len, addr), *val);
+            }
+            CanonicalOverrideKey::CidrV6 { prefix_len, addr } => {
+                self.cidr_v6.insert((prefix_len, addr), *val);
+            }
+        }
         Ok(())
     }
 
-    fn put_ipv4(
-        &mut self,
-        ip: &[u8; 4],
-        val: &thunderwall_common::BlockFlowVal,
-    ) -> Result<(), String> {
-        if self.fail_put {
-            return Err("injected ipv4 put failure".to_owned());
-        }
-        self.ipv4.insert(*ip, *val);
-        Ok(())
-    }
-
-    fn put_ipv6(
-        &mut self,
-        ip: &[u8; 16],
-        val: &thunderwall_common::BlockFlowVal,
-    ) -> Result<(), String> {
-        if self.fail_put {
-            return Err("injected ipv6 put failure".to_owned());
-        }
-        self.ipv6.insert(*ip, *val);
-        Ok(())
-    }
-
-    fn put_cidr_v4(
-        &mut self,
-        prefix_len: u8,
-        addr: &[u8; 4],
-        val: &thunderwall_common::BlockFlowVal,
-    ) -> Result<(), String> {
-        if self.fail_put {
-            return Err("injected cidr_v4 put failure".to_owned());
-        }
-        self.cidr_v4.insert((prefix_len, *addr), *val);
-        Ok(())
-    }
-
-    fn put_cidr_v6(
-        &mut self,
-        prefix_len: u8,
-        addr: &[u8; 16],
-        val: &thunderwall_common::BlockFlowVal,
-    ) -> Result<(), String> {
-        if self.fail_put {
-            return Err("injected cidr_v6 put failure".to_owned());
-        }
-        self.cidr_v6.insert((prefix_len, *addr), *val);
-        Ok(())
-    }
-
-    fn delete_flow(&mut self, key: &CanonicalFlowKey) -> Result<bool, String> {
-        Ok(self.flows.remove(key).is_some())
-    }
-
-    fn delete_ipv4(&mut self, ip: &[u8; 4]) -> Result<bool, String> {
-        if self.fail_delete_ipv4 == Some(*ip) {
-            return Err("injected ipv4 delete failure".to_owned());
-        }
-        Ok(self.ipv4.remove(ip).is_some())
-    }
-
-    fn delete_ipv6(&mut self, ip: &[u8; 16]) -> Result<bool, String> {
-        Ok(self.ipv6.remove(ip).is_some())
-    }
-
-    fn delete_cidr_v4(&mut self, prefix_len: u8, addr: &[u8; 4]) -> Result<bool, String> {
-        Ok(self.cidr_v4.remove(&(prefix_len, *addr)).is_some())
-    }
-
-    fn delete_cidr_v6(&mut self, prefix_len: u8, addr: &[u8; 16]) -> Result<bool, String> {
-        Ok(self.cidr_v6.remove(&(prefix_len, *addr)).is_some())
+    fn delete_override(&mut self, key: &CanonicalOverrideKey) -> Result<bool, String> {
+        Ok(match *key {
+            CanonicalOverrideKey::Flow(k) => self.flows.remove(&k).is_some(),
+            CanonicalOverrideKey::Ipv4(ip) => {
+                if self.fail_delete_ipv4 == Some(ip) {
+                    return Err("injected ipv4 delete failure".to_owned());
+                }
+                self.ipv4.remove(&ip).is_some()
+            }
+            CanonicalOverrideKey::Ipv6(ip) => self.ipv6.remove(&ip).is_some(),
+            CanonicalOverrideKey::CidrV4 { prefix_len, addr } => {
+                self.cidr_v4.remove(&(prefix_len, addr)).is_some()
+            }
+            CanonicalOverrideKey::CidrV6 { prefix_len, addr } => {
+                self.cidr_v6.remove(&(prefix_len, addr)).is_some()
+            }
+        })
     }
 
     fn get_override_mask(&self) -> Result<u32, String> {
