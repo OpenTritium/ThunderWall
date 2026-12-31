@@ -205,9 +205,9 @@ fn alpn_char(byte: u8, high_nibble: bool) -> u8 {
     if byte.is_ascii_alphanumeric() {
         byte
     } else if high_nibble {
-        crate::hex::byte(byte)[0]
+        thunderwall_common::hex::byte(byte)[0]
     } else {
-        crate::hex::byte(byte)[1]
+        thunderwall_common::hex::byte(byte)[1]
     }
 }
 
@@ -219,8 +219,8 @@ fn format_hex_csv(values: &[u16], out: &mut [u8]) -> usize {
             pos += 1;
         }
         let [hi, lo] = val.to_be_bytes();
-        out[pos..pos + 2].copy_from_slice(&crate::hex::byte(hi));
-        out[pos + 2..pos + 4].copy_from_slice(&crate::hex::byte(lo));
+        out[pos..pos + 2].copy_from_slice(&thunderwall_common::hex::byte(hi));
+        out[pos + 2..pos + 4].copy_from_slice(&thunderwall_common::hex::byte(lo));
         pos += 4;
     }
     pos

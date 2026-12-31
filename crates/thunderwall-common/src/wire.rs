@@ -3,6 +3,8 @@
 
 use core::net::{Ipv4Addr, Ipv6Addr};
 
+use crate::MacAddr;
+
 pub const ETH_HDR_LEN: usize = 14;
 pub const VLAN_HDR_LEN: usize = 4;
 /// Ethernet/IPv4 ARP message with six-byte hardware addresses.
@@ -26,6 +28,14 @@ pub const IPV6_MF: u16 = 1;
 /// Shared XDP and user-space parser limits, inclusive.
 pub const MAX_VLAN_TAGS: usize = 2;
 pub const MAX_IPV6_EXT_HEADERS: usize = 4;
+
+/// Returns `(source, destination)` in the same order as the IP helpers. Ethernet puts the destination first.
+#[inline]
+pub const fn ethernet_addresses(header: &[u8; ETH_HDR_LEN]) -> (MacAddr, MacAddr) {
+    let src = MacAddr::new(header[6], header[7], header[8], header[9], header[10], header[11]);
+    let dst = MacAddr::new(header[0], header[1], header[2], header[3], header[4], header[5]);
+    (src, dst)
+}
 
 /// Reads addresses in packet order from the fixed portion of an IPv4 header.
 #[inline]

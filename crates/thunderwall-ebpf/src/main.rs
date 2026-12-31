@@ -13,8 +13,8 @@ use aya_ebpf::{
 };
 use thunderwall_common::{
     AllowFlowState, AllowFlowVal, ArpInfo, ArpSummaryEvent, BlockFlowVal, CanonicalFlowKey, ConfigFlags, CtrlNotifyKey,
-    EtherType, FailMode, FlowStats, GlobalCfg, IpAddrPair, IpProto, Ipv6Extension, MAX_QUEUES_PER_PORT, MonotonicSec,
-    OverrideMap, RateBucket, RateLimitCfg, TcpFlags, VlanId, WireFlowKey, WorkerState,
+    EtherType, FailMode, FlowStats, GlobalCfg, IpAddrPair, IpProto, Ipv6Extension, MAX_QUEUES_PER_PORT, MacAddr,
+    MonotonicSec, OverrideMap, RateBucket, RateLimitCfg, TcpFlags, VlanId, WireFlowKey, WorkerState,
     wire::{
         ARP_IPV4_LEN, ETH_HDR_LEN, IPV4_FRAG_OFFSET_MASK, IPV4_MAX_HDR_LEN, IPV4_MF, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN,
         MAX_IPV6_EXT_HEADERS, MAX_VLAN_TAGS, TCP_MIN_HDR_LEN, UDP_HDR_LEN, VLAN_HDR_LEN, ipv4_addresses,
@@ -29,7 +29,7 @@ const BYPASS_ENTRIES_PER_MAP: u32 = 16_384;
 const QUEUE_SLOTS: u32 = 128;
 const _: () = assert!(2 * MAX_QUEUES_PER_PORT <= QUEUE_SLOTS);
 
-const STP_DST_MAC: [u8; 6] = [0x01, 0x80, 0xC2, 0x00, 0x00, 0x00];
+const STP_DST_MAC: MacAddr = MacAddr::new(0x01, 0x80, 0xc2, 0, 0, 0);
 
 const CTRL_NOTIFY_INTERVAL_NS: u64 = 5_000_000_000; // 5 s
 
@@ -477,13 +477,15 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
     if eth_type == EtherType::LLDP {
         return Ok(forward_l2_if_allowed(ctx, &cfg, ConfigFlags::ALLOW_LLDP_A, ConfigFlags::ALLOW_LLDP_B));
     }
+    // Compare octets with early exit so BPF need not assemble a 48-bit integer.
+    let stp = STP_DST_MAC.octets();
     if eth_type.is_802_3_length()
-        && eth[0] == STP_DST_MAC[0]
-        && eth[1] == STP_DST_MAC[1]
-        && eth[2] == STP_DST_MAC[2]
-        && eth[3] == STP_DST_MAC[3]
-        && eth[4] == STP_DST_MAC[4]
-        && eth[5] == STP_DST_MAC[5]
+        && eth[0] == stp[0]
+        && eth[1] == stp[1]
+        && eth[2] == stp[2]
+        && eth[3] == stp[3]
+        && eth[4] == stp[4]
+        && eth[5] == stp[5]
     {
         return Ok(forward_l2_if_allowed(ctx, &cfg, ConfigFlags::ALLOW_STP_A, ConfigFlags::ALLOW_STP_B));
     }

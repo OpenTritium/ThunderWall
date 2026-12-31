@@ -1,7 +1,7 @@
 //! Bounded L3 (`IPv4`/`IPv6`) and L3 tunnel (`GRE`/`IPIP`/`6in4`/`6in6`) parsing.
 
 use thunderwall_common::checksum::ones_complement_valid;
-use thunderwall_common::{CanonicalFlowKey, EtherType, IpAddrPair, IpProto, Ipv6Extension, NormFlags, VlanId};
+use thunderwall_common::{CanonicalFlowKey, EtherType, IpAddrPair, IpProto, Ipv6Extension, MacAddr, NormFlags, VlanId};
 
 use thunderwall_common::wire::{
     IPV4_MAX_HDR_LEN, IPV4_MIN_HDR_LEN, IPV6_FRAG_OFFSET_MASK, IPV6_HDR_LEN, IPV6_MF, ipv4_addresses, ipv6_addresses,
@@ -23,7 +23,7 @@ struct IpLayer<'a> {
 }
 
 pub fn parse_ip_bounded(
-    mut src_mac: [u8; 6], mut vlan_id: VlanId, mut ethertype: EtherType, mut payload: &[u8], trust_l4_csum: bool,
+    mut src_mac: MacAddr, mut vlan_id: VlanId, mut ethertype: EtherType, mut payload: &[u8], trust_l4_csum: bool,
 ) -> Result<ParsedIp<'_>, ParseError> {
     let mut tunnel: Option<TunnelMeta> = None;
     let mut outer_csum_valid = true;

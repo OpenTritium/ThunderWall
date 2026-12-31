@@ -14,6 +14,16 @@
 | 双向流 | `CanonicalFlowKey` 按地址、端口依次排序，方向单独返回。`ips()` 和 `ports()` 只读，首项都指向端点 0 |
 | DNS 缓存 | 客户端和应答地址各用一个 `IpAddr`。同一条记录可包含两种地址族，例如 IPv4 客户端收到 AAAA 应答 |
 
+## 以太网地址
+
+[`MacAddr`](../crates/thunderwall-common/src/mac.rs) 按报文顺序保存 6 个字节。解码用 `MacAddr::from_octets`，写入报文和 ARP 事件时用 `octets()`。
+以太网帧先写目的地址，再写源地址。[`wire::ethernet_addresses`](../crates/thunderwall-common/src/wire.rs) 与 IP 辅助函数一致，返回 `(源地址, 目的地址)`。
+裸 IP 包沿用 `MacAddr::ZERO` 作为缺少以太网头时的源地址占位值。GRETAP 解封后采用内层以太网源地址。
+
+文本格式采用 [RFC 9911 §3](https://www.rfc-editor.org/rfc/rfc9911.html#section-3) 中的 YANG 类型 `mac-address`。
+输入必须为 6 组由冒号分隔的两位十六进制数，每一位均可使用大写或小写字母。`Display` 和 `FormattedMac` 统一输出小写。
+例如 `52:54:Ab:cD:EF:01` 输出为 `52:54:ab:cd:ef:01`。NDP 缓存 `FormattedMac`，供 CEL 的 `ndp.link_mac` 借用字符串。
+
 ## 从报文到双向流
 
 `PacketMeta` 和 `CanonicalFlowKey` 的 `from_ipv4`、`from_ipv6` 参数顺序一致。两个地址之后依次传源端口、目的端口、协议号和 VLAN。
@@ -46,6 +56,8 @@ assert_eq!(flow.to_wire().decode(), Some(flow));
 
 ## Rust 调用方迁移
 
+- `ArpInfo.sender_mac`、`EthHeader.src_mac`、`ParsedIp.src_mac` 和 `parse_ndp` 的以太网源地址改用 `thunderwall_common::MacAddr`。
+  用 `thunderwall_common::FormattedMac::from(mac)` 替代 `thunderwall_dpi::FormattedMac::from_octets(bytes)`。
 - 从 `thunderwall_common` 导入 `PacketMeta`、`IpVersion` 和 `ArpInfo`。遥测中的 `TelemetryFlowKey` 已由 `PacketMeta` 取代。
 - 从 `PacketMeta.ips` 读取 `src()`、`dst()` 与 `version()`。`FactView::get_ip` 返回 `Option<IpAddr>`。插件通过 `AppPluginInput::new(IpVersion)` 指定版本。
 - `OverrideTarget::from_flow_bytes` 已移除。RPC 消息先解码成 `PacketMeta`，再用 `CanonicalFlowKey::from_packet` 生成 `OverrideTarget::Flow` 所需的键。

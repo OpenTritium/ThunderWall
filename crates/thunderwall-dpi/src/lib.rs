@@ -17,6 +17,7 @@ pub mod flow;
 pub mod flow_slab;
 pub mod frag;
 mod hash;
+#[cfg(test)]
 mod hex;
 mod lru_map;
 pub mod parsers;
@@ -42,7 +43,7 @@ pub use parsers::http::{
     Http1Version, HttpAnomalies, HttpFacts, HttpParseStatus, MAX_HTTP_HEADER_BYTES, parse_http1_request,
 };
 pub use parsers::ja4t::{Ja4tFacts, MAX_JA4T_LEN, parse_ja4t};
-pub use parsers::ndp::{FormattedMac, NdpFacts, NdpOptions, parse_ndp};
+pub use parsers::ndp::{NdpFacts, NdpOptions, parse_ndp};
 pub use parsers::quic::{
     QuicCid, QuicCryptoReasm, QuicError, QuicFacts, QuicInitialKeys, QuicInitialOutcome, QuicLongHeader, QuicLongKind,
     QuicPacketClass, QuicVersion, TrackedQuicCid, classify_quic_packet, decode_varint, is_quic_short_header,

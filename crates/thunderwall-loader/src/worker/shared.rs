@@ -10,6 +10,7 @@ use std::time::Instant;
 use aya::maps::{Array, HashMap, MapData};
 #[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
+use thunderwall_common::wire::ethernet_addresses;
 use thunderwall_common::{
     AllowFlowState, AllowFlowVal, BlockFlowVal, BlockReason, IpProto, L3Mtu, WorkerState, XdpDeployMode,
 };
@@ -273,9 +274,7 @@ impl WorkerCore {
                 return InspectedFrame { outcome: PacketOutcome::Drop, rst_meta: None };
             }
         };
-        let rst_meta = frame.first_chunk::<12>().and_then(|eth_addrs| {
-            observe_rst_parsed_if_enabled(self.send_rst, &mut self.rst_cache, eth_addrs, &pkt, Some(ingress_is_a))
-        });
+        let rst_meta = observe_rst_if_enabled(self.send_rst, &mut self.rst_cache, frame, &pkt, ingress_is_a);
         let outcome = self.pipeline.inspect_parsed(pkt, now_sec, &mut self.report);
         if let Some(off) = outcome.offload()
             && off.decision().action == RuleAction::Drop
@@ -377,24 +376,15 @@ pub fn parse_trace_packets_flag(val: Option<&std::ffi::OsStr>) -> bool {
     val.is_some_and(|v| v == "1")
 }
 
-fn observe_rst_parsed_if_enabled(
-    send_rst: bool, rst_cache: &mut RstMetaCache, eth_addrs: &[u8; 12], pkt: &ParsedIp<'_>,
-    observe_rst_dir: Option<bool>,
+pub(super) fn observe_rst_if_enabled(
+    send_rst: bool, rst_cache: &mut RstMetaCache, frame: &[u8], pkt: &ParsedIp<'_>, ingress_is_a: bool,
 ) -> Option<RstFlowMeta> {
     if !(send_rst || cfg!(feature = "rpc")) {
         return None;
     }
-    observe_rst_dir.and_then(|is_a| rst_cache.observe_parsed(eth_addrs, pkt, is_a).and_then(|k| rst_cache.get(&k)))
-}
-
-#[cfg(test)]
-pub fn observe_rst_if_enabled(
-    send_rst: bool, rst_cache: &mut RstMetaCache, frame: &[u8], observe_rst_dir: Option<bool>,
-) -> Option<RstFlowMeta> {
-    if !(send_rst || cfg!(feature = "rpc")) {
-        return None;
-    }
-    observe_rst_dir.and_then(|is_a| rst_cache.observe_frame(frame, is_a).and_then(|k| rst_cache.get(&k)))
+    let (_, dst_mac) = ethernet_addresses(frame.first_chunk()?);
+    let key = rst_cache.observe_parsed(dst_mac, pkt, ingress_is_a)?;
+    rst_cache.get(&key)
 }
 
 #[cfg(test)]

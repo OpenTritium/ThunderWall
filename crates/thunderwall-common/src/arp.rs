@@ -3,14 +3,14 @@
 use core::mem::{align_of, size_of};
 use core::net::Ipv4Addr;
 
-use crate::{EtherType, wire::ARP_IPV4_LEN};
+use crate::{EtherType, MacAddr, wire::ARP_IPV4_LEN};
 
 /// Decoded Ethernet/`IPv4` `ARP` summary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArpInfo {
     pub sender_ip: Ipv4Addr,
     pub target_ip: Ipv4Addr,
-    pub sender_mac: [u8; 6],
+    pub sender_mac: MacAddr,
     /// Outermost VLAN ID (`0` when untagged).
     pub vlan_id: u16,
     pub op: u16,
@@ -28,7 +28,7 @@ impl ArpInfo {
         Some(Self {
             sender_ip: Ipv4Addr::new(b[14], b[15], b[16], b[17]),
             target_ip: Ipv4Addr::new(b[24], b[25], b[26], b[27]),
-            sender_mac: [b[8], b[9], b[10], b[11], b[12], b[13]],
+            sender_mac: MacAddr::new(b[8], b[9], b[10], b[11], b[12], b[13]),
             vlan_id,
             op: u16::from_be_bytes([b[6], b[7]]),
         })
@@ -39,7 +39,7 @@ impl ArpInfo {
         ArpSummaryEvent {
             sender_ip: self.sender_ip.octets(),
             target_ip: self.target_ip.octets(),
-            sender_mac: self.sender_mac,
+            sender_mac: self.sender_mac.octets(),
             vlan_id: self.vlan_id,
             op: self.op,
             reserved: 0,
@@ -66,7 +66,7 @@ impl ArpSummaryEvent {
         ArpInfo {
             sender_ip: self.sender_ip.into(),
             target_ip: self.target_ip.into(),
-            sender_mac: self.sender_mac,
+            sender_mac: MacAddr::from_octets(self.sender_mac),
             vlan_id: self.vlan_id,
             op: self.op,
         }
@@ -83,7 +83,8 @@ mod tests {
         let arp = ArpInfo::from_header(&header, 42).unwrap();
         assert_eq!(arp.sender_ip, Ipv4Addr::new(192, 0, 2, 7));
         assert_eq!(arp.target_ip, Ipv4Addr::new(192, 0, 2, 9));
-        assert_eq!(arp.sender_mac, [2, 0, 0, 0, 0, 1]);
+        assert_eq!(arp.sender_mac, MacAddr::new(2, 0, 0, 0, 0, 1));
+        assert_eq!(arp.to_wire().sender_mac, [2, 0, 0, 0, 0, 1]);
         assert_eq!(arp.op, 2);
         assert_eq!(arp.vlan_id, 42);
         assert_eq!(arp.to_wire().decode(), arp);

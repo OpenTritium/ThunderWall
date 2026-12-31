@@ -6,7 +6,7 @@
 use thunderwall_api::OverrideTarget;
 use thunderwall_common::checksum::ones_complement_checksum;
 use thunderwall_common::wire::{IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, TCP_MIN_HDR_LEN, VLAN_HDR_LEN};
-use thunderwall_common::{CanonicalFlowKey, EtherType, IpAddrPair, IpProto, PacketMeta, TcpFlags, VlanId};
+use thunderwall_common::{CanonicalFlowKey, EtherType, IpAddrPair, IpProto, MacAddr, PacketMeta, TcpFlags, VlanId};
 use thunderwall_dpi::FixedLruMap;
 use thunderwall_io::parse::{L4Header, ParsedIp};
 #[cfg(test)]
@@ -16,7 +16,8 @@ use thunderwall_io::parse::{ParsedFrame, parse_frame};
 /// on the `iface_b` side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RstFlowMeta {
-    pub eth_a_to_b: [u8; 12],
+    pub a_mac: MacAddr,
+    pub b_mac: MacAddr,
     pub a_to_b: PacketMeta,
     pub a_next_seq: u32,
     pub b_next_seq: u32,
@@ -39,19 +40,17 @@ impl RstMetaCache {
     /// Ignores non-TCP, malformed, fragmented, or bad-checksum frames.
     #[cfg(test)]
     pub fn observe_frame(&mut self, frame: &[u8], ingress_is_a: bool) -> Option<CanonicalFlowKey> {
-        let eth_addrs = frame.first_chunk::<12>()?;
+        let (_, dst_mac) = thunderwall_common::wire::ethernet_addresses(frame.first_chunk()?);
         let ParsedFrame::Ip(pkt) = parse_frame(frame).ok()? else {
             return None;
         };
-        self.observe_parsed(eth_addrs, &pkt, ingress_is_a)
+        self.observe_parsed(dst_mac, &pkt, ingress_is_a)
     }
 
-    /// Updates bidirectional TCP metadata from an already-parsed [`ParsedIp`] and the outer
-    /// 12-byte `(dst_mac, src_mac)` Ethernet address pair without re-parsing the frame.
-    ///
+    /// Updates TCP metadata using the source MAC in `pkt` and the destination in the same Ethernet header.
     /// Ignores non-TCP, fragmented, bad-checksum, or tunneled packets.
     pub fn observe_parsed(
-        &mut self, eth_addrs: &[u8; 12], pkt: &ParsedIp<'_>, ingress_is_a: bool,
+        &mut self, dst_mac: MacAddr, pkt: &ParsedIp<'_>, ingress_is_a: bool,
     ) -> Option<CanonicalFlowKey> {
         let map = self.entries.as_mut()?;
         if pkt.ip_proto != IpProto::TCP || pkt.is_fragment() || !pkt.csum_valid || pkt.tunnel.is_some() {
@@ -82,14 +81,12 @@ impl RstMetaCache {
             return Some(key);
         }
 
-        let mut eth_a_to_b = *eth_addrs;
-        if !ingress_is_a {
-            eth_a_to_b.rotate_left(6);
-        }
+        let (a_mac, b_mac) = if ingress_is_a { (pkt.src_mac, dst_mac) } else { (dst_mac, pkt.src_mac) };
         let (a_next_seq, b_next_seq) =
             if ingress_is_a { (next_seq, peer_ack.unwrap_or(0)) } else { (peer_ack.unwrap_or(0), next_seq) };
         let meta = RstFlowMeta {
-            eth_a_to_b,
+            a_mac,
+            b_mac,
             a_to_b: PacketMeta::from_flow(&key, pkt.is_forward == ingress_is_a),
             a_next_seq,
             b_next_seq,
@@ -138,9 +135,9 @@ fn matches_target(key: &CanonicalFlowKey, target: &OverrideTarget) -> bool {
     }
 }
 
-struct RstFrameSpec<'a> {
-    dst_mac: &'a [u8],
-    src_mac: &'a [u8],
+struct RstFrameSpec {
+    dst_mac: MacAddr,
+    src_mac: MacAddr,
     packet: PacketMeta,
     seq: u32,
     ack: u32,
@@ -155,8 +152,8 @@ pub fn build_tcp_rst_pair(meta: &RstFlowMeta) -> ([u8; 80], usize, [u8; 80], usi
     let len_b = write_rst_frame(
         &mut to_b,
         &RstFrameSpec {
-            dst_mac: &meta.eth_a_to_b[0..6],
-            src_mac: &meta.eth_a_to_b[6..12],
+            dst_mac: meta.b_mac,
+            src_mac: meta.a_mac,
             packet: meta.a_to_b,
             seq: meta.a_next_seq,
             ack: meta.b_next_seq,
@@ -167,8 +164,8 @@ pub fn build_tcp_rst_pair(meta: &RstFlowMeta) -> ([u8; 80], usize, [u8; 80], usi
     let len_a = write_rst_frame(
         &mut to_a,
         &RstFrameSpec {
-            dst_mac: &meta.eth_a_to_b[6..12],
-            src_mac: &meta.eth_a_to_b[0..6],
+            dst_mac: meta.a_mac,
+            src_mac: meta.b_mac,
             packet: meta.a_to_b.reversed(),
             seq: meta.b_next_seq,
             ack: meta.a_next_seq,
@@ -177,13 +174,13 @@ pub fn build_tcp_rst_pair(meta: &RstFlowMeta) -> ([u8; 80], usize, [u8; 80], usi
     (to_b, len_b, to_a, len_a)
 }
 
-fn write_rst_frame(buf: &mut [u8; 80], spec: &RstFrameSpec<'_>) -> usize {
+fn write_rst_frame(buf: &mut [u8; 80], spec: &RstFrameSpec) -> usize {
     let (ethertype, header_len) = match spec.packet.ips {
         IpAddrPair::V4(..) => (EtherType::IPV4, IPV4_MIN_HDR_LEN),
         IpAddrPair::V6(..) => (EtherType::IPV6, IPV6_HDR_LEN),
     };
-    buf[0..6].copy_from_slice(spec.dst_mac);
-    buf[6..12].copy_from_slice(spec.src_mac);
+    buf[0..6].copy_from_slice(&spec.dst_mac.octets());
+    buf[6..12].copy_from_slice(&spec.src_mac.octets());
     let mut off = 12usize;
     if spec.packet.vlan_id != VlanId::UNTAGGED.raw() {
         buf[off..off + 2].copy_from_slice(&EtherType::VLAN.to_be_bytes());
@@ -359,6 +356,9 @@ mod tests {
             assert_eq!(rev_ack, 1005);
             assert_eq!(pb.vlan_id.raw(), vlan.unwrap_or(0));
             assert_eq!(pa.vlan_id.raw(), vlan.unwrap_or(0));
+            assert_eq!(meta.a_mac, MacAddr::new(0x52, 0x54, 0, 0, 1, 1));
+            assert_eq!(meta.b_mac, MacAddr::new(0x52, 0x54, 0, 0, 1, 2));
+            assert_eq!(&to_b[..12], &sample[..12]);
             assert_eq!(&to_a[0..6], &to_b[6..12]);
             assert_eq!(&to_a[6..12], &to_b[0..6]);
         }
@@ -377,6 +377,11 @@ mod tests {
             panic!("expected ip");
         };
         assert!(pb.csum_valid && pa.csum_valid);
+        assert_eq!(meta6.a_mac, MacAddr::new(0xaa, 0xbb, 0xcc, 0xdd, 0xee, 2));
+        assert_eq!(meta6.b_mac, MacAddr::new(0xaa, 0xbb, 0xcc, 0xdd, 0xee, 1));
+        assert_eq!(&to_a[..12], &s6[..12]);
+        assert_eq!(pb.src_mac, meta6.a_mac);
+        assert_eq!(pa.src_mac, meta6.b_mac);
         assert_eq!(pb.ip_version(), IpVersion::V6);
         let L4Header::Tcp { seq: fwd_seq, ack: fwd_ack, .. } = pb.l4 else {
             panic!("expected tcp");

@@ -61,13 +61,16 @@ fn parse_trace_packets_flag_matches_only_one() {
 
 #[test]
 fn observe_rst_gated_by_send_rst_or_rpc_feature() {
+    use thunderwall_io::parse::{ParsedFrame, parse_frame};
+
     let frame = build_valid_tcp_v4_frame();
+    let ParsedFrame::Ip(pkt) = parse_frame(&frame).unwrap() else { panic!("expected IP packet") };
     let mut cache_disabled = RstMetaCache::new(16);
-    let disabled = observe_rst_if_enabled(false, &mut cache_disabled, &frame, Some(true));
+    let disabled = observe_rst_if_enabled(false, &mut cache_disabled, &frame, &pkt, true);
     assert_eq!(disabled.is_some(), cfg!(feature = "rpc"));
 
     let mut cache_enabled = RstMetaCache::new(16);
-    let enabled = observe_rst_if_enabled(true, &mut cache_enabled, &frame, Some(true));
+    let enabled = observe_rst_if_enabled(true, &mut cache_enabled, &frame, &pkt, true);
     assert!(enabled.is_some());
 }
 

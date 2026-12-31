@@ -441,7 +441,7 @@ fn ethernet_view_keeps_outer_vid_and_borrows_the_exact_payload() {
     assert_eq!(parse_eth_header(&frame[..payload_start - 1]).unwrap_err(), ParseError::TruncatedVlan);
     frame.extend_from_slice(b"short L3");
     let header = parse_eth_header(&frame).unwrap();
-    assert_eq!(header.src_mac, [0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb]);
+    assert_eq!(header.src_mac, MacAddr::new(0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb));
     assert_eq!(header.vlan_id.raw(), 0x123);
     assert_eq!(header.ethertype, EtherType::IPV6);
     assert_eq!(header.payload, b"short L3");
@@ -522,7 +522,7 @@ fn arp_parsing_with_padding_and_malformed() {
     };
     assert_eq!(arp.vlan_id, 7);
     assert_eq!(arp.op, 1);
-    assert_eq!(arp.sender_mac, [0xde, 0xad, 0xbe, 0xef, 0x00, 0x01]);
+    assert_eq!(arp.sender_mac, MacAddr::new(0xde, 0xad, 0xbe, 0xef, 0x00, 0x01));
     assert_eq!(arp.sender_ip.octets(), [192, 168, 1, 5]);
     assert_eq!(arp.target_ip.octets(), [192, 168, 1, 1]);
 
@@ -864,10 +864,10 @@ fn build_gre_packet(
     out
 }
 
-fn wrap_eth(src_mac: [u8; 6], vlans: &[(u16, u16)], ethertype: u16, payload: &[u8]) -> Vec<u8> {
+fn wrap_eth(src_mac: MacAddr, vlans: &[(u16, u16)], ethertype: u16, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::new();
     frame.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
-    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&src_mac.octets());
     for &(tpid, vid) in vlans {
         frame.extend_from_slice(&tpid.to_be_bytes());
         frame.extend_from_slice(&vid.to_be_bytes());
@@ -899,11 +899,11 @@ fn ipv6_tcp_bytes(
 fn parses_src_mac_hop_limit_tcp_window_and_options() {
     let opts = [2, 4, 0x05, 0xb4, 4, 2, 1, 3, 3, 7, 0, 0];
     let v4_pkt = ipv4_tcp_bytes([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), (55555, 443), TcpFlags::SYN, &opts, &[]);
-    let f4 = wrap_eth([0x52, 0x54, 0x00, 0x00, 0x00, 0x01], &[], EtherType::IPV4.raw(), &v4_pkt);
+    let f4 = wrap_eth(MacAddr::new(0x52, 0x54, 0x00, 0x00, 0x00, 0x01), &[], EtherType::IPV4.raw(), &v4_pkt);
     let ParsedFrame::Ip(p4) = parse_frame(&f4).unwrap() else {
         panic!("expected IPv4");
     };
-    assert_eq!(p4.src_mac, [0x52, 0x54, 0x00, 0x00, 0x00, 0x01]);
+    assert_eq!(p4.src_mac, MacAddr::new(0x52, 0x54, 0x00, 0x00, 0x00, 0x01));
     assert_eq!(p4.hop_limit, 64);
     let L4Header::Tcp { window, options, .. } = p4.l4 else {
         panic!("expected TCP header");
@@ -915,12 +915,12 @@ fn parses_src_mac_hop_limit_tcp_window_and_options() {
     let src6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     let dst6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
     let v6_pkt = ipv6_tcp_bytes(src6, dst6, (44444, 80), TcpFlags::SYN, &opts, &[]);
-    let mut f6 = wrap_eth([0x52, 0x54, 0x00, 0x00, 0x00, 0x02], &[], EtherType::IPV6.raw(), &v6_pkt);
+    let mut f6 = wrap_eth(MacAddr::new(0x52, 0x54, 0x00, 0x00, 0x00, 0x02), &[], EtherType::IPV6.raw(), &v6_pkt);
     f6[14 + 7] = 255;
     let ParsedFrame::Ip(p6) = parse_frame(&f6).unwrap() else {
         panic!("expected IPv6");
     };
-    assert_eq!(p6.src_mac, [0x52, 0x54, 0x00, 0x00, 0x00, 0x02]);
+    assert_eq!(p6.src_mac, MacAddr::new(0x52, 0x54, 0x00, 0x00, 0x00, 0x02));
     assert_eq!(p6.hop_limit, 255);
     let L4Header::Tcp { window, options, .. } = p6.l4 else {
         panic!("expected TCP header");
@@ -941,7 +941,7 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
     // Plain GRE
     let gre_plain = build_gre_packet(0, 0, EtherType::IPV4.raw(), None, None, false, false, &inner_v4);
     let outer = build_ipv4_pkt(outer_src, outer_dst, IpProto::GRE.raw(), &gre_plain);
-    let frame = wrap_eth([0xaa, 0, 0, 0, 0, 1], &[], EtherType::IPV4.raw(), &outer);
+    let frame = wrap_eth(MacAddr::new(0xaa, 0, 0, 0, 0, 1), &[], EtherType::IPV4.raw(), &outer);
     let ParsedFrame::Ip(p) = parse_frame(&frame).unwrap() else {
         panic!("expected GRE inner IP");
     };
@@ -959,7 +959,7 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
     // GRE with C+K+S (valid checksum) and bad checksum
     let gre_cks = build_gre_packet(0, 0, EtherType::IPV4.raw(), Some(42), Some(7), true, false, &inner_v4);
     let f_cks = wrap_eth(
-        [0xaa, 0, 0, 0, 0, 1],
+        MacAddr::new(0xaa, 0, 0, 0, 0, 1),
         &[],
         EtherType::IPV4.raw(),
         &build_ipv4_pkt(outer_src, outer_dst, IpProto::GRE.raw(), &gre_cks),
@@ -972,7 +972,7 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
 
     let gre_bad = build_gre_packet(0, 0, EtherType::IPV4.raw(), Some(42), Some(7), true, true, &inner_v4);
     let f_bad = wrap_eth(
-        [0xaa, 0, 0, 0, 0, 1],
+        MacAddr::new(0xaa, 0, 0, 0, 0, 1),
         &[],
         EtherType::IPV4.raw(),
         &build_ipv4_pkt(outer_src, outer_dst, IpProto::GRE.raw(), &gre_bad),
@@ -984,14 +984,14 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
 
     // GRETAP (0x6558) with inner VLAN updates src_mac
     let inner_eth = wrap_eth(
-        [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02],
+        MacAddr::new(0xde, 0xad, 0xbe, 0xef, 0x01, 0x02),
         &[(EtherType::VLAN.raw(), 55)],
         EtherType::IPV4.raw(),
         &inner_v4,
     );
     let gre_teb = build_gre_packet(0, 0, EtherType::TEB.raw(), Some(9), None, false, false, &inner_eth);
     let f_teb = wrap_eth(
-        [0xaa, 0, 0, 0, 0, 1],
+        MacAddr::new(0xaa, 0, 0, 0, 0, 1),
         &[],
         EtherType::IPV4.raw(),
         &build_ipv4_pkt(outer_src, outer_dst, IpProto::GRE.raw(), &gre_teb),
@@ -1000,13 +1000,13 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
         panic!("expected GRETAP inner IP");
     };
     assert!(p_teb.csum_valid);
-    assert_eq!(p_teb.src_mac, [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]);
+    assert_eq!(p_teb.src_mac, MacAddr::new(0xde, 0xad, 0xbe, 0xef, 0x01, 0x02));
     assert_eq!(p_teb.vlan_id, VlanId::new(55).unwrap());
     assert_eq!(p_teb.tunnel.unwrap().gre_key, Some(9));
 
     // IPIP (4)
     let f_ipip = wrap_eth(
-        [0xaa, 0, 0, 0, 0, 1],
+        MacAddr::new(0xaa, 0, 0, 0, 0, 1),
         &[],
         EtherType::IPV4.raw(),
         &build_ipv4_pkt(outer_src, outer_dst, IpProto::IPIP.raw(), &inner_v4),
@@ -1033,7 +1033,7 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
     let dst6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
     let inner_v6 = ipv6_tcp_bytes(src6, dst6, (12345, 443), TcpFlags::ACK, &[], b"v6in");
     let f_6in4 = wrap_eth(
-        [0xaa, 0, 0, 0, 0, 1],
+        MacAddr::new(0xaa, 0, 0, 0, 0, 1),
         &[],
         EtherType::IPV4.raw(),
         &build_ipv4_pkt(outer_src, outer_dst, IpProto::IP6IP.raw(), &inner_v6),
@@ -1051,7 +1051,7 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
     let outer_src6 = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
     let outer_dst6 = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
     let f_6in6 = wrap_eth(
-        [0xaa, 0, 0, 0, 0, 1],
+        MacAddr::new(0xaa, 0, 0, 0, 0, 1),
         &[],
         EtherType::IPV6.raw(),
         &build_ipv6_pkt(outer_src6, outer_dst6, IpProto::IP6IP.raw(), &inner_v6),
@@ -1073,7 +1073,7 @@ fn two_nested_tunnel_layers_preserve_outer_metadata() {
     let gre = build_gre_packet(0, 0, EtherType::IPV4.raw(), Some(77), None, false, false, &inner);
     let mid_ip = build_ipv4_pkt([10, 2, 0, 1].into(), [10, 2, 0, 2].into(), IpProto::GRE.raw(), &gre);
     let outer_ip = build_ipv4_pkt([10, 1, 0, 1].into(), [10, 1, 0, 2].into(), IpProto::IPIP.raw(), &mid_ip);
-    let f2 = wrap_eth([0; 6], &[], EtherType::IPV4.raw(), &outer_ip);
+    let f2 = wrap_eth(MacAddr::ZERO, &[], EtherType::IPV4.raw(), &outer_ip);
     let ParsedFrame::Ip(p2) = parse_frame(&f2).unwrap() else {
         panic!("expected 2-layer tunnel");
     };
@@ -1088,7 +1088,7 @@ fn two_nested_tunnel_layers_preserve_outer_metadata() {
     let mid_ipip = build_ipv4_pkt([10, 2, 0, 1].into(), [10, 2, 0, 2].into(), IpProto::IPIP.raw(), &inner);
     let outer_gre = build_gre_packet(0, 0, EtherType::IPV4.raw(), Some(88), None, false, false, &mid_ipip);
     let f2b = wrap_eth(
-        [0; 6],
+        MacAddr::ZERO,
         &[],
         EtherType::IPV4.raw(),
         &build_ipv4_pkt([10, 1, 0, 1].into(), [10, 1, 0, 2].into(), IpProto::GRE.raw(), &outer_gre),
@@ -1110,7 +1110,7 @@ fn three_nested_tunnel_layers_are_rejected() {
     let layer2 = build_ipv4_pkt([10, 2, 0, 1].into(), [10, 2, 0, 2].into(), IpProto::IPIP.raw(), &layer3);
     let layer1 = build_ipv4_pkt([10, 1, 0, 1].into(), [10, 1, 0, 2].into(), IpProto::IPIP.raw(), &layer2);
     assert_eq!(
-        parse_frame(&wrap_eth([0; 6], &[], EtherType::IPV4.raw(), &layer1)).unwrap_err(),
+        parse_frame(&wrap_eth(MacAddr::ZERO, &[], EtherType::IPV4.raw(), &layer1)).unwrap_err(),
         ParseError::TooManyTunnels
     );
 
@@ -1137,7 +1137,7 @@ fn three_nested_tunnel_layers_are_rejected() {
         &build_ipv4_pkt([10, 2, 0, 1].into(), [10, 2, 0, 2].into(), IpProto::GRE.raw(), &g2),
     );
     let g_frame = wrap_eth(
-        [0; 6],
+        MacAddr::ZERO,
         &[],
         EtherType::IPV4.raw(),
         &build_ipv4_pkt([10, 1, 0, 1].into(), [10, 1, 0, 2].into(), IpProto::GRE.raw(), &g1),
@@ -1149,7 +1149,7 @@ fn three_nested_tunnel_layers_are_rejected() {
 fn malformed_gre_and_fragmented_outer_tunnel_handled() {
     // Truncated GRE header (only 3 bytes)
     let f_trunc = wrap_eth(
-        [0; 6],
+        MacAddr::ZERO,
         &[],
         EtherType::IPV4.raw(),
         &build_ipv4_pkt([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), IpProto::GRE.raw(), &[0, 0, 0x08]),
@@ -1158,7 +1158,7 @@ fn malformed_gre_and_fragmented_outer_tunnel_handled() {
 
     // Non-zero version
     let f_ver = wrap_eth(
-        [0; 6],
+        MacAddr::ZERO,
         &[],
         EtherType::IPV4.raw(),
         &build_ipv4_pkt([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), IpProto::GRE.raw(), &[0, 1, 0x08, 0x00]),
@@ -1167,7 +1167,7 @@ fn malformed_gre_and_fragmented_outer_tunnel_handled() {
 
     // Routing / reserved bit set
     let f_r = wrap_eth(
-        [0; 6],
+        MacAddr::ZERO,
         &[],
         EtherType::IPV4.raw(),
         &build_ipv4_pkt([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), IpProto::GRE.raw(), &[0x40, 0, 0x08, 0x00]),
@@ -1176,7 +1176,7 @@ fn malformed_gre_and_fragmented_outer_tunnel_handled() {
 
     // Unsupported GRE protocol type
     let f_unsup = wrap_eth(
-        [0; 6],
+        MacAddr::ZERO,
         &[],
         EtherType::IPV4.raw(),
         &build_ipv4_pkt([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), IpProto::GRE.raw(), &[0, 0, 0x88, 0x47]),
@@ -1184,10 +1184,10 @@ fn malformed_gre_and_fragmented_outer_tunnel_handled() {
     assert_eq!(parse_frame(&f_unsup).unwrap_err(), ParseError::UnsupportedGreProtocol(0x8847));
 
     // GRETAP carrying non-IP (ARP) rejected fail-closed
-    let inner_arp = wrap_eth([0; 6], &[], EtherType::ARP.raw(), &[0u8; 28]);
+    let inner_arp = wrap_eth(MacAddr::ZERO, &[], EtherType::ARP.raw(), &[0u8; 28]);
     let gre_arp = build_gre_packet(0, 0, EtherType::TEB.raw(), None, None, false, false, &inner_arp);
     let f_gre_arp = wrap_eth(
-        [0; 6],
+        MacAddr::ZERO,
         &[],
         EtherType::IPV4.raw(),
         &build_ipv4_pkt([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), IpProto::GRE.raw(), &gre_arp),
@@ -1225,7 +1225,7 @@ fn parse_ip_packet_handles_v4_v6_partial_l4_csum_and_errors() {
     assert_eq!(partial.ip_version(), IpVersion::V4);
     assert_eq!(partial.src_port(), 51234);
     assert_eq!(partial.dst_port(), 443);
-    assert_eq!(partial.src_mac, [0; 6]);
+    assert_eq!(partial.src_mac, MacAddr::ZERO);
     assert_eq!(partial.vlan_id, VlanId::UNTAGGED);
 
     // Corrupt IPv4 header checksum: MUST remain invalid even with trust_l4_csum = true.

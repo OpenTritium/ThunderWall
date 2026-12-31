@@ -4,10 +4,10 @@ use std::fmt;
 
 use thunderwall_common::wire::{
     ARP_IPV4_LEN, ETH_HDR_LEN, FRAG_UNIT, IPV4_FRAG_OFFSET_MASK, IPV4_MF, MAX_IPV6_EXT_HEADERS, MAX_VLAN_TAGS,
-    VLAN_HDR_LEN,
+    VLAN_HDR_LEN, ethernet_addresses,
 };
 use thunderwall_common::{
-    ArpInfo, CanonicalFlowKey, EtherType, IpAddrPair, IpProto, IpVersion, NormFlags, TcpFlags, VlanId,
+    ArpInfo, CanonicalFlowKey, EtherType, IpAddrPair, IpProto, IpVersion, MacAddr, NormFlags, TcpFlags, VlanId,
 };
 
 /// Maximum nested L3 tunnel encapsulations (`GRE` / `IPIP` / `IPv6-in-IP`) allowed per frame.
@@ -75,8 +75,8 @@ pub struct TunnelMeta {
 pub struct ParsedIp<'a> {
     pub flow_key: CanonicalFlowKey,
     pub is_forward: bool,
-    /// Source MAC from outer Ethernet II (or inner Ethernet II for `GRETAP`).
-    pub src_mac: [u8; 6],
+    /// Source MAC of the innermost Ethernet II header, or [`MacAddr::ZERO`] for bare IP packets.
+    pub src_mac: MacAddr,
     /// Outermost `VLAN` ID ([`VlanId::UNTAGGED`] when untagged).
     pub vlan_id: VlanId,
     pub ip_proto: IpProto,
@@ -282,7 +282,7 @@ pub fn parse_ip_packet_with_l4_csum(ip: &[u8], trust_l4_csum: bool) -> Result<Pa
         6 => EtherType::IPV6,
         other => return Err(ParseError::InvalidIpv4Version(other)),
     };
-    parse_ip_bounded([0; 6], VlanId::UNTAGGED, ethertype, ip, trust_l4_csum)
+    parse_ip_bounded(MacAddr::ZERO, VlanId::UNTAGGED, ethertype, ip, trust_l4_csum)
 }
 
 mod ip;
@@ -294,7 +294,7 @@ pub use ip::{Ipv6Fragment, find_ipv6_fragment};
 /// Ethernet header after a bounded VLAN walk, with the original payload borrowed in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EthHeader<'a> {
-    pub src_mac: [u8; 6],
+    pub src_mac: MacAddr,
     /// The outermost tag supplies the flow key, including on `QinQ` frames.
     pub vlan_id: VlanId,
     pub ethertype: EtherType,
@@ -309,13 +309,9 @@ pub struct EthHeader<'a> {
 /// if the stack exceeds [`MAX_VLAN_TAGS`].
 #[inline]
 pub fn parse_eth_header(frame: &[u8]) -> Result<EthHeader<'_>, ParseError> {
-    if frame.len() < ETH_HDR_LEN {
-        return Err(ParseError::TruncatedEthernet);
-    }
-
-    let mut src_mac = [0u8; 6];
-    src_mac.copy_from_slice(&frame[6..12]);
-    let mut ethertype = EtherType::from_be_bytes([frame[12], frame[13]]);
+    let header = frame.first_chunk::<ETH_HDR_LEN>().ok_or(ParseError::TruncatedEthernet)?;
+    let (src_mac, _) = ethernet_addresses(header);
+    let mut ethertype = EtherType::from_be_bytes([header[12], header[13]]);
     let mut offset = ETH_HDR_LEN;
     let mut vlan_id = VlanId::UNTAGGED;
     let mut vlan_count = 0usize;

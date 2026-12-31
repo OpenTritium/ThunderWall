@@ -14,7 +14,7 @@ use std::net::Ipv4Addr;
 use std::process::ExitCode;
 
 use thunderwall_common::{
-    EtherType, IpProto,
+    EtherType, IpProto, MacAddr,
     checksum::{ipv4_pseudo_sum, ones_complement_checksum},
     wire::{ETH_HDR_LEN, IPV4_MIN_HDR_LEN, UDP_HDR_LEN},
 };
@@ -24,8 +24,8 @@ use thunderwall_dpi::{
     parse_tls_client_hello_buffered,
 };
 
-const SRC_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x01, 0x01];
-const DST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x01, 0x02];
+const SRC_MAC: MacAddr = MacAddr::new(0x52, 0x54, 0x00, 0x00, 0x01, 0x01);
+const DST_MAC: MacAddr = MacAddr::new(0x52, 0x54, 0x00, 0x00, 0x01, 0x02);
 const QUIC_DST_PORT: u16 = 443;
 const DEFAULT_DCID: [u8; 8] = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
 const INITIAL_PN: u64 = 0;
@@ -296,7 +296,7 @@ fn build_eth_ipv4_udp(
 }
 
 fn build_eth_ipv4_udp_macs(
-    src_mac: [u8; 6], dst_mac: [u8; 6], src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16,
+    src_mac: MacAddr, dst_mac: MacAddr, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16,
     payload: &[u8],
 ) -> Result<Vec<u8>, String> {
     let udp_len =
@@ -305,8 +305,8 @@ fn build_eth_ipv4_udp_macs(
         .map_err(|_| "IPv4 packet exceeds u16 length".to_owned())?;
 
     let mut frame = Vec::with_capacity(ETH_HDR_LEN + usize::from(ip_len));
-    frame.extend_from_slice(&dst_mac);
-    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&dst_mac.octets());
+    frame.extend_from_slice(&src_mac.octets());
     frame.extend_from_slice(&EtherType::IPV4.to_be_bytes());
 
     let mut ip = [0u8; IPV4_MIN_HDR_LEN];

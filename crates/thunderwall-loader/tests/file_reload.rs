@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::time::Duration;
 use thunderwall_api::Stage0Patch;
-use thunderwall_common::IpCidr;
+use thunderwall_common::{IpCidr, MacAddr};
 
 use tempfile::TempDir;
 use thunderwall_common::PacketMeta;
@@ -424,7 +424,7 @@ fn build_udp_eth(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, payload: &[u8])
     build_ipv4_l4(src, dst, 17, &mut udp)
 }
 
-fn build_ipv6_ndp_eth(src_mac: [u8; 6], hop_limit: u8, icmpv6: &[u8]) -> Vec<u8> {
+fn build_ipv6_ndp_eth(src_mac: MacAddr, hop_limit: u8, icmpv6: &[u8]) -> Vec<u8> {
     let src_ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     let dst_ip = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
     let mut msg = icmpv6.to_vec();
@@ -439,7 +439,7 @@ fn build_ipv6_ndp_eth(src_mac: [u8; 6], hop_limit: u8, icmpv6: &[u8]) -> Vec<u8>
 
     let mut frame = Vec::with_capacity(14 + 40 + msg.len());
     frame.extend_from_slice(&[0x33, 0x33, 0, 0, 0, 1]);
-    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&src_mac.octets());
     frame.extend_from_slice(&0x86ddu16.to_be_bytes());
     frame.extend_from_slice(&[0x60, 0, 0, 0]);
     frame.extend_from_slice(&(msg.len() as u16).to_be_bytes());
@@ -482,9 +482,9 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
         53,
         b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01",
     );
-    let benign_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
+    let benign_mac = MacAddr::new(0x52, 0x54, 0x00, 0x00, 0x00, 0x01);
     let mut benign_ra = vec![134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
-    benign_ra.extend_from_slice(&benign_mac);
+    benign_ra.extend_from_slice(&benign_mac.octets());
     let benign_ndp = build_ipv6_ndp_eth(benign_mac, 255, &benign_ra);
     let benign_tls = build_tcp_eth(client, server, 50003, 443, b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00");
 
@@ -509,7 +509,7 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
         53,
         b"\xde\xad\xbe\xef\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x01\x02\x03\x04",
     );
-    let attack_ndp_spoof = build_ipv6_ndp_eth([0xde, 0xad, 0xbe, 0xef, 0x00, 0x99], 255, &benign_ra);
+    let attack_ndp_spoof = build_ipv6_ndp_eth(MacAddr::new(0xde, 0xad, 0xbe, 0xef, 0x00, 0x99), 255, &benign_ra);
     let gre_inner = build_tcp_eth(client, server, 51004, 80, b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n");
     let mut gre_payload = vec![0x00, 0x00, 0x08, 0x00];
     gre_payload.extend_from_slice(&gre_inner[14..]);
@@ -627,9 +627,9 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
     let benign_tls = build_tcp_eth(client, server, 50003, 443, b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00");
     let benign_time_sync = build_udp_eth(client, [129, 6, 15, 28].into(), 50004, 123, &[0x1b; 48]);
     let benign_icmp = build_icmp_eth(client, server);
-    let benign_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
+    let benign_mac = MacAddr::new(0x52, 0x54, 0x00, 0x00, 0x00, 0x01);
     let mut benign_ra = vec![134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
-    benign_ra.extend_from_slice(&benign_mac);
+    benign_ra.extend_from_slice(&benign_mac.octets());
     let benign_ndp = build_ipv6_ndp_eth(benign_mac, 255, &benign_ra);
 
     let mut p_shadow = InspectionPipeline::new(shadow.snapshot, &PipelineConfig::default());
@@ -692,7 +692,7 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
         53,
         b"\xde\xad\xbe\xef\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x01\x02\x03\x04",
     );
-    let attack_ndp_spoof = build_ipv6_ndp_eth([0xde, 0xad, 0xbe, 0xef, 0x00, 0x99], 255, &benign_ra);
+    let attack_ndp_spoof = build_ipv6_ndp_eth(MacAddr::new(0xde, 0xad, 0xbe, 0xef, 0x00, 0x99), 255, &benign_ra);
     let gre_inner = build_tcp_eth(client, server, 51004, 80, b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n");
     let mut gre_payload = vec![0x00, 0x00, 0x08, 0x00];
     gre_payload.extend_from_slice(&gre_inner[14..]);

@@ -4,7 +4,7 @@ pub mod support;
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use support::{client_hello_record, internet_checksum};
-use thunderwall_common::{CanonicalFlowKey, PortRange};
+use thunderwall_common::{CanonicalFlowKey, MacAddr, PortRange};
 use thunderwall_engine::{
     FlowInvalidation, InspectionPipeline, NormalizationConfig, PacketVerdict, PipelineConfig, PipelineReport,
 };
@@ -769,7 +769,7 @@ fn tcp_syn_frame_with_opts(
 }
 
 fn ipv6_icmpv6_frame(
-    src_mac: [u8; 6], src_ip: Ipv6Addr, dst_ip: Ipv6Addr, hop_limit: u8, mut icmp_msg: Vec<u8>,
+    src_mac: MacAddr, src_ip: Ipv6Addr, dst_ip: Ipv6Addr, hop_limit: u8, mut icmp_msg: Vec<u8>,
 ) -> Vec<u8> {
     icmp_msg[2] = 0;
     icmp_msg[3] = 0;
@@ -785,7 +785,7 @@ fn ipv6_icmpv6_frame(
 
     let mut f = Vec::new();
     f.extend_from_slice(&[0x33, 0x33, 0, 0, 0, 1]);
-    f.extend_from_slice(&src_mac);
+    f.extend_from_slice(&src_mac.octets());
     f.extend_from_slice(&0x86DDu16.to_be_bytes());
     f.extend_from_slice(&[0x60, 0, 0, 0]);
     f.extend_from_slice(&(icmp_msg.len() as u16).to_be_bytes());
@@ -972,8 +972,8 @@ fn ja4t_syn_drop_priority_inversion_guard_negation_dataset_and_flood_skip() {
 
 #[test]
 fn ndp_rogue_ra_mac_spoof_slaac_rdnss_target_ip_and_redirect() {
-    let auth_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
-    let rogue_mac = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x99];
+    let auth_mac = MacAddr::new(0x52, 0x54, 0xab, 0xcd, 0xef, 0x01);
+    let rogue_mac = MacAddr::new(0xde, 0xad, 0xbe, 0xef, 0x00, 0x99);
     let router_ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     let all_nodes = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
     let target_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x55];
@@ -995,14 +995,14 @@ fn ndp_rogue_ra_mac_spoof_slaac_rdnss_target_ip_and_redirect() {
     let mut p = pipeline(&[
         rule_v6(10, "bad-ndp", "ndp.present && !ndp.valid_proto"),
         rule_v6(20, "mac-spoof", "ndp.mac_mismatch"),
-        rule_v6(30, "rogue-ra", "ndp.type == 'RA' && ndp.link_mac != '52:54:00:00:00:01'"),
+        rule_v6(30, "rogue-ra", "ndp.type == 'RA' && ndp.link_mac != '52:54:Ab:cD:EF:01'"),
         rule_v6(40, "redir-ll", "ndp.type == 'REDIRECT' && ndp.target_ip in ['fe80::/64']"),
         rule_v6(50, "drop-rdnss", "ndp.has_slaac && ndp.has_rdnss"),
     ]);
     let mut rep = PipelineReport::default();
 
     let mut auth_ra = vec![134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
-    auth_ra.extend_from_slice(&auth_mac);
+    auth_ra.extend_from_slice(&auth_mac.octets());
     assert_eq!(
         p.inspect_frame(&ipv6_icmpv6_frame(auth_mac, router_ip, all_nodes, 255, auth_ra.clone()), 10, &mut rep)
             .verdict(),
@@ -1011,7 +1011,7 @@ fn ndp_rogue_ra_mac_spoof_slaac_rdnss_target_ip_and_redirect() {
 
     // Rogue RA (different MAC)
     let mut rogue_ra = vec![134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
-    rogue_ra.extend_from_slice(&rogue_mac);
+    rogue_ra.extend_from_slice(&rogue_mac.octets());
     assert_eq!(
         p.inspect_frame(&ipv6_icmpv6_frame(rogue_mac, router_ip, all_nodes, 255, rogue_ra), 10, &mut rep).verdict(),
         PacketVerdict::Drop
@@ -1035,7 +1035,7 @@ fn ndp_rogue_ra_mac_spoof_slaac_rdnss_target_ip_and_redirect() {
     redir.extend_from_slice(&target_ll);
     redir.extend_from_slice(&dns_ip);
     redir.extend_from_slice(&[2, 1]);
-    redir.extend_from_slice(&auth_mac);
+    redir.extend_from_slice(&auth_mac.octets());
     assert_eq!(
         p.inspect_frame(&ipv6_icmpv6_frame(auth_mac, router_ip, all_nodes, 255, redir), 10, &mut rep).verdict(),
         PacketVerdict::Drop
@@ -1043,7 +1043,7 @@ fn ndp_rogue_ra_mac_spoof_slaac_rdnss_target_ip_and_redirect() {
 
     // RA with SLAAC + RDNSS dropped
     let mut slaac_rdnss = vec![134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
-    slaac_rdnss.extend_from_slice(&auth_mac);
+    slaac_rdnss.extend_from_slice(&auth_mac.octets());
     let mut pio = [0u8; 32];
     pio[0] = 3;
     pio[1] = 4;
