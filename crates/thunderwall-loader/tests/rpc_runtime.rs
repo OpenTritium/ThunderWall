@@ -3,7 +3,7 @@
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use buffa::EnumValue;
 use thunderwall_api::{
@@ -28,17 +28,6 @@ use thunderwall_loader::rpc_runtime::{
 fn make_hook(timeout: Duration) -> (ChannelControlHook, mpsc::Receiver<ControlCmd>) {
     let (tx, rx) = mpsc::sync_channel(DEFAULT_CMD_QUEUE_CAPACITY);
     (ChannelControlHook::new(tx, timeout), rx)
-}
-
-fn temp_socket_path(label: &str) -> std::path::PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock after epoch")
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "tw-loader-rpc-{label}-{}-{nonce}.sock",
-        std::process::id()
-    ))
 }
 
 fn override_req(
@@ -878,7 +867,8 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
     }));
 
     // Pre-create a stale file to confirm startup replaces it cleanly.
-    let socket_path = temp_socket_path("lifecycle");
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let socket_path = temp_dir.path().join("control.sock");
     std::fs::write(&socket_path, b"stale").expect("write stale file");
 
     let handle = spawn_rpc_runtime(

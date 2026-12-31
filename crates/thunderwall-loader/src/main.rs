@@ -76,27 +76,31 @@ const TELEMETRY_RING_CAPACITY: usize = 1024;
 const STATS_TRACKER_CAPACITY: usize = 16_384;
 const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
 
-static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
-    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
 }
 
-fn install_shutdown_handlers() -> std::io::Result<()> {
-    // SAFETY: `libc::sigaction` is plain-old-data and zero-initialization is valid.
-    let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
-    sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
-    sa.sa_flags = 0;
-    // SAFETY: `sa.sa_mask` is uniquely owned and valid for `sigemptyset`.
-    if unsafe { libc::sigemptyset(&raw mut sa.sa_mask) } != 0 {
-        return Err(std::io::Error::last_os_error());
+fn register_shutdown_signals(
+    shutdown: &Arc<AtomicBool>,
+    signals: &[libc::c_int],
+) -> std::io::Result<Vec<signal_hook::SigId>> {
+    let mut ids = Vec::with_capacity(signals.len());
+    for &sig in signals {
+        ids.push(signal_hook::flag::register(sig, Arc::clone(shutdown))?);
     }
-    for sig in [libc::SIGTERM, libc::SIGINT] {
-        // SAFETY: `sa` registers an async-signal-safe handler with an initialized mask.
-        if unsafe { libc::sigaction(sig, &raw const sa, std::ptr::null_mut()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
+    Ok(ids)
+}
+
+fn install_shutdown_handlers(shutdown: &Arc<AtomicBool>) -> std::io::Result<()> {
+    let _ = register_shutdown_signals(
+        shutdown,
+        &[signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT],
+    )?;
     Ok(())
 }
 
@@ -227,7 +231,7 @@ fn restore_promisc_guard(iface: &str, guard: Option<PromiscGuard>) {
     if let Some(guard) = guard
         && let Err(err) = guard.restore()
     {
-        eprintln!("WARN promisc restore iface={iface} err={err}");
+        tracing::warn!(iface, %err, "WARN promisc restore");
     }
 }
 
@@ -255,7 +259,7 @@ fn attach_and_pin(
                 return Ok(pin);
             }
             Err(err) => {
-                eprintln!("WARN XDP_LINK iface={iface} stale_pin_err={err}");
+                tracing::warn!(iface, stale_pin_err = %err, "WARN XDP_LINK");
                 let _ = std::fs::remove_file(&pin);
             }
         }
@@ -757,6 +761,7 @@ impl CoordinatorCtx {
 
 fn run_coordinator_loop(
     ctx: &mut CoordinatorCtx,
+    shutdown: &AtomicBool,
 ) -> Result<(&'static str, u64), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut last_ctrl_tick = Instant::now();
@@ -764,7 +769,7 @@ fn run_coordinator_loop(
     let mut arp_total = 0u64;
 
     let stop_reason = loop {
-        if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+        if shutdown.load(Ordering::Relaxed) {
             break "signal";
         }
         if let Some(secs) = ctx.max_seconds
@@ -775,8 +780,7 @@ fn run_coordinator_loop(
 
         while let Some(item) = ctx.live.arp_rb.next() {
             arp_total += 1;
-            println!("ARP_EVENT len={}", item.len());
-            let _ = std::io::Write::flush(&mut std::io::stdout());
+            tracing::info!(len = item.len(), "ARP_EVENT");
         }
 
         let tick_ns = clock_monotonic_ns()?;
@@ -802,7 +806,7 @@ fn run_coordinator_loop(
                 match reloader.poll() {
                     Ok(Some(event)) => ctx.control_ctx().apply_file_reload_event(event, now_sec),
                     Ok(None) => {}
-                    Err(err) => eprintln!("WARN WATCH_POLL err={err}"),
+                    Err(err) => tracing::warn!(%err, "WARN WATCH_POLL"),
                 }
                 last_watch_poll = Instant::now();
             }
@@ -819,7 +823,7 @@ fn run_coordinator_loop(
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
                 Ok(_) => {}
-                Err(err) => eprintln!("WARN RPC_OVERRIDE_REAP err={err}"),
+                Err(err) => tracing::warn!(%err, "WARN RPC_OVERRIDE_REAP"),
             }
             #[cfg(feature = "rpc")]
             if let Some(session) = ctx.rpc_session.as_mut() {
@@ -869,8 +873,10 @@ fn shutdown_and_cleanup(
         drop_total += w.counters.drop_packets.load(Ordering::Relaxed);
         match w.join.join() {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => eprintln!("WARN worker={} exit_err={err}", w.worker_id),
-            Err(_) => eprintln!("WARN worker={} panicked", w.worker_id),
+            Ok(Err(err)) => {
+                tracing::error!(worker = w.worker_id, exit_err = %err, "WARN worker exit error");
+            }
+            Err(_) => tracing::error!(worker = w.worker_id, "WARN worker panicked"),
         }
     }
 
@@ -935,7 +941,7 @@ fn load_syscall_evict(maps_dir: &Path) -> Option<SyscallEvictProg> {
             Some(prog)
         }
         Err(err) => {
-            eprintln!("WARN EVICT_PROG fallback=userspace err={err}");
+            tracing::warn!(fallback = "userspace", %err, "WARN EVICT_PROG");
             None
         }
     }
@@ -995,32 +1001,37 @@ fn load_cold_start_lkg(cfg: &Config) -> Result<InitialState, Box<dyn std::error:
             match load_lkg_file(&policy_path) {
                 Ok(lkg) => match PolicyCompiler::compile(&lkg.rules, lkg.default_action) {
                     Ok(snap) => {
-                        println!(
-                            "LKG_LOADED kind=policy version={} rules={}",
-                            lkg.version,
-                            snap.rule_count()
+                        tracing::info!(
+                            kind = "policy",
+                            version = %lkg.version,
+                            rules = snap.rule_count(),
+                            "LKG_LOADED"
                         );
-                        let _ = std::io::Write::flush(&mut std::io::stdout());
                         lkg_version = Some(lkg.version);
                         lkg_policy = Some(snap);
                     }
-                    Err(err) => eprintln!("WARN LKG_LOAD kind=policy compile_err={err}"),
+                    Err(err) => {
+                        tracing::warn!(kind = "policy", compile_err = %err, "WARN LKG_LOAD");
+                    }
                 },
                 Err(thunderwall_policy::LkgError::Io(err))
                     if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => eprintln!("WARN LKG_LOAD kind=policy err={err}"),
+                Err(err) => tracing::warn!(kind = "policy", %err, "WARN LKG_LOAD"),
             }
         }
         let datasets_path = dir.join("datasets.lkg");
         match load_datasets_lkg_file(&datasets_path) {
             Ok(ds) => {
-                println!("LKG_LOADED kind=datasets entries={}", ds.total_entries());
-                let _ = std::io::Write::flush(&mut std::io::stdout());
+                tracing::info!(
+                    kind = "datasets",
+                    entries = ds.total_entries(),
+                    "LKG_LOADED"
+                );
                 loaded_datasets = ds;
             }
             Err(thunderwall_policy::LkgError::Io(err))
                 if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => eprintln!("WARN LKG_LOAD kind=datasets err={err}"),
+            Err(err) => tracing::warn!(kind = "datasets", %err, "WARN LKG_LOAD"),
         }
     }
     let policy = if let Some(snap) = lkg_policy {
@@ -1138,7 +1149,7 @@ fn apply_nfq_watch_event(
     event: thunderwall_loader::file_reload::FileReloadEvent,
 ) {
     for warning in event.warnings {
-        eprintln!("WARN WATCH_RELOAD {warning}");
+        tracing::warn!("WARN WATCH_RELOAD {warning}");
     }
     if let Some(parsed) = event.rules {
         let rule_count = parsed.snapshot.rule_count();
@@ -1149,7 +1160,7 @@ fn apply_nfq_watch_event(
         if parsed.evict_existing
             && let Err(err) = bump_nfq_allow_gen(cfg, allow_gen)
         {
-            eprintln!("WARN NFQ_EVICT err={err}");
+            tracing::warn!(%err, "WARN NFQ_EVICT");
         }
         if let Some(dir) = cfg.lkg_dir.as_deref()
             && let Err(err) = save_lkg_atomic(
@@ -1159,7 +1170,7 @@ fn apply_nfq_watch_event(
                 snap_arc.source_rules(),
             )
         {
-            eprintln!("WARN LKG_SAVE kind=policy err={err}");
+            tracing::warn!(kind = "policy", %err, "WARN LKG_SAVE");
         }
         println!(
             "WATCH_POLICY rules={rule_count} evict={}",
@@ -1168,9 +1179,9 @@ fn apply_nfq_watch_event(
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }
     if event.ip_tag_v4.is_some() || event.stage0_deny.is_some() {
-        eprintln!(
-            "WARN WATCH_DATASET unsupported in --mode {}; encode IP/CIDR rules in rules.conf",
-            cfg.mode.as_str()
+        tracing::warn!(
+            mode = cfg.mode.as_str(),
+            "WARN WATCH_DATASET unsupported; encode IP/CIDR rules in rules.conf"
         );
     }
 }
@@ -1201,12 +1212,12 @@ fn handle_nfq_patch_dataset_cmd(
     if cmd.evict_existing
         && let Err(err) = bump_nfq_allow_gen(cfg, allow_gen)
     {
-        eprintln!("WARN NFQ_EVICT err={err}");
+        tracing::warn!(%err, "WARN NFQ_EVICT");
     }
     if let Some(dir) = cfg.lkg_dir.as_deref()
         && let Err(err) = save_datasets_lkg_atomic(&dir.join("datasets.lkg"), datasets)
     {
-        eprintln!("WARN LKG_SAVE kind=datasets err={err}");
+        tracing::warn!(kind = "datasets", %err, "WARN LKG_SAVE");
     }
     Ok(PatchHookResult {
         applied_upserts: u32::try_from(up.len()).unwrap_or(u32::MAX),
@@ -1243,7 +1254,7 @@ fn drain_nfq_rpc_cmds(
                 live_control::warn_policy_diagnostics(&snapshot);
                 worker::broadcast_policy(workers, &snapshot, Duration::from_secs(2));
                 if evict_existing && let Err(err) = bump_nfq_allow_gen(cfg, allow_gen) {
-                    eprintln!("WARN NFQ_EVICT err={err}");
+                    tracing::warn!(%err, "WARN NFQ_EVICT");
                 }
                 if let Some(dir) = cfg.lkg_dir.as_deref()
                     && let Err(err) = save_lkg_atomic(
@@ -1253,7 +1264,7 @@ fn drain_nfq_rpc_cmds(
                         snapshot.source_rules(),
                     )
                 {
-                    eprintln!("WARN LKG_SAVE kind=policy err={err}");
+                    tracing::warn!(kind = "policy", %err, "WARN LKG_SAVE");
                 }
                 let _ = reply.send(Ok(0));
             }
@@ -1312,8 +1323,10 @@ fn shutdown_nfq_daemon(
         drop_total += w.counters.drop_packets.load(Ordering::Relaxed);
         match w.join.join() {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => eprintln!("WARN nfq_worker={} exit_err={err}", w.worker_id),
-            Err(_) => eprintln!("WARN nfq_worker={} panicked", w.worker_id),
+            Ok(Err(err)) => {
+                tracing::error!(nfq_worker = w.worker_id, exit_err = %err, "WARN nfq_worker exit error");
+            }
+            Err(_) => tracing::error!(nfq_worker = w.worker_id, "WARN nfq_worker panicked"),
         }
     }
     #[cfg(feature = "rpc")]
@@ -1324,7 +1337,7 @@ fn shutdown_nfq_daemon(
         && !cfg.keep_nft_on_exit
         && let Err(err) = delete_nft_table(&cfg.nft_table)
     {
-        eprintln!("WARN NFT_DELETE table={} err={err}", cfg.nft_table);
+        tracing::warn!(table = %cfg.nft_table, %err, "WARN NFT_DELETE");
     }
     println!("STOP reason={stop_reason} rx={rx_total} tx={tx_total} drop={drop_total}");
 }
@@ -1419,12 +1432,13 @@ fn init_nfq_reloader(
 fn run_nfqueue_daemon(
     #[cfg(feature = "rpc")] cfg: &mut Config,
     #[cfg(not(feature = "rpc"))] cfg: &Config,
+    shutdown: &Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if cfg.mode == DeployMode::SideRouter
         && let Some(iface) = cfg.iface.as_deref()
     {
         for warning in check_side_router_sysctls(iface)? {
-            eprintln!("WARN SYSCTL {warning}");
+            tracing::warn!("WARN SYSCTL {warning}");
         }
     }
     let init = load_cold_start_lkg(cfg)?;
@@ -1435,7 +1449,6 @@ fn run_nfqueue_daemon(
     let mut datasets_store = init.datasets.clone();
     let datasets_arc = Arc::new(init.datasets);
     let allow_gen = Arc::new(std::sync::atomic::AtomicU32::new(1));
-    let shutdown = Arc::new(AtomicBool::new(false));
 
     #[cfg(feature = "rpc")]
     let rpc_session =
@@ -1445,12 +1458,12 @@ fn run_nfqueue_daemon(
         &policy_arc,
         &datasets_arc,
         &allow_gen,
-        &shutdown,
+        shutdown,
         #[cfg(feature = "rpc")]
         rpc_session.as_ref().map(|s| &s.ring),
     )?;
     let _shutdown_guard = WorkerShutdownGuard {
-        shutdown: Arc::clone(&shutdown),
+        shutdown: Arc::clone(shutdown),
     };
 
     let mut nft_guard = install_nfq_nft_guard(cfg)?;
@@ -1471,7 +1484,7 @@ fn run_nfqueue_daemon(
     let mut last_watch_poll = Instant::now();
     let mut last_ctrl_tick = Instant::now();
     let stop_reason = loop {
-        if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+        if shutdown.load(Ordering::Relaxed) {
             break "signal";
         }
         if let Some(secs) = cfg.max_seconds
@@ -1489,7 +1502,7 @@ fn run_nfqueue_daemon(
             match r.poll() {
                 Ok(Some(ev)) => apply_nfq_watch_event(cfg, &workers, &allow_gen, ev),
                 Ok(None) => {}
-                Err(err) => eprintln!("WARN WATCH_POLL err={err}"),
+                Err(err) => tracing::warn!(%err, "WARN WATCH_POLL"),
             }
             last_watch_poll = Instant::now();
         }
@@ -1511,7 +1524,7 @@ fn run_nfqueue_daemon(
     }
     shutdown_nfq_daemon(
         cfg,
-        &shutdown,
+        shutdown,
         workers,
         #[cfg(feature = "rpc")]
         rpc_session,
@@ -1523,6 +1536,7 @@ fn run_nfqueue_daemon(
 fn run_xdp_daemon(
     #[cfg(feature = "rpc")] mut cfg: Config,
     #[cfg(not(feature = "rpc"))] cfg: Config,
+    shutdown: &Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let init = load_cold_start_lkg(&cfg)?;
     #[cfg(feature = "rpc")]
@@ -1567,13 +1581,12 @@ fn run_xdp_daemon(
     #[cfg(feature = "rpc")]
     let rpc_session =
         maybe_start_rpc_session(cfg.rpc.take(), cfg.default_action, lkg_version.as_deref())?;
-    let shutdown = Arc::new(AtomicBool::new(false));
     let shared = SharedWorkerCtx {
         maps_dir: &maps_dir,
         egress_l3_mtu: usize::from(mtu),
         policy_arc: &policy_arc,
         datasets_arc: &datasets_arc,
-        shutdown: &shutdown,
+        shutdown,
     };
     let workers = spawn_all_workers(
         &cfg,
@@ -1583,7 +1596,7 @@ fn run_xdp_daemon(
         rpc_session.as_ref().map(|s| &s.ring),
     )?;
     let _shutdown_guard = WorkerShutdownGuard {
-        shutdown: Arc::clone(&shutdown),
+        shutdown: Arc::clone(shutdown),
     };
 
     print_ready(&cfg, ifindex_a, ifindex_b, &pin_a, &pin_b);
@@ -1606,11 +1619,11 @@ fn run_xdp_daemon(
         rpc_session,
     };
     attach_dir_reloader(cfg.watch_dir, &mut ctx)?;
-    let (stop_reason, arp_total) = run_coordinator_loop(&mut ctx)?;
+    let (stop_reason, arp_total) = run_coordinator_loop(&mut ctx, shutdown)?;
     bpf_unpin_guard.disarm();
     shutdown_and_cleanup(
         ctx,
-        &shutdown,
+        shutdown,
         stop_reason,
         arp_total,
         CleanupTargets {
@@ -1628,6 +1641,7 @@ fn run_xdp_daemon(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    init_tracing();
     #[cfg(feature = "rpc")]
     let mut cfg = cli::parse_args()?;
     #[cfg(not(feature = "rpc"))]
@@ -1639,14 +1653,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    install_shutdown_handlers()?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    install_shutdown_handlers(&shutdown)?;
     if cfg.mode.is_nfqueue() {
         #[cfg(feature = "rpc")]
-        return run_nfqueue_daemon(&mut cfg);
+        return run_nfqueue_daemon(&mut cfg, &shutdown);
         #[cfg(not(feature = "rpc"))]
-        return run_nfqueue_daemon(&cfg);
+        return run_nfqueue_daemon(&cfg, &shutdown);
     }
-    run_xdp_daemon(cfg)
+    run_xdp_daemon(cfg, &shutdown)
 }
 
 #[cfg(test)]
@@ -1671,11 +1686,16 @@ mod tests {
 
     #[test]
     fn shutdown_signal_handler_sets_atomic_flag() {
-        SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
-        assert!(!SHUTDOWN_REQUESTED.load(Ordering::Relaxed));
-        handle_shutdown_signal(libc::SIGTERM);
-        assert!(SHUTDOWN_REQUESTED.load(Ordering::Relaxed));
-        SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ids = register_shutdown_signals(&shutdown, &[signal_hook::consts::SIGUSR1])
+            .expect("register SIGUSR1");
+        assert!(!shutdown.load(Ordering::Relaxed));
+        // SAFETY: `SIGUSR1` is registered above to set `shutdown` via `signal_hook::flag::register`.
+        assert_eq!(unsafe { libc::raise(signal_hook::consts::SIGUSR1) }, 0);
+        assert!(shutdown.load(Ordering::Relaxed));
+        for id in ids {
+            signal_hook::low_level::unregister(id);
+        }
     }
 
     #[test]

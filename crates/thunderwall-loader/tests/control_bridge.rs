@@ -10,8 +10,8 @@ use thunderwall_common::{
     OVERRIDE_MASK_IPV4, OVERRIDE_MASK_IPV6,
 };
 use thunderwall_loader::control_bridge::{
-    CanonicalOverrideKey, DataSetMapOps, DeltaSummary, OVERRIDE_REASON_CONTROL, OverrideOps,
-    OverrideTargetSpec, OverrideTracker, PodFlowStats, apply_ip_tag_v4_delta,
+    CanonicalOverrideKey, DataSetMapOps, DeltaSummary, OVERRIDE_REASON_CONTROL, OverrideError,
+    OverrideOps, OverrideTargetSpec, OverrideTracker, PodFlowStats, apply_ip_tag_v4_delta,
     apply_ip_tag_v4_replace, apply_override, apply_stage0_bypass_cidr_delta,
     apply_stage0_bypass_cidr_replace, apply_stage0_deny_cidr_delta, apply_stage0_deny_cidr_replace,
     parse_cidr_v4, parse_cidr_v6, recompute_override_mask, record_stats_sample, sum_per_cpu_stats,
@@ -1209,12 +1209,55 @@ fn override_tracker_revoke_clears_mask_and_priority_guards_unexpired_entries() {
     assert_eq!(tracker.len(), 1);
 
     // Lower-priority overwrite and revoke fail while unexpired.
-    assert!(
-        tracker
-            .apply_and_track_with_priority(&mut ops, ip, true, 60, 120, 2, 5)
-            .is_err()
+    let overwrite_err = tracker
+        .apply_and_track_with_priority(&mut ops, ip, true, 60, 120, 2, 5)
+        .expect_err("lower-priority overwrite rejected");
+    assert_eq!(overwrite_err, OverrideError::HigherPriorityProtected);
+    assert_eq!(
+        overwrite_err.to_string(),
+        "cannot overwrite or revoke higher-priority override"
     );
-    assert!(tracker.revoke_and_untrack(&mut ops, ip, 5, 120).is_err());
+    assert_eq!(
+        tracker.revoke_and_untrack(&mut ops, ip, 5, 120),
+        Err(OverrideError::HigherPriorityProtected)
+    );
+    assert_eq!(
+        tracker.apply_and_track_with_priority(&mut ops, ip, true, 0, 120, 2, 10),
+        Err(OverrideError::InvalidArgument(
+            "override ttl_sec must be greater than zero".to_owned()
+        ))
+    );
+    assert_eq!(
+        tracker.apply_and_track_with_priority(
+            &mut ops,
+            OverrideTargetSpec::CidrV4 {
+                prefix_len: 33,
+                addr: [192, 0, 2, 1],
+            },
+            false,
+            10,
+            120,
+            2,
+            10,
+        ),
+        Err(OverrideError::InvalidArgument(
+            "IPv4 prefix length 33 exceeds maximum 32".to_owned()
+        ))
+    );
+    ops.fail_put = true;
+    assert!(matches!(
+        tracker.apply_and_track_with_priority(
+            &mut ops,
+            OverrideTargetSpec::Ipv4([203, 0, 113, 56]),
+            false,
+            10,
+            120,
+            2,
+            10,
+        ),
+        Err(OverrideError::DataPlane(_))
+    ));
+    ops.fail_put = false;
     assert_eq!(tracker.len(), 1);
     assert_eq!(ops.mask, OVERRIDE_MASK_IPV4);
 

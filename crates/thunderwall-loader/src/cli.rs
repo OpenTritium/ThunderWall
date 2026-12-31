@@ -1,12 +1,13 @@
 //! Command-line argument parsing and validation for `thunderwall-loader`.
 
-use std::env;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 #[cfg(feature = "rpc")]
 use std::time::Duration;
 
 use aya::programs::XdpMode;
+use clap::error::ErrorKind;
+use clap::{Args, Parser};
 #[cfg(feature = "rpc")]
 use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
 use thunderwall_common::FailMode;
@@ -33,6 +34,8 @@ pub const MAX_QUEUES_PER_PORT: u32 = 32;
 
 /// Default `nftables` table name used in single-interface `NFQUEUE` modes.
 pub const DEFAULT_NFT_TABLE: &str = "thunderwall";
+
+const DEFAULT_PIN_DIR: &str = "/sys/fs/bpf/thunderwall";
 
 /// Operating topology for `thunderwall-loader`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,116 +141,248 @@ pub struct Config {
     pub wasm_max_mem_bytes: usize,
 }
 
+#[derive(Parser, Debug)]
+#[command(
+    name = "thunderwall-loader",
+    version,
+    about = "ThunderWall data-plane loader daemon"
+)]
+struct RawCli {
+    #[command(flatten)]
+    core: RawCoreArgs,
+    #[cfg(feature = "rpc")]
+    #[command(flatten)]
+    rpc: RawRpcArgs,
+    #[cfg(feature = "wasm-aot")]
+    #[command(flatten)]
+    wasm: RawWasmArgs,
+}
+
+impl RawCli {
+    fn into_config(self) -> Result<Config, String> {
+        let core = self.core;
+        let mode = validate_and_resolve_mode(&core)?;
+        let (bpf_obj, iface_a, iface_b) = if mode.is_nfqueue() {
+            (PathBuf::new(), String::new(), String::new())
+        } else {
+            (
+                core.bpf_obj.ok_or("required: --bpf-obj <path>")?,
+                core.iface_a.ok_or("required: --iface-a <name>")?,
+                core.iface_b.ok_or("required: --iface-b <name>")?,
+            )
+        };
+        let cpus_list = core
+            .cpus_raw
+            .as_deref()
+            .map(|s| parse_cpu_list(s).map_err(|e| format!("bad --cpus: {e}")))
+            .transpose()?;
+        let cpus = parse_cpu_assignment(core.single_cpu, cpus_list, core.queues)?;
+        #[cfg(feature = "rpc")]
+        let rpc = self.rpc.build()?;
+        #[cfg(feature = "rpc")]
+        if core.watch_dir.is_some() && rpc.as_ref().is_some_and(|r| r.reverse.is_some()) {
+            return Err(
+                "--watch-dir and --reverse-connect are mutually exclusive (single source of truth for policy)"
+                    .to_owned(),
+            );
+        }
+        #[cfg(feature = "wasm-aot")]
+        let wasm_plugins = self
+            .wasm
+            .plugin_raws
+            .iter()
+            .map(|raw| {
+                wasm_bridge::parse_wasm_plugin_arg(raw, self.wasm.fuel, self.wasm.max_mem_bytes)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(Config {
+            mode,
+            bpf_obj,
+            iface_a,
+            iface_b,
+            iface: core.iface,
+            nfq_base: core.nfq_base.unwrap_or(0),
+            nft_table: core
+                .nft_table
+                .unwrap_or_else(|| DEFAULT_NFT_TABLE.to_owned()),
+            manage_nft: core.manage_nft,
+            keep_nft_on_exit: core.keep_nft_on_exit,
+            print_nft: core.print_nft,
+            no_snat: core.no_snat,
+            allow_mgmt_ports: core.allow_mgmt_ports,
+            allow_host_default_drop: core.allow_host_default_drop,
+            pin_dir: core
+                .pin_dir
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_PIN_DIR)),
+            xdp_mode: core.xdp_mode.unwrap_or(XdpMode::Driver),
+            fail_mode: core.fail_mode,
+            default_action: core.default_action,
+            queues: core.queues,
+            cpus,
+            frag_worker: core.frag_worker,
+            send_rst: core.send_rst,
+            eager_tls_fingerprints: !core.no_eager_tls,
+            deny_snis: core.deny_snis,
+            deny_cidrs: core.deny_cidrs,
+            deny_tag_ips: core.deny_tag_ips,
+            deny_ssh: core.deny_ssh,
+            allow_stp: core.allow_stp,
+            allow_lldp: core.allow_lldp,
+            max_seconds: core.max_seconds,
+            unpin_on_exit: core.unpin_on_exit,
+            no_promisc: core.no_promisc,
+            watch_dir: core.watch_dir,
+            lkg_dir: core.lkg_dir,
+            #[cfg(feature = "rpc")]
+            rpc,
+            #[cfg(feature = "wasm-aot")]
+            wasm_plugins,
+            #[cfg(feature = "wasm-aot")]
+            wasm_fuel: self.wasm.fuel,
+            #[cfg(feature = "wasm-aot")]
+            wasm_max_mem_bytes: self.wasm.max_mem_bytes,
+        })
+    }
+}
+
+#[derive(Args, Debug)]
+#[expect(clippy::struct_excessive_bools)]
+struct RawCoreArgs {
+    #[arg(long = "mode", value_parser = parse_deploy_mode)]
+    mode: Option<DeployMode>,
+    #[arg(long = "span")]
+    span_flag: bool,
+    #[arg(long = "bpf-obj")]
+    bpf_obj: Option<PathBuf>,
+    #[arg(long = "iface-a")]
+    iface_a: Option<String>,
+    #[arg(long = "iface-b")]
+    iface_b: Option<String>,
+    #[arg(long = "iface")]
+    iface: Option<String>,
+    #[arg(long = "nfq-base")]
+    nfq_base: Option<u16>,
+    #[arg(long = "nft-table")]
+    nft_table: Option<String>,
+    #[arg(long = "manage-nft")]
+    manage_nft: bool,
+    #[arg(long = "keep-nft-on-exit")]
+    keep_nft_on_exit: bool,
+    #[arg(long = "print-nft")]
+    print_nft: bool,
+    #[arg(long = "no-snat")]
+    no_snat: bool,
+    #[arg(long = "allow-mgmt-port", value_parser = parse_nonzero_port)]
+    allow_mgmt_ports: Vec<u16>,
+    #[arg(long = "allow-host-default-drop")]
+    allow_host_default_drop: bool,
+    #[arg(long = "pin-dir")]
+    pin_dir: Option<PathBuf>,
+    #[arg(long = "xdp-mode", value_parser = parse_xdp_mode)]
+    xdp_mode: Option<XdpMode>,
+    #[arg(long = "fail-mode", default_value = "open", value_parser = parse_fail_mode)]
+    fail_mode: FailMode,
+    #[arg(long = "default-action", default_value = "allow", value_parser = parse_default_action)]
+    default_action: RuleAction,
+    #[arg(long = "queues", default_value = "1", value_parser = parse_queues)]
+    queues: u32,
+    #[arg(long = "cpu")]
+    single_cpu: Option<usize>,
+    #[arg(long = "cpus")]
+    cpus_raw: Option<String>,
+    #[arg(long = "frag-worker")]
+    frag_worker: bool,
+    #[arg(long = "send-rst")]
+    send_rst: bool,
+    #[arg(long = "no-eager-tls")]
+    no_eager_tls: bool,
+    #[arg(long = "deny-sni")]
+    deny_snis: Vec<String>,
+    #[arg(long = "deny-cidr")]
+    deny_cidrs: Vec<String>,
+    #[arg(long = "deny-tag-ip")]
+    deny_tag_ips: Vec<Ipv4Addr>,
+    #[arg(long = "deny-ssh")]
+    deny_ssh: bool,
+    #[arg(long = "allow-stp")]
+    allow_stp: bool,
+    #[arg(long = "allow-lldp")]
+    allow_lldp: bool,
+    #[arg(long = "max-seconds")]
+    max_seconds: Option<u64>,
+    #[arg(long = "unpin-on-exit")]
+    unpin_on_exit: bool,
+    #[arg(long = "no-promisc")]
+    no_promisc: bool,
+    #[arg(long = "watch-dir")]
+    watch_dir: Option<PathBuf>,
+    #[arg(long = "lkg-dir")]
+    lkg_dir: Option<PathBuf>,
+}
+
 #[cfg(feature = "rpc")]
-#[derive(Default)]
+#[derive(Args, Debug)]
 struct RawRpcArgs {
+    #[arg(long = "rpc-bind")]
     bind: Option<std::net::SocketAddr>,
+    #[arg(long = "rpc-uds")]
     uds: Option<PathBuf>,
+    #[arg(long = "unsafe-allow-plaintext-bind")]
     unsafe_allow_plaintext_bind: bool,
+    #[arg(long = "rpc-tls-cert")]
     tls_cert: Option<PathBuf>,
+    #[arg(long = "rpc-tls-key")]
     tls_key: Option<PathBuf>,
+    #[arg(long = "rpc-tls-client-ca")]
     tls_client_ca: Option<PathBuf>,
+    #[arg(
+        long = "rpc-tls-reload-ms",
+        default_value = "1000",
+        value_parser = parse_tls_reload_ms
+    )]
     tls_reload_ms: u64,
+    #[arg(long = "metrics-bind")]
     metrics_bind: Option<std::net::SocketAddr>,
+    #[arg(long = "unsafe-allow-metrics-non-loopback")]
     unsafe_allow_metrics_non_loopback: bool,
+    #[arg(long = "reverse-connect")]
     reverse_connect: Option<String>,
+    #[arg(long = "reverse-agent-id", default_value = "thunderwall-edge")]
     reverse_agent_id: String,
+    #[arg(long = "reverse-tls-ca")]
     reverse_tls_ca: Option<PathBuf>,
+    #[arg(long = "reverse-tls-sni")]
     reverse_tls_sni: Option<String>,
+    #[arg(long = "reverse-tls-cert")]
     reverse_tls_cert: Option<PathBuf>,
+    #[arg(long = "reverse-tls-key")]
     reverse_tls_key: Option<PathBuf>,
+    #[arg(long = "unsafe-allow-plaintext-reverse")]
     unsafe_allow_plaintext_reverse: bool,
-    tokens: Vec<TokenEntry>,
+    #[arg(long = "token-admin")]
+    token_admin: Vec<String>,
+    #[arg(long = "token-intel")]
+    token_intel: Vec<String>,
+    #[arg(long = "token-readonly")]
+    token_readonly: Vec<String>,
 }
 
 #[cfg(feature = "rpc")]
 impl RawRpcArgs {
-    fn new() -> Self {
-        Self {
-            tls_reload_ms: 1_000,
-            reverse_agent_id: "thunderwall-edge".to_owned(),
-            ..Self::default()
-        }
-    }
-
-    fn consume_flag(
-        &mut self,
-        flag: &str,
-        it: &mut impl Iterator<Item = String>,
-    ) -> Result<bool, String> {
-        match flag {
-            "--rpc-bind" => {
-                let s = next_value(it, "--rpc-bind")?;
-                self.bind = Some(s.parse().map_err(|e| format!("bad --rpc-bind: {e}"))?);
-            }
-            "--rpc-uds" => self.uds = Some(PathBuf::from(next_value(it, "--rpc-uds")?)),
-            "--unsafe-allow-plaintext-bind" => self.unsafe_allow_plaintext_bind = true,
-            "--rpc-tls-cert" => {
-                self.tls_cert = Some(PathBuf::from(next_value(it, "--rpc-tls-cert")?));
-            }
-            "--rpc-tls-key" => {
-                self.tls_key = Some(PathBuf::from(next_value(it, "--rpc-tls-key")?));
-            }
-            "--rpc-tls-client-ca" => {
-                self.tls_client_ca = Some(PathBuf::from(next_value(it, "--rpc-tls-client-ca")?));
-            }
-            "--rpc-tls-reload-ms" => {
-                let s = next_value(it, "--rpc-tls-reload-ms")?;
-                self.tls_reload_ms = s
-                    .parse::<u64>()
-                    .map_err(|e| format!("bad --rpc-tls-reload-ms: {e}"))?;
-                if self.tls_reload_ms == 0 {
-                    return Err("--rpc-tls-reload-ms must be > 0".to_owned());
-                }
-            }
-            "--metrics-bind" => {
-                let s = next_value(it, "--metrics-bind")?;
-                self.metrics_bind =
-                    Some(s.parse().map_err(|e| format!("bad --metrics-bind: {e}"))?);
-            }
-            "--unsafe-allow-metrics-non-loopback" => {
-                self.unsafe_allow_metrics_non_loopback = true;
-            }
-            "--reverse-connect" => {
-                self.reverse_connect = Some(next_value(it, "--reverse-connect")?);
-            }
-            "--reverse-agent-id" => {
-                self.reverse_agent_id = next_value(it, "--reverse-agent-id")?;
-            }
-            "--reverse-tls-ca" => {
-                self.reverse_tls_ca = Some(PathBuf::from(next_value(it, "--reverse-tls-ca")?));
-            }
-            "--reverse-tls-sni" => {
-                self.reverse_tls_sni = Some(next_value(it, "--reverse-tls-sni")?);
-            }
-            "--reverse-tls-cert" => {
-                self.reverse_tls_cert = Some(PathBuf::from(next_value(it, "--reverse-tls-cert")?));
-            }
-            "--reverse-tls-key" => {
-                self.reverse_tls_key = Some(PathBuf::from(next_value(it, "--reverse-tls-key")?));
-            }
-            "--unsafe-allow-plaintext-reverse" => self.unsafe_allow_plaintext_reverse = true,
-            "--token-admin" => {
-                self.tokens
-                    .push(parse_token_arg("--token-admin", it.next(), Scope::Admin)?);
-            }
-            "--token-intel" => {
-                self.tokens
-                    .push(parse_token_arg("--token-intel", it.next(), Scope::Intel)?);
-            }
-            "--token-readonly" => {
-                self.tokens.push(parse_token_arg(
-                    "--token-readonly",
-                    it.next(),
-                    Scope::ReadOnly,
-                )?);
-            }
-            _ => return Ok(false),
-        }
-        Ok(true)
-    }
-
     fn build(self) -> Result<Option<RpcRuntimeConfig>, String> {
+        let mut tokens = Vec::with_capacity(
+            self.token_admin.len() + self.token_intel.len() + self.token_readonly.len(),
+        );
+        collect_tokens(&mut tokens, "--token-admin", self.token_admin, Scope::Admin)?;
+        collect_tokens(&mut tokens, "--token-intel", self.token_intel, Scope::Intel)?;
+        collect_tokens(
+            &mut tokens,
+            "--token-readonly",
+            self.token_readonly,
+            Scope::ReadOnly,
+        )?;
+
         let bind_mode = build_bind_mode(
             self.bind,
             self.uds,
@@ -269,7 +404,7 @@ impl RawRpcArgs {
             self.unsafe_allow_plaintext_reverse,
         )?;
 
-        if !self.tokens.is_empty() && bind_mode.is_none() && reverse.is_none() {
+        if !tokens.is_empty() && bind_mode.is_none() && reverse.is_none() {
             return Err(
                 "--token-* requires --rpc-bind, --rpc-uds, or --reverse-connect".to_owned(),
             );
@@ -278,7 +413,7 @@ impl RawRpcArgs {
         if bind_mode.is_some() || metrics.is_some() || reverse.is_some() {
             Ok(Some(RpcRuntimeConfig {
                 bind_mode,
-                authorizer: (!self.tokens.is_empty()).then(|| TokenAuthorizer::new(self.tokens)),
+                authorizer: (!tokens.is_empty()).then(|| TokenAuthorizer::new(tokens)),
                 metrics,
                 reverse,
             }))
@@ -286,6 +421,55 @@ impl RawRpcArgs {
             Ok(None)
         }
     }
+}
+
+#[cfg(feature = "wasm-aot")]
+#[derive(Args, Debug)]
+struct RawWasmArgs {
+    #[arg(long = "wasm-plugin")]
+    plugin_raws: Vec<String>,
+    #[arg(long = "wasm-fuel", default_value = "50000", value_parser = parse_wasm_fuel)]
+    fuel: u64,
+    #[arg(
+        long = "wasm-max-mem-kib",
+        default_value = "256",
+        value_parser = parse_wasm_max_mem_kib
+    )]
+    max_mem_bytes: usize,
+}
+
+#[cfg(feature = "rpc")]
+fn parse_tls_reload_ms(raw: &str) -> Result<u64, String> {
+    let ms = raw
+        .parse::<u64>()
+        .map_err(|e| format!("bad --rpc-tls-reload-ms: {e}"))?;
+    if ms == 0 {
+        return Err("--rpc-tls-reload-ms must be > 0".to_owned());
+    }
+    Ok(ms)
+}
+
+#[cfg(feature = "rpc")]
+fn collect_tokens(
+    tokens: &mut Vec<TokenEntry>,
+    flag: &str,
+    raw_values: Vec<String>,
+    scope: Scope,
+) -> Result<(), String> {
+    for raw in raw_values {
+        tokens.push(parse_token_arg(flag, raw, scope)?);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "rpc")]
+fn parse_token_arg(flag: &str, token: String, scope: Scope) -> Result<TokenEntry, String> {
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "{flag} must be non-empty printable ASCII without whitespace"
+        ));
+    }
+    Ok(TokenEntry { token, scope })
 }
 
 #[cfg(feature = "rpc")]
@@ -424,19 +608,55 @@ fn build_reverse_config(
     }
 }
 
-#[cfg(feature = "rpc")]
-fn parse_token_arg(flag: &str, value: Option<String>, scope: Scope) -> Result<TokenEntry, String> {
-    let token = value.ok_or_else(|| format!("missing {flag}"))?;
-    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(format!(
-            "{flag} must be non-empty printable ASCII without whitespace"
-        ));
+#[cfg(feature = "wasm-aot")]
+fn parse_wasm_fuel(raw: &str) -> Result<u64, String> {
+    let fuel = raw
+        .parse::<u64>()
+        .map_err(|e| format!("bad --wasm-fuel: {e}"))?;
+    if fuel == 0 {
+        return Err("--wasm-fuel must be > 0".to_owned());
     }
-    Ok(TokenEntry { token, scope })
+    Ok(fuel)
 }
 
-fn next_value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
-    it.next().ok_or_else(|| format!("missing {flag}"))
+#[cfg(feature = "wasm-aot")]
+fn parse_wasm_max_mem_kib(raw: &str) -> Result<usize, String> {
+    let kib = raw
+        .parse::<usize>()
+        .map_err(|e| format!("bad --wasm-max-mem-kib: {e}"))?;
+    if kib < 64 {
+        return Err("--wasm-max-mem-kib must be >= 64".to_owned());
+    }
+    kib.checked_mul(1024)
+        .ok_or_else(|| "--wasm-max-mem-kib overflow".to_owned())
+}
+
+fn parse_nonzero_port(raw: &str) -> Result<u16, String> {
+    let port = raw
+        .parse::<u16>()
+        .map_err(|e| format!("bad --allow-mgmt-port: {e}"))?;
+    if port == 0 {
+        return Err("--allow-mgmt-port must be in 1..=65535".to_owned());
+    }
+    Ok(port)
+}
+
+fn parse_fail_mode(raw: &str) -> Result<FailMode, String> {
+    match raw {
+        "open" => Ok(FailMode::Open),
+        "closed" => Ok(FailMode::Closed),
+        other => Err(format!("invalid --fail-mode: {other}")),
+    }
+}
+
+fn parse_queues(raw: &str) -> Result<u32, String> {
+    let queues = raw
+        .parse::<u32>()
+        .map_err(|e| format!("bad --queues: {e}"))?;
+    if !(1..=MAX_QUEUES_PER_PORT).contains(&queues) {
+        return Err(format!("--queues must be in 1..={MAX_QUEUES_PER_PORT}"));
+    }
+    Ok(queues)
 }
 
 /// Parses an `--xdp-mode` CLI value (`drv` or `skb`).
@@ -488,257 +708,6 @@ fn parse_cpu_assignment(
     Ok(cpus)
 }
 
-/// Parses process command-line arguments from `std::env::args()`.
-///
-/// # Errors
-/// Returns an error if any flag is unknown, missing, malformed, or violates invariants.
-pub fn parse_args() -> Result<Config, String> {
-    parse_args_from(env::args().skip(1))
-}
-
-#[expect(clippy::struct_excessive_bools)]
-struct RawCoreArgs {
-    mode: Option<DeployMode>,
-    span_flag: bool,
-    bpf_obj: Option<PathBuf>,
-    iface_a: Option<String>,
-    iface_b: Option<String>,
-    iface: Option<String>,
-    nfq_base: u16,
-    nfq_base_set: bool,
-    nft_table: String,
-    nft_table_set: bool,
-    manage_nft: bool,
-    keep_nft_on_exit: bool,
-    print_nft: bool,
-    no_snat: bool,
-    allow_mgmt_ports: Vec<u16>,
-    allow_host_default_drop: bool,
-    pin_dir: PathBuf,
-    pin_dir_set: bool,
-    xdp_mode: XdpMode,
-    xdp_mode_set: bool,
-    fail_mode: FailMode,
-    default_action: RuleAction,
-    queues: u32,
-    single_cpu: Option<usize>,
-    cpus_list: Option<Vec<usize>>,
-    frag_worker: bool,
-    send_rst: bool,
-    eager_tls_fingerprints: bool,
-    deny_snis: Vec<String>,
-    deny_cidrs: Vec<String>,
-    deny_tag_ips: Vec<Ipv4Addr>,
-    deny_ssh: bool,
-    allow_stp: bool,
-    allow_lldp: bool,
-    max_seconds: Option<u64>,
-    unpin_on_exit: bool,
-    no_promisc: bool,
-    watch_dir: Option<PathBuf>,
-    lkg_dir: Option<PathBuf>,
-    #[cfg(feature = "wasm-aot")]
-    wasm_plugin_raws: Vec<String>,
-    #[cfg(feature = "wasm-aot")]
-    wasm_fuel: u64,
-    #[cfg(feature = "wasm-aot")]
-    wasm_max_mem_bytes: usize,
-}
-
-impl RawCoreArgs {
-    fn new() -> Self {
-        Self {
-            mode: None,
-            span_flag: false,
-            bpf_obj: None,
-            iface_a: None,
-            iface_b: None,
-            iface: None,
-            nfq_base: 0,
-            nfq_base_set: false,
-            nft_table: DEFAULT_NFT_TABLE.to_owned(),
-            nft_table_set: false,
-            manage_nft: false,
-            keep_nft_on_exit: false,
-            print_nft: false,
-            no_snat: false,
-            allow_mgmt_ports: Vec::new(),
-            allow_host_default_drop: false,
-            pin_dir: PathBuf::from("/sys/fs/bpf/thunderwall"),
-            pin_dir_set: false,
-            xdp_mode: XdpMode::Driver,
-            xdp_mode_set: false,
-            fail_mode: FailMode::Open,
-            default_action: RuleAction::Allow,
-            queues: 1,
-            single_cpu: None,
-            cpus_list: None,
-            frag_worker: false,
-            send_rst: false,
-            eager_tls_fingerprints: true,
-            deny_snis: Vec::new(),
-            deny_cidrs: Vec::new(),
-            deny_tag_ips: Vec::new(),
-            deny_ssh: false,
-            allow_stp: false,
-            allow_lldp: false,
-            max_seconds: None,
-            unpin_on_exit: false,
-            no_promisc: false,
-            watch_dir: None,
-            lkg_dir: None,
-            #[cfg(feature = "wasm-aot")]
-            wasm_plugin_raws: Vec::new(),
-            #[cfg(feature = "wasm-aot")]
-            wasm_fuel: 50_000,
-            #[cfg(feature = "wasm-aot")]
-            wasm_max_mem_bytes: 256 * 1024,
-        }
-    }
-
-    fn consume_nfq_flag(
-        &mut self,
-        flag: &str,
-        it: &mut impl Iterator<Item = String>,
-    ) -> Result<bool, String> {
-        match flag {
-            "--mode" => self.mode = Some(parse_deploy_mode(&next_value(it, "--mode")?)?),
-            "--iface" => self.iface = Some(next_value(it, "--iface")?),
-            "--nfq-base" => {
-                let s = next_value(it, "--nfq-base")?;
-                self.nfq_base = s
-                    .parse::<u16>()
-                    .map_err(|e| format!("bad --nfq-base: {e}"))?;
-                self.nfq_base_set = true;
-            }
-            "--nft-table" => {
-                self.nft_table = next_value(it, "--nft-table")?;
-                self.nft_table_set = true;
-            }
-            "--manage-nft" => self.manage_nft = true,
-            "--keep-nft-on-exit" => self.keep_nft_on_exit = true,
-            "--print-nft" => self.print_nft = true,
-            "--no-snat" => self.no_snat = true,
-            "--allow-mgmt-port" => {
-                let s = next_value(it, "--allow-mgmt-port")?;
-                let port = s
-                    .parse::<u16>()
-                    .map_err(|e| format!("bad --allow-mgmt-port: {e}"))?;
-                if port == 0 {
-                    return Err("--allow-mgmt-port must be in 1..=65535".to_owned());
-                }
-                self.allow_mgmt_ports.push(port);
-            }
-            "--allow-host-default-drop" => self.allow_host_default_drop = true,
-            _ => return Ok(false),
-        }
-        Ok(true)
-    }
-
-    fn consume_flag(
-        &mut self,
-        flag: &str,
-        it: &mut impl Iterator<Item = String>,
-    ) -> Result<(), String> {
-        if self.consume_nfq_flag(flag, it)? {
-            return Ok(());
-        }
-        match flag {
-            "--bpf-obj" => self.bpf_obj = Some(PathBuf::from(next_value(it, "--bpf-obj")?)),
-            "--iface-a" => self.iface_a = Some(next_value(it, "--iface-a")?),
-            "--iface-b" => self.iface_b = Some(next_value(it, "--iface-b")?),
-            "--pin-dir" => {
-                self.pin_dir = PathBuf::from(next_value(it, "--pin-dir")?);
-                self.pin_dir_set = true;
-            }
-            "--xdp-mode" => {
-                self.xdp_mode = parse_xdp_mode(&next_value(it, "--xdp-mode")?)?;
-                self.xdp_mode_set = true;
-            }
-            "--fail-mode" => {
-                self.fail_mode = match next_value(it, "--fail-mode")?.as_str() {
-                    "open" => FailMode::Open,
-                    "closed" => FailMode::Closed,
-                    other => return Err(format!("invalid --fail-mode: {other}")),
-                };
-            }
-            "--default-action" => {
-                self.default_action = parse_default_action(&next_value(it, "--default-action")?)?;
-            }
-            "--span" => self.span_flag = true,
-            "--queues" => {
-                let s = next_value(it, "--queues")?;
-                self.queues = s.parse::<u32>().map_err(|e| format!("bad --queues: {e}"))?;
-                if !(1..=MAX_QUEUES_PER_PORT).contains(&self.queues) {
-                    return Err(format!("--queues must be in 1..={MAX_QUEUES_PER_PORT}"));
-                }
-            }
-            "--cpu" => {
-                let s = next_value(it, "--cpu")?;
-                self.single_cpu = Some(s.parse::<usize>().map_err(|e| format!("bad --cpu: {e}"))?);
-            }
-            "--cpus" => {
-                let s = next_value(it, "--cpus")?;
-                self.cpus_list = Some(parse_cpu_list(&s).map_err(|e| format!("bad --cpus: {e}"))?);
-            }
-            "--frag-worker" => self.frag_worker = true,
-            "--send-rst" => self.send_rst = true,
-            "--no-eager-tls" => self.eager_tls_fingerprints = false,
-            "--deny-sni" => self.deny_snis.push(next_value(it, "--deny-sni")?),
-            "--deny-cidr" => self.deny_cidrs.push(next_value(it, "--deny-cidr")?),
-            "--deny-tag-ip" => {
-                let s = next_value(it, "--deny-tag-ip")?;
-                self.deny_tag_ips
-                    .push(s.parse().map_err(|e| format!("bad --deny-tag-ip: {e}"))?);
-            }
-            "--deny-ssh" => self.deny_ssh = true,
-            "--allow-stp" => self.allow_stp = true,
-            "--allow-lldp" => self.allow_lldp = true,
-            "--max-seconds" => {
-                let s = next_value(it, "--max-seconds")?;
-                self.max_seconds = Some(
-                    s.parse::<u64>()
-                        .map_err(|e| format!("bad --max-seconds: {e}"))?,
-                );
-            }
-            "--unpin-on-exit" => self.unpin_on_exit = true,
-            "--no-promisc" => self.no_promisc = true,
-            "--watch-dir" => {
-                self.watch_dir = Some(PathBuf::from(next_value(it, "--watch-dir")?));
-            }
-            "--lkg-dir" => {
-                self.lkg_dir = Some(PathBuf::from(next_value(it, "--lkg-dir")?));
-            }
-            #[cfg(feature = "wasm-aot")]
-            "--wasm-plugin" => self.wasm_plugin_raws.push(next_value(it, "--wasm-plugin")?),
-            #[cfg(feature = "wasm-aot")]
-            "--wasm-fuel" => {
-                let s = next_value(it, "--wasm-fuel")?;
-                self.wasm_fuel = s
-                    .parse::<u64>()
-                    .map_err(|e| format!("bad --wasm-fuel: {e}"))?;
-                if self.wasm_fuel == 0 {
-                    return Err("--wasm-fuel must be > 0".to_owned());
-                }
-            }
-            #[cfg(feature = "wasm-aot")]
-            "--wasm-max-mem-kib" => {
-                let s = next_value(it, "--wasm-max-mem-kib")?;
-                let kib = s
-                    .parse::<usize>()
-                    .map_err(|e| format!("bad --wasm-max-mem-kib: {e}"))?;
-                if kib < 64 {
-                    return Err("--wasm-max-mem-kib must be >= 64".to_owned());
-                }
-                self.wasm_max_mem_bytes =
-                    kib.checked_mul(1024).ok_or("--wasm-max-mem-kib overflow")?;
-            }
-            other => return Err(format!("unknown flag: {other}")),
-        }
-        Ok(())
-    }
-}
-
 fn validate_and_resolve_mode(core: &RawCoreArgs) -> Result<DeployMode, String> {
     let mode = match (core.mode, core.span_flag) {
         (Some(m), true) if m != DeployMode::Span => {
@@ -754,8 +723,8 @@ fn validate_and_resolve_mode(core: &RawCoreArgs) -> Result<DeployMode, String> {
 
     if !mode.is_nfqueue() {
         if core.iface.is_some()
-            || core.nfq_base_set
-            || core.nft_table_set
+            || core.nfq_base.is_some()
+            || core.nft_table.is_some()
             || core.manage_nft
             || core.keep_nft_on_exit
             || core.print_nft
@@ -774,8 +743,8 @@ fn validate_and_resolve_mode(core: &RawCoreArgs) -> Result<DeployMode, String> {
     if core.bpf_obj.is_some()
         || core.iface_a.is_some()
         || core.iface_b.is_some()
-        || core.pin_dir_set
-        || core.xdp_mode_set
+        || core.pin_dir.is_some()
+        || core.xdp_mode.is_some()
         || core.allow_stp
         || core.allow_lldp
         || core.unpin_on_exit
@@ -792,17 +761,18 @@ fn validate_and_resolve_mode(core: &RawCoreArgs) -> Result<DeployMode, String> {
             mode.as_str()
         ));
     }
-    validate_nft_table_name(&core.nft_table)?;
+    let nft_table = core.nft_table.as_deref().unwrap_or(DEFAULT_NFT_TABLE);
+    validate_nft_table_name(nft_table)?;
     if let Some(ifname) = core.iface.as_deref() {
         validate_iface_name(ifname)?;
     }
-    let end = u32::from(core.nfq_base)
+    let nfq_base = core.nfq_base.unwrap_or(0);
+    let end = u32::from(nfq_base)
         .checked_add(core.queues)
         .ok_or_else(|| "NFQUEUE queue range overflow".to_owned())?;
     if end > 65_536 {
         return Err(format!(
-            "NFQUEUE range {}..{end} exceeds maximum queue id 65535",
-            core.nfq_base
+            "NFQUEUE range {nfq_base}..{end} exceeds maximum queue id 65535"
         ));
     }
     match mode {
@@ -831,94 +801,34 @@ fn validate_and_resolve_mode(core: &RawCoreArgs) -> Result<DeployMode, String> {
     Ok(mode)
 }
 
+/// Parses process command-line arguments from `std::env::args()`.
+///
+/// # Errors
+/// Returns an error if any flag is unknown, missing, malformed, or violates invariants.
+pub fn parse_args() -> Result<Config, String> {
+    let raw = match RawCli::try_parse() {
+        Ok(raw) => raw,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) {
+                err.exit();
+            }
+            return Err(err.to_string());
+        }
+    };
+    raw.into_config()
+}
+
 /// Parses command-line arguments from an arbitrary iterator.
 ///
 /// # Errors
 /// Returns an error if any flag is unknown, missing, malformed, or violates invariants.
 pub fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Config, String> {
-    let mut core = RawCoreArgs::new();
-    #[cfg(feature = "rpc")]
-    let mut rpc_args = RawRpcArgs::new();
-
-    let mut it = args.into_iter();
-    while let Some(arg) = it.next() {
-        #[cfg(feature = "rpc")]
-        if rpc_args.consume_flag(&arg, &mut it)? {
-            continue;
-        }
-        core.consume_flag(&arg, &mut it)?;
-    }
-
-    let mode = validate_and_resolve_mode(&core)?;
-    let (bpf_obj, iface_a, iface_b) = if mode.is_nfqueue() {
-        (PathBuf::new(), String::new(), String::new())
-    } else {
-        (
-            core.bpf_obj.ok_or("required: --bpf-obj <path>")?,
-            core.iface_a.ok_or("required: --iface-a <name>")?,
-            core.iface_b.ok_or("required: --iface-b <name>")?,
-        )
-    };
-    let cpus = parse_cpu_assignment(core.single_cpu, core.cpus_list, core.queues)?;
-    #[cfg(feature = "rpc")]
-    let rpc = rpc_args.build()?;
-    #[cfg(feature = "rpc")]
-    if core.watch_dir.is_some() && rpc.as_ref().is_some_and(|r| r.reverse.is_some()) {
-        return Err(
-            "--watch-dir and --reverse-connect are mutually exclusive (single source of truth for policy)"
-                .to_owned(),
-        );
-    }
-    #[cfg(feature = "wasm-aot")]
-    let wasm_plugins = core
-        .wasm_plugin_raws
-        .iter()
-        .map(|raw| wasm_bridge::parse_wasm_plugin_arg(raw, core.wasm_fuel, core.wasm_max_mem_bytes))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(Config {
-        mode,
-        bpf_obj,
-        iface_a,
-        iface_b,
-        iface: core.iface,
-        nfq_base: core.nfq_base,
-        nft_table: core.nft_table,
-        manage_nft: core.manage_nft,
-        keep_nft_on_exit: core.keep_nft_on_exit,
-        print_nft: core.print_nft,
-        no_snat: core.no_snat,
-        allow_mgmt_ports: core.allow_mgmt_ports,
-        allow_host_default_drop: core.allow_host_default_drop,
-        pin_dir: core.pin_dir,
-        xdp_mode: core.xdp_mode,
-        fail_mode: core.fail_mode,
-        default_action: core.default_action,
-        queues: core.queues,
-        cpus,
-        frag_worker: core.frag_worker,
-        send_rst: core.send_rst,
-        eager_tls_fingerprints: core.eager_tls_fingerprints,
-        deny_snis: core.deny_snis,
-        deny_cidrs: core.deny_cidrs,
-        deny_tag_ips: core.deny_tag_ips,
-        deny_ssh: core.deny_ssh,
-        allow_stp: core.allow_stp,
-        allow_lldp: core.allow_lldp,
-        max_seconds: core.max_seconds,
-        unpin_on_exit: core.unpin_on_exit,
-        no_promisc: core.no_promisc,
-        watch_dir: core.watch_dir,
-        lkg_dir: core.lkg_dir,
-        #[cfg(feature = "rpc")]
-        rpc,
-        #[cfg(feature = "wasm-aot")]
-        wasm_plugins,
-        #[cfg(feature = "wasm-aot")]
-        wasm_fuel: core.wasm_fuel,
-        #[cfg(feature = "wasm-aot")]
-        wasm_max_mem_bytes: core.wasm_max_mem_bytes,
-    })
+    let raw = RawCli::try_parse_from(std::iter::once("thunderwall-loader".to_owned()).chain(args))
+        .map_err(|err| err.to_string())?;
+    raw.into_config()
 }
 
 #[cfg(test)]
@@ -1224,5 +1134,153 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn span_alias_repeatable_flags_and_feature_flags_parse_correctly() {
+        let base = [
+            "--bpf-obj",
+            "/tmp/x.o",
+            "--iface-a",
+            "eth1",
+            "--iface-b",
+            "eth2",
+        ];
+        let span_cfg = parse_args_from(
+            base.into_iter()
+                .chain([
+                    "--span",
+                    "--no-eager-tls",
+                    "--fail-mode",
+                    "closed",
+                    "--deny-sni",
+                    "a.example",
+                    "--deny-sni",
+                    "b.example",
+                ])
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(span_cfg.mode, DeployMode::Span);
+        assert!(!span_cfg.eager_tls_fingerprints);
+        assert_eq!(span_cfg.fail_mode, FailMode::Closed);
+        assert_eq!(span_cfg.deny_snis, vec!["a.example", "b.example"]);
+
+        assert!(
+            parse_args_from(
+                base.into_iter()
+                    .chain(["--mode", "inline", "--span"])
+                    .map(str::to_owned),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            parse_args_from(
+                base.into_iter()
+                    .chain(["--mode", "span", "--span"])
+                    .map(str::to_owned),
+            )
+            .unwrap()
+            .mode,
+            DeployMode::Span
+        );
+        assert!(
+            parse_args_from(
+                ["--mode", "host", "--allow-mgmt-port", "0"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_from(base.into_iter().chain(["--queues", "0"]).map(str::to_owned),).is_err()
+        );
+        assert!(
+            parse_args_from(
+                base.into_iter()
+                    .chain(["--queues", "33"])
+                    .map(str::to_owned),
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "rpc")]
+    #[test]
+    fn rpc_token_flags_preserve_commas_and_repeatability() {
+        let base = [
+            "--bpf-obj",
+            "/tmp/x.o",
+            "--iface-a",
+            "eth1",
+            "--iface-b",
+            "eth2",
+        ];
+        let rpc_cfg = parse_args_from(
+            base.into_iter()
+                .chain([
+                    "--rpc-uds",
+                    "/run/thunderwall/control.sock",
+                    "--token-admin",
+                    "tok,with,comma",
+                    "--token-admin",
+                    "tok2",
+                    "--token-readonly",
+                    "ro1",
+                ])
+                .map(str::to_owned),
+        )
+        .unwrap();
+        let auth = rpc_cfg.rpc.unwrap().authorizer.unwrap();
+        let method = thunderwall_api::ControlMethod::GetEngineStatus;
+        assert_eq!(
+            auth.authorize_bearer(Some("Bearer tok,with,comma"), method),
+            Ok(Scope::Admin)
+        );
+        assert_eq!(
+            auth.authorize_bearer(Some("Bearer tok2"), method),
+            Ok(Scope::Admin)
+        );
+        assert_eq!(
+            auth.authorize_bearer(Some("Bearer ro1"), method),
+            Ok(Scope::ReadOnly)
+        );
+    }
+
+    #[cfg(feature = "wasm-aot")]
+    #[test]
+    fn wasm_flags_parse_and_validate_min_memory() {
+        let base = [
+            "--bpf-obj",
+            "/tmp/x.o",
+            "--iface-a",
+            "eth1",
+            "--iface-b",
+            "eth2",
+        ];
+        let wasm_cfg = parse_args_from(
+            base.into_iter()
+                .chain([
+                    "--wasm-plugin",
+                    "demo:/tmp/demo.cwasm:tcp:443",
+                    "--wasm-fuel",
+                    "12345",
+                    "--wasm-max-mem-kib",
+                    "128",
+                ])
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(wasm_cfg.wasm_plugins.len(), 1);
+        assert_eq!(wasm_cfg.wasm_fuel, 12_345);
+        assert_eq!(wasm_cfg.wasm_max_mem_bytes, 128 * 1024);
+        assert!(
+            parse_args_from(
+                base.into_iter()
+                    .chain(["--wasm-max-mem-kib", "32"])
+                    .map(str::to_owned),
+            )
+            .is_err()
+        );
     }
 }

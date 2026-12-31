@@ -324,6 +324,20 @@ struct TrackedOverride {
     priority: u32,
 }
 
+/// Structured error returned by [`OverrideTracker`] priority-checked mutations.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OverrideError {
+    /// Target holds an unexpired override with strictly higher writer priority.
+    #[error("cannot overwrite or revoke higher-priority override")]
+    HigherPriorityProtected,
+    /// Caller-supplied override target or TTL failed validation.
+    #[error("{0}")]
+    InvalidArgument(String),
+    /// Underlying eBPF map or `GLOBAL_CFG` operation failed.
+    #[error("{0}")]
+    DataPlane(String),
+}
+
 /// Tracks active L0 emergency overrides and their monotonic expiry timestamps so expired entries
 /// can be deleted and `GLOBAL_CFG.override_active_mask` bits cleared once a map empties.
 #[derive(Debug, Default)]
@@ -365,12 +379,12 @@ impl OverrideTracker {
         key: &CanonicalOverrideKey,
         priority: u32,
         now_mono_sec: u32,
-    ) -> Result<(), String> {
+    ) -> Result<(), OverrideError> {
         if let Some(existing) = self.entries.get(key)
             && !is_override_expired(existing.expire_sec, now_mono_sec)
             && existing.priority > priority
         {
-            return Err("cannot overwrite or revoke higher-priority override".to_owned());
+            return Err(OverrideError::HigherPriorityProtected);
         }
         Ok(())
     }
@@ -417,13 +431,14 @@ impl OverrideTracker {
         rule_id: u32,
     ) -> Result<u32, String> {
         self.apply_and_track_with_priority(ops, target, bypass, ttl_sec, now_mono_sec, rule_id, 0)
+            .map_err(|err| err.to_string())
     }
 
     /// Applies an override via [`apply_override`] honoring writer `priority` on unexpired entries.
     ///
     /// # Errors
     /// Returns an error without mutating maps or tracker if an unexpired override on the same
-    /// canonical target has strictly higher priority, or if [`apply_override`] fails.
+    /// canonical target has strictly higher priority, or if validation or [`apply_override`] fails.
     #[expect(clippy::too_many_arguments)]
     pub fn apply_and_track_with_priority(
         &mut self,
@@ -434,10 +449,17 @@ impl OverrideTracker {
         now_mono_sec: u32,
         rule_id: u32,
         priority: u32,
-    ) -> Result<u32, String> {
-        let key = CanonicalOverrideKey::try_from_spec(target)?;
+    ) -> Result<u32, OverrideError> {
+        let key =
+            CanonicalOverrideKey::try_from_spec(target).map_err(OverrideError::InvalidArgument)?;
         self.check_priority(&key, priority, now_mono_sec)?;
-        let mask = apply_override(ops, target, bypass, ttl_sec, now_mono_sec, rule_id)?;
+        if ttl_sec == 0 {
+            return Err(OverrideError::InvalidArgument(
+                "override ttl_sec must be greater than zero".to_owned(),
+            ));
+        }
+        let mask = apply_override(ops, target, bypass, ttl_sec, now_mono_sec, rule_id)
+            .map_err(OverrideError::DataPlane)?;
         self.track(key, now_mono_sec.saturating_add(ttl_sec), priority);
         Ok(mask)
     }
@@ -454,14 +476,18 @@ impl OverrideTracker {
         target: OverrideTargetSpec,
         priority: u32,
         now_mono_sec: u32,
-    ) -> Result<(bool, u32), String> {
-        let key = CanonicalOverrideKey::try_from_spec(target)?;
+    ) -> Result<(bool, u32), OverrideError> {
+        let key =
+            CanonicalOverrideKey::try_from_spec(target).map_err(OverrideError::InvalidArgument)?;
         self.check_priority(&key, priority, now_mono_sec)?;
-        let removed = ops.delete_override(&key)?;
+        let removed = ops
+            .delete_override(&key)
+            .map_err(OverrideError::DataPlane)?;
         self.untrack(&key);
         let next_mask = self.active_mask();
-        if ops.get_override_mask()? != next_mask {
-            ops.set_override_mask(next_mask)?;
+        if ops.get_override_mask().map_err(OverrideError::DataPlane)? != next_mask {
+            ops.set_override_mask(next_mask)
+                .map_err(OverrideError::DataPlane)?;
         }
         Ok((removed, next_mask))
     }

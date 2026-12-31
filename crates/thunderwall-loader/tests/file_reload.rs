@@ -1,45 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use tempfile::TempDir;
 use thunderwall_loader::file_reload::{
     DirReloader, FileReloadEvent, parse_cidr_list_file, parse_ip_tag_v4_file, parse_rules_file,
 };
 use thunderwall_policy::{FactView, FieldId, PacketMeta, RuleAction, RuleMode};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "thunderwall-loader-file-reload-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 #[test]
 fn dir_reloader_validates_dir_and_reports_poll_interval() {
-    let root = TempDir::new("validate");
+    let root = TempDir::new().expect("create temp dir");
     let missing = root.path().join("missing");
     assert_eq!(
         DirReloader::new(missing, Duration::from_secs(2))
@@ -64,7 +36,7 @@ fn dir_reloader_validates_dir_and_reports_poll_interval() {
 
 #[test]
 fn atomic_tmp_rename_is_ignored_until_rename_and_unrelated_files_return_none() {
-    let root = TempDir::new("atomic-rename");
+    let root = TempDir::new().expect("create temp dir");
     let mut reloader = DirReloader::new(root.path().to_path_buf(), Duration::from_secs(1)).unwrap();
 
     assert!(reloader.poll().unwrap().is_none());
@@ -215,7 +187,7 @@ fn parse_rules_file_rejects_malformed_lines_duplicates_and_bad_cel() {
 
 #[test]
 fn dir_reloader_warns_on_invalid_or_removed_rules_conf_without_returning_rules() {
-    let root = TempDir::new("rules-warnings");
+    let root = TempDir::new().expect("create temp dir");
     let rules_path = root.path().join("rules.conf");
     fs::write(&rules_path, b"10 r1 drop enforce tcp 443\n").unwrap();
 
@@ -252,7 +224,7 @@ fn dir_reloader_warns_on_invalid_or_removed_rules_conf_without_returning_rules()
 
 #[test]
 fn ip_tag_v4_tracks_add_update_delete_preserves_lkg_and_handles_file_removal() {
-    let root = TempDir::new("ip-tag");
+    let root = TempDir::new().expect("create temp dir");
     let path = root.path().join("ip_tag_v4.list");
     let mut reloader = DirReloader::new(root.path().to_path_buf(), Duration::from_secs(1)).unwrap();
 
@@ -310,7 +282,7 @@ fn ip_tag_v4_tracks_add_update_delete_preserves_lkg_and_handles_file_removal() {
 
 #[test]
 fn stage0_deny_canonicalizes_v4_v6_diffs_incrementally_preserves_lkg_and_handles_removal() {
-    let root = TempDir::new("stage0-deny");
+    let root = TempDir::new().expect("create temp dir");
     let path = root.path().join("stage0_deny.list");
     let mut reloader = DirReloader::new(root.path().to_path_buf(), Duration::from_secs(1)).unwrap();
 

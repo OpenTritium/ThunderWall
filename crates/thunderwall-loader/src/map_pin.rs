@@ -105,7 +105,7 @@ pub fn unpin_all_maps(pin_dir: &Path) -> usize {
         match std::fs::remove_file(maps_dir.join(name)) {
             Ok(()) => removed += 1,
             Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => eprintln!("WARN unpin map={name} err={err}"),
+            Err(err) => tracing::warn!(map = name, %err, "WARN unpin"),
         }
     }
     removed

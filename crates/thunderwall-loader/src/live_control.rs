@@ -42,6 +42,8 @@ use thunderwall_policy::{
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::{HookError, PatchHookResult};
 
+#[cfg(feature = "rpc")]
+use crate::control_bridge::OverrideError;
 use crate::control_bridge::{
     CanonicalOverrideKey, DataSetMapOps, EbpfEvictOps, OverrideOps, OverrideTargetSpec,
     OverrideTracker, PodAllow, PodBlock, PodFlowStats, PodGlobalCfg, PodKey, apply_ip_tag_v4_delta,
@@ -144,10 +146,10 @@ pub fn policy_diagnostic_warnings(snapshot: &PolicySnapshot) -> Vec<String> {
     warnings
 }
 
-/// Prints policy diagnostic warnings (wildcard count and shadowed rules) to stderr.
+/// Logs policy diagnostic warnings (wildcard count and shadowed rules) via `tracing`.
 pub fn warn_policy_diagnostics(snapshot: &PolicySnapshot) {
     for warning in policy_diagnostic_warnings(snapshot) {
-        eprintln!("{warning}");
+        tracing::warn!("{warning}");
     }
 }
 
@@ -706,7 +708,7 @@ impl Core0ControlCtx<'_> {
     /// Applies a validated [`FileReloadEvent`] on Core 0 and broadcasts policy updates to workers.
     pub fn apply_file_reload_event(&mut self, event: FileReloadEvent, now_sec: u32) {
         for warning in event.warnings {
-            eprintln!("WARN WATCH_RELOAD {warning}");
+            tracing::warn!("WARN WATCH_RELOAD {warning}");
         }
         if let Some(parsed) = event.rules {
             let rule_count = parsed.snapshot.rule_count();
@@ -731,7 +733,7 @@ impl Core0ControlCtx<'_> {
                     self.evict_policy.source_rules(),
                 )
             {
-                eprintln!("WARN LKG_SAVE kind=policy err={err}");
+                tracing::warn!(kind = "policy", %err, "WARN LKG_SAVE");
             }
         }
         if let Some((upserts, deletes)) = event.ip_tag_v4 {
@@ -744,7 +746,7 @@ impl Core0ControlCtx<'_> {
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
                 Err(err) => {
-                    eprintln!("WARN WATCH_DATASET kind=IpTagV4 err={err}");
+                    tracing::warn!(kind = "IpTagV4", %err, "WARN WATCH_DATASET");
                 }
             }
         }
@@ -760,7 +762,7 @@ impl Core0ControlCtx<'_> {
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
                 Err(err) => {
-                    eprintln!("WARN WATCH_DATASET kind=Stage0DenyCidr err={err}");
+                    tracing::warn!(kind = "Stage0DenyCidr", %err, "WARN WATCH_DATASET");
                 }
             }
         }
@@ -872,12 +874,15 @@ impl Core0ControlCtx<'_> {
                 snapshot.source_rules(),
             )
         {
-            eprintln!("WARN LKG_SAVE kind=policy err={err}");
+            tracing::warn!(kind = "policy", %err, "WARN LKG_SAVE");
         }
-        println!(
-            "RPC_POLICY version={version} gen={generation} evict={evict_existing} evicted={evicted}"
+        tracing::info!(
+            version,
+            generation,
+            evict = evict_existing,
+            evicted,
+            "RPC_POLICY"
         );
-        let _ = std::io::Write::flush(&mut std::io::stdout());
         Ok(evicted)
     }
 
@@ -908,7 +913,7 @@ impl Core0ControlCtx<'_> {
         ) && let Some(dir) = self.lkg_dir
             && let Err(err) = save_datasets_lkg_atomic(&dir.join("datasets.lkg"), datasets)
         {
-            eprintln!("WARN LKG_SAVE kind=datasets err={err}");
+            tracing::warn!(kind = "datasets", %err, "WARN LKG_SAVE");
         }
         Ok(PatchHookResult {
             applied_upserts,
@@ -924,26 +929,27 @@ impl Core0ControlCtx<'_> {
         cmd: &OverrideCmdArgs,
         now_sec: u32,
     ) -> Result<(), HookError> {
-        let map_err = |err: String| {
-            let code = if err.contains("higher-priority") {
-                "PERMISSION_DENIED"
-            } else {
-                "DATA_PLANE_ERROR"
+        let map_err = |err: OverrideError| {
+            let code = match &err {
+                OverrideError::HigherPriorityProtected => "PERMISSION_DENIED",
+                OverrideError::InvalidArgument(_) => "INVALID_ARGUMENT",
+                OverrideError::DataPlane(_) => "DATA_PLANE_ERROR",
             };
-            HookError::new(code, err)
+            HookError::new(code, err.to_string())
         };
         if cmd.ttl_sec == 0 {
             let result =
                 override_tracker.revoke_and_untrack(self.maps, cmd.target, cmd.priority, now_sec);
             match &result {
                 Ok((removed, mask)) => {
-                    println!(
-                        "RPC_OVERRIDE_REVOKE removed={removed} priority={} mask=0x{mask:x}",
-                        cmd.priority
+                    tracing::info!(
+                        removed,
+                        priority = cmd.priority,
+                        mask = format_args!("0x{mask:x}"),
+                        "RPC_OVERRIDE_REVOKE"
                     );
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
-                Err(err) => eprintln!("WARN RPC_OVERRIDE_REVOKE err={err}"),
+                Err(err) => tracing::warn!(%err, "WARN RPC_OVERRIDE_REVOKE"),
             }
             return result.map(|_| ()).map_err(map_err);
         }
@@ -962,13 +968,17 @@ impl Core0ControlCtx<'_> {
                     let _ =
                         worker::broadcast_inject_rst(self.workers, cmd.target, WORKER_ACK_TIMEOUT);
                 }
-                println!(
-                    "RPC_OVERRIDE id={} bypass={} send_rst={} ttl={} priority={} mask=0x{mask:x}",
-                    cmd.override_id, cmd.bypass, cmd.send_rst, cmd.ttl_sec, cmd.priority
+                tracing::info!(
+                    id = cmd.override_id,
+                    bypass = cmd.bypass,
+                    send_rst = cmd.send_rst,
+                    ttl = cmd.ttl_sec,
+                    priority = cmd.priority,
+                    mask = format_args!("0x{mask:x}"),
+                    "RPC_OVERRIDE"
                 );
-                let _ = std::io::Write::flush(&mut std::io::stdout());
             }
-            Err(err) => eprintln!("WARN RPC_OVERRIDE id={} err={err}", cmd.override_id),
+            Err(err) => tracing::warn!(id = cmd.override_id, %err, "WARN RPC_OVERRIDE"),
         }
         result.map(|_| ()).map_err(map_err)
     }
@@ -1163,7 +1173,7 @@ fn handle_patch_dataset(
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
         Err(err) => {
-            eprintln!("WARN RPC_DATASET kind={kind:?} replace_all={replace_all} err={err}");
+            tracing::warn!(?kind, replace_all, %err, "WARN RPC_DATASET");
         }
     }
     result.map(|s| (s.applied_upserts, s.applied_deletes))
