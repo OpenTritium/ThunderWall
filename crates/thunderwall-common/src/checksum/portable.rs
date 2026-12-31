@@ -1,4 +1,4 @@
-//! Portable accumulation for short packets and targets without AVX2.
+//! Portable accumulation for short slices and targets without SSSE3.
 
 // Even an all-ones batch fits exactly in u32. Narrower lanes let LLVM sum more words per vector.
 const MAX_BATCH_WORDS: usize = u32::MAX as usize / u16::MAX as usize;

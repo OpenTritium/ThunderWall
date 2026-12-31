@@ -17,7 +17,34 @@ use thunderwall_common::{
 #[path = "../crates/thunderwall-common/src/checksum/portable.rs"]
 mod portable;
 
-const SIZES: &[usize] = &[20, 40, 64, 95, 96, 97, 127, 128, 129, 256, 512, 1024, 1460, 1480, 1500, 9000];
+// Packet-sized inputs and both sides of each 16-byte boundary up to AVX2.
+const SEGMENT_SIZES: &[usize] = &[
+    TCP_MIN_HDR_LEN,
+    31,
+    32,
+    33,
+    37,
+    40,
+    47,
+    48,
+    49,
+    53,
+    63,
+    64,
+    65,
+    79,
+    80,
+    81,
+    95,
+    96,
+    97,
+    111,
+    112,
+    113,
+    127,
+    128,
+    129,
+];
 const OFFSET: usize = ETH_HDR_LEN + IPV4_MIN_HDR_LEN;
 
 #[repr(align(64))]
@@ -66,7 +93,11 @@ fn bench_checksum(c: &mut Criterion) {
     eprintln!("Runtime AVX2 available: {}", std::is_x86_feature_detected!("avx2"));
     let frame = Frame::new();
     let mut group = c.benchmark_group("checksum_cpu");
-    for &len in SIZES {
+    for len in [15, 16, 17]
+        .into_iter()
+        .chain(SEGMENT_SIZES.iter().copied())
+        .chain([159, 160, 161, 256, 512, 1024, 1460, 1480, 1500, 9000])
+    {
         let data = &frame.0[OFFSET..OFFSET + len];
         let expected = reference(data);
         group.throughput(Throughput::Bytes(len as u64));
@@ -109,7 +140,7 @@ fn bench_tcp4(c: &mut Criterion) {
     tcp[13] = 0x10; // ACK
     tcp[16..18].fill(0);
     let mut group = c.benchmark_group("tcp4_cpu");
-    for len in [TCP_MIN_HDR_LEN, 40, 129, 512, 1500 - IPV4_MIN_HDR_LEN] {
+    for len in SEGMENT_SIZES.iter().copied().chain([512, 1500 - IPV4_MIN_HDR_LEN]) {
         let input =
             Tcp4 { src: Ipv4Addr::new(192, 0, 2, 1), dst: Ipv4Addr::new(198, 51, 100, 2), segment: &tcp[..len] };
         let expected = reference(&[input.pseudo_header().as_slice(), input.segment].concat());

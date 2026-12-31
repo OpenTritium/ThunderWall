@@ -2,7 +2,8 @@
 //!
 //! A `u64` accumulator defers carries for an entire IP packet, including a 32-bit `IPv6` payload length.
 //! Partial sums can be added directly only when each preceding part ends on a 16-bit boundary.
-//! On x86-64, 20- and 40-byte slices use SSE2. Long slices use AVX2 when available at runtime.
+//! On x86-64, SSSE3 handles slices from 16 bytes and AVX2 takes over from 128 bytes when available.
+//! Shorter slices and targets without SSSE3 use the portable accumulator.
 
 use self::portable::sum_portable;
 use crate::IpProto;

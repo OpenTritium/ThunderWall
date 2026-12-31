@@ -31,10 +31,11 @@
 避免用全局 `target-cpu=native` 或 `+avx2` 提高最低要求。显式设置的 `RUSTFLAGS` 会覆盖 [Cargo 的目标配置](https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags)。
 
 x86-64-v2 和 v3 共用同一份二进制，部署时无需选择 Cargo feature。
-[校验和实现](../crates/thunderwall-common/src/checksum/x86_64.rs) 对足够长的输入使用
-[`is_x86_feature_detected!("avx2")`](https://doc.rust-lang.org/std/macro.is_x86_feature_detected.html) 选择 AVX2 路径。
-只有处理完整 32 字节块的函数启用 AVX2。尾部、短报文和缺少 AVX2 的环境使用相同的通用算法。
-当前阈值暂取 4 个向量块（128 字节），尚未通过实测调优。eBPF 和 ARM64 保留通用实现。
+[校验和实现](../crates/thunderwall-common/src/checksum/x86_64.rs) 从 16 字节起使用 v2 基线内的 SSSE3。
+每次处理一个 16 字节向量，尾部重读最后一个向量并屏蔽已计入的字节。
+从 128 字节起，程序通过 [`is_x86_feature_detected!("avx2")`](https://doc.rust-lang.org/std/macro.is_x86_feature_detected.html)
+选择 AVX2 路径，先处理四个完整的 32 字节向量。缺少 AVX2 时继续使用 SSSE3。
+不足 16 字节的切片、eBPF 和 ARM64 使用通用实现。阈值按校验切片长度计算，测量方法见[校验和与解析基准](../benchmarks/README.md)。
 
 ## 迁移已有调用方
 

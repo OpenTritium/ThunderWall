@@ -74,9 +74,9 @@ All user-space crates require a **Linux** compilation target. The XDP program bu
 
 [Cargo configuration](.cargo/config.toml) sets **x86-64-v2** as the minimum CPU level for Linux x86-64 builds,
 including the Docker builder. One binary covers both v2 and v3 hosts. The
-[x86-64 checksum implementation](crates/thunderwall-common/src/checksum/x86_64.rs) uses SSE2 for 20- and 40-byte slices
-and selects AVX2 at runtime for slices of at least 96 bytes when available. All remaining cases, including Linux ARM64,
-use the portable implementation.
+[x86-64 checksum implementation](crates/thunderwall-common/src/checksum/x86_64.rs) uses SSSE3 from 16 bytes.
+At 128 bytes and above it selects AVX2 when available at runtime. Inputs below 16 bytes, Linux ARM64 and eBPF
+use the portable implementation. The [benchmarks](benchmarks/README.md) cover both checksums and L1 parsing.
 
 [rustfmt.toml](rustfmt.toml) uses Rust 2024 style, compact layouts, and a 120-column target.
 Use `module/mod.rs` for modules with child files and `module.rs` for leaf modules.

@@ -544,11 +544,19 @@ dependencies = [
  "ip4sum",
  "pnet_packet",
  "thunderwall-common",
+ "thunderwall-io",
 ]
 
 [[package]]
 name = "thunderwall-common"
 version = "0.1.0"
+
+[[package]]
+name = "thunderwall-io"
+version = "0.1.0"
+dependencies = [
+ "thunderwall-common",
+]
 
 [[package]]
 name = "tinytemplate"

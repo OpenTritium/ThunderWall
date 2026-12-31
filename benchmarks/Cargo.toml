@@ -16,10 +16,16 @@ internet-checksum = "0.2"
 ip4sum = "0.1"
 pnet_packet = "0.35"
 thunderwall-common = { path = "../crates/thunderwall-common" }
+thunderwall-io = { path = "../crates/thunderwall-io" }
 
 [[bench]]
 name = "checksum"
 path = "checksum.rs"
+harness = false
+
+[[bench]]
+name = "parse"
+path = "parse.rs"
 harness = false
 
 [profile.bench]
