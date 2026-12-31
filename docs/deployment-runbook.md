@@ -165,7 +165,7 @@ sudo systemctl enable --now thunderwall.service
 # 方式 A（默认推荐）：宿主机预编译后快速打包（--target runtime-prebuilt）
 cargo +nightly build --manifest-path crates/thunderwall-ebpf/Cargo.toml \
     --features bpf --target bpfel-unknown-none -Z build-std=core --release
-cargo +nightly build --manifest-path crates/thunderwall-loader/Cargo.toml \
+cargo +nightly build -p thunderwall-loader \
     --features rpc,wasm-aot --release
 docker build -f deploy/docker/Dockerfile -t thunderwall:latest .
 

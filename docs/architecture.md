@@ -379,24 +379,23 @@ service FirewallTelemetry {
 | **`tls_mtls`（跨机高安全）** | `tokio-rustls`（仅 `ring`）双向 TLS 1.3 + 定时内容指纹与 `SIGHUP` 热轮换（LKG 保护、不断存量 HTTP/2 流） | 跨机生产环境、零信任内网或公网直连 |
 | **`plaintext`（免加密直连）** | 明文 HTTP/1.1 & HTTP/2（仅允许绑定回环；绑定非回环地址**默认启动拒绝**，须显式传 `--unsafe-allow-plaintext-bind` 放行） | 已在 WireGuard/Tailscale 隧道内、物理隔离 OOB 管理网或本地调试 |
 
-### 8.3 实际 Cargo 工程布局（6 个零依赖核心 Crate + 5 个独立 `exclude` Crate）
+### 8.3 实际 Cargo 工程布局（10 个统一 Workspace Crate + 1 个独立 `exclude` eBPF Crate）
 
 ```text
 thunderwall/
 ├── proto/                    # 唯一契约真源: thunderwall/v1/engine.proto
-├── crates/                   # 根 workspace（6 个零外部依赖核心 crate）
+├── crates/                   # 根 workspace（default-members: 6 个核心 crate，共享 Cargo.lock）
 │   ├── thunderwall-common/   # #![no_std] #[repr(C)] L0/L1 ABI 类型 + 统一 FNV-1a/eTLD+1 (hash.rs)
 │   ├── thunderwall-io/       # PacketIo / PcapIo / parse/{mod,ip,l4,tests}.rs / 可选 AfXdpIo (--features afxdp)
 │   ├── thunderwall-dpi/      # FlowSlab/Stage2/Meta/Reasm/IpFragReasm、DnsCache、FET、TLS/JA4、QUIC v1/v2、QuicCidTable
 │   ├── thunderwall-policy/   # CEL 子集编译器、Bit-Vector 预索引、Typed IR、LKG、LiveDataSetStore、EvictionIndex
 │   ├── thunderwall-api/      # 传输/鉴权守卫、DualTelemetryRing、StatsDeltaTracker、FileWatch
-│   └── thunderwall-engine/   # InspectionPipeline (pipeline/{mod,types,pending_dns,fact_view,quic,eval}.rs)、驱逐扫描、背压监控
-├── crates/                   # 5 个独立 exclude crate（各自维护独立 Cargo.lock）
-│   ├── thunderwall-ebpf/     # Aya 0.3 XDP 内核快路径（23 maps，bpfel-unknown-none）
+│   ├── thunderwall-engine/   # InspectionPipeline (pipeline/{mod,types,pending_dns,fact_view,quic,eval}.rs)、驱逐扫描、背压监控
 │   ├── thunderwall-loader/   # 主守护进程（lib+bin：cli、control_bridge、file_reload、frag_bridge、map_pin、rpc_runtime、worker）
 │   ├── thunderwall-rpc/      # ConnectRPC 0.10 + buffa 0.9、Prometheus /metrics、rustls+ring 热轮换、反向出站穿 NAT 隧道
 │   ├── thunderwall-wasm/     # 可选零导入 Wasmtime Tier B 运行时与 tw-wasm-pack (--features pack)
 │   └── thunderwall-l2/       # 可选 Tier C 旁路进程（自动升级封禁、跨流启发式、外部 WAF Webhook 桥接）
+├── crates/thunderwall-ebpf/  # 独立 exclude crate：Aya 0.3 XDP 内核快路径（23 maps，bpfel-unknown-none）
 ├── deploy/docker/            # 多阶段 Dockerfile 与最小权限 docker-compose.yml
 ├── examples/presets/         # 低误报开箱基线 rules.conf 模板（Shadow / Enforce）
 ├── plugins/tier-b/           # 官方 10 个零导入 ABI v1 Tier B Wasm 插件（.wat）

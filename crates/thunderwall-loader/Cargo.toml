@@ -1,9 +1,9 @@
 [package]
 name = "thunderwall-loader"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 rust-version = "1.98"
-license = "Apache-2.0"
+license.workspace = true
 
 [lib]
 name = "thunderwall_loader"
@@ -20,27 +20,19 @@ wasm-aot = ["dep:thunderwall-wasm"]
 wasm = ["wasm-aot", "thunderwall-wasm/compile"]
 
 [dependencies]
-aya = "0.16"
-buffa = { version = "0.9.2", default-features = false, optional = true }
-connectrpc = { version = "0.10.0", default-features = false, features = ["json", "server"], optional = true }
-libc = "0.2"
-thunderwall-api = { path = "../thunderwall-api" }
-thunderwall-common = { path = "../thunderwall-common" }
-thunderwall-dpi = { path = "../thunderwall-dpi" }
-thunderwall-engine = { path = "../thunderwall-engine" }
-thunderwall-io = { path = "../thunderwall-io", features = ["afxdp", "nfqueue"] }
-thunderwall-policy = { path = "../thunderwall-policy" }
-thunderwall-rpc = { path = "../thunderwall-rpc", optional = true }
-thunderwall-wasm = { path = "../thunderwall-wasm", default-features = false, optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "signal", "net"], optional = true }
+aya.workspace = true
+buffa = { workspace = true, optional = true }
+connectrpc = { workspace = true, features = ["json", "server"], optional = true }
+libc.workspace = true
+thunderwall-api.workspace = true
+thunderwall-common.workspace = true
+thunderwall-dpi.workspace = true
+thunderwall-engine.workspace = true
+thunderwall-io = { workspace = true, features = ["afxdp", "nfqueue"] }
+thunderwall-policy.workspace = true
+thunderwall-rpc = { workspace = true, optional = true }
+thunderwall-wasm = { workspace = true, default-features = false, optional = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "signal", "net"], optional = true }
 
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-missing_debug_implementations = "warn"
-
-[lints.clippy]
-all = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
-module_name_repetitions = "allow"
-must_use_candidate = "allow"
-cast_possible_truncation = "allow"
+[lints]
+workspace = true

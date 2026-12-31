@@ -4,12 +4,12 @@
 #
 # Targets:
 #   - runtime-prebuilt (default, recommended for fast packaging):
-#       Packages pre-built host binaries from `crates/thunderwall-loader/target/release/`
+#       Packages pre-built host binaries from `target/release/`
 #       and `crates/thunderwall-ebpf/target/bpfel-unknown-none/release/`.
 #       Pre-build on the host first:
 #         cargo +nightly build --manifest-path crates/thunderwall-ebpf/Cargo.toml \
 #           --features bpf --target bpfel-unknown-none -Z build-std=core --release
-#         cargo +nightly build --manifest-path crates/thunderwall-loader/Cargo.toml \
+#         cargo +nightly build -p thunderwall-loader \
 #           --features rpc,wasm-aot --release
 #       Then package:
 #         docker build -f deploy/docker/Dockerfile -t thunderwall:latest .
@@ -66,8 +66,8 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 WORKDIR /src
 
 # Copy workspace manifests, protobuf contract, and crates.
-# Note: the 5 standalone crates (`ebpf`, `loader`, `rpc`, `wasm`, `l2`) are excluded
-# from the root workspace and each carries its own `Cargo.lock`.
+# Note: all 10 host crates share the root workspace and `Cargo.lock`; only
+# `thunderwall-ebpf` (`bpfel-unknown-none`) is excluded.
 COPY Cargo.toml Cargo.lock ./
 COPY proto ./proto
 COPY crates ./crates
@@ -79,7 +79,7 @@ RUN cargo "+${RUST_NIGHTLY}" build \
         -Z build-std=core \
         --release \
     && cargo "+${RUST_NIGHTLY}" build \
-        --manifest-path crates/thunderwall-loader/Cargo.toml \
+        -p thunderwall-loader \
         --features "${LOADER_FEATURES}" \
         --release
 
@@ -98,7 +98,7 @@ ENTRYPOINT ["/usr/local/bin/thunderwall-loader"]
 FROM runtime-base AS runtime
 
 COPY --from=builder \
-    /src/crates/thunderwall-loader/target/release/thunderwall-loader \
+    /src/target/release/thunderwall-loader \
     /usr/local/bin/thunderwall-loader
 COPY --from=builder \
     /src/crates/thunderwall-ebpf/target/bpfel-unknown-none/release/thunderwall-ebpf \
@@ -107,7 +107,7 @@ COPY --from=builder \
 # Default target (last stage): fast packaging from pre-built host release artifacts.
 FROM runtime-base AS runtime-prebuilt
 
-COPY crates/thunderwall-loader/target/release/thunderwall-loader \
+COPY target/release/thunderwall-loader \
     /usr/local/bin/thunderwall-loader
 COPY crates/thunderwall-ebpf/target/bpfel-unknown-none/release/thunderwall-ebpf \
     /usr/lib/thunderwall/thunderwall-ebpf
