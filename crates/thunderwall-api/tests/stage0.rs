@@ -1,6 +1,4 @@
-use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
-use std::num::NonZeroU32;
+use std::{collections::BTreeMap, net::Ipv4Addr, num::NonZeroU32};
 use thunderwall_api::{DeltaSummary, PatchMode, Stage0Map, Stage0Maps, Stage0Patch};
 use thunderwall_common::{ConfigFlags, IpCidr, Ipv4Cidr, Ipv6Cidr};
 

@@ -1,19 +1,25 @@
 //! Tests for `ControlPlaneHook` integration, LKG atomicity, lock safety, and `EngineState` helpers.
 
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::time::Duration;
-
 use buffa::EnumValue;
-use connectrpc::client::{ClientConfig, Http2Connection};
-use connectrpc::http::Uri;
+use connectrpc::{
+    client::{ClientConfig, Http2Connection},
+    http::Uri,
+};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 use thunderwall_api::{OverrideTarget as ApiOverrideTarget, ValidatedOverride};
-use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
     Action, ApplyHookResult, ControlPlaneHook, DataSetDelta, DataSetEntry, DataSetKind, DataSetPatch, EngineState,
     FirewallControlClient, FlowOverrideRequest, HookError, HookErrorCode, PatchHookResult, PortRange, Rule, RuleMode,
     RuleSetSnapshot, StatusRequest, ThunderwallRpcService, build_router_for_service,
+    proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget,
 };
 use tokio::sync::oneshot;
 

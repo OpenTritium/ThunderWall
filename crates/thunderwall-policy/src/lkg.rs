@@ -15,20 +15,20 @@
 //!   - `checksum`: `u64` FNV-1a 64-bit digest over `header || body`
 
 mod encode;
+use crate::{
+    CandidateMask2048, RuleAction, RuleMode, RuleSpec,
+    dataset::{LiveDataSetKind, LiveDataSetPatch, LiveDataSetStore},
+};
 pub use encode::{encode_datasets_lkg, encode_lkg};
-
-use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use thunderwall_common::PortRange;
-use thunderwall_common::hash::fnv1a_64;
-
-use crate::dataset::{LiveDataSetKind, LiveDataSetPatch, LiveDataSetStore};
-use crate::{CandidateMask2048, RuleAction, RuleMode, RuleSpec};
+use std::{
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use thunderwall_common::{PortRange, hash::fnv1a_64};
 
 /// The encoder, bounded file reader and decoder must use the same format.
 #[derive(Clone, Copy)]

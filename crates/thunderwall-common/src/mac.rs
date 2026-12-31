@@ -1,8 +1,6 @@
 //! Ethernet addresses and their canonical text representation.
 
-use core::fmt;
-use core::mem::{align_of, size_of};
-use core::str::FromStr;
+use core::{fmt, str::FromStr};
 
 const TEXT_LEN: usize = 17;
 

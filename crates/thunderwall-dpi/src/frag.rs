@@ -6,13 +6,12 @@
 //! - Bounded in-flight datagrams and per-datagram byte cap
 //! - Fail-closed expiry after a configurable timeout (50 ms by default)
 
-use core::fmt;
-use core::net::{Ipv4Addr, Ipv6Addr};
-use thunderwall_common::IpVersion;
-
-use thunderwall_common::wire::FRAG_UNIT;
-
 use crate::presence;
+use core::{
+    fmt,
+    net::{Ipv4Addr, Ipv6Addr},
+};
+use thunderwall_common::{IpVersion, wire::FRAG_UNIT};
 
 /// Maximum legal IPv4/IPv6 non-jumbogram payload length representable by 16-bit offset/length.
 const MAX_IP_DATAGRAM_BYTES: usize = u16::MAX as usize;

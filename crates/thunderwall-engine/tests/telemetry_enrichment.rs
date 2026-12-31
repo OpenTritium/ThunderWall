@@ -5,8 +5,7 @@ pub mod support;
 
 use std::net::Ipv4Addr;
 use support::internet_checksum;
-use thunderwall_common::PortRange;
-use thunderwall_common::hash::fnv1a_64_ascii_lower;
+use thunderwall_common::{PortRange, hash::fnv1a_64_ascii_lower};
 use thunderwall_engine::{InspectionPipeline, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 

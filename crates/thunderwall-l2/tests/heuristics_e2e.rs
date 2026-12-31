@@ -1,23 +1,23 @@
 //! Unit and end-to-end tests for Tier C `thunderwall-l2` cross-flow heuristics.
 
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
 use buffa::EnumValue;
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use thunderwall_api::{OverrideTarget, Scope, TokenAuthorizer, TokenEntry, ValidatedOverride};
 use thunderwall_common::PacketMeta;
-use thunderwall_l2::heuristics::{
-    ExactSetThreshold, HeuristicConfig, HeuristicEngine, HeuristicKind, HeuristicMode, Hll64,
-};
 use thunderwall_l2::{
-    AutoEscalator, ConnectRpcClient, EscalatorConfig, IpAllowlist, RpcClientConfig, RpcEndpoint, run_telemetry_loop,
+    AutoEscalator, ConnectRpcClient, EscalatorConfig, IpAllowlist, RpcClientConfig, RpcEndpoint,
+    heuristics::{ExactSetThreshold, HeuristicConfig, HeuristicEngine, HeuristicKind, HeuristicMode, Hll64},
+    run_telemetry_loop,
 };
 use thunderwall_policy::PolicySnapshot;
-use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::{
     Action, ApplyHookResult, ControlPlaneHook, DataSetPatch, EngineState, FlowEvent, FlowEventBatch, FlowKey,
-    FlowVerdict, HookError, PatchHookResult, ThunderwallRpcService, build_router_for_service, serve_uds,
+    FlowVerdict, HookError, PatchHookResult, ThunderwallRpcService, build_router_for_service,
+    proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload, serve_uds,
 };
 use tokio::sync::{oneshot, watch};
 

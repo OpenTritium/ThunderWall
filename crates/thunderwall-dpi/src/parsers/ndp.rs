@@ -1,9 +1,10 @@
 //! Zero-allocation RFC 4861 `IPv6` Neighbor Discovery (`NDP`) parser.
 
 use core::net::Ipv6Addr;
-
-use thunderwall_common::checksum::{ipv6_pseudo_sum, ones_complement_valid};
-use thunderwall_common::{FormattedMac, IpAddrPair, IpProto, MacAddr, NdpHeader, NdpMessage, NdpType};
+use thunderwall_common::{
+    FormattedMac, IpAddrPair, IpProto, MacAddr, NdpHeader, NdpMessage, NdpType,
+    checksum::{ipv6_pseudo_sum, ones_complement_valid},
+};
 
 const MAX_NDP_OPTIONS: usize = 16;
 const SOURCE_LINK_LAYER_ADDRESS: u8 = 1;

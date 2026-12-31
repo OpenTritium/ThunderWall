@@ -3,7 +3,6 @@
 
 #[cfg(feature = "rpc")]
 use std::time::{SystemTime, UNIX_EPOCH};
-
 use thunderwall_policy::PolicySnapshot;
 
 mod coordinator;

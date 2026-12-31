@@ -4,12 +4,12 @@
 //! deletion (zero tombstones), an O(1) free-list, and an intrusive doubly-linked LRU chain
 //! (`head` = MRU, `tail` = LRU).
 
-use core::fmt;
-use core::hash::{BuildHasher, Hash};
-
-use foldhash::fast::RandomState;
-
 use crate::types::{NO_SLOT, probe_table_len, slot_count};
+use core::{
+    fmt,
+    hash::{BuildHasher, Hash},
+};
+use foldhash::fast::RandomState;
 
 #[derive(Clone)]
 struct LruSlot<K, V> {
@@ -371,10 +371,9 @@ impl<'a, K, V, S> Iterator for FixedLruIter<'a, K, V, S> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use core::hash::Hasher;
     use std::collections::HashMap;
-
-    use super::*;
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     struct CollidingKey(u32);

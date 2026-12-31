@@ -1,17 +1,15 @@
 //! Sandboxed Wasmtime runtime, precompiled `.cwasm` loader, and per-worker registry.
 
-use std::error::Error;
-use std::fmt;
-use std::path::Path;
-
+use crate::{
+    abi::{
+        ABI_VERSION, INPUT_HEADER_LEN, MAX_PAYLOAD_BYTES, OUTPUT_FACTS_LEN, PluginFacts, PluginInputMeta, PluginStatus,
+        decode_output_facts, encode_input_header,
+    },
+    filter::{PluginFilter, WasmFuel, WasmMemoryLimit},
+};
+use std::{error::Error, fmt, path::Path};
 use thunderwall_dpi::AppPluginDispatcher;
 use wasmtime::{Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc};
-
-use crate::abi::{
-    ABI_VERSION, INPUT_HEADER_LEN, MAX_PAYLOAD_BYTES, OUTPUT_FACTS_LEN, PluginFacts, PluginInputMeta, PluginStatus,
-    decode_output_facts, encode_input_header,
-};
-use crate::filter::{PluginFilter, WasmFuel, WasmMemoryLimit};
 
 /// Default guard region size (64 KiB) to keep virtual address footprint small on edge boxes.
 const DEFAULT_MEMORY_GUARD_BYTES: u64 = 64 * 1024;
@@ -613,10 +611,8 @@ fn map_wasm_error(err: &wasmtime::Error) -> PluginError {
 
 #[cfg(test)]
 mod validation_tests {
-    use std::collections::HashSet;
-    use std::num::NonZeroU64;
-
     use super::*;
+    use std::{collections::HashSet, num::NonZeroU64};
 
     #[test]
     fn wasm_fuel_enforces_non_zero_and_traits() {

@@ -5,7 +5,6 @@
 //! rules request `thunderwall_common::FactMask::PLUGIN`.
 
 use core::fmt;
-
 use thunderwall_common::{InlineStr, IpVersion};
 
 /// Packet/flow metadata passed to an [`AppPluginDispatcher`] invocation.

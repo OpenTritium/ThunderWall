@@ -11,23 +11,18 @@ mod umem;
 #[cfg(test)]
 mod tests;
 
+use crate::afxdp_abi::XdpDesc;
 pub use crate::afxdp_abi::{RingDepth, ValidatedAfXdpConfig};
 pub use cpu::{current_thread_allowed_cpus, parse_cpu_list, pin_current_thread};
+use libc::{SOL_XDP, XDP_MMAP_OFFSETS};
 pub use netdev::{PromiscGuard, clock_monotonic_ns, if_nametoindex, iface_mtu, is_promisc};
 pub use socket::AfXdpSocket;
+use std::{io, mem::zeroed, os::fd::RawFd, ptr};
 pub use umem::UmemRegion;
-
-use std::io;
-use std::mem::{size_of, zeroed};
-use std::os::fd::RawFd;
-use std::ptr;
-
-use crate::afxdp_abi::XdpDesc;
-use libc::{SOL_XDP, XDP_MMAP_OFFSETS};
 
 // The portable worker descriptor is read from and written directly into kernel rings.
 const _: () = {
-    use std::mem::{align_of, offset_of};
+    use std::mem::offset_of;
     assert!(size_of::<XdpDesc>() == size_of::<libc::xdp_desc>());
     assert!(align_of::<XdpDesc>() == align_of::<libc::xdp_desc>());
     assert!(offset_of!(XdpDesc, addr) == offset_of!(libc::xdp_desc, addr));

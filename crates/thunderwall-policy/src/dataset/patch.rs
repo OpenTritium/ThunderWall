@@ -1,9 +1,7 @@
 //! Both data types use the same normalized patch, validation and accounting.
 
+use super::{LiveDataSetKind, LiveDataSetStore, LiveSet, MAX_DOMAIN_LEN, index::Names};
 use std::sync::Arc;
-
-use super::index::Names;
-use super::{LiveDataSetKind, LiveDataSetStore, LiveSet, MAX_DOMAIN_LEN};
 
 fn normalize(kind: LiveDataSetKind, mut raw: String) -> Result<Box<str>, String> {
     match kind {

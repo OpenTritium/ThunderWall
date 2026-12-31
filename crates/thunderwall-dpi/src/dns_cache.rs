@@ -9,15 +9,17 @@
 //! Security boundary: `DnsCache` MUST NOT be used alone as an `ALLOW` bypass signal; it
 //! is strictly for blocking enrichment (e.g., DNS-less direct IP / SNI mismatch) and audit.
 
-use core::hash::BuildHasher;
-use core::hint::spin_loop;
-use core::mem::{align_of, size_of};
-use core::net::IpAddr;
-use core::sync::atomic::{AtomicU64, Ordering, fence};
-use thunderwall_common::ip::{ip_from_words, ip_to_words};
-
+use core::{
+    hash::BuildHasher,
+    hint::spin_loop,
+    net::IpAddr,
+    sync::atomic::{AtomicU64, Ordering, fence},
+};
 use foldhash::fast::RandomState;
-use thunderwall_common::{DomainHash, Etld1Hash, MonotonicSec};
+use thunderwall_common::{
+    DomainHash, Etld1Hash, MonotonicSec,
+    ip::{ip_from_words, ip_to_words},
+};
 
 const WAYS: usize = 4;
 const MAX_READ_RETRIES: usize = 2;
@@ -219,10 +221,8 @@ impl DnsCache {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::thread;
-
     use super::*;
+    use std::{sync::Arc, thread};
 
     fn ip4(last: u8) -> IpAddr {
         IpAddr::from([10, 0, 0, last])

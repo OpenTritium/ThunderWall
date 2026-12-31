@@ -1,15 +1,15 @@
 //! Large published sets share untouched partitions. Small sets pay for two
 //! ordinary tables and no partition directory.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, Hash};
-use std::sync::Arc;
-
-use foldhash::fast::{FixedState, RandomState};
-use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash};
-
 use super::LiveDataSetKind;
 use crate::evict::is_registrable_etld1;
+use foldhash::fast::{FixedState, RandomState};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{BuildHasher, Hash},
+    sync::Arc,
+};
+use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash};
 
 pub(super) type Names = HashSet<Box<str>, RandomState>;
 type Counts = HashMap<Signature, usize, RandomState>;

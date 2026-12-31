@@ -5,8 +5,7 @@
 //! masks returned addresses down to the chunk base address, validates pool bounds,
 //! and rejects double-frees via per-frame ownership tracking.
 
-use std::fmt;
-use std::num::NonZeroU64;
+use std::{fmt, num::NonZeroU64};
 
 /// Validated non-zero power-of-two UMEM chunk size in bytes.
 #[repr(transparent)]

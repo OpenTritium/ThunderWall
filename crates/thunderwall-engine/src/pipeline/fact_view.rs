@@ -1,14 +1,17 @@
 //! Zero-allocation fact view bridging `thunderwall-dpi` into `thunderwall-policy`.
 
 use std::net::IpAddr;
-use thunderwall_common::hash::extract_etld1;
-use thunderwall_common::{InlineStr, NdpMessage};
-use thunderwall_dpi::parsers::dns::DnsFacts;
-use thunderwall_dpi::parsers::http::HttpFacts;
-use thunderwall_dpi::parsers::ja4t::Ja4tFacts;
-use thunderwall_dpi::parsers::tls::{Alpn, Ja4Fingerprint, SniField};
-use thunderwall_dpi::parsers::tunnels::{OpenVpnFacts, SshFacts, WireGuardKind};
-use thunderwall_dpi::{AppPluginFacts, NdpFacts};
+use thunderwall_common::{InlineStr, NdpMessage, hash::extract_etld1};
+use thunderwall_dpi::{
+    AppPluginFacts, NdpFacts,
+    parsers::{
+        dns::DnsFacts,
+        http::HttpFacts,
+        ja4t::Ja4tFacts,
+        tls::{Alpn, Ja4Fingerprint, SniField},
+        tunnels::{OpenVpnFacts, SshFacts, WireGuardKind},
+    },
+};
 use thunderwall_io::parse::TunnelMeta;
 use thunderwall_policy::{FactView, FieldId, LiveDataSetKind, LiveDataSetStore};
 

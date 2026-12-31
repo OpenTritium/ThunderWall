@@ -5,12 +5,13 @@
 //! over-capacity fragments are held or dropped fail-closed without forwarding uninspected bytes.
 
 use std::fmt;
-
-use thunderwall_common::wire::{
-    ETH_HDR_LEN, IPV4_MAX_HDR_LEN, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, MAX_VLAN_TAGS, VLAN_HDR_LEN, ipv4_addresses,
-    ipv6_addresses,
+use thunderwall_common::{
+    EtherType, IpProto, MonotonicNs,
+    wire::{
+        ETH_HDR_LEN, IPV4_MAX_HDR_LEN, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, MAX_VLAN_TAGS, VLAN_HDR_LEN, ipv4_addresses,
+        ipv6_addresses,
+    },
 };
-use thunderwall_common::{EtherType, IpProto, MonotonicNs};
 use thunderwall_dpi::frag::{FragError, FragInput, FragKey, FragStatus, IpFragReasm};
 use thunderwall_io::{IpFragInfo, ParseError, find_ipv6_fragment, parse_eth_header};
 

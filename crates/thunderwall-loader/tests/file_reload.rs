@@ -1,14 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr};
-use std::num::NonZeroU32;
-use std::time::Duration;
-use thunderwall_api::Stage0Patch;
-use thunderwall_common::{IpCidr, MacAddr};
-
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    net::{Ipv4Addr, Ipv6Addr},
+    num::NonZeroU32,
+    time::Duration,
+};
 use tempfile::TempDir;
-use thunderwall_common::PacketMeta;
+use thunderwall_api::Stage0Patch;
+use thunderwall_common::{IpCidr, MacAddr, PacketMeta};
 use thunderwall_loader::file_reload::{
     DirReloader, FileReloadEvent, ReloadAck, parse_cidr_list_file, parse_ip_tag_v4_file, parse_rules_file,
 };

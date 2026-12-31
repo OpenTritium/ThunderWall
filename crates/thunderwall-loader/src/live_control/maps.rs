@@ -1,16 +1,17 @@
 //! Owned Stage 0, override, and per-CPU flow stats eBPF map handles.
 
-use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::num::NonZeroU32;
-
-use aya::Ebpf;
-use aya::maps::lpm_trie::Key as LpmKey;
-use aya::maps::{Array, HashMap, LpmTrie, MapData, MapError, PerCpuHashMap};
+use crate::control_bridge::{OverrideOps, OverrideTracker, PodBlock, PodFlowStats, PodGlobalCfg, PodKey};
+use aya::{
+    Ebpf,
+    maps::{Array, HashMap, LpmTrie, MapData, MapError, PerCpuHashMap, lpm_trie::Key as LpmKey},
+};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    num::NonZeroU32,
+};
 use thunderwall_api::{OverrideTarget, Stage0Map, Stage0Maps};
 use thunderwall_common::{BlockFlowVal, ConfigFlags, IpCidr, Ipv4Cidr, Ipv6Cidr, OverrideMask, PinnedMap};
-
-use crate::control_bridge::{OverrideOps, OverrideTracker, PodBlock, PodFlowStats, PodGlobalCfg, PodKey};
 
 fn is_enoent(err: &MapError) -> bool {
     matches!(

@@ -1,11 +1,11 @@
 //! L4 (`TCP`/`UDP`) parsing and Internet checksum validation.
 
-use thunderwall_common::checksum::ones_complement_valid;
-use thunderwall_common::wire::{TCP_MAX_HDR_LEN, TCP_MIN_HDR_LEN, UDP_HDR_LEN};
-use thunderwall_common::{IpProto, NormFlags, TcpFlags};
-
 use super::{L4Header, ParseError};
-use thunderwall_common::IpAddrPair;
+use thunderwall_common::{
+    IpAddrPair, IpProto, NormFlags, TcpFlags,
+    checksum::ones_complement_valid,
+    wire::{TCP_MAX_HDR_LEN, TCP_MIN_HDR_LEN, UDP_HDR_LEN},
+};
 
 pub struct L4Info<'a> {
     pub header: L4Header<'a>,

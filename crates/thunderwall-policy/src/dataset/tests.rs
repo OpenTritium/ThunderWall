@@ -1,6 +1,5 @@
-use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash, PortRange};
-
 use super::*;
+use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash, PortRange};
 
 #[test]
 fn domain_dataset_matches_exact_wildcard_case_and_rejects_boundaries() {

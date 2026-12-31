@@ -1,11 +1,13 @@
-use std::fs;
-use std::net::Ipv4Addr;
-use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-use thunderwall_common::PacketMeta;
-use thunderwall_common::hash::{fnv1a_64, fnv1a_64_ascii_lower};
-use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, FactMask, Ja4Hash};
+use std::{
+    fs,
+    net::Ipv4Addr,
+    path::PathBuf,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+use thunderwall_common::{
+    AppProtoId, DomainHash, Etld1Hash, FactMask, Ja4Hash, PacketMeta,
+    hash::{fnv1a_64, fnv1a_64_ascii_lower},
+};
 use thunderwall_policy::{
     EstablishedFingerprint, FactView, FieldId, LkgError, ParseErrorKind, PolicyCompiler, PortRange, RuleAction,
     RuleMode, RuleSpec, decode_lkg, encode_lkg, load_lkg_file, parse_expr, save_lkg_atomic,

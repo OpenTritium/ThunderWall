@@ -1,40 +1,5 @@
 //! XDP / `AF_XDP` multi-queue coordinator daemon for `inline` and `span` deployment modes.
 
-use std::ffi::CString;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
-
-use aya::Ebpf;
-use aya::maps::lpm_trie::Key as LpmKey;
-use aya::maps::{Array, DevMap, HashMap, LpmTrie, RingBuf, XskMap};
-use aya::programs::links::{FdLink, PinnedLink};
-use aya::programs::xdp::XdpLink;
-use aya::programs::{Xdp, XdpMode};
-#[cfg(feature = "rpc")]
-use thunderwall_api::TelemetryHub;
-use thunderwall_common::{
-    ConfigFlags, GlobalCfg, IpCidr, L3Mtu, MAX_QUEUES_PER_PORT, OverrideMask, PinnedMap, WorkerState, XdpDeployMode,
-};
-use thunderwall_engine::InspectionSnapshot;
-use thunderwall_io::afxdp_abi::{AfXdpConfig, ValidatedAfXdpConfig};
-use thunderwall_io::afxdp_linux::{
-    AfXdpSocket, PromiscGuard, UmemRegion, clock_monotonic_ns, if_nametoindex, iface_mtu,
-};
-use thunderwall_io::umem::FramePool;
-use thunderwall_loader::cli::{Config, XdpConfig};
-use thunderwall_loader::control_bridge::{OverrideTracker, PodAllow, PodBlock, PodGlobalCfg, PodKey};
-use thunderwall_loader::live_control::{Coordinator, LiveControlMaps, XdpBackend};
-use thunderwall_loader::map_pin::{self, required_map, required_map_mut, take_required_map};
-#[cfg(feature = "rpc")]
-use thunderwall_loader::rpc_runtime::RpcRuntimeConfig;
-use thunderwall_loader::syscall_evict::SyscallEvictProg;
-use thunderwall_loader::worker::{
-    self, CommonWorkerConfig, FragmentPort, FragmentRouter, FragmentWorker, L1WorkerParams, PodWorkerState,
-    WorkerHandle,
-};
-
 #[cfg(feature = "wasm-aot")]
 use crate::daemon_common::load_wasm_bundle;
 use crate::daemon_common::{
@@ -43,6 +8,48 @@ use crate::daemon_common::{
 };
 #[cfg(feature = "rpc")]
 use crate::daemon_common::{RpcSession, maybe_start_rpc_session};
+use aya::{
+    Ebpf,
+    maps::{Array, DevMap, HashMap, LpmTrie, RingBuf, XskMap, lpm_trie::Key as LpmKey},
+    programs::{
+        Xdp, XdpMode,
+        links::{FdLink, PinnedLink},
+        xdp::XdpLink,
+    },
+};
+use std::{
+    ffi::CString,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+#[cfg(feature = "rpc")]
+use thunderwall_api::TelemetryHub;
+use thunderwall_common::{
+    ConfigFlags, GlobalCfg, IpCidr, L3Mtu, MAX_QUEUES_PER_PORT, OverrideMask, PinnedMap, WorkerState, XdpDeployMode,
+};
+use thunderwall_engine::InspectionSnapshot;
+use thunderwall_io::{
+    afxdp_abi::{AfXdpConfig, ValidatedAfXdpConfig},
+    afxdp_linux::{AfXdpSocket, PromiscGuard, UmemRegion, clock_monotonic_ns, if_nametoindex, iface_mtu},
+    umem::FramePool,
+};
+#[cfg(feature = "rpc")]
+use thunderwall_loader::rpc_runtime::RpcRuntimeConfig;
+use thunderwall_loader::{
+    cli::{Config, XdpConfig},
+    control_bridge::{OverrideTracker, PodAllow, PodBlock, PodGlobalCfg, PodKey},
+    live_control::{Coordinator, LiveControlMaps, XdpBackend},
+    map_pin::{self, required_map, required_map_mut, take_required_map},
+    syscall_evict::SyscallEvictProg,
+    worker::{
+        self, CommonWorkerConfig, FragmentPort, FragmentRouter, FragmentWorker, L1WorkerParams, PodWorkerState,
+        WorkerHandle,
+    },
+};
 
 const fn xdp_deploy_mode_str(mode: XdpDeployMode) -> &'static str {
     match mode {

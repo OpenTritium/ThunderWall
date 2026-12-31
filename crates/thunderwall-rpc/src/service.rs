@@ -1,15 +1,26 @@
 //! `ConnectRPC` service handlers, authorization, telemetry filtering, and rule/target conversion.
 
-use std::collections::VecDeque;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
-
+use crate::{
+    Action, ApplyReceipt, DataSetDelta, EngineStatus, FirewallControl, FirewallTelemetry, FlowEvent, FlowEventBatch,
+    FlowOverrideRequest, OverrideReceipt, PatchReceipt, Rule, RuleMode, RuleSetSnapshot, StatusRequest,
+    TelemetrySubscribe,
+    proto::thunderwall::engine::v1::__buffa::oneof::{
+        flow_event::Payload as EventPayload, flow_override_request::Target as ProtoOverrideTarget,
+    },
+    state::{EngineState, apply_rule_set, engine_status, patch_data_set, subscribe_events, upsert_flow_override},
+};
 use buffa::EnumValue;
-use connectrpc::http::HeaderMap;
-use connectrpc::http::header::AUTHORIZATION;
-use connectrpc::{ConnectError, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream};
+use connectrpc::{
+    ConnectError, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream,
+    http::{HeaderMap, header::AUTHORIZATION},
+};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 use thunderwall_api::{
     Action as ApiAction, AuthError, ControlError, ControlMethod, OverrideOp, OverrideTarget, TokenAuthorizer,
     ValidatedOverride,
@@ -17,19 +28,9 @@ use thunderwall_api::{
 use thunderwall_common::{CanonicalFlowKey, PacketMeta, PortRange};
 use thunderwall_policy::{RuleAction, RuleMode as PolicyRuleMode, RuleSpec};
 use tokio::sync::broadcast;
-use tokio_stream::Stream;
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
-
-use crate::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
-use crate::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as ProtoOverrideTarget;
-use crate::state::{
-    EngineState, apply_rule_set, engine_status, patch_data_set, subscribe_events, upsert_flow_override,
-};
-use crate::{
-    Action, ApplyReceipt, DataSetDelta, EngineStatus, FirewallControl, FirewallTelemetry, FlowEvent, FlowEventBatch,
-    FlowOverrideRequest, OverrideReceipt, PatchReceipt, Rule, RuleMode, RuleSetSnapshot, StatusRequest,
-    TelemetrySubscribe,
+use tokio_stream::{
+    Stream,
+    wrappers::{BroadcastStream, errors::BroadcastStreamRecvError},
 };
 
 fn control_error_detail(err: ControlError) -> String {

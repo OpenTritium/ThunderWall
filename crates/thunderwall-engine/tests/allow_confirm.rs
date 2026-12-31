@@ -5,14 +5,15 @@
 pub mod support;
 
 use std::net::Ipv4Addr;
-use support::quic::{crypto_frame, seal_initial_packet};
-use support::{client_hello_record, tcp_frame, udp_frame};
+use support::{
+    CLIENT, SERVER, client_hello_record,
+    quic::{crypto_frame, seal_initial_packet},
+    tcp_frame, udp_frame,
+};
 use thunderwall_common::{CanonicalFlowKey, PortRange, TcpFlags};
 use thunderwall_dpi::QuicVersion;
 use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
-
-use support::{CLIENT, SERVER};
 const HIGH_CLIENT: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 20);
 const LOW_SERVER: Ipv4Addr = Ipv4Addr::new(10, 10, 0, 1);
 

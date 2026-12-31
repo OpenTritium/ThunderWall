@@ -1,21 +1,16 @@
 //! Command-line argument parsing and validation for `thunderwall-loader`.
 
-use std::net::Ipv4Addr;
-use std::num::NonZeroU16;
-use std::path::PathBuf;
-
-use aya::programs::XdpMode;
-use clap::error::ErrorKind;
-use clap::{Args, Parser};
-use thunderwall_common::{FailMode, IpCidr, XdpDeployMode};
-use thunderwall_io::afxdp_linux::parse_cpu_list;
-use thunderwall_policy::RuleAction;
-
 use crate::nft::{IfaceName, NfqueueRange, NftTableName, NonLoopbackIface, QueueCount};
 #[cfg(feature = "rpc")]
 use crate::rpc_runtime::RpcRuntimeConfig;
 #[cfg(feature = "wasm-aot")]
 use crate::wasm_bridge;
+use aya::programs::XdpMode;
+use clap::{Args, Parser, error::ErrorKind};
+use std::{net::Ipv4Addr, num::NonZeroU16, path::PathBuf};
+use thunderwall_common::{FailMode, IpCidr, XdpDeployMode};
+use thunderwall_io::afxdp_linux::parse_cpu_list;
+use thunderwall_policy::RuleAction;
 #[cfg(feature = "wasm-aot")]
 use thunderwall_wasm::{WasmFuel, WasmMemoryLimit};
 

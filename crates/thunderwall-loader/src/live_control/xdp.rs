@@ -1,25 +1,28 @@
 //! XDP-specific map operations. Publication and persistence live in the coordinator.
 
+#[cfg(feature = "rpc")]
+use super::coordinator::OverrideCommand;
+use super::{
+    coordinator::{CommitReport, ControlBackend},
+    maps::LiveControlMaps,
+};
+#[cfg(feature = "rpc")]
+use crate::control_bridge::OverrideError;
+use crate::{
+    control_bridge::{EbpfEvictOps, OverrideTracker, PodAllow, PodBlock, PodKey},
+    syscall_evict::SyscallEvictProg,
+    worker_common::FLOW_TIMEOUT_SEC,
+};
 use aya::maps::{HashMap, MapData};
 use std::num::NonZeroUsize;
 #[cfg(feature = "rpc")]
 use thunderwall_api::OverrideOp;
+use thunderwall_api::{DeltaSummary, PatchMode, Stage0Patch};
 #[cfg(feature = "rpc")]
 use thunderwall_engine::run_stage0_dataset_eviction_scan;
 use thunderwall_engine::{EvictionError, FlowInvalidation, InspectionSnapshot, run_eviction_scan};
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::{HookError, HookErrorCode, PatchHookResult};
-
-#[cfg(feature = "rpc")]
-use super::coordinator::OverrideCommand;
-use super::coordinator::{CommitReport, ControlBackend};
-use super::maps::LiveControlMaps;
-#[cfg(feature = "rpc")]
-use crate::control_bridge::OverrideError;
-use crate::control_bridge::{EbpfEvictOps, OverrideTracker, PodAllow, PodBlock, PodKey};
-use crate::syscall_evict::SyscallEvictProg;
-use crate::worker_common::FLOW_TIMEOUT_SEC;
-use thunderwall_api::{DeltaSummary, PatchMode, Stage0Patch};
 
 const EVICT_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 

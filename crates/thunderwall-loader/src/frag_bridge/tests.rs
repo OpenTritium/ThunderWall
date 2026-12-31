@@ -1,10 +1,10 @@
-use super::egress::ipv4_header_checksum;
-use super::*;
+use super::{egress::ipv4_header_checksum, *};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use thunderwall_common::IpVersion;
-use thunderwall_common::L3Mtu;
-use thunderwall_common::checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_checksum};
-use thunderwall_common::wire::{IPV6_FRAG_HDR_LEN, TCP_MIN_HDR_LEN};
+use thunderwall_common::{
+    IpVersion, L3Mtu,
+    checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_checksum},
+    wire::{IPV6_FRAG_HDR_LEN, TCP_MIN_HDR_LEN},
+};
 use thunderwall_io::parse::{ParsedFrame, parse_frame};
 
 const SRC_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);

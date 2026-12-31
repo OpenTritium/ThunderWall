@@ -5,15 +5,15 @@
 //! updates never expose partial writes). Invalid updates emit warnings while preserving the
 //! last-known-good state.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::fs;
-use std::io;
-use std::net::Ipv4Addr;
-use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    fs, io,
+    net::Ipv4Addr,
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use thunderwall_api::{DirSnapshot, FileWatchConfig, Stage0Patch};
 use thunderwall_policy::{IpCidr, PolicyCompiler, PolicySnapshot, PortRange, RuleAction, RuleMode, RuleSpec};
 

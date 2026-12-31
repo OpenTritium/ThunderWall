@@ -1,6 +1,5 @@
-use core::cell::Cell;
-
 use super::{Ja4Fingerprint, MAX_RECORDS, TlsParseStatus};
+use core::cell::Cell;
 
 #[derive(Clone, Copy, Default)]
 pub struct RecordSpan {

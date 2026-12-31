@@ -4,19 +4,19 @@
 //! long-label ratios), `Hysteria2` UDP port-hopping correlation, `PT` peer/port fan-out, opaque
 //! encrypted TCP (`VLESS`/`MTProto`), and `Stratum` mining heuristics.
 
-use std::fmt;
-use std::net::IpAddr;
-use std::num::{NonZeroU32, NonZeroUsize};
-
+use crate::{
+    allowlist::IpAllowlist,
+    window::{DualBucket, proto_action_to_api},
+};
 use lru::LruCache;
+use std::{
+    fmt,
+    net::IpAddr,
+    num::{NonZeroU32, NonZeroUsize},
+};
 use thunderwall_api::Action as ApiAction;
-use thunderwall_common::{AppProtoId, IpProto};
-use thunderwall_rpc::FlowEvent;
-use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
-
-use crate::allowlist::IpAllowlist;
-use crate::window::{DualBucket, proto_action_to_api};
-use thunderwall_common::{IpAddrPair, PacketMeta};
+use thunderwall_common::{AppProtoId, IpAddrPair, IpProto, PacketMeta};
+use thunderwall_rpc::{FlowEvent, proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload};
 
 const STRATUM_PORTS: [u16; 8] = [3333, 4444, 5555, 7777, 14_433, 14_444, 45_560, 45_700];
 

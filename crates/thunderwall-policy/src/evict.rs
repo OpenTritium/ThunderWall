@@ -34,19 +34,18 @@
 //!   equality and inequality checks against that field yield `Unknown` so flows lacking a
 //!   fingerprint are never evicted by negation (e.g., `!(tls.sni == "good.com")`).
 
-use std::collections::HashMap;
-use std::ops::Range;
-
-use std::net::IpAddr;
-use thunderwall_common::hash::{extract_etld1, is_two_part_suffix};
-use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, IpCidr, Ja4Hash};
-
-use crate::compiler::PolicySnapshot;
-use crate::dataset::LiveDataSetStore;
-use crate::ir::{CmpOp, CompiledRule, ExprArena, ExprNode, FieldId, StrOp};
-use crate::logic::{self, BoolStep, TriBool, from_bool};
-use crate::{CandidateMask2048, RuleAction, RuleMode};
-use thunderwall_common::PacketMeta;
+use crate::{
+    CandidateMask2048, RuleAction, RuleMode,
+    compiler::PolicySnapshot,
+    dataset::LiveDataSetStore,
+    ir::{CmpOp, CompiledRule, ExprArena, ExprNode, FieldId, StrOp},
+    logic::{self, BoolStep, TriBool, from_bool},
+};
+use std::{collections::HashMap, net::IpAddr, ops::Range};
+use thunderwall_common::{
+    AppProtoId, DomainHash, Etld1Hash, IpCidr, Ja4Hash, PacketMeta,
+    hash::{extract_etld1, is_two_part_suffix},
+};
 
 /// Sentinel stored for rules that cannot match any established fingerprint.
 const NO_ROOT: u32 = u32::MAX;

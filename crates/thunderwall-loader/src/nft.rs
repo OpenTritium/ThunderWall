@@ -3,13 +3,14 @@
 //! Used by single-interface `host` and `side-router` (`NFQUEUE`) modes so decided flows bypass
 //! userspace inside the kernel while traversing `nf_conntrack` and `MASQUERADE` symmetrically.
 
-use std::fmt::{self, Write as _};
-use std::io::Write as _;
-use std::num::{NonZeroU16, NonZeroU32};
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-
+use std::{
+    fmt::{self, Write as _},
+    io::Write as _,
+    num::{NonZeroU16, NonZeroU32},
+    path::Path,
+    process::{Command, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
+};
 use thunderwall_common::{FailMode, MAX_QUEUES_PER_PORT};
 
 /// `ct mark` / `meta mark` value for silently dropped offloaded flows.

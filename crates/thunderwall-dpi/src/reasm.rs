@@ -1,13 +1,11 @@
 //! Fixed-capacity TCP reassembly slab with strict overlap detection (zero heap allocation on push).
 
-use core::fmt;
-use core::hash::BuildHasher;
-use core::net::IpAddr;
-
+use crate::{
+    presence,
+    types::{NO_SLOT, probe_table_len},
+};
+use core::{fmt, hash::BuildHasher, net::IpAddr};
 use foldhash::fast::RandomState;
-
-use crate::presence;
-use crate::types::{NO_SLOT, probe_table_len};
 
 const PAGE_SIZE: usize = 1024;
 const BITMAP_WORDS: usize = presence::words_for(PAGE_SIZE);

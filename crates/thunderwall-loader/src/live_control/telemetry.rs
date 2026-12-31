@@ -1,10 +1,9 @@
 //! Non-blocking telemetry verdict emission onto `DualTelemetryRing` (`--features rpc`).
 
+use super::now_unix_ms;
 use thunderwall_api::{Action as ApiAction, DualTelemetryRing, FlowEventKind, FlowEventRecord};
 use thunderwall_engine::{FlowDecision, InspectionSnapshot};
 use thunderwall_policy::{RuleAction, RuleMode};
-
-use super::now_unix_ms;
 
 /// Emits a compact `FlowEventKind::Verdict` event onto `ring` without blocking L1.
 pub fn emit_decision_verdict(ring: &DualTelemetryRing, decision: &FlowDecision, snapshot: &InspectionSnapshot) {

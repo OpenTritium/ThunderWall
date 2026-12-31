@@ -1,20 +1,19 @@
 //! `ConnectRPC` router builders and Unix domain socket listener transport.
 
-use std::future::Future;
-use std::io;
-use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
-
-use connectrpc::http::Uri;
-use connectrpc::{Router, Server};
+use crate::{FirewallControlExt, FirewallTelemetryExt, service::ThunderwallRpcService, state::EngineState};
+use connectrpc::{Router, Server, http::Uri};
 use hyper_util::rt::TokioIo;
-use tokio::net::UnixListener;
-use tokio::sync::{Semaphore, watch};
-
-use crate::service::ThunderwallRpcService;
-use crate::state::EngineState;
-use crate::{FirewallControlExt, FirewallTelemetryExt};
+use std::{
+    future::Future,
+    io,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+use tokio::{
+    net::UnixListener,
+    sync::{Semaphore, watch},
+};
 
 const MAX_CONCURRENT_CONNS: usize = 128;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
@@ -152,12 +151,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-    use std::future::{poll_fn, ready};
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
     use super::*;
+    use std::{
+        cell::Cell,
+        future::{poll_fn, ready},
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
 
     #[tokio::test]
     async fn shutdown_interrupts_accept_error_backoff() {

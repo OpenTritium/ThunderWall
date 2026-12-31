@@ -1,6 +1,4 @@
-use std::net::Ipv4Addr;
-use std::time::Instant;
-
+use std::{net::Ipv4Addr, time::Instant};
 use thunderwall_common::IpVersion;
 use thunderwall_wasm::{
     ABI_VERSION, FlowPluginState, INPUT_HEADER_LEN, OUTPUT_FACTS_LEN, PluginError, PluginFacts, PluginFilter,

@@ -3,10 +3,8 @@
 
 pub mod support;
 
-use std::io::Cursor;
-use std::net::Ipv4Addr;
+use std::{io::Cursor, net::Ipv4Addr};
 use support::internet_checksum;
-
 use thunderwall_common::{FactMask, PortRange};
 use thunderwall_engine::{InspectionPipeline, PipelineConfig};
 use thunderwall_io::{PcapIo, write_pcap};

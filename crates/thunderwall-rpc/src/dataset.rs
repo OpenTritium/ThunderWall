@@ -1,16 +1,12 @@
 //! Wire validation precedes the writer lock and all backend hooks.
 //! The embedded service and the loader apply the same canonical changes.
 
-use std::collections::HashMap;
-use std::net::Ipv4Addr;
-use std::num::NonZeroU32;
-
+use crate::{DataSetDelta, DataSetKind, HookError, HookErrorCode, PatchHookResult};
 use buffa::EnumValue;
+use std::{collections::HashMap, net::Ipv4Addr, num::NonZeroU32};
 use thunderwall_api::{PatchMode, Stage0Map, Stage0Maps, Stage0Patch};
 use thunderwall_common::IpCidr;
 use thunderwall_policy::{LiveDataSetKind, LiveDataSetPatch, LiveDataSetStore};
-
-use crate::{DataSetDelta, DataSetKind, HookError, HookErrorCode, PatchHookResult};
 
 /// The base revision is consumed by the RPC service. Backends receive only
 /// the operation to apply and the revision to acknowledge.

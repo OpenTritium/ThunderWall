@@ -1,22 +1,22 @@
 //! Deterministic L1 packet inspection pipeline shared by offline replay and live workers.
 
-use std::collections::HashSet;
-use std::sync::Arc;
-
+use eval::{EvalCtx, EvalInput, evaluate_packet, tunnel_identity_hash};
+use std::{collections::HashSet, sync::Arc};
 use thunderwall_common::{
     CanonicalFlowKey, DomainHash, Etld1Hash, FactMask, IpProto, Ja4Hash, MonotonicNs, MonotonicSec,
 };
-use thunderwall_dpi::flow::FlowEntry;
-use thunderwall_dpi::flow_slab::EvictedFlow;
-use thunderwall_dpi::parsers::ja4t::parse_ja4t;
-use thunderwall_dpi::parsers::quic::QuicCryptoReasm;
-use thunderwall_dpi::reasm::ReasmStream;
-use thunderwall_dpi::{AppPluginDispatcher, DnsCache, FlowIdx, parsers::tls::TlsScratch};
-use thunderwall_io::parse::{L4Header, ParsedFrame, ParsedIp, parse_frame, parse_ip_packet_with_l4_csum};
-use thunderwall_io::{IoError, PacketIo};
+use thunderwall_dpi::{
+    AppPluginDispatcher, DnsCache, FlowIdx,
+    flow::FlowEntry,
+    flow_slab::EvictedFlow,
+    parsers::{ja4t::parse_ja4t, quic::QuicCryptoReasm, tls::TlsScratch},
+    reasm::ReasmStream,
+};
+use thunderwall_io::{
+    IoError, PacketIo,
+    parse::{L4Header, ParsedFrame, ParsedIp, parse_frame, parse_ip_packet_with_l4_csum},
+};
 use thunderwall_policy::{LiveDataSetStore, PolicySnapshot, RuleAction, RuleMode};
-
-use eval::{EvalCtx, EvalInput, evaluate_packet, tunnel_identity_hash};
 
 macro_rules! eval_ctx {
     ($self:expr, $now:expr) => {
@@ -48,12 +48,11 @@ use flow_store::{FlowStore, TrackedFlow};
 pub use pending_allow::DeliveryReceipt;
 use pending_dns::PendingDnsTable;
 use track::{track_other, track_tcp, track_udp};
-use types::{EvalResult, FlowFlags};
-
 pub use types::{
     DecisionFlags, FlowDecision, FlowOffload, NormalizationConfig, PacketOutcome, PacketVerdict, PipelineConfig,
     PipelineReport,
 };
+use types::{EvalResult, FlowFlags};
 
 /// The complete immutable input to a worker. Both fields are shared handles:
 /// cloning a snapshot never walks rules or dataset entries.

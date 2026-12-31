@@ -1,9 +1,9 @@
-use core::fmt;
-use core::net::{Ipv4Addr, Ipv6Addr};
-
-use crate::hash::sha256_trunc12_hex;
-
 use super::{EXT_ALPN, EXT_SERVER_NAME, Ja4Transport, is_grease};
+use crate::hash::sha256_trunc12_hex;
+use core::{
+    fmt,
+    net::{Ipv4Addr, Ipv6Addr},
+};
 
 const MAX_CIPHERS: usize = 128;
 const MAX_EXTS: usize = 128;

@@ -1,11 +1,12 @@
 //! Pure-Rust classic libpcap v2.4 reader ([`PcapIo`]) and writer ([`PcapWriter`], [`write_pcap`]).
 
-use std::fmt;
-use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
-use std::path::Path;
-
 use crate::{IoError, PacketIo, PacketView};
+use std::{
+    fmt,
+    fs::File,
+    io::{self, BufReader, Read, Write},
+    path::Path,
+};
 
 /// Libpcap link-layer type for IEEE 802.3 Ethernet.
 pub const LINKTYPE_ETHERNET: u32 = 1;

@@ -1,8 +1,10 @@
 //! Fixed-capacity `#![no_std]` inline string and vector types enforcing length invariants once
 //! at construction time with zero heap allocation.
 
-use core::fmt;
-use core::hash::{Hash, Hasher};
+use core::{
+    fmt,
+    hash::{Hash, Hasher},
+};
 
 /// Zero-heap, `Copy`, valid-UTF-8 inline string bounded to `N <= 255` bytes.
 ///

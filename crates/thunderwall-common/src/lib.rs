@@ -4,8 +4,6 @@
 //! Only the explicit ABI records cross kernel boundaries. Their sizes and alignments
 //! are checked at compile time independently of the Rust domain types.
 
-use core::mem::{align_of, size_of};
-
 mod arp;
 pub mod checksum;
 mod cidr;

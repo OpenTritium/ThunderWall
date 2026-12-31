@@ -1,13 +1,12 @@
 //! Zero-copy L2/L3/L4 Ethernet frame decoder with bounded VLAN and IPv6 extension-header walks.
 
 use std::fmt;
-
-use thunderwall_common::wire::{
-    ARP_IPV4_LEN, ETH_HDR_LEN, FRAG_UNIT, IPV4_FRAG_OFFSET_MASK, IPV4_MF, MAX_IPV6_EXT_HEADERS, MAX_VLAN_TAGS,
-    VLAN_HDR_LEN, ethernet_addresses,
-};
 use thunderwall_common::{
     ArpInfo, CanonicalFlowKey, EtherType, IpAddrPair, IpProto, IpVersion, MacAddr, NormFlags, TcpFlags, VlanId,
+    wire::{
+        ARP_IPV4_LEN, ETH_HDR_LEN, FRAG_UNIT, IPV4_FRAG_OFFSET_MASK, IPV4_MF, MAX_IPV6_EXT_HEADERS, MAX_VLAN_TAGS,
+        VLAN_HDR_LEN, ethernet_addresses,
+    },
 };
 
 /// Maximum nested L3 tunnel encapsulations (`GRE` / `IPIP` / `IPv6-in-IP`) allowed per frame.

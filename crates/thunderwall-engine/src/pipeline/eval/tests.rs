@@ -1,13 +1,12 @@
+use super::{
+    super::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport, types::DecisionFlags},
+    FlowDecision, FlowFlags, record_flow_decision,
+};
 use std::net::Ipv4Addr;
 use thunderwall_common::{
     CanonicalFlowKey, DomainHash, Etld1Hash, FactMask, Ja4Hash, MonotonicSec, PortRange, TcpFlags,
 };
 use thunderwall_policy::{PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec};
-
-use super::super::PacketVerdict;
-use super::super::types::DecisionFlags;
-use super::super::{InspectionPipeline, PipelineConfig, PipelineReport};
-use super::{FlowDecision, FlowFlags, record_flow_decision};
 
 #[test]
 fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {

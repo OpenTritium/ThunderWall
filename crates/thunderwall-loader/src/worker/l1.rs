@@ -1,22 +1,24 @@
 //! Thread-per-core L1 `AF_XDP` worker loop and direct UMEM TX/RX burst helpers.
 
-use std::io::Write;
-use std::sync::atomic::Ordering;
-
+use super::{
+    L1WorkerParams, ReadySignal, WorkerCounters, WorkerInbox,
+    frag::{Datagram, FragmentPort, Ingress},
+    shared::{InspectedFrame, PortPair, WorkerCore},
+    tx::TxBatch,
+};
+use crate::{
+    frag_bridge::fragment_egress_frame,
+    rst_inject::{RstFlowMeta, build_tcp_rst_pair},
+};
+use std::{io::Write, sync::atomic::Ordering};
 use thunderwall_common::{MonotonicNs, XdpDeployMode};
 use thunderwall_engine::{BackpressureMonitor, Occupancy, PacketVerdict};
-use thunderwall_io::afxdp_abi::XdpDesc;
-use thunderwall_io::afxdp_linux::{AfXdpSocket, clock_monotonic_ns};
-use thunderwall_io::poller::{AdaptivePoller, PollAction};
-use thunderwall_io::umem::{ChunkBaseAddr, CqFrameAddr, FramePool};
-
-use super::frag::{Datagram, FragmentPort, Ingress};
-use super::tx::TxBatch;
-use crate::frag_bridge::fragment_egress_frame;
-use crate::rst_inject::{RstFlowMeta, build_tcp_rst_pair};
-
-use super::shared::{InspectedFrame, PortPair, WorkerCore};
-use super::{L1WorkerParams, ReadySignal, WorkerCounters, WorkerInbox};
+use thunderwall_io::{
+    afxdp_abi::XdpDesc,
+    afxdp_linux::{AfXdpSocket, clock_monotonic_ns},
+    poller::{AdaptivePoller, PollAction},
+    umem::{ChunkBaseAddr, CqFrameAddr, FramePool},
+};
 
 const FILL_TARGET: usize = 128;
 const BURST: usize = 32;

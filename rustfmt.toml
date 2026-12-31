@@ -6,4 +6,7 @@ fn_params_layout = "Compressed"
 use_field_init_shorthand = true
 use_try_shorthand = true
 
-# Keep the default blank_lines_upper_bound = 1. Setting it explicitly requires nightly.
+# Nightly rustfmt merges imports by crate and sorts them in one group.
+reorder_imports = true
+imports_granularity = "Crate"
+group_imports = "One"

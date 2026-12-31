@@ -1,13 +1,14 @@
 //! Egress re-fragmentation and IPv4 header checksum helpers.
 
 use super::{FragDropReason, MAX_EGRESS_FRAGS, map_parse_error};
-use thunderwall_common::L3Mtu;
-use thunderwall_common::checksum::ones_complement_checksum;
-use thunderwall_common::wire::{
-    FRAG_UNIT, IPV4_FRAG_OFFSET_MASK, IPV4_MAX_HDR_LEN, IPV4_MF, IPV4_MIN_HDR_LEN, IPV6_FRAG_HDR_LEN,
-    IPV6_FRAG_OFFSET_MASK, IPV6_HDR_LEN, IPV6_MF,
+use thunderwall_common::{
+    EtherType, IpProto, L3Mtu,
+    checksum::ones_complement_checksum,
+    wire::{
+        FRAG_UNIT, IPV4_FRAG_OFFSET_MASK, IPV4_MAX_HDR_LEN, IPV4_MF, IPV4_MIN_HDR_LEN, IPV6_FRAG_HDR_LEN,
+        IPV6_FRAG_OFFSET_MASK, IPV6_HDR_LEN, IPV6_MF,
+    },
 };
-use thunderwall_common::{EtherType, IpProto};
 use thunderwall_io::parse_eth_header;
 
 const MAX_EGRESS_FRAME_BUF: usize = 2048;

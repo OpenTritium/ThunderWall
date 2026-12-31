@@ -1,25 +1,29 @@
 //! Per-protocol packet tracking, reassembly, DNS caching, and allow-confirmation lifecycle.
 
-use thunderwall_common::PacketMeta;
-use thunderwall_common::{DomainHash, Etld1Hash, FactMask, MonotonicSec};
-use thunderwall_dpi::parsers::dns::{DnsFacts, parse_dns};
-use thunderwall_dpi::parsers::ja4t::parse_ja4t;
-use thunderwall_dpi::parsers::quic::{is_quic_short_header, parse_quic_long_header};
-use thunderwall_dpi::quic_cid::QuicCidKey;
-use thunderwall_dpi::reasm::ReasmError;
-use thunderwall_dpi::{DnsEntry, FlowIdx, Stage2Idx};
+use super::{
+    InspectionPipeline,
+    eval::{EvalCtx, EvalInput, evaluate_packet, expected_ack_for, peer_confirms_allow, record_flow_decision},
+    fact_view::DnsView,
+    pending_dns::PendingDnsKey,
+    quic::{UdpQuicCtx, peer_confirms_quic_allow},
+    types::{
+        DecisionFlags, EvalResult, FlowDecision, FlowFlags, FlowOffload, PacketOutcome, PendingAllow, PendingTcpAllow,
+        PipelineReport, server_endpoint_from_meta,
+    },
+};
+use thunderwall_common::{DomainHash, Etld1Hash, FactMask, MonotonicSec, PacketMeta};
+use thunderwall_dpi::{
+    DnsEntry, FlowIdx, Stage2Idx,
+    parsers::{
+        dns::{DnsFacts, parse_dns},
+        ja4t::parse_ja4t,
+        quic::{is_quic_short_header, parse_quic_long_header},
+    },
+    quic_cid::QuicCidKey,
+    reasm::ReasmError,
+};
 use thunderwall_io::parse::{L4Header, ParsedIp};
 use thunderwall_policy::{RuleAction, RuleMode};
-
-use super::InspectionPipeline;
-use super::eval::{EvalCtx, EvalInput, evaluate_packet, expected_ack_for, peer_confirms_allow, record_flow_decision};
-use super::fact_view::DnsView;
-use super::pending_dns::PendingDnsKey;
-use super::quic::{UdpQuicCtx, peer_confirms_quic_allow};
-use super::types::{
-    DecisionFlags, EvalResult, FlowDecision, FlowFlags, FlowOffload, PacketOutcome, PendingAllow, PendingTcpAllow,
-    PipelineReport, server_endpoint_from_meta,
-};
 
 enum Stage2Acquire {
     Ready(Stage2Idx),

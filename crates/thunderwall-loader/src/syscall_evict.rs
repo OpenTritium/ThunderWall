@@ -7,16 +7,19 @@
 //! Assembled directly here because `aya-ebpf 0.3` / `aya 0.16` do not yet provide a
 //! `BPF_PROG_TYPE_SYSCALL` program type.
 
-use std::ffi::CString;
-use std::mem::{offset_of, size_of};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
-
 use aya_obj::generated::{
     BPF_ADD, BPF_ALU, BPF_ALU64, BPF_ANY, BPF_CALL, BPF_DW, BPF_EXIT, BPF_F_SLEEPABLE, BPF_IMM, BPF_JEQ, BPF_JMP,
     BPF_JNE, BPF_K, BPF_LD, BPF_LDX, BPF_MEM, BPF_MOV, BPF_PSEUDO_MAP_FD, BPF_STX, BPF_W, BPF_X, bpf_attr, bpf_cmd,
     bpf_func_id, bpf_insn, bpf_prog_type::BPF_PROG_TYPE_SYSCALL,
+};
+use std::{
+    ffi::CString,
+    mem::offset_of,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
+    path::Path,
 };
 use thunderwall_common::{AllowFlowVal, BlockFlowVal, CanonicalFlowKey, WireFlowKey};
 

@@ -5,8 +5,7 @@
 //! - `nfgenmsg.res_id` and all NFQUEUE attribute scalar values are **big-endian**.
 //! - `nlattr` records are padded to 4-byte alignment.
 
-use std::fmt;
-use std::num::NonZeroU32;
+use std::{fmt, num::NonZeroU32};
 
 // Offline replay keeps the wire codec independent of libc. Pin each field to its wire
 // width here and check its value against the Linux bindings in every live build.
@@ -381,8 +380,7 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::build_packet_msg;
-    use super::*;
+    use super::{fixtures::build_packet_msg, *};
 
     #[test]
     fn message_lengths_match_encoder_boundaries() {

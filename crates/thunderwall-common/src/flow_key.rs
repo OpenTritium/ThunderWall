@@ -1,11 +1,10 @@
 //! Typed bidirectional flow identity and the versioned, byte-exact BPF map key.
 
-use core::mem::{align_of, offset_of, size_of};
-use core::net::{Ipv4Addr, Ipv6Addr};
-
-use crate::hash::Fnv1a64;
-use crate::ip::FlowIpBytes;
-use crate::{IpAddrPair, IpVersion};
+use crate::{IpAddrPair, IpVersion, hash::Fnv1a64, ip::FlowIpBytes};
+use core::{
+    mem::offset_of,
+    net::{Ipv4Addr, Ipv6Addr},
+};
 
 /// Directional packet metadata shared by policy, flow rechecks and telemetry.
 /// Source and destination always follow the packet, including for reverse traffic.

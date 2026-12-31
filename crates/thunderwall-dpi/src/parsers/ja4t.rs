@@ -1,8 +1,6 @@
 //! Zero-allocation `FoxIO` `JA4T` TCP `SYN` stack fingerprinter.
 
-use thunderwall_common::{InlineStr, TcpFlags, wire::TCP_MAX_OPTIONS_LEN};
-
-use thunderwall_common::hash::fnv1a_32;
+use thunderwall_common::{InlineStr, TcpFlags, hash::fnv1a_32, wire::TCP_MAX_OPTIONS_LEN};
 
 /// Maximum formatted `JA4T` string length (`<win>_<opts>_<mss>_<wscale>`).
 pub const MAX_JA4T_LEN: usize = 128;

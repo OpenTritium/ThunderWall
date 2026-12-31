@@ -1,7 +1,6 @@
 //! CIDR allowlist guarding against accidental self-bans or gateway/management lockouts.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
 use thunderwall_common::{IpCidr, Ipv4Cidr, Ipv6Cidr};
 
 const IPV4_MULTICAST: Ipv4Cidr = match Ipv4Cidr::new(Ipv4Addr::new(224, 0, 0, 0), 4) {

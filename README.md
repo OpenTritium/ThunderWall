@@ -65,11 +65,12 @@ The root workspace unifies all **10 host crates** (with `default-members` set to
 ## Build & Verify
 
 [rustfmt.toml](rustfmt.toml) uses Rust 2024 style, compact layouts, and a 120-column target.
-Keep at most one blank line between items. Format both the workspace and the standalone eBPF crate.
+Keep at most one blank line between items. Use nightly rustfmt to merge imports by crate
+and sort adjacent imports in one group. Stable rustfmt ignores the two nightly import options.
 
 ```bash
-cargo fmt --all
-cargo fmt --manifest-path crates/thunderwall-ebpf/Cargo.toml
+cargo +nightly fmt --all
+cargo +nightly fmt --manifest-path crates/thunderwall-ebpf/Cargo.toml
 
 # Run full fmt, clippy, test, real bpfel-unknown-none eBPF clippy/ELF/section checks,
 # and cargo tree dependency-boundary gate (automatically prepends $HOME/.cargo/bin)

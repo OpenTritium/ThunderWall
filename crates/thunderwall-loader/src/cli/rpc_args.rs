@@ -1,17 +1,15 @@
 //! RPC, TLS, metrics, and reverse-connect CLI arguments (`--features rpc`).
 
-use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::time::Duration;
-
-use clap::Args;
-use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
-use thunderwall_rpc::BindMode;
-use thunderwall_rpc::metrics::MetricsConfig;
-use thunderwall_rpc::reverse::{ControllerEndpoint, ReverseAgentConfig, ReverseAgentId};
-use thunderwall_rpc::tls::{ClientCertKeyPair, TlsClientConfig, TlsServerConfig};
-
 use crate::rpc_runtime::RpcRuntimeConfig;
+use clap::Args;
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
+use thunderwall_rpc::{
+    BindMode,
+    metrics::MetricsConfig,
+    reverse::{ControllerEndpoint, ReverseAgentConfig, ReverseAgentId},
+    tls::{ClientCertKeyPair, TlsClientConfig, TlsServerConfig},
+};
 
 #[derive(Args, Debug)]
 pub struct RawRpcArgs {

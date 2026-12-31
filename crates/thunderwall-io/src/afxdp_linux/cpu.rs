@@ -1,8 +1,6 @@
 //! CPU list parsing and Linux thread affinity helpers (`sched_{get,set}affinity`).
 
-use std::collections::BTreeSet;
-use std::io;
-use std::mem::{size_of, zeroed};
+use std::{collections::BTreeSet, io, mem::zeroed};
 
 pub fn cpu_set_capacity() -> Result<usize, String> {
     usize::try_from(libc::CPU_SETSIZE).map_err(|_| format!("invalid libc::CPU_SETSIZE ({})", libc::CPU_SETSIZE))

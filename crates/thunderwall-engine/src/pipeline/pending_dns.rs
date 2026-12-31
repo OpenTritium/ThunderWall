@@ -1,7 +1,6 @@
 //! Fixed-capacity intrusive-LRU table tracking in-flight DNS queries.
 
 use std::net::IpAddr;
-
 use thunderwall_common::{DomainHash, MonotonicSec};
 use thunderwall_dpi::FixedLruMap;
 

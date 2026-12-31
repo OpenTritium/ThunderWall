@@ -6,12 +6,15 @@
 //! block under contention. Production builds can swap in a lock-free `rtrb` backend behind a
 //! future crate feature without changing the event model.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use thunderwall_common::{EvasionSignals, PacketMeta};
-
 use crate::control::Action;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use thunderwall_common::{EvasionSignals, PacketMeta};
 
 /// Flow closure reason emitted in `FlowSummary.close_reason`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

@@ -1,15 +1,17 @@
 //! Bounded L3 (`IPv4`/`IPv6`) and L3 tunnel (`GRE`/`IPIP`/`6in4`/`6in6`) parsing.
 
-use thunderwall_common::checksum::ones_complement_valid;
-use thunderwall_common::{CanonicalFlowKey, EtherType, IpAddrPair, IpProto, Ipv6Extension, MacAddr, NormFlags, VlanId};
-
-use thunderwall_common::wire::{
-    IPV4_MAX_HDR_LEN, IPV4_MIN_HDR_LEN, IPV6_FRAG_OFFSET_MASK, IPV6_HDR_LEN, IPV6_MF, ipv4_addresses, ipv6_addresses,
-};
-
-use super::l4::{L4Info, parse_l4};
 use super::{
-    IpFragInfo, L4Header, MAX_IPV6_EXT_HEADERS, MAX_TUNNEL_LAYERS, ParseError, ParsedIp, TunnelMeta, parse_eth_header,
+    IpFragInfo, L4Header, MAX_IPV6_EXT_HEADERS, MAX_TUNNEL_LAYERS, ParseError, ParsedIp, TunnelMeta,
+    l4::{L4Info, parse_l4},
+    parse_eth_header,
+};
+use thunderwall_common::{
+    CanonicalFlowKey, EtherType, IpAddrPair, IpProto, Ipv6Extension, MacAddr, NormFlags, VlanId,
+    checksum::ones_complement_valid,
+    wire::{
+        IPV4_MAX_HDR_LEN, IPV4_MIN_HDR_LEN, IPV6_FRAG_OFFSET_MASK, IPV6_HDR_LEN, IPV6_MF, ipv4_addresses,
+        ipv6_addresses,
+    },
 };
 
 struct IpLayer<'a> {

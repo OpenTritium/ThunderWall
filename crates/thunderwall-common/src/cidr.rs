@@ -2,9 +2,11 @@
 //! zeroed host bits at construction time.
 
 use crate::IpVersion;
-use core::fmt;
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use core::str::FromStr;
+use core::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    str::FromStr,
+};
 
 /// Error returned when parsing a CIDR prefix or IP address fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

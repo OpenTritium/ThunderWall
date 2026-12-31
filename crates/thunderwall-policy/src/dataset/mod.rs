@@ -10,14 +10,11 @@ mod patch;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use foldhash::fast::RandomState;
-use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash};
-
 use index::{LiveSet, Signature};
 pub use patch::{LiveDataSetPatch, LivePatchSummary};
+use std::{collections::HashMap, sync::Arc};
+use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash};
 
 type Directory = HashMap<Arc<str>, Arc<LiveSet>, RandomState>;
 

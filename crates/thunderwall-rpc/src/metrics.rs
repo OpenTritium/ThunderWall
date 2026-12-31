@@ -1,24 +1,19 @@
 //! Bounded Prometheus `/metrics` and `/healthz` HTTP/1.1 exposition endpoint.
 
-use std::convert::Infallible;
-use std::fmt::Write as _;
-use std::future::Future;
-use std::io;
-use std::net::SocketAddr;
-use std::sync::Arc;
-
-use crate::connection::http1;
+use crate::{EngineState, WorkerStatus, connection::http1};
 use bytes::Bytes;
-use http::header::{CONNECTION, CONTENT_TYPE};
-use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http::{
+    HeaderValue, Method, Request, Response, StatusCode,
+    header::{CONNECTION, CONTENT_TYPE},
+};
 use http_body_util::Full;
-use hyper::body::Incoming;
-use hyper::service::service_fn;
+use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
-
-use crate::{EngineState, WorkerStatus};
+use std::{convert::Infallible, fmt::Write as _, future::Future, io, net::SocketAddr, sync::Arc};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{Semaphore, watch},
+};
 
 const MAX_CONCURRENT_CONNS: usize = 32;
 

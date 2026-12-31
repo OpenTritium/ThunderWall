@@ -8,11 +8,7 @@
 //!   <client_scid_hex> <server_scid_hex> [odcid_hex]`
 //! - `quic_frame_gen short <src_ip> <dst_ip> <sport> <marker_ascii> [dcid_hex]`
 
-use std::env;
-use std::fmt::Write as _;
-use std::net::Ipv4Addr;
-use std::process::ExitCode;
-
+use std::{env, fmt::Write as _, net::Ipv4Addr, process::ExitCode};
 use thunderwall_common::{
     EtherType, IpProto, MacAddr,
     checksum::{ipv4_pseudo_sum, ones_complement_checksum},

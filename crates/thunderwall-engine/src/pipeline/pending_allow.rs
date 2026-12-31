@@ -1,15 +1,13 @@
 //! A sparse index over preallocated per-flow TCP and QUIC confirmations.
 //! The bitmap avoids touching large, empty QUIC records during publication.
 
-use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
-
+use super::{FlowFlags, FlowOffload, InspectionPipeline, types::PendingAllow};
+use std::{
+    num::NonZeroUsize,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use thunderwall_dpi::FlowIdx;
 use thunderwall_policy::RuleAction;
-
-use super::{FlowFlags, FlowOffload, InspectionPipeline};
-
-use super::types::PendingAllow;
 
 pub(super) struct PendingAllows {
     slots: Box<[Option<PendingAllow>]>,

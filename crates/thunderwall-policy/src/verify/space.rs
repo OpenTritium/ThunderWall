@@ -1,16 +1,15 @@
 //! Atomic header-space interval partitioning for IPv4 (`u32`) and IPv6 (`u128`).
 
-use std::cmp::Ordering;
-use std::collections::BTreeSet;
-
+use super::{
+    InvariantExpectation, InvariantResult, MAX_VERIFICATION_CELLS, PolicyCounterexample, expr_eq::is_unconditional,
+};
+use crate::{
+    RuleAction, RuleMode,
+    compiler::PolicySnapshot,
+    ir::{CompiledRule, rule_dst_cidrs, rule_dst_ports, rule_ip_protos, rule_src_cidrs},
+};
+use std::{cmp::Ordering, collections::BTreeSet};
 use thunderwall_common::{IpAddrPair, IpCidr, PortRange};
-
-use crate::compiler::PolicySnapshot;
-use crate::ir::{CompiledRule, rule_dst_cidrs, rule_dst_ports, rule_ip_protos, rule_src_cidrs};
-use crate::{RuleAction, RuleMode};
-
-use super::expr_eq::is_unconditional;
-use super::{InvariantExpectation, InvariantResult, MAX_VERIFICATION_CELLS, PolicyCounterexample};
 
 pub enum CoverOutcome {
     Covered(BTreeSet<usize>),

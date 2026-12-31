@@ -1,17 +1,14 @@
 //! Bounded two-bucket sliding-window auto-escalation engine (`StreamFlowEvents` -> L0 TTL ban).
 
-use std::net::IpAddr;
-use std::num::NonZeroUsize;
-use thunderwall_common::EvasionSignals;
-
+use crate::{
+    allowlist::IpAllowlist,
+    window::{DualBucket, proto_action_to_api},
+};
 use lru::LruCache;
+use std::{net::IpAddr, num::NonZeroUsize};
 use thunderwall_api::Action as ApiAction;
-use thunderwall_rpc::FlowEvent;
-use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
-
-use crate::allowlist::IpAllowlist;
-use crate::window::{DualBucket, proto_action_to_api};
-use thunderwall_common::PacketMeta;
+use thunderwall_common::{EvasionSignals, PacketMeta};
+use thunderwall_rpc::{FlowEvent, proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload};
 
 /// Policy knobs controlling how [`AutoEscalator`] scores and escalates repeated offenders.
 #[derive(Clone, Debug)]

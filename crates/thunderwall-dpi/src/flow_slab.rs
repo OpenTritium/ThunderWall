@@ -6,14 +6,13 @@
 //!   in [`crate::flow::FlowEntryMeta`]
 //! - [`Stage2Slab`]: O(1) zero-payload index free-list pool for lazily allocated Stage 2 slots
 
-use core::fmt;
-use core::hash::BuildHasher;
-
+use crate::{
+    flow::FlowEntry,
+    types::{FlowIdx, Stage2Idx, probe_table_len, slot_count},
+};
+use core::{fmt, hash::BuildHasher};
 use foldhash::fast::RandomState;
 use thunderwall_common::{CanonicalFlowKey, MonotonicSec};
-
-use crate::flow::FlowEntry;
-use crate::types::{FlowIdx, Stage2Idx, probe_table_len, slot_count};
 
 /// Metadata returned when [`FlowSlab::insert_or_evict`] evicts the least-recently-used flow
 /// or a caller retires a slot via [`FlowSlab::remove`] or [`FlowSlab::pop_expired_tail`].
@@ -407,9 +406,8 @@ impl Stage2Slab {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
+    use std::collections::HashMap;
 
     fn key(id: u32) -> CanonicalFlowKey {
         let port = 1024 + (id & 0x7fff) as u16;

@@ -1,22 +1,22 @@
 //! Minimal CLI probe for verifying `ThunderWall` mTLS hot-rotation and outbound reverse
 //! `ConnectRPC` tunnels on live hosts/VMs (excluded from `thunderwall-loader` builds).
 
-use std::io::{self, BufRead, Write};
-use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::time::Duration;
-
 use buffa::EnumValue;
 use clap::{Args, Parser, Subcommand};
-use connectrpc::client::ClientConfig;
-use connectrpc::http::Uri;
-use thunderwall_rpc::reverse::ReverseTunnelAcceptor;
-use thunderwall_rpc::tls::{
-    ClientCertKeyPair, HotReloadClientTls, HotReloadServerTls, TlsClientConfig, TlsServerConfig, connect_h2_tls,
+use connectrpc::{client::ClientConfig, http::Uri};
+use std::{
+    io::{self, BufRead, Write},
+    net::SocketAddr,
+    path::PathBuf,
+    time::Duration,
 };
 use thunderwall_rpc::{
     Action, FirewallControlClient, FirewallTelemetryClient, FlowEventBatch, FlowOverrideRequest, StatusRequest,
     TelemetrySubscribe,
+    reverse::ReverseTunnelAcceptor,
+    tls::{
+        ClientCertKeyPair, HotReloadClientTls, HotReloadServerTls, TlsClientConfig, TlsServerConfig, connect_h2_tls,
+    },
 };
 use tokio::net::TcpListener;
 

@@ -1,17 +1,11 @@
 //! Shared configuration, error, and hook types for the `ThunderWall` RPC server.
 
-use std::fmt;
-use std::net::SocketAddr;
-use std::path::PathBuf;
-
-use thunderwall_api::ValidatedOverride;
-use thunderwall_policy::PolicySnapshot;
-
-use crate::DataSetPatch;
-use crate::tls;
-
 #[cfg(doc)]
 use crate::EngineState;
+use crate::{DataSetPatch, tls};
+use std::{fmt, net::SocketAddr, path::PathBuf};
+use thunderwall_api::ValidatedOverride;
+use thunderwall_policy::PolicySnapshot;
 
 /// Selectable RPC listener mode.
 #[derive(Clone, Debug, PartialEq, Eq)]

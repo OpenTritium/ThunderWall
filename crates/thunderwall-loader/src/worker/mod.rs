@@ -6,19 +6,24 @@
 //! frames from all queues are routed to the dedicated `"tw-frag"` thread so cross-queue fragment
 //! pairs reassemble cleanly despite `net/xdp/xsk.c:xsk_rcv_check` requiring per-queue sockets.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
-
-use aya::Pod;
-use aya::maps::{Array, HashMap, Map, MapData};
+use aya::{
+    Pod,
+    maps::{Array, HashMap, Map, MapData},
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64},
+        mpsc,
+    },
+    thread::JoinHandle,
+};
 #[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
 use thunderwall_common::{L3Mtu, WorkerState, XdpDeployMode};
 use thunderwall_engine::InspectionSnapshot;
-use thunderwall_io::afxdp_linux::AfXdpSocket;
-use thunderwall_io::umem::FramePool;
+use thunderwall_io::{afxdp_linux::AfXdpSocket, umem::FramePool};
 
 mod frag;
 pub use frag::{FragmentPort, FragmentRouter, FragmentWorker};

@@ -1,9 +1,10 @@
 //! Address families, same-family packet endpoints and external address encodings.
 
-use core::fmt;
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
 use crate::{IpProto, checksum};
+use core::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 
 /// IP header version discriminator (`IPv4` or `IPv6`).
 #[repr(u8)]

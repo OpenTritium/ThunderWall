@@ -6,22 +6,23 @@ mod providers;
 #[cfg(test)]
 mod tests;
 
-use thunderwall_common::PacketMeta;
-use thunderwall_common::hash::tunnel_identity;
-use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, FactMask, Ja4Hash, MonotonicSec};
-use thunderwall_dpi::flow::FlowEntry;
-use thunderwall_dpi::parsers::ja4t::Ja4tFacts;
-use thunderwall_dpi::parsers::quic::QuicCryptoReasm;
-use thunderwall_dpi::parsers::tls::TlsScratch;
-use thunderwall_dpi::quic_cid::QuicCidEntry;
-use thunderwall_dpi::{AppPluginDispatcher, DnsCache, FlowIdx, Stage2Idx};
+use super::{
+    fact_view::DnsView,
+    quic::{QuicEvalMeta, UdpQuicCtx},
+    types::{EvalResult, FlowDecision, FlowFlags, PendingTcpAllow, PipelineReport},
+};
+use decision::init_eval_view;
+use thunderwall_common::{
+    AppProtoId, DomainHash, Etld1Hash, FactMask, Ja4Hash, MonotonicSec, PacketMeta, hash::tunnel_identity,
+};
+use thunderwall_dpi::{
+    AppPluginDispatcher, DnsCache, FlowIdx, Stage2Idx,
+    flow::FlowEntry,
+    parsers::{ja4t::Ja4tFacts, quic::QuicCryptoReasm, tls::TlsScratch},
+    quic_cid::QuicCidEntry,
+};
 use thunderwall_io::parse::{L4Header, ParsedIp, TunnelMeta};
 use thunderwall_policy::{LiveDataSetStore, PolicySnapshot};
-
-use super::fact_view::DnsView;
-use super::quic::{QuicEvalMeta, UdpQuicCtx};
-use super::types::{EvalResult, FlowDecision, FlowFlags, PendingTcpAllow, PipelineReport};
-use decision::init_eval_view;
 
 #[inline]
 pub fn expected_ack_for(pkt: &ParsedIp<'_>) -> u32 {

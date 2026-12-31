@@ -41,9 +41,13 @@ LOADER_FEATURE_MATRIX=(
 )
 
 echo "=== [1/5] cargo fmt --check (workspace + excluded thunderwall-ebpf) ==="
-cargo fmt --all -- --check
+FMT=(cargo fmt)
+if rustup which --toolchain nightly rustfmt >/dev/null 2>&1; then
+  FMT=(cargo +nightly fmt)
+fi
+"${FMT[@]}" --all -- --check
 for crate in "${EXCLUDED_CRATES[@]}"; do
-  cargo fmt --manifest-path "crates/${crate}/Cargo.toml" -- --check
+  "${FMT[@]}" --manifest-path "crates/${crate}/Cargo.toml" -- --check
 done
 
 echo "=== [2/5] Default core crates & io features clippy + test ==="

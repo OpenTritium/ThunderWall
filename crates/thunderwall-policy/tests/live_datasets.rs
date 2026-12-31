@@ -1,5 +1,4 @@
-use thunderwall_common::FactMask;
-use thunderwall_common::PacketMeta;
+use thunderwall_common::{FactMask, PacketMeta};
 use thunderwall_policy::{
     FactView, FieldId, LiveDataSetKind, LiveDataSetStore, PolicyCompiler, PortRange, RuleAction, RuleMode, RuleSpec,
 };

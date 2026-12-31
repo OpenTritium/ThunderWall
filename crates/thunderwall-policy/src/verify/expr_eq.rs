@@ -1,9 +1,10 @@
 //! Structural CEL expression equivalence and constant-predicate helpers.
 
+use crate::{
+    ir::{CompiledRule, ExprArena, ExprNode},
+    parser::MAX_EXPR_DEPTH,
+};
 use std::ops::Range;
-
-use crate::ir::{CompiledRule, ExprArena, ExprNode};
-use crate::parser::MAX_EXPR_DEPTH;
 
 pub fn is_unconditional(rule: &CompiledRule, arena: &ExprArena) -> bool {
     rule.root_expr.is_none_or(|root| arena.nodes[root as usize] == ExprNode::BoolLit(true))

@@ -1,13 +1,18 @@
-use std::io;
-use std::mem::{size_of, zeroed};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
-use super::cpu::cpu_set_capacity;
-use super::netdev::{poll_rings, promisc_transition, validate_iface_name};
-use super::umem::validate_ring_offsets;
-use super::*;
-use crate::afxdp_abi::{AfXdpConfig, RingDepth, ValidatedAfXdpConfig, XdpDesc};
-use crate::umem::{CqFrameAddr, FramePool};
+use super::{
+    cpu::cpu_set_capacity,
+    netdev::{poll_rings, promisc_transition, validate_iface_name},
+    umem::validate_ring_offsets,
+    *,
+};
+use crate::{
+    afxdp_abi::{AfXdpConfig, RingDepth, ValidatedAfXdpConfig, XdpDesc},
+    umem::{CqFrameAddr, FramePool},
+};
+use std::{
+    io,
+    mem::zeroed,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+};
 
 fn test_config() -> ValidatedAfXdpConfig {
     ValidatedAfXdpConfig::new(AfXdpConfig {
@@ -225,10 +230,10 @@ fn iface_mtu_reads_loopback_and_rejects_invalid_names() {
 #[test]
 fn validate_ring_offsets_accepts_valid_and_rejects_invalid() {
     let valid = libc::xdp_ring_offset { producer: 0, consumer: 4, flags: 8, desc: 16 };
-    assert_eq!(validate_ring_offsets(16 + 64 * 16, valid, std::mem::align_of::<XdpDesc>()).unwrap(), (0, 4, 8, 16));
+    assert_eq!(validate_ring_offsets(16 + 64 * 16, valid, align_of::<XdpDesc>()).unwrap(), (0, 4, 8, 16));
     // Exact boundary for metadata words and desc_off == map_len.
     let boundary = libc::xdp_ring_offset { producer: 12, consumer: 12, flags: 12, desc: 16 };
-    assert_eq!(validate_ring_offsets(16, boundary, std::mem::align_of::<u64>()).unwrap(), (12, 12, 12, 16));
+    assert_eq!(validate_ring_offsets(16, boundary, align_of::<u64>()).unwrap(), (12, 12, 12, 16));
 
     // Zero and non-power-of-two ring sizes are rejected at RingDepth construction.
     for bad_size in [0, 3, 63, 96] {

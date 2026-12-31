@@ -2,31 +2,31 @@
 //! Prometheus `/metrics`, mTLS certificate hot-rotation (zero dropped live sessions + LKG guard),
 //! and outbound reverse `ConnectRPC` tunnel (plaintext + mTLS, RBAC, telemetry, auto-reconnect).
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
 use buffa::EnumValue;
-use connectrpc::client::ClientConfig;
-use connectrpc::http::Uri;
+use connectrpc::{client::ClientConfig, http::Uri};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SanType};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry, ValidatedOverride};
 use thunderwall_policy::PolicySnapshot;
-use thunderwall_rpc::metrics::{MetricsConfig, render_prometheus_metrics, serve_metrics_listener};
-use thunderwall_rpc::reverse::{
-    ControllerEndpoint, ReverseAgentConfig, ReverseAgentId, ReverseTunnelAcceptor, run_reverse_agent,
-};
-use thunderwall_rpc::tls::{
-    ClientCertKeyPair, HotReloadClientTls, HotReloadServerTls, TlsClientConfig, TlsServerConfig, connect_h2_tls,
-    serve_tls_listener,
-};
 use thunderwall_rpc::{
     Action, ApplyHookResult, ControlPlaneHook, DataSetPatch, EngineState, FirewallControlClient,
     FirewallTelemetryClient, FlowEvent, FlowEventBatch, FlowOverrideRequest, HookError, PatchHookResult, StatusRequest,
     TelemetrySubscribe, ThunderwallRpcService, WorkerStatus, build_router_for_service,
+    metrics::{MetricsConfig, render_prometheus_metrics, serve_metrics_listener},
+    reverse::{ControllerEndpoint, ReverseAgentConfig, ReverseAgentId, ReverseTunnelAcceptor, run_reverse_agent},
+    tls::{
+        ClientCertKeyPair, HotReloadClientTls, HotReloadServerTls, TlsClientConfig, TlsServerConfig, connect_h2_tls,
+        serve_tls_listener,
+    },
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Notify, oneshot, watch},
+};
 
 #[derive(Debug, Default)]
 struct RecordingHook {

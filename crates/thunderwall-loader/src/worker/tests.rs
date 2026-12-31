@@ -1,11 +1,10 @@
-use std::ffi::OsStr;
-
-use thunderwall_common::checksum::{ipv4_pseudo_sum, ones_complement_checksum};
-use thunderwall_common::{IpProto, MonotonicNs};
-
-use crate::rst_inject::RstMetaCache;
-
 use super::shared::{observe_rst_if_enabled, parse_trace_packets_flag};
+use crate::rst_inject::RstMetaCache;
+use std::ffi::OsStr;
+use thunderwall_common::{
+    IpProto, MonotonicNs,
+    checksum::{ipv4_pseudo_sum, ones_complement_checksum},
+};
 
 fn build_valid_tcp_v4_frame() -> Vec<u8> {
     tcp_frame(false, &[])
@@ -77,8 +76,7 @@ fn observe_rst_gated_by_send_rst_or_rpc_feature() {
 #[test]
 fn joined_totals_include_the_last_worker_publication() {
     use super::{WorkerCounters, WorkerHandle, WorkerTotals, join_workers};
-    use std::sync::atomic::Ordering;
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, atomic::Ordering, mpsc};
 
     let (ctrl_tx, rx) = mpsc::sync_channel(1);
     let counters = Arc::new(WorkerCounters::default());
@@ -112,10 +110,11 @@ fn fragments() -> [Vec<u8>; 2] {
 
 #[test]
 fn local_and_cross_queue_reassembly_have_the_same_single_consumer_boundary() {
-    use super::WorkerCounters;
-    use super::frag::{FragmentPort, FragmentRouter, Ingress};
-    use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use super::{
+        WorkerCounters,
+        frag::{FragmentPort, FragmentRouter, Ingress},
+    };
+    use std::sync::{Arc, atomic::Ordering};
     let [first, last] = fragments();
     let mut local = FragmentPort::local();
     let local_counts = WorkerCounters::default();
@@ -158,8 +157,7 @@ fn local_and_cross_queue_reassembly_have_the_same_single_consumer_boundary() {
 
 #[test]
 fn incomplete_datagram_is_buffered_until_expiry_then_counted_once() {
-    use super::WorkerCounters;
-    use super::frag::FragmentPort;
+    use super::{WorkerCounters, frag::FragmentPort};
     use std::sync::atomic::Ordering;
     let [first, _] = fragments();
     let mut port = FragmentPort::local();
@@ -177,8 +175,10 @@ fn incomplete_datagram_is_buffered_until_expiry_then_counted_once() {
 fn cq_matches_headroom_and_reordered_descriptors_and_retires_each_once() {
     use super::tx::Completions;
     use thunderwall_engine::{InspectionPipeline, PipelineConfig, PipelineReport};
-    use thunderwall_io::afxdp_abi::XdpDesc;
-    use thunderwall_io::umem::{ChunkSize, CqFrameAddr, FramePool};
+    use thunderwall_io::{
+        afxdp_abi::XdpDesc,
+        umem::{ChunkSize, CqFrameAddr, FramePool},
+    };
     use thunderwall_policy::{PolicyCompiler, RuleAction};
     let policy = PolicyCompiler::compile(&[], RuleAction::Allow).unwrap();
     let mut pipeline = InspectionPipeline::new(policy, &PipelineConfig::default());

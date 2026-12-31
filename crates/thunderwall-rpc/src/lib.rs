@@ -32,6 +32,8 @@ pub mod proto {
     connectrpc::include_generated!();
 }
 
+#[cfg(feature = "server")]
+pub use dataset::{DataSetPatch, DataSetPatchPayload};
 pub use proto::thunderwall::engine::v1::{
     Action, ApplyReceipt, DataSetDelta, DataSetEntry, DataSetKind, EngineStatus, FirewallControl,
     FirewallControlClient, FirewallControlExt, FirewallTelemetry, FirewallTelemetryClient, FirewallTelemetryExt,
@@ -39,9 +41,6 @@ pub use proto::thunderwall::engine::v1::{
     FlowVerdict, OverrideReceipt, PatchReceipt, PortRange, Rule, RuleMode, RuleSetSnapshot, StatusRequest,
     TelemetrySubscribe, WorkerStatus,
 };
-
-#[cfg(feature = "server")]
-pub use dataset::{DataSetPatch, DataSetPatchPayload};
 #[cfg(feature = "server")]
 pub use service::ThunderwallRpcService;
 #[cfg(feature = "server")]

@@ -3,10 +3,8 @@
 //!
 //! No `unsafe` code and no heap allocation.
 
+use crate::{hash::sha256, sha256::Sha256};
 use core::fmt;
-
-use crate::hash::sha256;
-use crate::sha256::Sha256;
 
 const SHA256_BLOCK_LEN: usize = 64;
 const SHA256_DIGEST_LEN: usize = 32;

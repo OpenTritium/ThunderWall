@@ -4,13 +4,13 @@
 //! `EbpfLoader::map_pin_path`, which validates map type, key/value size, `max_entries`, flags,
 //! and `map_extra` on reuse and fails loud with `IncompatiblePinnedMap` on mismatch.
 
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-
-use aya::{Ebpf, EbpfLoader};
-use thunderwall_common::{ConfigFlags, GlobalCfg, OverrideMask, PinnedMap};
-
 use crate::control_bridge::PodGlobalCfg;
+use aya::{Ebpf, EbpfLoader};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+use thunderwall_common::{ConfigFlags, GlobalCfg, OverrideMask, PinnedMap};
 
 /// Summary of pinned-map reuse versus fresh creation during `EbpfLoader::load`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,12 +117,12 @@ pub fn merge_global_cfg(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use thunderwall_common::{ConfigFlags, OverrideMap};
-
     use super::*;
+    use std::{
+        collections::BTreeSet,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    use thunderwall_common::{ConfigFlags, OverrideMap};
 
     fn temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();

@@ -1,14 +1,17 @@
 //! One coordinator, one in-flight publication. Workers keep processing packets
 //! while a candidate is staged. Only the coordinator may commit a candidate.
 
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
-
+use super::{WorkerCounters, WorkerHandle};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
 use thunderwall_api::OverrideTarget;
 use thunderwall_engine::{FlowInvalidation, InspectionPipeline, InspectionSnapshot};
-
-use super::{WorkerCounters, WorkerHandle};
 
 const PENDING: u8 = 0;
 const COMMITTED: u8 = 1;

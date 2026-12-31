@@ -3,14 +3,12 @@
 pub mod support;
 
 use std::net::{Ipv4Addr, Ipv6Addr};
-use support::{client_hello_record, internet_checksum};
+use support::{CLIENT, SERVER, client_hello_record, internet_checksum};
 use thunderwall_common::{CanonicalFlowKey, MacAddr, PortRange};
 use thunderwall_engine::{
     FlowInvalidation, InspectionPipeline, NormalizationConfig, PacketVerdict, PipelineConfig, PipelineReport,
 };
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
-
-use support::{CLIENT, SERVER};
 
 fn tcp_frame(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, seq: u32, payload: &[u8], corrupt_csum: bool) -> Vec<u8> {
     let ip_len = 20 + 20 + payload.len();
@@ -618,8 +616,10 @@ fn dnssec_metadata_and_symbolic_qtypes_work_end_to_end_on_udp_and_tcp() {
 
 #[test]
 fn plugin_dispatcher_is_lazy_supports_udp_drop_tcp_need_more_and_reset_flow() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     use thunderwall_dpi::{AppPluginDispatcher, AppPluginFacts, AppPluginInput, AppPluginStatus, InlineStr};
 
     #[derive(Debug)]

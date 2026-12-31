@@ -1,11 +1,8 @@
-use thunderwall_common::InlineStr;
-
-use super::ja4::Ja4Collector;
-use super::view::HandshakeView;
 use super::{
     Alpn, EXT_ALPN, EXT_ECH, EXT_SERVER_NAME, EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_VERSIONS, MAX_TLS_STR_BYTES,
-    SniField, TlsScratch, is_grease,
+    SniField, TlsScratch, is_grease, ja4::Ja4Collector, view::HandshakeView,
 };
+use thunderwall_common::InlineStr;
 
 #[derive(Default)]
 pub struct ParsedExtensions {

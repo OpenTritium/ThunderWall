@@ -2,18 +2,18 @@
 //! publication thread. The sampler owns a duplicated descriptor, independent
 //! of the coordinator's mutable eviction handle.
 
-use std::os::fd::AsFd;
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
-use std::thread;
-use std::time::{Duration, Instant};
-
+use super::{LiveControlMaps, now_unix_ms};
+use crate::control_bridge::{PodFlowStats, PodKey, record_stats_sample, sum_per_cpu_stats};
 use aya::maps::{IterableMap, Map, MapData, MapError, PerCpuHashMap};
+use std::{
+    os::fd::AsFd,
+    sync::{Arc, Mutex, PoisonError, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
 use thunderwall_api::{DualTelemetryRing, StatsDeltaTracker, TelemetryHub};
 use thunderwall_common::FlowStats;
 use thunderwall_io::afxdp_linux::clock_monotonic_ns;
-
-use super::{LiveControlMaps, now_unix_ms};
-use crate::control_bridge::{PodFlowStats, PodKey, record_stats_sample, sum_per_cpu_stats};
 
 const READ_CHUNK: usize = 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);

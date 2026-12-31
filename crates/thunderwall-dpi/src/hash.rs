@@ -22,7 +22,6 @@ pub fn sha256_trunc12_hex(data: &[u8]) -> [u8; 12] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use crate::hex::encode as hex_encode;
 
     #[test]

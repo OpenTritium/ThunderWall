@@ -3,13 +3,14 @@
 //! Avoids external watcher crates (`notify`) and skips hidden/temp files (`.*`, `*.tmp`) so
 //! atomic `write tmp -> rename` updates never trigger partial reads.
 
-use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
-
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    time::{Duration, UNIX_EPOCH},
+};
 use thunderwall_common::hash::Fnv1a64;
 
 const READ_BUF_LEN: usize = 8192;

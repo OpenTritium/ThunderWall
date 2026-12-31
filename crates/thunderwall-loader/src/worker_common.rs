@@ -1,18 +1,18 @@
 //! Helpers shared between `worker` (`AF_XDP` / fragment) and `nfq_worker` (`NFQUEUE`).
 
-use std::io::Write;
-use std::time::{Duration, Instant};
-
+#[cfg(feature = "rpc")]
+use crate::live_control;
+use crate::worker::CommonWorkerConfig;
+use std::{
+    io::Write,
+    time::{Duration, Instant},
+};
 #[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
 use thunderwall_engine::{FlowOffload, InspectionPipeline, InspectionSnapshot, PacketOutcome, PipelineConfig};
 use thunderwall_io::afxdp_linux::pin_current_thread;
 #[cfg(feature = "rpc")]
 use thunderwall_policy::{RuleAction, RuleMode};
-
-#[cfg(feature = "rpc")]
-use crate::live_control;
-use crate::worker::CommonWorkerConfig;
 
 /// Common lifetime for flow reaping, refreshable allow entries and fixed-expiry blocks.
 /// Both direct verdicts and control-plane eviction must use the same block lifetime.

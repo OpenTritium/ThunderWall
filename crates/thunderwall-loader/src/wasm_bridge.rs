@@ -1,9 +1,6 @@
 //! Optional Tier B `thunderwall-wasm` plugin bundle loader for `thunderwall-loader`.
 
-use std::fmt;
-use std::path::PathBuf;
-use std::sync::Arc;
-
+use std::{fmt, path::PathBuf, sync::Arc};
 use thunderwall_wasm::{
     CompiledPlugin, PluginFilter, PluginName, PluginRegistry, SandboxConfig, WasmFuel, WasmMemoryLimit,
     WasmPluginDispatcher, WasmPluginRuntime, load_plugin_file,

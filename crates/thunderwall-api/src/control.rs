@@ -1,9 +1,10 @@
 //! Shared control-plane action, override TTL cap, target, and operation validation primitives.
 
-use std::fmt;
-use std::net::{IpAddr, SocketAddr};
-use std::num::NonZeroU32;
-
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
+};
 use thunderwall_common::{CanonicalFlowKey, IpCidr, OverrideMap};
 
 /// Verdict / enforcement action matching `thunderwall.engine.v1.Action`.

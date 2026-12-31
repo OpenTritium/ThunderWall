@@ -1,38 +1,42 @@
 //! `AF_XDP` inspection, delivery and offload lifecycle.
 
-use std::io::Write;
-#[cfg(feature = "rpc")]
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::sync::{OnceLock, atomic::AtomicU32};
-use std::time::Instant;
-
+use super::{
+    L1WorkerParams, PodWorkerState, WorkerCounters, WorkerInbox, l1::emit_rst_pair_direct, open_pinned_array,
+    open_pinned_hash_map, tx::Completions,
+};
+use crate::{
+    control_bridge::{PodAllow, PodBlock, PodKey},
+    lifecycle::{LifecycleAction, LifecycleTracker},
+    rst_inject::{RstFlowMeta, RstMetaCache},
+    worker_common::{
+        FLOW_TIMEOUT_SEC, emit_allow_verdict_if_enabled, emit_verdict_if_enabled, init_worker_pipeline,
+        reap_worker_pipeline,
+    },
+};
 use aya::maps::{Array, HashMap, MapData};
 #[cfg(feature = "rpc")]
+use std::sync::Arc;
+use std::{
+    io::Write,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Instant,
+};
+#[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
-use thunderwall_common::wire::ethernet_addresses;
 use thunderwall_common::{
     AllowFlowState, AllowFlowVal, BlockFlowVal, BlockReason, IpProto, L3Mtu, WorkerState, XdpDeployMode,
+    wire::ethernet_addresses,
 };
 use thunderwall_engine::{FlowOffload, InspectionPipeline, PacketOutcome, PacketVerdict, PipelineReport};
-use thunderwall_io::afxdp_linux::{AfXdpSocket, clock_monotonic_ns};
-use thunderwall_io::parse::{ParsedFrame, ParsedIp, parse_frame};
-use thunderwall_io::umem::FramePool;
+use thunderwall_io::{
+    afxdp_linux::{AfXdpSocket, clock_monotonic_ns},
+    parse::{ParsedFrame, ParsedIp, parse_frame},
+    umem::FramePool,
+};
 use thunderwall_policy::RuleAction;
-
-use crate::control_bridge::{PodAllow, PodBlock, PodKey};
-use crate::lifecycle::{LifecycleAction, LifecycleTracker};
-use crate::rst_inject::{RstFlowMeta, RstMetaCache};
-use crate::worker_common::{
-    FLOW_TIMEOUT_SEC, emit_allow_verdict_if_enabled, emit_verdict_if_enabled, init_worker_pipeline,
-    reap_worker_pipeline,
-};
-
-use super::l1::emit_rst_pair_direct;
-use super::{
-    L1WorkerParams, PodWorkerState, WorkerCounters, WorkerInbox, open_pinned_array, open_pinned_hash_map,
-    tx::Completions,
-};
 
 const LIFECYCLE_CAPACITY: usize = 4_096;
 const RST_CACHE_CAPACITY: usize = 4_096;

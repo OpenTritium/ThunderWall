@@ -1,14 +1,15 @@
 //! Fixed-capacity, zero-heap-after-init QUIC Server Connection ID (and blocked ODCID) cache
 //! enabling passive NAT rebinding / same-CID migration tracking in L1.
 
-use core::fmt;
-use core::net::IpAddr;
-
+use crate::{
+    lru_map::FixedLruMap,
+    parsers::{
+        quic::{QuicVersion, TrackedQuicCid, is_quic_short_header},
+        tls::{Alpn, Ja4Fingerprint, SniField},
+    },
+};
+use core::{fmt, net::IpAddr};
 use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash, MonotonicSec};
-
-use crate::lru_map::FixedLruMap;
-use crate::parsers::quic::{QuicVersion, TrackedQuicCid, is_quic_short_header};
-use crate::parsers::tls::{Alpn, Ja4Fingerprint, SniField};
 
 /// Server transport endpoint scoping a [`QuicCidKey`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -253,9 +254,8 @@ impl fmt::Debug for QuicCidTable {
 
 #[cfg(test)]
 mod tests {
-    use core::net::{Ipv4Addr, Ipv6Addr};
-
     use super::*;
+    use core::net::{Ipv4Addr, Ipv6Addr};
 
     fn ep4(ip: Ipv4Addr, port: u16) -> ServerEndpoint {
         ServerEndpoint { ip: IpAddr::V4(ip), port }

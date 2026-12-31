@@ -8,7 +8,6 @@ pub mod support;
 
 use std::io::Cursor;
 use support::{build_eth_ipv4_tcp, udp_frame as build_eth_ipv4_udp};
-
 use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, Ja4Hash, PortRange};
 use thunderwall_engine::{InspectionPipeline, PipelineConfig};
 use thunderwall_io::{PcapIo, write_pcap};

@@ -1,8 +1,7 @@
 //! Shared `Pod` ABI wrappers and `FLOW_STATS_MAP` per-CPU telemetry helpers.
 
-use std::ops::{Deref, DerefMut};
-
 use aya::Pod;
+use std::ops::{Deref, DerefMut};
 use thunderwall_api::{DualTelemetryRing, StatsDeltaTracker};
 use thunderwall_common::{AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FlowStats, GlobalCfg, WireFlowKey};
 
@@ -21,7 +20,7 @@ impl DerefMut for PodGlobalCfg {
         &mut self.0
     }
 }
-const _: () = assert!(core::mem::size_of::<PodGlobalCfg>() == 32);
+const _: () = assert!(size_of::<PodGlobalCfg>() == 32);
 // SAFETY: `GlobalCfg` is `#[repr(C)]` with only `u32` fields and no padding.
 unsafe impl Pod for PodGlobalCfg {}
 
@@ -50,7 +49,7 @@ impl PodKey {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<PodKey>() == 40);
+const _: () = assert!(size_of::<PodKey>() == 40);
 // SAFETY: `WireFlowKey` is `#[repr(C)]` 40 bytes with fixed integer/array fields and no padding.
 unsafe impl Pod for PodKey {}
 
@@ -58,7 +57,7 @@ unsafe impl Pod for PodKey {}
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PodAllow(pub AllowFlowVal);
-const _: () = assert!(core::mem::size_of::<PodAllow>() == 64);
+const _: () = assert!(size_of::<PodAllow>() == 64);
 // SAFETY: `AllowFlowVal` is `#[repr(C, align(64))]` 64 bytes with explicit `reserved` bytes and no padding.
 unsafe impl Pod for PodAllow {}
 
@@ -66,7 +65,7 @@ unsafe impl Pod for PodAllow {}
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PodBlock(pub BlockFlowVal);
-const _: () = assert!(core::mem::size_of::<PodBlock>() == 24);
+const _: () = assert!(size_of::<PodBlock>() == 24);
 // SAFETY: `BlockFlowVal` is `#[repr(C)]` 24 bytes with fixed integer fields and no padding.
 unsafe impl Pod for PodBlock {}
 
@@ -74,7 +73,7 @@ unsafe impl Pod for PodBlock {}
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PodFlowStats(pub FlowStats);
-const _: () = assert!(core::mem::size_of::<PodFlowStats>() == 16);
+const _: () = assert!(size_of::<PodFlowStats>() == 16);
 // SAFETY: `FlowStats` is `#[repr(C)]` 16 bytes with two `u64` fields and no padding.
 unsafe impl Pod for PodFlowStats {}
 

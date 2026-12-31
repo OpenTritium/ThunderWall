@@ -1,11 +1,8 @@
 //! Strict CEL-subset recursive-descent parser and static type checker.
 
-use std::fmt;
-use std::net::IpAddr;
-
-use thunderwall_common::{FactMask, IpCidr, IpProto, MacAddr, NdpType};
-
 use crate::ir::{self, CmpOp, ExprArena, ExprNode, FieldId, FieldType, StrOp};
+use std::{fmt, net::IpAddr};
+use thunderwall_common::{FactMask, IpCidr, IpProto, MacAddr, NdpType};
 
 /// Maximum permitted nesting depth for parentheses and unary `!`.
 pub const MAX_EXPR_DEPTH: usize = 32;

@@ -1,21 +1,26 @@
 //! End-to-end wire roundtrip tests for `thunderwall-rpc` over `ConnectRPC` (HTTP/2, JSON, gRPC, UDS).
 
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
 use buffa::EnumValue;
-use connectrpc::client::{ClientConfig, Http2Connection, HttpClient};
-use connectrpc::http::Uri;
-use connectrpc::{ErrorCode, Protocol};
+use connectrpc::{
+    ErrorCode, Protocol,
+    client::{ClientConfig, Http2Connection, HttpClient},
+    http::Uri,
+};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
-use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
-use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
     Action, BindMode, BindValidationError, DataSetDelta, DataSetEntry, DataSetKind, FirewallControlClient,
     FirewallTelemetryClient, FlowEvent, FlowEventBatch, FlowKey, FlowOverrideRequest, FlowSummary, FlowVerdict,
     PortRange, Rule, RuleMode, RuleSetSnapshot, StatusRequest, TelemetrySubscribe, ThunderwallRpcService, build_router,
-    build_router_for_service, serve_uds,
+    build_router_for_service,
+    proto::thunderwall::engine::v1::__buffa::oneof::{
+        flow_event::Payload as EventPayload, flow_override_request::Target as OverrideTarget,
+    },
+    serve_uds,
 };
 use tokio::sync::oneshot;
 

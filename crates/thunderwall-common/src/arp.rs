@@ -1,9 +1,7 @@
 //! Ethernet/IPv4 ARP decoding shared by XDP and the userspace parser.
 
-use core::mem::{align_of, size_of};
-use core::net::Ipv4Addr;
-
 use crate::{EtherType, MacAddr, wire::ARP_IPV4_LEN};
+use core::net::Ipv4Addr;
 
 /// Decoded Ethernet/`IPv4` `ARP` summary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

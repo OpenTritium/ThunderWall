@@ -4,12 +4,10 @@
 
 pub mod support;
 
-use support::tcp_frame;
+use support::{CLIENT, SERVER, tcp_frame};
 use thunderwall_common::{PortRange, TcpFlags};
 use thunderwall_engine::{FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{LiveDataSetKind, LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec};
-
-use support::{CLIENT, SERVER};
 
 fn client_hello_record(sni: &str) -> Vec<u8> {
     support::client_hello_record_with_random(sni, 0x42)

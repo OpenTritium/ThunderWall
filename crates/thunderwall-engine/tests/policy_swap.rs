@@ -3,12 +3,10 @@
 
 pub mod support;
 
-use support::{client_hello_record, tcp_frame};
+use support::{CLIENT, SERVER, client_hello_record, tcp_frame};
 use thunderwall_common::{CanonicalFlowKey, PortRange, TcpFlags};
 use thunderwall_engine::{FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
-
-use support::{CLIENT, SERVER};
 
 fn tls_rule(priority: u32, id: &str, cel: &str, action: RuleAction) -> RuleSpec {
     RuleSpec {

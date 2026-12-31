@@ -1,9 +1,11 @@
 //! Validated Stage 0 updates, shared by the embedded service and the kernel adapter.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
-use std::net::Ipv4Addr;
-use std::num::NonZeroU32;
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+    net::Ipv4Addr,
+    num::NonZeroU32,
+};
 use thunderwall_common::{ConfigFlags, IpCidr, Ipv4Cidr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

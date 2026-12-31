@@ -1,9 +1,8 @@
+use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use thunderwall_common::checksum::{
     ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_checksum, ones_complement_valid, sum_bytes,
 };
-
-use super::*;
 
 fn build_eth_header(vlans: &[(u16, u16)], ethertype: u16) -> Vec<u8> {
     let mut frame = Vec::new();

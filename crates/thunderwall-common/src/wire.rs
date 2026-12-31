@@ -1,9 +1,8 @@
 //! Wire layout shared by XDP, packet decoders and frame writers. Lengths are in bytes.
 //! Protocol numbers and flag bits belong to their corresponding types.
 
-use core::net::{Ipv4Addr, Ipv6Addr};
-
 use crate::MacAddr;
+use core::net::{Ipv4Addr, Ipv6Addr};
 
 pub const ETH_HDR_LEN: usize = 14;
 pub const VLAN_HDR_LEN: usize = 4;

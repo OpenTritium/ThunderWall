@@ -1,9 +1,6 @@
 #![no_std]
 #![no_main]
 
-use core::mem::size_of;
-use core::net::Ipv4Addr;
-
 use aya_ebpf::{
     bindings::xdp_action,
     helpers::bpf_ktime_get_ns,
@@ -11,6 +8,7 @@ use aya_ebpf::{
     maps::{Array, DevMap, HashMap, LpmTrie, LruHashMap, LruPerCpuHashMap, RingBuf, XskMap, lpm_trie::Key as LpmKey},
     programs::XdpContext,
 };
+use core::net::Ipv4Addr;
 use thunderwall_common::{
     AllowFlowState, AllowFlowVal, ArpInfo, ArpSummaryEvent, BlockFlowVal, CanonicalFlowKey, ConfigFlags, CtrlNotifyKey,
     EtherType, FailMode, FlowStats, GlobalCfg, IpAddrPair, IpProto, Ipv6Extension, MAX_QUEUES_PER_PORT, MacAddr,

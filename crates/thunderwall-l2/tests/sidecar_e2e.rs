@@ -1,28 +1,30 @@
 //! Unit and end-to-end integration tests for `thunderwall-l2`.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
 use buffa::EnumValue;
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use thunderwall_api::{
     Action as ApiAction, OverrideOp, OverrideTarget, OverrideTtl, Scope, TokenAuthorizer, TokenEntry, ValidatedOverride,
 };
 use thunderwall_common::{EvasionSignals, IpCidr, PacketMeta};
-use thunderwall_l2::webhook::serve_webhook_listener;
 use thunderwall_l2::{
     AutoEscalator, ConnectRpcClient, ControlClient, EscalatorConfig, IpAllowlist, RpcClientConfig, RpcEndpoint,
-    VerdictSignal, WebhookConfig, run_telemetry_loop,
+    VerdictSignal, WebhookConfig, run_telemetry_loop, webhook::serve_webhook_listener,
 };
 use thunderwall_policy::PolicySnapshot;
-use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::{
     Action, ApplyHookResult, ControlPlaneHook, DataSetPatch, EngineState, FlowEvent, FlowEventBatch, FlowKey,
-    FlowVerdict, HookError, PatchHookResult, ThunderwallRpcService, build_router_for_service, serve_uds,
+    FlowVerdict, HookError, PatchHookResult, ThunderwallRpcService, build_router_for_service,
+    proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload, serve_uds,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{oneshot, watch},
+};
 
 #[derive(Debug, Default)]
 struct RecordingHook {

@@ -1,8 +1,7 @@
 //! Packet I/O abstraction separating offline deterministic PCAP replay (`PcapIo`)
 //! from the native Linux `AF_XDP` (`XDP_SHARED_UMEM` + `poll()`) backend.
 
-use std::fmt;
-use std::io;
+use std::{fmt, io};
 
 pub mod afxdp_abi;
 #[cfg(all(target_os = "linux", feature = "afxdp"))]

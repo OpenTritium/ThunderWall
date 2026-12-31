@@ -31,9 +31,8 @@
 //!   undirected `Allow` rule (e.g., matching `sni_hash`, `etld1_hash`, or `ja4_hash`
 //!   alone) suppresses eviction in both orientations.
 
-use std::num::NonZeroUsize;
-
 use crate::InspectionSnapshot;
+use std::num::NonZeroUsize;
 use thunderwall_common::{
     AllowFlowState, AllowFlowVal, AppProtoId, BlockFlowVal, BlockReason, CanonicalFlowKey, DomainHash, Etld1Hash,
     IpAddrPair, IpCidr, Ja4Hash, MonotonicSec, NO_MATCHED_RULE, PacketMeta,
@@ -307,14 +306,10 @@ pub fn run_stage0_dataset_eviction_scan(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::net::Ipv4Addr;
-
-    use thunderwall_common::hash::fnv1a_64_ascii_lower;
-    use thunderwall_common::{AllowFlowState, Ipv4Cidr, Ipv6Cidr};
-    use thunderwall_policy::{LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec};
-
     use super::*;
+    use std::{collections::HashMap, net::Ipv4Addr};
+    use thunderwall_common::{AllowFlowState, Ipv4Cidr, Ipv6Cidr, hash::fnv1a_64_ascii_lower};
+    use thunderwall_policy::{LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
     #[derive(Clone, Copy)]
     enum Failure {

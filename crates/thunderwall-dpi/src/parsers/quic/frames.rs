@@ -1,5 +1,4 @@
-use super::QuicInitialOutcome;
-use super::header::decode_varint;
+use super::{QuicInitialOutcome, header::decode_varint};
 
 pub fn skip_ack_frame<'a>(payload: &[u8], mut pos: usize, has_ecn: bool) -> Result<usize, QuicInitialOutcome<'a>> {
     // largest_acknowledged, ack_delay, ack_range_count, first_ack_range

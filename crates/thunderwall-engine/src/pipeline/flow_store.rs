@@ -1,17 +1,19 @@
 //! Worker-local storage. Slot reuse, explicit removal and idle expiry must
 //! retire the same side tables before a new occupant can observe them.
 
+use super::{
+    pending_allow::PendingAllows,
+    types::{FlowFlags, PipelineConfig, PipelineReport, Stage2Owner, Stage2Slot},
+};
 use std::net::IpAddr;
-
 use thunderwall_common::{CanonicalFlowKey, MonotonicSec};
-use thunderwall_dpi::flow_slab::{EvictedFlow, FlowSlab, Stage2Slab};
-use thunderwall_dpi::parsers::ja4t::Ja4tFacts;
-use thunderwall_dpi::quic_cid::QuicCidTable;
-use thunderwall_dpi::reasm::{ReasmSlab, ReasmStream};
-use thunderwall_dpi::{FlowIdx, Stage2Idx};
-
-use super::pending_allow::PendingAllows;
-use super::types::{FlowFlags, PipelineConfig, PipelineReport, Stage2Owner, Stage2Slot};
+use thunderwall_dpi::{
+    FlowIdx, Stage2Idx,
+    flow_slab::{EvictedFlow, FlowSlab, Stage2Slab},
+    parsers::ja4t::Ja4tFacts,
+    quic_cid::QuicCidTable,
+    reasm::{ReasmSlab, ReasmStream},
+};
 
 pub(super) struct FlowStore {
     pub(super) flows: FlowSlab,

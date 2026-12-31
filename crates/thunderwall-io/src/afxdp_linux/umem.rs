@@ -1,14 +1,17 @@
 //! Page-aligned UMEM allocation and memory-mapped `AF_XDP` ring wrappers.
 
-use std::io;
-use std::mem::{ManuallyDrop, size_of};
-use std::os::fd::RawFd;
-use std::ptr::{self, NonNull};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering, fence};
-
 use crate::afxdp_abi::{RingDepth, ValidatedAfXdpConfig, XdpDesc};
 use libc::XDP_RING_NEED_WAKEUP;
+use std::{
+    io,
+    mem::ManuallyDrop,
+    os::fd::RawFd,
+    ptr::{self, NonNull},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering, fence},
+    },
+};
 
 /// Additional UMEM headroom reserved by this backend (bytes).
 const XDP_PACKET_HEADROOM: u32 = 256;
@@ -204,7 +207,7 @@ pub fn validate_ring_offsets(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ring flags offset overflow"))?;
     let desc_off = usize::try_from(offsets.desc)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ring desc offset overflow"))?;
-    let u32_align = std::mem::align_of::<AtomicU32>();
+    let u32_align = align_of::<AtomicU32>();
     let u32_size = size_of::<AtomicU32>();
     if !prod_off.is_multiple_of(u32_align)
         || !cons_off.is_multiple_of(u32_align)
@@ -256,8 +259,7 @@ impl<T: Copy> MmapRing<T> {
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ring length overflow"))?,
             )
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ring map_len overflow"))?;
-        let (prod_off, cons_off, flags_off, desc_off) =
-            validate_ring_offsets(map_len, offsets, std::mem::align_of::<T>())?;
+        let (prod_off, cons_off, flags_off, desc_off) = validate_ring_offsets(map_len, offsets, align_of::<T>())?;
 
         // SAFETY: `fd` is a valid `AF_XDP` socket with the corresponding ring already configured
         // via `setsockopt`, and `pgoff`/`map_len` match Linux `net/xdp/xsk.c`.

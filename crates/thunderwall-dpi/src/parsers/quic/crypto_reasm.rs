@@ -1,18 +1,17 @@
-use core::fmt;
-
-use crate::presence;
-
-use crate::parsers::tls::{
-    Ja4Transport, TLS_HANDSHAKE_HEADER_LEN, TlsErrorStatus, TlsParseStatus, TlsScratch, client_hello_len,
-    parse_client_hello_body,
-};
-
-use super::frames::{parse_crypto_frame_bounds, skip_ack_frame, skip_connection_close_frame, validate_initial_frames};
-use super::header::{classify_quic_packet, decode_varint, decrypt_initial_packet, parse_initial_header};
 use super::{
     MAX_INITIAL_PACKET_BYTES, QuicCid, QuicError, QuicFacts, QuicInitialKeys, QuicInitialOutcome, QuicLongKind,
     QuicPacketClass, QuicVersion,
+    frames::{parse_crypto_frame_bounds, skip_ack_frame, skip_connection_close_frame, validate_initial_frames},
+    header::{classify_quic_packet, decode_varint, decrypt_initial_packet, parse_initial_header},
 };
+use crate::{
+    parsers::tls::{
+        Ja4Transport, TLS_HANDSHAKE_HEADER_LEN, TlsErrorStatus, TlsParseStatus, TlsScratch, client_hello_len,
+        parse_client_hello_body,
+    },
+    presence,
+};
+use core::fmt;
 
 const BITMAP_WORDS: usize = presence::words_for(QuicCryptoReasm::MAX_BYTES);
 

@@ -1,11 +1,12 @@
 //! Linux netdevice ioctls, promiscuous-mode guard, `poll(2)`, and monotonic clock helpers.
 
-use std::ffi::CString;
-use std::io;
-use std::mem::zeroed;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::ptr;
-
+use std::{
+    ffi::CString,
+    io,
+    mem::zeroed,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    ptr,
+};
 use thunderwall_common::MonotonicNs;
 
 /// Resolves a network interface name to its kernel `ifindex`.

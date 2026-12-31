@@ -1,11 +1,12 @@
 //! Spawning an OS thread does not make its queue ready. Each worker reports
 //! successful initialization once. All inspection queues share one wait budget.
 
-use std::sync::{Arc, mpsc};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
-
 use super::{WorkerControlMsg, WorkerCounters, WorkerHandle, WorkerInbox};
+use std::{
+    sync::{Arc, mpsc},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_QUEUE_CAPACITY: usize = 64;

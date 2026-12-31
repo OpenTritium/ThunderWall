@@ -2,8 +2,7 @@
 
 use super::{PodAllow, PodBlock, PodFlowStats, PodKey};
 use aya::maps::{HashMap, IterableMap, MapData, MapError, PerCpuHashMap};
-use std::collections::HashSet;
-use std::fmt;
+use std::{collections::HashSet, fmt};
 use thunderwall_common::{BlockFlowVal, CanonicalFlowKey};
 use thunderwall_engine::{AllowEntry, EvictMapOps, ScanBatch};
 

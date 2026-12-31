@@ -1,26 +1,30 @@
 //! `ConnectRPC` client and auto-reconnecting telemetry escalation loop.
 
-use std::future::Future;
-use std::net::IpAddr;
-use std::path::PathBuf;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
+use crate::{
+    escalator::{AutoEscalator, extract_verdict_signal},
+    heuristics::{HeuristicEngine, HeuristicKind},
+};
 use buffa::EnumValue;
-use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
-use connectrpc::http::Uri;
+use connectrpc::{
+    client::{ClientConfig, Http2Connection, SharedHttp2Connection},
+    http::Uri,
+};
+use std::{
+    future::Future,
+    net::IpAddr,
+    path::PathBuf,
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use thunderwall_api::OverrideTtl;
 use thunderwall_common::IpCidr;
-use thunderwall_rpc::connection::ReconnectBackoff;
-use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
     Action, FirewallControlClient, FirewallTelemetryClient, FlowEventBatch, FlowOverrideRequest, TelemetrySubscribe,
+    connection::ReconnectBackoff,
+    proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget,
 };
 use tokio::sync::{mpsc, watch};
-
-use crate::escalator::{AutoEscalator, extract_verdict_signal};
-use crate::heuristics::{HeuristicEngine, HeuristicKind};
 
 const TELEMETRY_BATCH_SIZE: u32 = 64;
 const DISPATCH_QUEUE_CAP: usize = 256;
@@ -485,12 +489,12 @@ pub async fn run_telemetry_loop(
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use tokio::sync::oneshot;
-
     use super::*;
+    use std::{
+        net::Ipv4Addr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::oneshot;
 
     #[derive(Debug)]
     struct BlockingControlClient {

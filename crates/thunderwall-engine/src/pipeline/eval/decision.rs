@@ -1,18 +1,21 @@
 //! Post-evaluation dataset overrides, eager TLS/FET enrichment, and decision construction.
 
-use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, EvasionSignals, FactMask, Ja4Hash};
-use thunderwall_dpi::classify_fet;
-use thunderwall_dpi::parsers::quic::{
-    QuicInitialOutcome, QuicLongKind, QuicPacketClass, classify_quic_packet, parse_quic_long_header,
+use super::{EvalRunner, EvalSpec, EvalState, QuicPhase, classify_clear_proto_prefix};
+use crate::pipeline::{
+    fact_view::{FactFlags, LiveFactView, QuicFlags, copy_tls_fields_to_view},
+    quic::{QuicEvalMeta, capture_client_initial_meta},
+    types::{DecisionFlags, EvalResult, FlowDecision},
 };
-use thunderwall_dpi::parsers::tls::{TlsParseStatus, parse_tls_client_hello_buffered, starts_with_handshake_record};
+use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, EvasionSignals, FactMask, Ja4Hash};
+use thunderwall_dpi::{
+    classify_fet,
+    parsers::{
+        quic::{QuicInitialOutcome, QuicLongKind, QuicPacketClass, classify_quic_packet, parse_quic_long_header},
+        tls::{TlsParseStatus, parse_tls_client_hello_buffered, starts_with_handshake_record},
+    },
+};
 use thunderwall_io::parse::ParsedIp;
 use thunderwall_policy::{EvalOutcome, LiveDataSetStore, PolicySnapshot, RuleAction, RuleMode};
-
-use super::{EvalRunner, EvalSpec, EvalState, QuicPhase, classify_clear_proto_prefix};
-use crate::pipeline::fact_view::{FactFlags, LiveFactView, QuicFlags, copy_tls_fields_to_view};
-use crate::pipeline::quic::{QuicEvalMeta, capture_client_initial_meta};
-use crate::pipeline::types::{DecisionFlags, EvalResult, FlowDecision};
 
 pub fn init_eval_view<'a, 'd>(
     datasets: &'d LiveDataSetStore, pkt: &ParsedIp<'_>, spec: EvalSpec<'a>, state: &mut EvalState,

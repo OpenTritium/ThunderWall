@@ -1,7 +1,6 @@
 //! Zero-allocation multi-record TLS `ClientHello` parser with `FoxIO` `JA4` fingerprinting.
 
-use thunderwall_common::InlineStr;
-use thunderwall_common::hash::extract_etld1;
+use thunderwall_common::{InlineStr, hash::extract_etld1};
 
 mod extensions;
 mod ja4;

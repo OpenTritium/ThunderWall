@@ -1,13 +1,13 @@
 //! TX ownership. The kernel receives an entire datagram or none of its chunks.
 //! A transmitted ALLOW is offloaded only after all of its CQ receipts arrive.
 
-use std::num::NonZeroUsize;
-
-use thunderwall_engine::{DeliveryReceipt, FlowOffload, InspectionPipeline};
-use thunderwall_io::afxdp_abi::XdpDesc;
-use thunderwall_io::umem::{ChunkBaseAddr, CqFrameAddr, FramePool};
-
 use crate::frag_bridge::MAX_EGRESS_FRAGS;
+use std::num::NonZeroUsize;
+use thunderwall_engine::{DeliveryReceipt, FlowOffload, InspectionPipeline};
+use thunderwall_io::{
+    afxdp_abi::XdpDesc,
+    umem::{ChunkBaseAddr, CqFrameAddr, FramePool},
+};
 
 pub(super) struct Completions {
     shift: u32,

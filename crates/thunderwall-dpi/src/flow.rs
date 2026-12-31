@@ -1,10 +1,7 @@
 //! Hot/cold split fixed-capacity slab record layouts pinned by compile-time assertions.
 
-use core::mem::{align_of, size_of};
-
-use thunderwall_common::{CanonicalFlowKey, DomainHash, Etld1Hash, Ja4Hash, MonotonicSec};
-
 use crate::types::{FlowIdx, Stage2Idx};
+use thunderwall_common::{CanonicalFlowKey, DomainHash, Etld1Hash, Ja4Hash, MonotonicSec};
 
 /// Cache-line 0 (hot lookup and matched rule state): exact 64 bytes.
 #[repr(C)]

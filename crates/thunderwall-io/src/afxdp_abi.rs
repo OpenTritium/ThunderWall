@@ -1,12 +1,12 @@
 //! Portable `AF_XDP` descriptor layout
 //! and configuration validation for `XDP_SHARED_UMEM` dual-NIC workers.
 
-use std::fmt;
-use std::mem::{align_of, offset_of, size_of};
-use std::num::{NonZeroU16, NonZeroU32};
-
 use crate::umem::ChunkSize;
-
+use std::{
+    fmt,
+    mem::offset_of,
+    num::{NonZeroU16, NonZeroU32},
+};
 use thunderwall_common::L3Mtu;
 
 /// Default UMEM chunk size in bytes.

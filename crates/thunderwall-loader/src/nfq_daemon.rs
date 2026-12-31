@@ -1,25 +1,5 @@
 //! `NFQUEUE` + `nftables` daemon for single-interface `host` and `side-router` modes.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
-
-#[cfg(feature = "rpc")]
-use thunderwall_api::TelemetryHub;
-use thunderwall_common::FailMode;
-use thunderwall_engine::{EvictionError, EvictionReport, FlowInvalidation, InspectionSnapshot};
-use thunderwall_io::afxdp_linux::clock_monotonic_ns;
-use thunderwall_loader::cli::{Config, NfqTopology, NfqueueConfig};
-use thunderwall_loader::live_control::{CommitReport, ControlBackend, Coordinator};
-use thunderwall_loader::nfq_worker::{NfqWorkerParams, spawn_nfq_worker};
-use thunderwall_loader::nft::{
-    AllowGen, AtomicAllowGen, NftMode, NftRenderConfig, NonLoopbackIface, apply_nft_ruleset, check_side_router_sysctls,
-    delete_nft_table, render_nft_ruleset,
-};
-#[cfg(feature = "rpc")]
-use thunderwall_loader::rpc_runtime::RpcRuntimeConfig;
-use thunderwall_loader::worker::{CommonWorkerConfig, StartingWorker, WorkerHandle};
-
 #[cfg(feature = "wasm-aot")]
 use crate::daemon_common::load_wasm_bundle;
 use crate::daemon_common::{
@@ -27,6 +7,30 @@ use crate::daemon_common::{
 };
 #[cfg(feature = "rpc")]
 use crate::daemon_common::{RpcSession, maybe_start_rpc_session};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+#[cfg(feature = "rpc")]
+use thunderwall_api::TelemetryHub;
+use thunderwall_common::FailMode;
+use thunderwall_engine::{EvictionError, EvictionReport, FlowInvalidation, InspectionSnapshot};
+use thunderwall_io::afxdp_linux::clock_monotonic_ns;
+#[cfg(feature = "rpc")]
+use thunderwall_loader::rpc_runtime::RpcRuntimeConfig;
+use thunderwall_loader::{
+    cli::{Config, NfqTopology, NfqueueConfig},
+    live_control::{CommitReport, ControlBackend, Coordinator},
+    nfq_worker::{NfqWorkerParams, spawn_nfq_worker},
+    nft::{
+        AllowGen, AtomicAllowGen, NftMode, NftRenderConfig, NonLoopbackIface, apply_nft_ruleset,
+        check_side_router_sysctls, delete_nft_table, render_nft_ruleset,
+    },
+    worker::{CommonWorkerConfig, StartingWorker, WorkerHandle},
+};
 
 pub fn build_nft_render_config(cfg: &NfqueueConfig, fail_mode: FailMode, allow_gen: AllowGen) -> NftRenderConfig {
     let mode = match &cfg.topology {

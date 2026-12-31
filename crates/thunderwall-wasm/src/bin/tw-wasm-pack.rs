@@ -5,15 +5,16 @@
 //! - `tw-wasm-pack build --input-dir <DIR> --out-dir <DIR> [--fuel <N>] [--max-mem-kib <K>] [--emit-wasm]`
 //! - `tw-wasm-pack verify --dir <DIR> [--fuel <N>] [--max-mem-kib <K>]`
 
-use std::collections::BTreeSet;
-use std::fmt::Write as _;
-use std::fs;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-
 use clap::{Args, Parser, Subcommand};
 use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fmt::Write as _,
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 use tempfile::NamedTempFile;
 use thunderwall_wasm::{PluginFilter, PluginName, SandboxConfig, WasmFuel, WasmMemoryLimit, WasmPluginRuntime};
 

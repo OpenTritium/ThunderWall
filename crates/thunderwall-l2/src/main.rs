@@ -1,11 +1,7 @@
 //! CLI entrypoint for the out-of-process `thunderwall-l2` Tier C sidecar.
 
-use std::io::Write;
-use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
-
 use clap::{ArgGroup, Parser};
+use std::{io::Write, net::SocketAddr, path::PathBuf, sync::Arc};
 use thunderwall_api::OverrideTtl;
 use thunderwall_l2::{
     AutoEscalator, ConnectRpcClient, ControlClient, EscalatorConfig, ExactSetThreshold, HeuristicConfig,

@@ -6,10 +6,11 @@
 //! [`crate::parsers::tls::Ja4Transport::Quic`] so `JA4` is stamped without copying into a
 //! synthetic TLS record header.
 
-use core::fmt;
-use core::hash::{Hash, Hasher};
-
 use crate::parsers::tls::Ja4Fingerprint;
+use core::{
+    fmt,
+    hash::{Hash, Hasher},
+};
 
 mod crypto_reasm;
 mod frames;

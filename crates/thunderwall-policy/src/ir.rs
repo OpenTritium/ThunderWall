@@ -1,14 +1,8 @@
 //! Flat, zero-boxing typed predicate IR and flow-fact view trait.
 
-use std::net::IpAddr;
-use std::ops::Range;
-
-use thunderwall_common::{FactMask, IpCidr, PortRange};
-
-use crate::RuleMode;
-use crate::compiler::RuleSpec;
-use crate::{LiveDataSetKind, RuleAction};
-use thunderwall_common::PacketMeta;
+use crate::{LiveDataSetKind, RuleAction, RuleMode, compiler::RuleSpec};
+use std::{net::IpAddr, ops::Range};
+use thunderwall_common::{FactMask, IpCidr, PacketMeta, PortRange};
 
 /// Static type of a policy field used for compile-time CEL type checking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -10,13 +10,16 @@
 
 pub mod support;
 
-use std::io::Cursor;
-use std::net::Ipv4Addr;
-use support::quic::{crypto_frame, seal_initial_packet};
-use support::{build_eth_ipv4_tcp, udp_frame as build_eth_ipv4_udp};
-
-use thunderwall_common::hash::{extract_etld1, fnv1a_64_ascii_lower};
-use thunderwall_common::{FactMask, PortRange};
+use std::{io::Cursor, net::Ipv4Addr};
+use support::{
+    build_eth_ipv4_tcp,
+    quic::{crypto_frame, seal_initial_packet},
+    udp_frame as build_eth_ipv4_udp,
+};
+use thunderwall_common::{
+    FactMask, PortRange,
+    hash::{extract_etld1, fnv1a_64_ascii_lower},
+};
 use thunderwall_dpi::QuicVersion;
 use thunderwall_engine::{InspectionPipeline, PipelineConfig, PipelineReport};
 use thunderwall_io::{PcapIo, write_pcap};

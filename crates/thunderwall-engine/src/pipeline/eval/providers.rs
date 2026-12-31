@@ -1,20 +1,26 @@
 //! Lazy DPI fact provider methods for [`EvalRunner`].
 
-use thunderwall_common::{DomainHash, Etld1Hash, FactMask};
-use thunderwall_dpi::parsers::dns::{parse_dns, parse_dns_tcp};
-use thunderwall_dpi::parsers::http::{HttpParseStatus, parse_http1_request};
-use thunderwall_dpi::parsers::ndp::parse_ndp;
-use thunderwall_dpi::parsers::quic::{
-    QuicInitialOutcome, QuicLongKind, QuicPacketClass, QuicVersion, classify_quic_packet, parse_quic_long_header,
-};
-use thunderwall_dpi::parsers::tls::{TlsParseStatus, parse_tls_client_hello_buffered};
-use thunderwall_dpi::parsers::tunnels::{parse_openvpn_outer, parse_ssh_banner, parse_wireguard_outer};
-use thunderwall_dpi::{AppPluginInput, AppPluginStatus, DnsEntry, classify_fet};
-use thunderwall_policy::FactEnsureOutcome;
-
 use super::{EvalRunner, PassFlags, QuicPhase};
-use crate::pipeline::fact_view::{DnsView, FactFlags, LiveFactView, copy_tls_fields_to_view};
-use crate::pipeline::quic::capture_client_initial_meta;
+use crate::pipeline::{
+    fact_view::{DnsView, FactFlags, LiveFactView, copy_tls_fields_to_view},
+    quic::capture_client_initial_meta,
+};
+use thunderwall_common::{DomainHash, Etld1Hash, FactMask};
+use thunderwall_dpi::{
+    AppPluginInput, AppPluginStatus, DnsEntry, classify_fet,
+    parsers::{
+        dns::{parse_dns, parse_dns_tcp},
+        http::{HttpParseStatus, parse_http1_request},
+        ndp::parse_ndp,
+        quic::{
+            QuicInitialOutcome, QuicLongKind, QuicPacketClass, QuicVersion, classify_quic_packet,
+            parse_quic_long_header,
+        },
+        tls::{TlsParseStatus, parse_tls_client_hello_buffered},
+        tunnels::{parse_openvpn_outer, parse_ssh_banner, parse_wireguard_outer},
+    },
+};
+use thunderwall_policy::FactEnsureOutcome;
 
 impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
     pub fn provide_missing(

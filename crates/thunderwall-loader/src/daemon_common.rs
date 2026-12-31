@@ -1,24 +1,22 @@
 //! Shared daemon startup, policy/LKG loading, RPC session wiring, and RAII cleanup guards.
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "rpc")]
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
-
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 #[cfg(feature = "rpc")]
 use thunderwall_api::TelemetryHub;
 use thunderwall_common::{IpProto, MonotonicNs};
 use thunderwall_engine::InspectionSnapshot;
 use thunderwall_io::afxdp_linux::clock_monotonic_ns;
-use thunderwall_loader::cli::Config;
-use thunderwall_loader::file_reload::DirReloader;
-use thunderwall_loader::live_control::{self, ControlBackend, Coordinator};
 #[cfg(feature = "rpc")]
 use thunderwall_loader::live_control::{LiveControlMaps, StatsSampler};
-use thunderwall_loader::map_pin;
-use thunderwall_loader::nft::{NftTableName, delete_nft_table};
 #[cfg(feature = "rpc")]
 use thunderwall_loader::rpc_runtime::{
     ChannelControlHook, ControlCmd, RpcRuntimeConfig, RpcRuntimeHandle, spawn_rpc_runtime,
@@ -27,6 +25,13 @@ use thunderwall_loader::rpc_runtime::{
 use thunderwall_loader::wasm_bridge::WasmPluginBundle;
 #[cfg(feature = "rpc")]
 use thunderwall_loader::worker::WorkerHandle;
+use thunderwall_loader::{
+    cli::Config,
+    file_reload::DirReloader,
+    live_control::{self, ControlBackend, Coordinator},
+    map_pin,
+    nft::{NftTableName, delete_nft_table},
+};
 use thunderwall_policy::{
     IpCidr, LiveDataSetStore, PolicyCompiler, PolicySnapshot, PortRange, RuleAction, RuleMode, RuleSpec,
     load_datasets_lkg_file, load_lkg_file,

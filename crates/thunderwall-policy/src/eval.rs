@@ -1,13 +1,13 @@
 //! Strict First-Match evaluation with lazy DPI callback and linear reference oracle.
 
-use crate::RuleAction;
-use crate::RuleMode;
-use crate::compiler::PolicySnapshot;
-use crate::ir::{ExprNode, FactView, FieldId, StrOp, rule_matches_l3_l4};
-use crate::logic::{self, BoolStep};
+use crate::{
+    RuleAction, RuleMode,
+    compiler::PolicySnapshot,
+    ir::{ExprNode, FactView, FieldId, StrOp, rule_matches_l3_l4},
+    logic::{self, BoolStep},
+};
 use std::net::IpAddr;
-use thunderwall_common::FactMask;
-use thunderwall_common::PacketMeta;
+use thunderwall_common::{FactMask, PacketMeta};
 
 /// Result of evaluating a packet/flow against a [`PolicySnapshot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

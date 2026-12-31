@@ -1,19 +1,21 @@
 //! QUIC bidirectional confirmation, CID migration table, and `0-RTT` handling.
 
-use thunderwall_common::PacketMeta;
-use thunderwall_common::{CanonicalFlowKey, DomainHash, Etld1Hash, Ja4Hash, MonotonicSec};
-use thunderwall_dpi::parsers::quic::{QuicCid, QuicLongHeader, QuicLongKind, parse_quic_long_header};
-use thunderwall_dpi::quic_cid::{QuicCidEntry, QuicCidKey};
-use thunderwall_dpi::{FlowIdx, Stage2Idx};
+use super::{
+    eval::record_flow_decision,
+    fact_view::LiveFactView,
+    types::{
+        EvalResult, FlowDecision, FlowFlags, PacketOutcome, PendingAllow, PendingQuicAllow, PipelineReport,
+        server_endpoint_from_meta,
+    },
+};
+use thunderwall_common::{CanonicalFlowKey, DomainHash, Etld1Hash, Ja4Hash, MonotonicSec, PacketMeta};
+use thunderwall_dpi::{
+    FlowIdx, Stage2Idx,
+    parsers::quic::{QuicCid, QuicLongHeader, QuicLongKind, parse_quic_long_header},
+    quic_cid::{QuicCidEntry, QuicCidKey},
+};
 use thunderwall_io::parse::ParsedIp;
 use thunderwall_policy::{RuleAction, RuleMode};
-
-use super::eval::record_flow_decision;
-use super::fact_view::LiveFactView;
-use super::types::{
-    EvalResult, FlowDecision, FlowFlags, PacketOutcome, PendingAllow, PendingQuicAllow, PipelineReport,
-    server_endpoint_from_meta,
-};
 
 pub struct UdpQuicCtx<'a> {
     pub store: &'a mut super::FlowStore,

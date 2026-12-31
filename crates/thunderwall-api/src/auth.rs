@@ -5,7 +5,6 @@
 //! through [`fmt::Debug`] or [`fmt::Display`].
 
 use std::fmt;
-
 use subtle::{Choice, ConstantTimeEq};
 
 /// Authorization role bound to a control-plane Bearer token.

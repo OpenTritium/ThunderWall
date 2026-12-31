@@ -1,9 +1,8 @@
 //! A protobuf flow carries packet-order, unpadded IP octets. The same validation
 //! applies to control requests and telemetry consumed by the sidecar.
 
-use thunderwall_common::{IpAddrPair, PacketMeta, VlanId};
-
 use crate::FlowKey;
+use thunderwall_common::{IpAddrPair, PacketMeta, VlanId};
 
 impl TryFrom<&FlowKey> for PacketMeta {
     type Error = String;

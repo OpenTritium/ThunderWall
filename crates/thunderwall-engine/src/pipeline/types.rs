@@ -1,17 +1,15 @@
 //! Public configuration/decision types and internal pipeline state enums.
 
-use std::collections::HashSet;
-use std::net::IpAddr;
-
-use thunderwall_common::PacketMeta;
-use thunderwall_common::{CanonicalFlowKey, EvasionSignals, FactMask, MonotonicSec};
-use thunderwall_dpi::parsers::quic::{QuicCid, QuicCryptoReasm};
-use thunderwall_dpi::quic_cid::{QuicCidEntry, QuicCidTable, ServerEndpoint};
-use thunderwall_dpi::reasm::ReasmStream;
-use thunderwall_dpi::{FlowIdx, Stage2Idx};
-use thunderwall_policy::{RuleAction, RuleMode};
-
 use super::quic::QuicEvalMeta;
+use std::{collections::HashSet, net::IpAddr};
+use thunderwall_common::{CanonicalFlowKey, EvasionSignals, FactMask, MonotonicSec, PacketMeta};
+use thunderwall_dpi::{
+    FlowIdx, Stage2Idx,
+    parsers::quic::{QuicCid, QuicCryptoReasm},
+    quic_cid::{QuicCidEntry, QuicCidTable, ServerEndpoint},
+    reasm::ReasmStream,
+};
+use thunderwall_policy::{RuleAction, RuleMode};
 
 /// Typed wrapper over `FlowEntryHot::flags`, preserving the exact `u32` ABI bit positions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

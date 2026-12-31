@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 use thunderwall_api::{DualTelemetryRing, FlowEventKind, OverrideOp, OverrideTarget, OverrideTtl, StatsDeltaTracker};
 use thunderwall_common::{
     BlockFlowVal, BlockReason, CanonicalFlowKey, FlowStats, IpCidr, Ipv4Cidr, Ipv6Cidr, OverrideMap, OverrideMask,

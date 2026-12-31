@@ -13,19 +13,14 @@ mod space;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
-use std::fmt;
-use thunderwall_common::IpAddrPair;
-
-use thunderwall_common::{IpCidr, PortRange};
-
 use crate::compiler::{PolicySnapshot, WILDCARD_RULE_WARN_THRESHOLD};
-
 use expr_eq::{ExprScratch, is_const_false};
 use space::{
     CoverOutcome, IpSpaceAddr, RuleSpace, check_covered, cidrs_to_ranges, ports_to_ranges, protos_to_mask,
     verify_invariant_space,
 };
+use std::{collections::BTreeSet, fmt};
+use thunderwall_common::{IpAddrPair, IpCidr, PortRange};
 
 /// Upper bound on atomic header-space cells evaluated per rule or invariant check.
 pub const MAX_VERIFICATION_CELLS: usize = 250_000;

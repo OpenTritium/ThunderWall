@@ -1,15 +1,14 @@
 //! Policy compiler and immutable compiled snapshot representation.
 
-use std::fmt;
-use std::sync::Arc;
-
+use crate::{
+    CandidateMask2048, RuleAction, RuleMode,
+    evict::{EvictionIndex, build_eviction_index},
+    index::BitVectorIndex,
+    ir::{CompiledRule, ExprArena, new_compiled_rule},
+    parser::{ParseErrorKind, parse_into_arena},
+};
+use std::{fmt, sync::Arc};
 use thunderwall_common::{FactMask, IpCidr, PortRange};
-
-use crate::evict::{EvictionIndex, build_eviction_index};
-use crate::index::BitVectorIndex;
-use crate::ir::{CompiledRule, ExprArena, new_compiled_rule};
-use crate::parser::{ParseErrorKind, parse_into_arena};
-use crate::{CandidateMask2048, RuleAction, RuleMode};
 
 /// Declarative input rule compiled on Core 0 into a [`PolicySnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq)]

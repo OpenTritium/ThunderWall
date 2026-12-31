@@ -1,9 +1,7 @@
 //! Per-plugin pre-filter and resource-budget policy evaluated before entering Wasm.
 
-use std::fmt;
-use std::num::NonZeroU64;
-
 use crate::abi::PluginInputMeta;
+use std::{fmt, num::NonZeroU64};
 
 /// Non-zero per-call Wasmtime fuel quota.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

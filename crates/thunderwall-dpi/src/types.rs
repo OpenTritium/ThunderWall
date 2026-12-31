@@ -1,9 +1,6 @@
 //! Niche-backed `#[repr(transparent)]` slab slot index newtypes for L1 tables.
 
-use core::cmp::Ordering;
-use core::fmt;
-use core::mem::{align_of, size_of};
-use core::num::NonZeroU32;
+use core::{cmp::Ordering, fmt, num::NonZeroU32};
 
 /// Empty slot in raw 32-bit index tables. The typed indices below encode it as `None`.
 pub(crate) const NO_SLOT: u32 = u32::MAX;

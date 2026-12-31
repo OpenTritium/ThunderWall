@@ -1,6 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use thunderwall_common::PacketMeta;
-use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, FactMask, Ja4Hash};
+use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, FactMask, Ja4Hash, PacketMeta};
 use thunderwall_policy::{
     CandidateMask2048, CompileErrorCode, EstablishedFingerprint, ExprArena, FactView, FieldId, FieldType, IpCidr,
     MAX_EXPR_DEPTH, ParseErrorKind, PolicyCompiler, PortRange, RuleAction, RuleMode, RuleSpec, parse_expr,

@@ -4,21 +4,24 @@
 //! `InspectionPipeline` with zero cross-worker locks on the packet hot path, and commits offload
 //! verdicts via `NFQA_MARK` for `nftables` `ct mark` fast-path bypass.
 
-use std::io;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::Instant;
-
+use crate::{
+    nft::{AllowGen, AtomicAllowGen, NFQ_MARK_BLOCK, NFQ_MARK_BLOCK_RST},
+    worker::{CommonWorkerConfig, ReadySignal, StartingWorker, WorkerCounters, WorkerInbox},
+    worker_common::{
+        emit_allow_verdict_if_enabled, emit_verdict_if_enabled, init_worker_pipeline, reap_worker_pipeline,
+    },
+};
+use std::{
+    io,
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
 use thunderwall_common::{FailMode, IpProto};
 use thunderwall_engine::{InspectionPipeline, PacketOutcome, PacketVerdict, PipelineReport};
-use thunderwall_io::afxdp_linux::clock_monotonic_ns;
-use thunderwall_io::nfqueue_abi::{NetlinkEvent, NfqueueConfig, parse_netlink_messages};
-use thunderwall_io::nfqueue_linux::NfqueueSocket;
-
-use crate::nft::{AllowGen, AtomicAllowGen, NFQ_MARK_BLOCK, NFQ_MARK_BLOCK_RST};
-use crate::worker::{CommonWorkerConfig, ReadySignal, StartingWorker, WorkerCounters, WorkerInbox};
-use crate::worker_common::{
-    emit_allow_verdict_if_enabled, emit_verdict_if_enabled, init_worker_pipeline, reap_worker_pipeline,
+use thunderwall_io::{
+    afxdp_linux::clock_monotonic_ns,
+    nfqueue_abi::{NetlinkEvent, NfqueueConfig, parse_netlink_messages},
+    nfqueue_linux::NfqueueSocket,
 };
 
 const NFQ_RECV_BUF_LEN: usize = 65_536;

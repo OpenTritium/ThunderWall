@@ -1,29 +1,32 @@
 //! Bounded HTTP/1.1 JSON webhook bridge translating external WAF/reverse-proxy bans into
 //! `ThunderWall` L0 TTL overrides (`UpsertFlowOverride`).
 
-use std::convert::Infallible;
-use std::future::Future;
-use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
-
+use crate::{
+    allowlist::IpAllowlist,
+    client::{ControlClient, OverrideTargetKind},
+};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::Incoming;
-use hyper::service::service_fn;
+use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
+use std::{
+    convert::Infallible,
+    future::Future,
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 use thunderwall_api::{OverrideTtl, constant_time_eq};
 use thunderwall_common::IpCidr;
 use thunderwall_rpc::connection::http1;
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
-
-use crate::allowlist::IpAllowlist;
-use crate::client::{ControlClient, OverrideTargetKind};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+};
 
 const MAX_BODY_BYTES: usize = 16 * 1024;
 const SATURATED_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -415,8 +418,7 @@ async fn write_raw_json_response<T: Serialize>(
 mod tests {
     use super::*;
     use crate::client::{BoxFuture, OverrideResult};
-    use tokio::io::AsyncReadExt;
-    use tokio::sync::oneshot;
+    use tokio::{io::AsyncReadExt, sync::oneshot};
 
     #[derive(Debug)]
     struct DummyClient;

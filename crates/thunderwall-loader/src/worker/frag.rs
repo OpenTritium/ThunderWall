@@ -1,17 +1,19 @@
 //! Fragment transport only. No policy, flow state or map handles live on tw-frag.
 //! A completed datagram is inspected by the TX owner using its current snapshot.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
-use std::time::Duration;
-
+use super::{WorkerCounters, startup::StartingThread};
+use crate::frag_bridge::{FragBridge, FragBridgeResult, is_ip_fragment};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
 use thunderwall_common::MonotonicNs;
 use thunderwall_io::afxdp_linux::{clock_monotonic_ns, pin_current_thread};
-
-use super::WorkerCounters;
-use super::startup::StartingThread;
-use crate::frag_bridge::{FragBridge, FragBridgeResult, is_ip_fragment};
 
 const INPUT_CAPACITY: usize = 512;
 const OUTPUT_CAPACITY: usize = 256;

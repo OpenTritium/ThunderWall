@@ -1,12 +1,13 @@
 //! Integration tests for the official 10-plugin Tier B pack (`plugins/tier-b/`),
 //! AOT `.cwasm` roundtrips, `tw-wasm-pack` manifest verification, and fault isolation.
 
-use std::fs;
-use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
 #[cfg(feature = "pack")]
 use std::process::Command;
-
+use std::{
+    fs,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+};
 use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 use thunderwall_wasm::{

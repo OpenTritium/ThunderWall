@@ -1,13 +1,12 @@
 //! Zero-allocation L3/L4 Bit-Vector pre-index over up to 2,048 rules.
 
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-use foldhash::fast::RandomState;
-
-use thunderwall_common::{IpCidr, Ipv4Cidr, Ipv6Cidr, PacketMeta, PortRange};
-
 use crate::CandidateMask2048;
+use foldhash::fast::RandomState;
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
+use thunderwall_common::{IpCidr, Ipv4Cidr, Ipv6Cidr, PacketMeta, PortRange};
 
 type CidrBucketMap<K> = HashMap<K, CandidateMask2048, RandomState>;
 

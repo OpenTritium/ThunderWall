@@ -4,9 +4,11 @@
 //! emergency `UpsertFlowOverride(send_rst = true)` tear-downs.
 
 use thunderwall_api::OverrideTarget;
-use thunderwall_common::checksum::ones_complement_checksum;
-use thunderwall_common::wire::{IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, TCP_MIN_HDR_LEN, VLAN_HDR_LEN};
-use thunderwall_common::{CanonicalFlowKey, EtherType, IpAddrPair, IpProto, MacAddr, PacketMeta, TcpFlags, VlanId};
+use thunderwall_common::{
+    CanonicalFlowKey, EtherType, IpAddrPair, IpProto, MacAddr, PacketMeta, TcpFlags, VlanId,
+    checksum::ones_complement_checksum,
+    wire::{IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, TCP_MIN_HDR_LEN, VLAN_HDR_LEN},
+};
 use thunderwall_dpi::FixedLruMap;
 use thunderwall_io::parse::{L4Header, ParsedIp};
 #[cfg(test)]
@@ -238,10 +240,11 @@ fn write_rst_frame(buf: &mut [u8; 80], spec: &RstFrameSpec) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::IpAddr;
-    use std::net::{Ipv4Addr, Ipv6Addr};
-    use thunderwall_common::IpVersion;
-    use thunderwall_common::checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use thunderwall_common::{
+        IpVersion,
+        checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum},
+    };
 
     #[expect(clippy::too_many_arguments)]
     fn build_tcp_sample_v4(

@@ -1,10 +1,11 @@
 use super::*;
-use crate::crypto::{Aes128, aes128_gcm_encrypt_in_place, hkdf_expand_label, hkdf_extract};
-use crate::parsers::tls::{
-    Ja4Transport, TlsParseStatus, TlsScratch, parse_client_hello_body, parse_tls_client_hello_buffered,
+use crate::{
+    crypto::{Aes128, aes128_gcm_encrypt_in_place, hkdf_expand_label, hkdf_extract},
+    hex::encode as hex_encode,
+    parsers::tls::{
+        Ja4Transport, TlsParseStatus, TlsScratch, parse_client_hello_body, parse_tls_client_hello_buffered,
+    },
 };
-
-use crate::hex::encode as hex_encode;
 
 fn encode_varint(val: u64, out: &mut Vec<u8>) {
     if val < (1 << 6) {

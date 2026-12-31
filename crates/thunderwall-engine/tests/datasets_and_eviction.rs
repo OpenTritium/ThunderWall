@@ -4,18 +4,15 @@
 pub mod support;
 
 use std::num::NonZeroUsize;
-use support::tcp_frame;
-
-use thunderwall_common::TcpFlags;
-use thunderwall_common::hash::fnv1a_64_ascii_lower;
-use thunderwall_common::{AllowFlowState, AllowFlowVal, BlockFlowVal, CanonicalFlowKey, PortRange};
+use support::{CLIENT, SERVER, tcp_frame};
+use thunderwall_common::{
+    AllowFlowState, AllowFlowVal, BlockFlowVal, CanonicalFlowKey, PortRange, TcpFlags, hash::fnv1a_64_ascii_lower,
+};
 use thunderwall_engine::{
     AllowEntry, EvictMapOps, FlowInvalidation, InspectionPipeline, InspectionSnapshot, PacketVerdict, PipelineConfig,
     PipelineReport, run_eviction_scan,
 };
 use thunderwall_policy::{LiveDataSetKind, LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec};
-
-use support::{CLIENT, SERVER};
 
 fn client_hello_record(sni: &str) -> Vec<u8> {
     support::client_hello_record_with_random(sni, 0x42)

@@ -5,24 +5,30 @@
 //! HTTP/2 role on that same socket so the controller can invoke `FirewallControl` and
 //! `FirewallTelemetry` directly without opening inbound ports on the edge firewall.
 
-use std::fmt;
-use std::net::{IpAddr, Ipv6Addr};
-use std::sync::Arc;
-use std::time::Duration;
-
-use connectrpc::client::{Http2Connection, SharedHttp2Connection};
-use connectrpc::http::Uri;
-use connectrpc::{ConnectionInfo, Router, Server};
+use crate::{
+    EngineState,
+    connection::ReconnectBackoff,
+    tls::{HotReloadClientTls, HotReloadServerTls, TLS_HANDSHAKE_TIMEOUT, TlsClientConfig},
+    transport::one_shot_connector,
+};
+use connectrpc::{
+    ConnectionInfo, Router, Server,
+    client::{Http2Connection, SharedHttp2Connection},
+    http::Uri,
+};
 use rustls_pki_types::ServerName;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, watch};
+use std::{
+    fmt,
+    net::{IpAddr, Ipv6Addr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::{Notify, watch},
+};
 use tokio_rustls::TlsConnector;
-
-use crate::EngineState;
-use crate::connection::ReconnectBackoff;
-use crate::tls::{HotReloadClientTls, HotReloadServerTls, TLS_HANDSHAKE_TIMEOUT, TlsClientConfig};
-use crate::transport::one_shot_connector;
 
 const PREAMBLE_PREFIX: &str = "TW-REV-1 ";
 const PREAMBLE_OK: &[u8] = b"TW-REV-OK\n";

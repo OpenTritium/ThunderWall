@@ -3,16 +3,17 @@
 //! Gated behind `#[cfg(all(target_os = "linux", feature = "nfqueue"))]` so default
 //! host builds stay zero-dependency and 100% safe Rust.
 
-use std::io;
-use std::mem::{size_of, zeroed};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::time::{Duration, Instant};
-
 use crate::nfqueue_abi::{
     CMD_MSG_LEN, CONFIG_MSG_LEN, MARKED_VERDICT_MSG_LEN, NetlinkEvent, NfqueueConfig, encode_bind_msg,
     encode_config_msg, encode_unbind_msg, encode_verdict_msg, parse_netlink_messages,
 };
 use libc::{NETLINK_NETFILTER, NETLINK_NO_ENOBUFS, SOL_NETLINK};
+use std::{
+    io,
+    mem::zeroed,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    time::{Duration, Instant},
+};
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 

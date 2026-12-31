@@ -1,19 +1,22 @@
 //! Bound Linux `AF_XDP` socket with dedicated Fill/Completion/RX/TX rings.
 
-use std::io;
-use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::ptr;
-use std::sync::Arc;
-
-use super::netdev::{if_nametoindex, poll_rings};
-use super::umem::{MmapRing, UmemRegion};
-use super::{getsockopt_mmap_offsets, setsockopt};
+use super::{
+    getsockopt_mmap_offsets,
+    netdev::{if_nametoindex, poll_rings},
+    setsockopt,
+    umem::{MmapRing, UmemRegion},
+};
 use crate::afxdp_abi::{ValidatedAfXdpConfig, XdpBindMode, XdpDesc};
 use libc::{
     AF_XDP, XDP_COPY, XDP_PGOFF_RX_RING, XDP_PGOFF_TX_RING, XDP_RX_RING, XDP_SHARED_UMEM, XDP_TX_RING,
     XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING, XDP_UMEM_PGOFF_COMPLETION_RING, XDP_UMEM_PGOFF_FILL_RING,
     XDP_UMEM_REG, XDP_USE_NEED_WAKEUP, XDP_ZEROCOPY,
+};
+use std::{
+    io,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    ptr,
+    sync::Arc,
 };
 
 fn bind_address(ifindex: u32, queue_id: u32, mode: XdpBindMode, shared_umem_fd: Option<RawFd>) -> libc::sockaddr_xdp {

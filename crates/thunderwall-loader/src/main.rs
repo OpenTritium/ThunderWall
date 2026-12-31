@@ -5,11 +5,11 @@
 //! worker), loads the `BPF_PROG_TYPE_SYSCALL` atomic eviction helper, and drives Core 0 control
 //! plane / telemetry / `--watch-dir` coordination.
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-use thunderwall_loader::cli::{self, ModeConfig};
-use thunderwall_loader::nft::{AllowGen, render_nft_ruleset};
+use std::sync::{Arc, atomic::AtomicBool};
+use thunderwall_loader::{
+    cli::{self, ModeConfig},
+    nft::{AllowGen, render_nft_ruleset},
+};
 
 mod daemon_common;
 mod nfq_daemon;
