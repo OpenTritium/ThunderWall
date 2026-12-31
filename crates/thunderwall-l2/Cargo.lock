@@ -853,7 +853,6 @@ dependencies = [
  "buffa",
  "connectrpc",
  "connectrpc-build",
- "hyper",
  "hyper-util",
  "rustls",
  "rustls-pki-types",

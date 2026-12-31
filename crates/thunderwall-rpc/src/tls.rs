@@ -48,10 +48,6 @@ pub struct TlsClientConfig {
     pub client_key_path: Option<PathBuf>,
 }
 
-/// Verified client certificate chain attached to `ConnectionInfo::extensions()` on mTLS links.
-#[derive(Clone, Debug)]
-pub struct MtlsPeerCerts(pub Arc<[CertificateDer<'static>]>);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileFingerprint {
     len: u64,
@@ -504,11 +500,7 @@ where
                             else {
                                 return;
                             };
-                            let mut info = ConnectionInfo::new().with_peer_addr(peer_addr);
-                            if let Some(certs) = tls_stream.get_ref().1.peer_certificates() {
-                                let chain: Arc<[CertificateDer<'static>]> = certs.to_vec().into();
-                                info.extensions_mut().insert(MtlsPeerCerts(chain));
-                            }
+                            let info = ConnectionInfo::new().with_peer_addr(peer_addr);
                             let _ = srv
                                 .serve_connection(tls_stream, info, async move {
                                     if !*conn_sd.borrow() {

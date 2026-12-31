@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::path::Path;
 
-use thunderwall_dpi::{AppPluginDispatcher, AppPluginFacts, AppPluginInput, AppPluginStatus};
+use thunderwall_dpi::AppPluginDispatcher;
 use wasmtime::{
     Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
     TypedFunc,
@@ -334,8 +334,6 @@ impl PluginInstance {
         payload: &[u8],
     ) -> Result<(PluginStatus, PluginFacts), PluginError> {
         let clamped_len = payload.len().min(MAX_PAYLOAD_BYTES);
-        let mem_size = self.memory.data_size(&self.store);
-        validate_buffer_layout(mem_size, self.input_ptr, self.output_ptr)?;
 
         self.store
             .set_fuel(self.filter.fuel_per_call)
@@ -397,6 +395,7 @@ pub struct PluginMatch {
 #[derive(Debug, Default)]
 pub struct PluginRegistry {
     instances: Vec<PluginInstance>,
+    error_count: u64,
 }
 
 impl PluginRegistry {
@@ -404,6 +403,7 @@ impl PluginRegistry {
     pub const fn new() -> Self {
         Self {
             instances: Vec::new(),
+            error_count: 0,
         }
     }
 
@@ -415,6 +415,11 @@ impl PluginRegistry {
     /// Returns `true` when no plugins are registered.
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
+    }
+
+    /// Returns the cumulative number of plugin inspect errors observed by this registry.
+    pub const fn error_count(&self) -> u64 {
+        self.error_count
     }
 
     /// Registers a plugin instance, returning its slot index.
@@ -432,6 +437,61 @@ impl PluginRegistry {
         Ok(idx)
     }
 
+    fn run_active_plugins<F>(
+        &mut self,
+        state: &mut FlowPluginState,
+        meta: &PluginInputMeta,
+        payload: &[u8],
+        mut on_match: F,
+    ) -> bool
+    where
+        F: FnMut(usize, &str, PluginFacts) -> bool,
+    {
+        let mut any_need_more = false;
+        for (idx, inst) in self.instances.iter_mut().enumerate() {
+            let bit = 1u16 << idx;
+            if (state.finished_mask & bit) != 0 || !inst.filter.matches(meta, payload) {
+                continue;
+            }
+            let call_idx = u32::from(state.call_counts[idx]);
+            if call_idx >= inst.filter.max_calls_per_flow {
+                state.finished_mask |= bit;
+                continue;
+            }
+
+            let mut call_meta = *meta;
+            call_meta.call_index = call_idx;
+            state.call_counts[idx] = state.call_counts[idx].saturating_add(1);
+            let calls_done = u32::from(state.call_counts[idx]) >= inst.filter.max_calls_per_flow;
+
+            match inst.inspect(&call_meta, payload) {
+                Ok((PluginStatus::Matched, facts)) => {
+                    if facts.done || calls_done {
+                        state.finished_mask |= bit;
+                    }
+                    if on_match(idx, &inst.name, facts) {
+                        return false;
+                    }
+                }
+                Ok((PluginStatus::NeedMore, _)) => {
+                    if calls_done {
+                        state.finished_mask |= bit;
+                    } else {
+                        any_need_more = true;
+                    }
+                }
+                Ok((PluginStatus::NotMatched, _)) => {
+                    state.finished_mask |= bit;
+                }
+                Err(_) => {
+                    self.error_count = self.error_count.saturating_add(1);
+                    state.finished_mask |= bit;
+                }
+            }
+        }
+        any_need_more
+    }
+
     /// Evaluates active plugins whose native pre-filters match `meta` and `payload`.
     ///
     /// Plugins returning `NotMatched`, setting `facts.done`, exhausting `max_calls_per_flow`,
@@ -443,46 +503,14 @@ impl PluginRegistry {
         payload: &[u8],
     ) -> Vec<PluginMatch> {
         let mut matches = Vec::new();
-        for (idx, inst) in self.instances.iter_mut().enumerate() {
-            let bit = 1u16 << idx;
-            if (state.finished_mask & bit) != 0 {
-                continue;
-            }
-            if !inst.filter.matches(meta, payload) {
-                continue;
-            }
-            let call_idx = u32::from(state.call_counts[idx]);
-            if call_idx >= inst.filter.max_calls_per_flow {
-                state.finished_mask |= bit;
-                continue;
-            }
-
-            let mut call_meta = *meta;
-            call_meta.call_index = call_idx;
-            state.call_counts[idx] = state.call_counts[idx].saturating_add(1);
-            let calls_done = u32::from(state.call_counts[idx]) >= inst.filter.max_calls_per_flow;
-
-            match inst.inspect(&call_meta, payload) {
-                Ok((PluginStatus::Matched, facts)) => {
-                    if facts.done || calls_done {
-                        state.finished_mask |= bit;
-                    }
-                    matches.push(PluginMatch {
-                        plugin_index: idx,
-                        plugin_name: inst.name.clone(),
-                        facts,
-                    });
-                }
-                Ok((PluginStatus::NeedMore, _)) => {
-                    if calls_done {
-                        state.finished_mask |= bit;
-                    }
-                }
-                Ok((PluginStatus::NotMatched, _)) | Err(_) => {
-                    state.finished_mask |= bit;
-                }
-            }
-        }
+        let _ = self.run_active_plugins(state, meta, payload, |idx, name, facts| {
+            matches.push(PluginMatch {
+                plugin_index: idx,
+                plugin_name: name.to_owned(),
+                facts,
+            });
+            false
+        });
         matches
     }
 
@@ -494,46 +522,14 @@ impl PluginRegistry {
         meta: &PluginInputMeta,
         payload: &[u8],
     ) -> (PluginStatus, PluginFacts) {
-        let mut any_need_more = false;
-        for (idx, inst) in self.instances.iter_mut().enumerate() {
-            let bit = 1u16 << idx;
-            if (state.finished_mask & bit) != 0 {
-                continue;
-            }
-            if !inst.filter.matches(meta, payload) {
-                continue;
-            }
-            let call_idx = u32::from(state.call_counts[idx]);
-            if call_idx >= inst.filter.max_calls_per_flow {
-                state.finished_mask |= bit;
-                continue;
-            }
-
-            let mut call_meta = *meta;
-            call_meta.call_index = call_idx;
-            state.call_counts[idx] = state.call_counts[idx].saturating_add(1);
-            let calls_done = u32::from(state.call_counts[idx]) >= inst.filter.max_calls_per_flow;
-
-            match inst.inspect(&call_meta, payload) {
-                Ok((PluginStatus::Matched, facts)) => {
-                    if facts.done || calls_done {
-                        state.finished_mask |= bit;
-                    }
-                    return (PluginStatus::Matched, facts);
-                }
-                Ok((PluginStatus::NeedMore, _)) => {
-                    if calls_done {
-                        state.finished_mask |= bit;
-                    } else {
-                        any_need_more = true;
-                    }
-                }
-                Ok((PluginStatus::NotMatched, _)) | Err(_) => {
-                    state.finished_mask |= bit;
-                }
-            }
-        }
-        if any_need_more {
+        let mut found = None;
+        let any_need_more = self.run_active_plugins(state, meta, payload, |_idx, _name, facts| {
+            found = Some(facts);
+            true
+        });
+        if let Some(facts) = found {
+            (PluginStatus::Matched, facts)
+        } else if any_need_more {
             (PluginStatus::NeedMore, PluginFacts::default())
         } else {
             (PluginStatus::NotMatched, PluginFacts::default())
@@ -572,28 +568,19 @@ impl AppPluginDispatcher for WasmPluginDispatcher {
     fn inspect_packet(
         &mut self,
         flow_slot: Option<usize>,
-        input: &AppPluginInput,
+        input: &PluginInputMeta,
         payload: &[u8],
-    ) -> (AppPluginStatus, AppPluginFacts) {
-        let meta = PluginInputMeta {
-            src_port: input.src_port,
-            dst_port: input.dst_port,
-            ip_proto: input.ip_proto,
-            ip_version: input.ip_version,
-            is_reverse: input.is_reverse,
-            call_index: input.call_index,
-        };
-        let (status, facts) = if let Some(slot) = flow_slot
+    ) -> (PluginStatus, PluginFacts) {
+        if let Some(slot) = flow_slot
             && let Some(state) = self.flow_states.get_mut(slot)
         {
             self.registry
-                .inspect_flow_first_match(state, &meta, payload)
+                .inspect_flow_first_match(state, input, payload)
         } else {
             let mut tmp = FlowPluginState::default();
             self.registry
-                .inspect_flow_first_match(&mut tmp, &meta, payload)
-        };
-        (to_dpi_status(status), to_dpi_facts(&facts))
+                .inspect_flow_first_match(&mut tmp, input, payload)
+        }
     }
 
     fn reset_flow(&mut self, flow_slot: usize) {
@@ -645,27 +632,6 @@ pub unsafe fn load_plugin_file(
     }
 }
 
-const fn to_dpi_status(status: PluginStatus) -> AppPluginStatus {
-    match status {
-        PluginStatus::NotMatched => AppPluginStatus::NotMatched,
-        PluginStatus::Matched => AppPluginStatus::Matched,
-        PluginStatus::NeedMore => AppPluginStatus::NeedMore,
-    }
-}
-
-const fn to_dpi_facts(facts: &PluginFacts) -> AppPluginFacts {
-    AppPluginFacts {
-        matched: facts.matched,
-        done: facts.done,
-        tag_id: facts.tag_id,
-        aux_u32: facts.aux_u32,
-        proto_name_buf: facts.proto_name_buf,
-        proto_name_len: facts.proto_name_len,
-        detail_buf: facts.detail_buf,
-        detail_len: facts.detail_len,
-    }
-}
-
 fn validate_zero_imports(module: &Module) -> Result<(), PluginError> {
     let count = module.imports().count();
     if count > 0 {
@@ -710,5 +676,128 @@ fn map_wasm_error(err: &wasmtime::Error) -> PluginError {
         PluginError::FuelExhausted
     } else {
         PluginError::Trap(err.to_string())
+    }
+}
+
+#[cfg(all(test, feature = "compile"))]
+mod tests {
+    use super::*;
+
+    const NOT_MATCHED_WAT: &str = r#"
+    (module
+      (memory (export "memory") 1)
+      (func (export "tw_abi_version") (result i32) (i32.const 1))
+      (func (export "tw_input_ptr") (result i32) (i32.const 0))
+      (func (export "tw_output_ptr") (result i32) (i32.const 8192))
+      (func (export "tw_inspect") (param i32) (result i32) (i32.const 0)))
+    "#;
+
+    const SPIN_WAT: &str = r#"
+    (module
+      (memory (export "memory") 1)
+      (func (export "tw_abi_version") (result i32) (i32.const 1))
+      (func (export "tw_input_ptr") (result i32) (i32.const 0))
+      (func (export "tw_output_ptr") (result i32) (i32.const 8192))
+      (func (export "tw_inspect") (param i32) (result i32)
+        (loop $spin (br $spin))
+        (i32.const 0)))
+    "#;
+
+    const TRAP_WAT: &str = r#"
+    (module
+      (memory (export "memory") 1)
+      (func (export "tw_abi_version") (result i32) (i32.const 1))
+      (func (export "tw_input_ptr") (result i32) (i32.const 0))
+      (func (export "tw_output_ptr") (result i32) (i32.const 8192))
+      (func (export "tw_inspect") (param i32) (result i32) (unreachable)))
+    "#;
+
+    const MATCH_DONE_WAT: &str = r#"
+    (module
+      (memory (export "memory") 1)
+      (func (export "tw_abi_version") (result i32) (i32.const 1))
+      (func (export "tw_input_ptr") (result i32) (i32.const 0))
+      (func (export "tw_output_ptr") (result i32) (i32.const 8192))
+      (func (export "tw_inspect") (param i32) (result i32)
+        (i32.store8 (i32.const 8192) (i32.const 1))
+        (i32.store8 (i32.const 8193) (i32.const 1))
+        (i32.const 1)))
+    "#;
+
+    const NEED_MORE_WAT: &str = r#"
+    (module
+      (memory (export "memory") 1)
+      (func (export "tw_abi_version") (result i32) (i32.const 1))
+      (func (export "tw_input_ptr") (result i32) (i32.const 0))
+      (func (export "tw_output_ptr") (result i32) (i32.const 8192))
+      (func (export "tw_inspect") (param i32) (result i32) (i32.const 2)))
+    "#;
+
+    #[test]
+    fn registry_error_count_increments_on_fuel_exhaustion_and_trap_only() {
+        let rt = WasmPluginRuntime::new(SandboxConfig::default()).expect("runtime");
+        let mut reg = PluginRegistry::new();
+        assert_eq!(reg.error_count(), 0);
+
+        let instantiate = |name: &str, src: &str, fuel: u64, max_calls: u32| {
+            let wasm = wat::parse_str(src).expect("parse wat");
+            rt.compile_wasm(name, &wasm)
+                .expect("compile")
+                .instantiate(
+                    &rt,
+                    PluginFilter {
+                        fuel_per_call: fuel,
+                        max_calls_per_flow: max_calls,
+                        ..PluginFilter::default()
+                    },
+                )
+                .expect("instantiate")
+        };
+
+        reg.register(instantiate("miss", NOT_MATCHED_WAT, 10_000, 1))
+            .expect("register miss");
+        reg.register(instantiate("spin", SPIN_WAT, 2_000, 2))
+            .expect("register spin");
+        reg.register(instantiate("trap", TRAP_WAT, 10_000, 2))
+            .expect("register trap");
+        reg.register(instantiate("need_more", NEED_MORE_WAT, 10_000, 1))
+            .expect("register need_more");
+        reg.register(instantiate("match_done", MATCH_DONE_WAT, 10_000, 1))
+            .expect("register match_done");
+
+        let meta = PluginInputMeta::default();
+
+        // inspect_flow: miss (no error), spin (fuel -> +1), trap (trap -> +1),
+        // need_more (no error), match_done (matches cleanly despite prior errors).
+        let mut flow1 = FlowPluginState::default();
+        let matches = reg.inspect_flow(&mut flow1, &meta, b"pkt");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].plugin_name, "match_done");
+        assert_eq!(reg.error_count(), 2);
+
+        // Repeat on same flow: all slots finished, no additional errors.
+        assert_eq!(
+            reg.inspect_flow(&mut flow1, &meta, b"pkt2"),
+            Vec::<PluginMatch>::new()
+        );
+        assert_eq!(reg.error_count(), 2);
+
+        // inspect_flow_first_match on fresh flow: errors increment again, sibling still matches.
+        let mut flow2 = FlowPluginState::default();
+        let (st, facts) = reg.inspect_flow_first_match(&mut flow2, &meta, b"pkt");
+        assert_eq!(st, PluginStatus::Matched);
+        assert!(facts.matched);
+        assert!(facts.done);
+        assert_eq!(reg.error_count(), 4);
+
+        // Verify NeedMore exhaustion on max_calls_per_flow == 1 yields NotMatched (not NeedMore).
+        let mut only_need_more = PluginRegistry::new();
+        only_need_more
+            .register(instantiate("nm", NEED_MORE_WAT, 10_000, 1))
+            .expect("register nm");
+        let mut flow3 = FlowPluginState::default();
+        let (st, _) = only_need_more.inspect_flow_first_match(&mut flow3, &meta, b"pkt");
+        assert_eq!(st, PluginStatus::NotMatched);
+        assert_eq!(only_need_more.error_count(), 0);
     }
 }

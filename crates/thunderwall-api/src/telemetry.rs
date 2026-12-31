@@ -341,7 +341,6 @@ impl DualTelemetryRing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TrackedFlow {
     last_bytes: u64,
-    last_packets: u64,
     last_emit_sec: u64,
     first_seen_sec: u64,
 }
@@ -393,7 +392,6 @@ impl StatsDeltaTracker {
                 flow_id,
                 TrackedFlow {
                     last_bytes: total_bytes,
-                    last_packets: total_packets,
                     last_emit_sec: now_sec,
                     first_seen_sec: now_sec,
                 },
@@ -408,7 +406,6 @@ impl StatsDeltaTracker {
         }
 
         state.last_bytes = total_bytes;
-        state.last_packets = total_packets;
         state.last_emit_sec = now_sec;
         let duration_sec = saturating_duration_u32(now_sec, state.first_seen_sec);
 

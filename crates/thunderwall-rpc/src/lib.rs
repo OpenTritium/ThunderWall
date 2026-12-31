@@ -62,7 +62,7 @@ use proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Targe
 pub const DEFAULT_ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Maximum allowed TTL (in seconds) for an emergency flow override (24 hours).
-pub const MAX_OVERRIDE_TTL_SEC: u32 = 86_400;
+pub use thunderwall_api::MAX_OVERRIDE_TTL_SEC;
 
 /// Default bounded capacity of the telemetry broadcast channel.
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -73,8 +73,6 @@ const MAX_CONCURRENT_CONNS: usize = 128;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Selectable RPC listener mode.
-///
-/// Mirrors the loopback safety policy in `thunderwall-api::TransportAuthMode`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BindMode {
     /// Local Unix domain socket with owner-only filesystem permissions.
@@ -1036,34 +1034,11 @@ fn validate_override_target(target: Option<&OverrideTarget>) -> Result<(), Strin
             .parse::<IpAddr>()
             .map(|_| ())
             .map_err(|err| format!("invalid IP address {ip:?}: {err}")),
-        Some(OverrideTarget::Cidr(cidr)) => validate_cidr(cidr),
+        Some(OverrideTarget::Cidr(cidr)) => thunderwall_api::parse_cidr(cidr)
+            .map(|_| ())
+            .map_err(|err| err.to_string()),
         Some(OverrideTarget::Flow(flow)) => validate_flow_key(flow),
     }
-}
-
-fn validate_cidr(cidr: &str) -> Result<(), String> {
-    let Some((addr_part, prefix_part)) = cidr.split_once('/') else {
-        return Err(format!("invalid CIDR {cidr:?}: missing '/' prefix length"));
-    };
-    let addr = addr_part
-        .parse::<IpAddr>()
-        .map_err(|err| format!("invalid CIDR address {addr_part:?}: {err}"))?;
-    if prefix_part.is_empty() || !prefix_part.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("invalid CIDR prefix length {prefix_part:?}"));
-    }
-    let prefix = prefix_part
-        .parse::<u8>()
-        .map_err(|err| format!("invalid CIDR prefix length {prefix_part:?}: {err}"))?;
-    let max_prefix = match addr {
-        IpAddr::V4(_) => 32,
-        IpAddr::V6(_) => 128,
-    };
-    if prefix > max_prefix {
-        return Err(format!(
-            "CIDR prefix length {prefix} exceeds maximum {max_prefix} for {addr}"
-        ));
-    }
-    Ok(())
 }
 
 fn validate_flow_key(flow: &FlowKey) -> Result<(), String> {

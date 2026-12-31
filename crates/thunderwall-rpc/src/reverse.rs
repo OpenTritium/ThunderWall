@@ -13,16 +13,14 @@ use std::time::Duration;
 use connectrpc::client::{Http2Connection, SharedHttp2Connection};
 use connectrpc::http::Uri;
 use connectrpc::{ConnectionInfo, Router, Server};
-use rustls_pki_types::{CertificateDer, ServerName};
+use rustls_pki_types::ServerName;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, watch};
 use tokio_rustls::TlsConnector;
 
 use crate::EngineState;
-use crate::tls::{
-    HotReloadClientTls, HotReloadServerTls, MtlsPeerCerts, TlsClientConfig, one_shot_connector,
-};
+use crate::tls::{HotReloadClientTls, HotReloadServerTls, TlsClientConfig, one_shot_connector};
 
 const PREAMBLE_PREFIX: &str = "TW-REV-1 ";
 const PREAMBLE_OK: &[u8] = b"TW-REV-OK\n";
@@ -361,11 +359,7 @@ pub async fn run_reverse_agent(
                         let _ = server.serve_connection(tcp, info, shutdown_fut).await;
                     }
                     MaybeTls::Tls(tls_stream) => {
-                        let mut info = ConnectionInfo::new();
-                        if let Some(certs) = tls_stream.get_ref().get_ref().1.peer_certificates() {
-                            let chain: Arc<[CertificateDer<'static>]> = certs.to_vec().into();
-                            info.extensions_mut().insert(MtlsPeerCerts(chain));
-                        }
+                        let info = ConnectionInfo::new();
                         let _ = server
                             .serve_connection(*tls_stream, info, shutdown_fut)
                             .await;

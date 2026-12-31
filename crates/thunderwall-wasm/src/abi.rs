@@ -35,73 +35,19 @@ pub const INPUT_HEADER_LEN: usize = 24;
 pub const OUTPUT_FACTS_LEN: usize = 64;
 
 /// Maximum printable ASCII bytes in [`PluginFacts::proto_name`].
-pub const MAX_PROTO_NAME_LEN: usize = 23;
+pub const MAX_PROTO_NAME_LEN: usize = thunderwall_dpi::MAX_PLUGIN_PROTO_LEN;
 
 /// Maximum printable ASCII bytes in [`PluginFacts::detail`].
-pub const MAX_DETAIL_LEN: usize = 31;
+pub const MAX_DETAIL_LEN: usize = thunderwall_dpi::MAX_PLUGIN_DETAIL_LEN;
 
 /// Packet/flow metadata encoded into the input header for each plugin call.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PluginInputMeta {
-    pub src_port: u16,
-    pub dst_port: u16,
-    pub ip_proto: u8,
-    pub ip_version: u8,
-    pub is_reverse: bool,
-    pub call_index: u32,
-}
+pub type PluginInputMeta = thunderwall_dpi::AppPluginInput;
 
 /// Return code produced by a plugin's exported `tw_inspect(payload_len) -> i32`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PluginStatus {
-    NotMatched,
-    Matched,
-    NeedMore,
-}
+pub type PluginStatus = thunderwall_dpi::AppPluginStatus;
 
 /// Objective fixed-size facts decoded from a plugin's 64-byte output buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PluginFacts {
-    pub matched: bool,
-    pub done: bool,
-    pub tag_id: u16,
-    pub aux_u32: u32,
-    pub proto_name_buf: [u8; MAX_PROTO_NAME_LEN],
-    pub proto_name_len: u8,
-    pub detail_buf: [u8; MAX_DETAIL_LEN],
-    pub detail_len: u8,
-}
-
-impl Default for PluginFacts {
-    fn default() -> Self {
-        Self {
-            matched: false,
-            done: false,
-            tag_id: 0,
-            aux_u32: 0,
-            proto_name_buf: [0u8; MAX_PROTO_NAME_LEN],
-            proto_name_len: 0,
-            detail_buf: [0u8; MAX_DETAIL_LEN],
-            detail_len: 0,
-        }
-    }
-}
-
-impl PluginFacts {
-    /// Returns the validated printable ASCII protocol name.
-    #[inline]
-    pub fn proto_name(&self) -> &str {
-        let len = usize::from(self.proto_name_len).min(MAX_PROTO_NAME_LEN);
-        core::str::from_utf8(&self.proto_name_buf[..len]).unwrap_or("")
-    }
-
-    /// Returns the validated printable ASCII detail string.
-    #[inline]
-    pub fn detail(&self) -> &str {
-        let len = usize::from(self.detail_len).min(MAX_DETAIL_LEN);
-        core::str::from_utf8(&self.detail_buf[..len]).unwrap_or("")
-    }
-}
+pub type PluginFacts = thunderwall_dpi::AppPluginFacts;
 
 /// Encodes [`PluginInputMeta`] and `payload_len` into the 24-byte ABI input header.
 pub fn encode_input_header(meta: &PluginInputMeta, payload_len: u32) -> [u8; INPUT_HEADER_LEN] {
