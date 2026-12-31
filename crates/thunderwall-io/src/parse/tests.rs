@@ -1358,3 +1358,52 @@ fn malformed_gre_and_fragmented_outer_tunnel_handled() {
     assert_eq!(pf.ip_proto, IP_PROTO_GRE);
     assert_eq!(pf.tunnel.depth, 0);
 }
+
+#[test]
+fn parse_ip_packet_handles_v4_v6_partial_l4_csum_and_errors() {
+    assert_eq!(parse_ip_packet(&[]).unwrap_err(), ParseError::TruncatedIpv4);
+    assert_eq!(
+        parse_ip_packet(&[0x50u8; 20]).unwrap_err(),
+        ParseError::InvalidIpv4Version(5)
+    );
+
+    let mut tcp = vec![0u8; 20];
+    tcp[0..2].copy_from_slice(&51234u16.to_be_bytes());
+    tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
+    tcp[12] = 0x50;
+    tcp[13] = TCP_SYN;
+    let mut ipv4 = build_ipv4_pkt([192, 0, 2, 1], [198, 51, 100, 2], IP_PROTO_TCP, &tcp);
+    // Corrupt TCP checksum while keeping IPv4 header checksum valid.
+    assert!(!parse_ip_packet(&ipv4).unwrap().csum_valid);
+    let partial = parse_ip_packet_with_l4_csum(&ipv4, true).unwrap();
+    assert!(partial.csum_valid);
+    assert_eq!(partial.ip_version, 4);
+    assert_eq!(partial.src_port, 51234);
+    assert_eq!(partial.dst_port, 443);
+    assert_eq!(partial.src_mac, [0; 6]);
+    assert_eq!(partial.vlan_id, 0);
+
+    // Corrupt IPv4 header checksum: MUST remain invalid even with trust_l4_csum = true.
+    ipv4[10] ^= 0xff;
+    assert!(
+        !parse_ip_packet_with_l4_csum(&ipv4, true)
+            .unwrap()
+            .csum_valid
+    );
+
+    // IPv6 raw packet.
+    let mut ipv6 = vec![0u8; 40 + 8];
+    ipv6[0] = 0x60;
+    ipv6[4..6].copy_from_slice(&8u16.to_be_bytes());
+    ipv6[6] = IP_PROTO_UDP;
+    ipv6[7] = 64;
+    ipv6[8..24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    ipv6[24..40].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    ipv6[40..42].copy_from_slice(&40000u16.to_be_bytes());
+    ipv6[42..44].copy_from_slice(&53u16.to_be_bytes());
+    ipv6[44..46].copy_from_slice(&8u16.to_be_bytes());
+    let parsed_v6 = parse_ip_packet_with_l4_csum(&ipv6, true).unwrap();
+    assert!(parsed_v6.csum_valid);
+    assert_eq!(parsed_v6.ip_version, 6);
+    assert_eq!(parsed_v6.dst_port, 53);
+}

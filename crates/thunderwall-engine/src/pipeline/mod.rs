@@ -27,6 +27,7 @@ use thunderwall_dpi::{
 };
 use thunderwall_io::parse::{
     IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, ParsedIp, TCP_ACK, TCP_RST, TCP_SYN, parse_frame,
+    parse_ip_packet_with_l4_csum,
 };
 use thunderwall_io::{IoError, PacketIo};
 use thunderwall_policy::{LiveDataSetStore, PacketMeta, PolicySnapshot, RuleAction, RuleMode};
@@ -404,12 +405,32 @@ impl InspectionPipeline {
         self.process_frame(frame, now_sec, report)
     }
 
+    /// Inspects one raw L3 `IPv4`/`IPv6` packet (without Ethernet header) and returns its
+    /// forwarding verdict plus an optional L0 offload hint.
+    ///
+    /// Pass `trust_l4_csum = true` when the kernel reports `NFQA_SKB_CSUMNOTREADY`
+    /// (`CHECKSUM_PARTIAL` on locally originated packets); `IPv4` header checksum validation
+    /// remains enforced.
+    pub fn inspect_ip_packet(
+        &mut self,
+        ip_packet: &[u8],
+        trust_l4_csum: bool,
+        now_sec: u32,
+        report: &mut PipelineReport,
+    ) -> PacketOutcome {
+        report.total_packets += 1;
+        let Ok(pkt) = parse_ip_packet_with_l4_csum(ip_packet, trust_l4_csum) else {
+            report.dropped_malformed += 1;
+            return PacketOutcome::drop();
+        };
+        self.process_parsed_ip(pkt, now_sec, report)
+    }
+
     #[inline]
     fn flow_flags(&self, key: &CanonicalFlowKey) -> u32 {
         self.flows.get(key).map_or(0, |e| e.hot.flags)
     }
 
-    #[expect(clippy::too_many_lines)]
     fn process_frame(
         &mut self,
         frame: &[u8],
@@ -428,7 +449,16 @@ impl InspectionPipeline {
             }
             ParsedFrame::Ip(ip) => ip,
         };
+        self.process_parsed_ip(pkt, now_sec, report)
+    }
 
+    #[expect(clippy::too_many_lines)]
+    fn process_parsed_ip(
+        &mut self,
+        pkt: ParsedIp<'_>,
+        now_sec: u32,
+        report: &mut PipelineReport,
+    ) -> PacketOutcome {
         // Drop desync / bad-checksum decoys before any DPI or AllowFlowMap insertion.
         if !pkt.csum_valid {
             report.dropped_bad_csum += 1;

@@ -227,12 +227,45 @@ pub fn parse_frame(frame: &[u8]) -> Result<ParsedFrame<'_>, ParseError> {
     let eth = parse_eth_header(frame)?;
     match eth.ethertype {
         ETH_TYPE_IPV4 | ETH_TYPE_IPV6 => {
-            parse_ip_bounded(eth.src_mac, eth.vlan_id, eth.ethertype, eth.payload)
+            parse_ip_bounded(eth.src_mac, eth.vlan_id, eth.ethertype, eth.payload, false)
                 .map(ParsedFrame::Ip)
         }
         ETH_TYPE_ARP => parse_arp(eth.payload, eth.vlan_id).map(ParsedFrame::Arp),
         other => Err(ParseError::UnsupportedEtherType(other)),
     }
+}
+
+/// Parses a raw L3 `IPv4` or `IPv6` packet (without Ethernet header) enforcing L3 and L4 checksums.
+///
+/// # Errors
+/// Returns [`ParseError`] for empty buffers, unsupported IP versions, truncated headers,
+/// more than [`MAX_IPV6_EXT_HEADERS`] `IPv6` extension headers, or malformed L3/L4 lengths.
+pub fn parse_ip_packet(ip: &[u8]) -> Result<ParsedIp<'_>, ParseError> {
+    parse_ip_packet_with_l4_csum(ip, false)
+}
+
+/// Parses a raw L3 `IPv4` or `IPv6` packet (without Ethernet header).
+///
+/// When `trust_l4_csum` is `true` (e.g. kernel reported `NFQA_SKB_CSUMNOTREADY` for
+/// `CHECKSUM_PARTIAL` locally originated packets), L4 checksum mismatches are ignored while
+/// `IPv4` header checksum validation remains enforced.
+///
+/// # Errors
+/// Returns [`ParseError`] for empty buffers, unsupported IP versions, truncated headers,
+/// more than [`MAX_IPV6_EXT_HEADERS`] `IPv6` extension headers, or malformed L3/L4 lengths.
+pub fn parse_ip_packet_with_l4_csum(
+    ip: &[u8],
+    trust_l4_csum: bool,
+) -> Result<ParsedIp<'_>, ParseError> {
+    let Some(&first) = ip.first() else {
+        return Err(ParseError::TruncatedIpv4);
+    };
+    let ethertype = match first >> 4 {
+        4 => ETH_TYPE_IPV4,
+        6 => ETH_TYPE_IPV6,
+        other => return Err(ParseError::InvalidIpv4Version(other)),
+    };
+    parse_ip_bounded([0; 6], 0, ethertype, ip, trust_l4_csum)
 }
 
 mod ip;

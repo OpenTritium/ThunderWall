@@ -27,6 +27,7 @@ pub(super) fn parse_ip_bounded(
     mut vlan_id: u16,
     mut ethertype: u16,
     mut payload: &[u8],
+    trust_l4_csum: bool,
 ) -> Result<ParsedIp<'_>, ParseError> {
     let mut tunnel = TunnelMeta::default();
     let mut outer_csum_valid = true;
@@ -159,7 +160,9 @@ pub(super) fn parse_ip_bounded(
             is_fragment: layer.is_fragment,
             frag_offset: layer.frag_offset,
             more_fragments: layer.more_fragments,
-            csum_valid: outer_csum_valid && layer.hdr_csum_valid && l4.csum_valid,
+            csum_valid: outer_csum_valid
+                && layer.hdr_csum_valid
+                && (trust_l4_csum || l4.csum_valid),
             tunnel,
             l4_payload: l4.l4_payload,
         });

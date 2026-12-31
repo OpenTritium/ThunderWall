@@ -7,6 +7,9 @@ use std::io;
 pub mod afxdp_abi;
 #[cfg(all(target_os = "linux", feature = "afxdp"))]
 pub mod afxdp_linux;
+pub mod nfqueue_abi;
+#[cfg(all(target_os = "linux", feature = "nfqueue"))]
+pub mod nfqueue_linux;
 pub mod parse;
 pub mod pcap;
 pub mod poller;
@@ -17,7 +20,11 @@ pub use afxdp_abi::{
     AfXdpConfig, AfXdpConfigError, SockaddrXdp, XdpBindMode, XdpDesc, XdpMmapOffsets,
     XdpRingOffset, XdpUmemReg,
 };
-pub use parse::{ArpInfo, ParseError, ParsedFrame, ParsedIp, TunnelMeta, parse_frame};
+pub use nfqueue_abi::{NetlinkEvent, NfqueueConfig, NfqueueConfigError, NfqueuePacket};
+pub use parse::{
+    ArpInfo, ParseError, ParsedFrame, ParsedIp, TunnelMeta, parse_frame, parse_ip_packet,
+    parse_ip_packet_with_l4_csum,
+};
 pub use pcap::{PcapByteOrder, PcapIo, PcapTimestampUnit, PcapWriter, write_pcap};
 pub use poller::{AdaptivePoller, PollAction};
 pub use ring::{DescRing, RingError};

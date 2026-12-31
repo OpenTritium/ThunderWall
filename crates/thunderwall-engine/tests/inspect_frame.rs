@@ -2028,3 +2028,81 @@ fn default_deny_and_default_shadow_enforce_expected_syn_udp_icmp_and_offload_con
     );
     assert_eq!(o_sh_conf.offload.unwrap().action, RuleAction::Allow);
 }
+
+#[test]
+fn inspect_ip_packet_mirrors_frame_verdicts_and_partial_l4_csum() {
+    let deny_sni = spec(
+        "deny-evil",
+        443,
+        6,
+        r#"tls.sni == "blocked.example""#,
+        RuleMode::Enforce,
+    );
+    let mut deny_ssh = spec("deny-ssh", 0, 6, "ssh.present", RuleMode::Enforce);
+    deny_ssh.dst_ports.clear();
+    let mut p = pipeline(&[deny_sni, deny_ssh]);
+    let mut rep = PipelineReport::default();
+
+    // 1. Denied TLS SNI drops and emits Block offload.
+    let bad_ch = client_hello_record("blocked.example");
+    let bad_ip = &tcp_frame(CLIENT, SERVER, 52001, 443, 1, &bad_ch, false)[14..];
+    let o_bad = p.inspect_ip_packet(bad_ip, false, 10, &mut rep);
+    assert_eq!(o_bad.verdict, PacketVerdict::Drop);
+    assert_eq!(o_bad.offload.unwrap().action, RuleAction::Drop);
+
+    // 2. Allowed TLS SNI forwards and offloads Allow after peer confirmation ACK.
+    let good_ch = client_hello_record("allowed.example");
+    let good_ip = &tcp_frame(CLIENT, SERVER, 52002, 443, 1, &good_ch, false)[14..];
+    let o_good = p.inspect_ip_packet(good_ip, false, 10, &mut rep);
+    assert_eq!(o_good.verdict, PacketVerdict::Forward);
+    assert!(o_good.offload.is_none());
+    let ack_ip = &tcp_ack_frame(
+        SERVER,
+        CLIENT,
+        443,
+        52002,
+        10,
+        1 + good_ch.len() as u32,
+        0x10,
+        &[],
+    )[14..];
+    let o_conf = p.inspect_ip_packet(ack_ip, false, 10, &mut rep);
+    assert_eq!(o_conf.verdict, PacketVerdict::Forward);
+    assert_eq!(o_conf.offload.unwrap().action, RuleAction::Allow);
+
+    // 3. SSH on non-standard port drops via raw L3 path.
+    let ssh_ip = &tcp_frame(
+        CLIENT,
+        SERVER,
+        52003,
+        2222,
+        1,
+        b"SSH-2.0-OpenSSH_9.9\r\n",
+        false,
+    )[14..];
+    let o_ssh = p.inspect_ip_packet(ssh_ip, false, 10, &mut rep);
+    assert_eq!(o_ssh.verdict, PacketVerdict::Drop);
+    assert_eq!(o_ssh.offload.unwrap().action, RuleAction::Drop);
+
+    // 4. Partial L4 checksum (NFQA_SKB_CSUMNOTREADY) rejected if trust_l4_csum=false, allowed if true.
+    let mut bad_l4 = tcp_frame(CLIENT, SERVER, 52004, 443, 1, &good_ch, true)[14..].to_vec();
+    let dropped_before = rep.dropped_bad_csum;
+    assert_eq!(
+        p.inspect_ip_packet(&bad_l4, false, 10, &mut rep).verdict,
+        PacketVerdict::Drop
+    );
+    assert_eq!(rep.dropped_bad_csum, dropped_before + 1);
+    assert_eq!(
+        p.inspect_ip_packet(&bad_l4, true, 10, &mut rep).verdict,
+        PacketVerdict::Forward
+    );
+
+    // 5. Corrupt IPv4 header checksum still drops even when trust_l4_csum=true.
+    bad_l4[10] ^= 0xff;
+    let dropped_hdr = rep.dropped_bad_csum;
+    assert_eq!(
+        p.inspect_ip_packet(&bad_l4, true, 10, &mut rep).verdict,
+        PacketVerdict::Drop
+    );
+    assert_eq!(rep.dropped_bad_csum, dropped_hdr + 1);
+}

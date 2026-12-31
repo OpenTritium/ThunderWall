@@ -53,6 +53,8 @@ cargo clippy "${OFFLINE_ARG[@]}" --workspace --all-targets -- -D warnings
 cargo test "${OFFLINE_ARG[@]}" --workspace
 cargo clippy "${OFFLINE_ARG[@]}" -p thunderwall-io --features afxdp --all-targets -- -D warnings
 cargo test "${OFFLINE_ARG[@]}" -p thunderwall-io --features afxdp
+cargo clippy "${OFFLINE_ARG[@]}" -p thunderwall-io --features nfqueue --all-targets -- -D warnings
+cargo test "${OFFLINE_ARG[@]}" -p thunderwall-io --features nfqueue
 
 echo "=== [3/5] Standalone crates check/clippy + test ==="
 cargo check "${OFFLINE_ARG[@]}" --manifest-path crates/thunderwall-ebpf/Cargo.toml

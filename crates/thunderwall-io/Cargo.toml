@@ -8,6 +8,7 @@ license.workspace = true
 [features]
 default = []
 afxdp = ["dep:libc"]
+nfqueue = ["dep:libc"]
 
 [dependencies]
 libc = { version = "0.2", optional = true }
