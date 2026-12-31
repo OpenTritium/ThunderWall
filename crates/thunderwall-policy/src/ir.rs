@@ -22,434 +22,146 @@ pub enum FieldType {
     Ip,
 }
 
-/// Strongly typed identifier for every field exposed to the policy engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FieldId {
-    SrcIp,
-    DstIp,
-    IpProto,
-    DstPort,
-    SrcPort,
-    VlanId,
-    DnsValidProto,
-    DnsAd,
-    DnsCd,
-    DnsDo,
-    DnsHasRrsig,
-    DnsQname,
-    DnsEtld1,
-    DnsQtype,
-    DnsRcode,
-    DnsLabelMaxLen,
-    DnsQnameLen,
-    HttpMethod,
-    HttpHost,
-    HttpUri,
-    HttpHostConflict,
-    HttpClTeConflict,
-    HttpInvalidCtl,
-    HttpPathTraversal,
-    TlsSni,
-    TlsEtld1,
-    TlsAlpn,
-    TlsJa4,
-    TlsHasSni,
-    TlsHasEch,
-    FetYes,
-    TcpOverlap,
-    DpiTruncated,
-    DnsCacheHit,
-    DnsMismatch,
-    QuicIsQuic,
-    QuicVersion,
-    QuicIs0Rtt,
-    QuicIsShortHeader,
-    QuicMigrated,
-    SshPresent,
-    SshVersion,
-    SshSoftware,
-    WgPresent,
-    WgKind,
-    OvpnPresent,
-    OvpnOpcode,
-    OvpnIsControlReset,
-    PluginMatched,
-    PluginProto,
-    PluginDetail,
-    PluginTag,
-    PluginAux,
-    TcpJa4t,
-    TcpWindow,
-    TcpMss,
-    TcpWscale,
-    NdpPresent,
-    NdpValidProto,
-    NdpType,
-    NdpRouterLifetime,
-    NdpRaManaged,
-    NdpRaOther,
-    NdpNaRouter,
-    NdpNaOverride,
-    NdpHasSlaac,
-    NdpHasRdnss,
-    NdpMacMismatch,
-    NdpLinkMac,
-    NdpTargetIp,
-    TunnelPresent,
-    TunnelDepth,
-    TunnelProto,
-    TunnelGreKey,
-    TunnelHasGreKey,
-    TunnelOuterSrcIp,
-    TunnelOuterDstIp,
+macro_rules! define_fields {
+    ($( $variant:ident => $name:literal, $ty:ident, $fact:ident, ci = $ci:expr, ds = $ds:expr; )+) => {
+        /// Strongly typed identifier for every field exposed to the policy engine.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum FieldId {
+            $( $variant, )+
+        }
+
+        impl FieldId {
+            /// Resolves a dotted CEL field path to its [`FieldId`].
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $( $name => Some(Self::$variant), )+
+                    _ => None,
+                }
+            }
+
+            /// Returns the canonical dotted field path.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $name, )+
+                }
+            }
+
+            /// Returns the static type of this field.
+            ///
+            /// Note that `dns.qtype` and `dns.rcode` are stored as numeric wire codes (`FieldType::U64`);
+            /// standard symbolic names are mapped to wire codes at compile time by the parser.
+            #[allow(clippy::match_same_arms)]
+            pub const fn field_type(self) -> FieldType {
+                match self {
+                    $( Self::$variant => FieldType::$ty, )+
+                }
+            }
+
+            /// Returns the `thunderwall_common::FACT_*` bit required before reading this field.
+            #[allow(clippy::match_same_arms)]
+            pub const fn required_fact_bit(self) -> u32 {
+                match self {
+                    $( Self::$variant => $fact, )+
+                }
+            }
+
+            /// Returns `true` for ASCII case-insensitive string fields (domain and host names).
+            #[allow(clippy::match_same_arms)]
+            pub const fn is_case_insensitive_str(self) -> bool {
+                match self {
+                    $( Self::$variant => $ci, )+
+                }
+            }
+
+            /// Returns `true` for string fields supported by live Stage 1 `.inDataSet(...)` lookups.
+            #[allow(clippy::match_same_arms)]
+            pub const fn supports_dataset(self) -> bool {
+                match self {
+                    $( Self::$variant => $ds, )+
+                }
+            }
+        }
+    };
 }
 
-impl FieldId {
-    /// Resolves a dotted CEL field path to its [`FieldId`].
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "src.ip" => Some(Self::SrcIp),
-            "dst.ip" => Some(Self::DstIp),
-            "ip.proto" => Some(Self::IpProto),
-            "dst.port" => Some(Self::DstPort),
-            "src.port" => Some(Self::SrcPort),
-            "vlan.id" => Some(Self::VlanId),
-            "dns.valid_proto" => Some(Self::DnsValidProto),
-            "dns.ad" => Some(Self::DnsAd),
-            "dns.cd" => Some(Self::DnsCd),
-            "dns.do" => Some(Self::DnsDo),
-            "dns.has_rrsig" => Some(Self::DnsHasRrsig),
-            "dns.qname" => Some(Self::DnsQname),
-            "dns.etld1" => Some(Self::DnsEtld1),
-            "dns.qtype" => Some(Self::DnsQtype),
-            "dns.rcode" => Some(Self::DnsRcode),
-            "dns.label_max_len" => Some(Self::DnsLabelMaxLen),
-            "dns.qname_len" => Some(Self::DnsQnameLen),
-            "http.method" => Some(Self::HttpMethod),
-            "http.host" => Some(Self::HttpHost),
-            "http.uri" => Some(Self::HttpUri),
-            "http.host_conflict" => Some(Self::HttpHostConflict),
-            "http.cl_te_conflict" => Some(Self::HttpClTeConflict),
-            "http.invalid_ctl" => Some(Self::HttpInvalidCtl),
-            "http.path_traversal" => Some(Self::HttpPathTraversal),
-            "tls.sni" => Some(Self::TlsSni),
-            "tls.etld1" => Some(Self::TlsEtld1),
-            "tls.alpn" => Some(Self::TlsAlpn),
-            "tls.ja4" => Some(Self::TlsJa4),
-            "tls.has_sni" => Some(Self::TlsHasSni),
-            "tls.has_ech" => Some(Self::TlsHasEch),
-            "fet.yes" => Some(Self::FetYes),
-            "evasion.tcp_overlap" => Some(Self::TcpOverlap),
-            "dpi.truncated" => Some(Self::DpiTruncated),
-            "dns.cache_hit" => Some(Self::DnsCacheHit),
-            "dns.mismatch" => Some(Self::DnsMismatch),
-            "quic.is_quic" => Some(Self::QuicIsQuic),
-            "quic.version" => Some(Self::QuicVersion),
-            "quic.is_0rtt" => Some(Self::QuicIs0Rtt),
-            "quic.is_short_header" => Some(Self::QuicIsShortHeader),
-            "quic.migrated" => Some(Self::QuicMigrated),
-            "ssh.present" => Some(Self::SshPresent),
-            "ssh.version" => Some(Self::SshVersion),
-            "ssh.software" => Some(Self::SshSoftware),
-            "wg.present" => Some(Self::WgPresent),
-            "wg.kind" => Some(Self::WgKind),
-            "ovpn.present" => Some(Self::OvpnPresent),
-            "ovpn.opcode" => Some(Self::OvpnOpcode),
-            "ovpn.is_control_reset" => Some(Self::OvpnIsControlReset),
-            "plugin.matched" => Some(Self::PluginMatched),
-            "plugin.proto" => Some(Self::PluginProto),
-            "plugin.detail" => Some(Self::PluginDetail),
-            "plugin.tag" => Some(Self::PluginTag),
-            "plugin.aux" => Some(Self::PluginAux),
-            "tcp.ja4t" => Some(Self::TcpJa4t),
-            "tcp.window" => Some(Self::TcpWindow),
-            "tcp.mss" => Some(Self::TcpMss),
-            "tcp.wscale" => Some(Self::TcpWscale),
-            "ndp.present" => Some(Self::NdpPresent),
-            "ndp.valid_proto" => Some(Self::NdpValidProto),
-            "ndp.type" => Some(Self::NdpType),
-            "ndp.router_lifetime" => Some(Self::NdpRouterLifetime),
-            "ndp.ra_managed" => Some(Self::NdpRaManaged),
-            "ndp.ra_other" => Some(Self::NdpRaOther),
-            "ndp.na_router" => Some(Self::NdpNaRouter),
-            "ndp.na_override" => Some(Self::NdpNaOverride),
-            "ndp.has_slaac" => Some(Self::NdpHasSlaac),
-            "ndp.has_rdnss" => Some(Self::NdpHasRdnss),
-            "ndp.mac_mismatch" => Some(Self::NdpMacMismatch),
-            "ndp.link_mac" => Some(Self::NdpLinkMac),
-            "ndp.target_ip" => Some(Self::NdpTargetIp),
-            "tunnel.present" => Some(Self::TunnelPresent),
-            "tunnel.depth" => Some(Self::TunnelDepth),
-            "tunnel.proto" => Some(Self::TunnelProto),
-            "tunnel.gre_key" => Some(Self::TunnelGreKey),
-            "tunnel.has_gre_key" => Some(Self::TunnelHasGreKey),
-            "tunnel.outer_src_ip" => Some(Self::TunnelOuterSrcIp),
-            "tunnel.outer_dst_ip" => Some(Self::TunnelOuterDstIp),
-            _ => None,
-        }
-    }
-
-    /// Returns the canonical dotted field path.
-    #[allow(clippy::trivially_copy_pass_by_ref)]
-    pub const fn name(&self) -> &'static str {
-        match self {
-            Self::SrcIp => "src.ip",
-            Self::DstIp => "dst.ip",
-            Self::IpProto => "ip.proto",
-            Self::DstPort => "dst.port",
-            Self::SrcPort => "src.port",
-            Self::VlanId => "vlan.id",
-            Self::DnsValidProto => "dns.valid_proto",
-            Self::DnsAd => "dns.ad",
-            Self::DnsCd => "dns.cd",
-            Self::DnsDo => "dns.do",
-            Self::DnsHasRrsig => "dns.has_rrsig",
-            Self::DnsQname => "dns.qname",
-            Self::DnsEtld1 => "dns.etld1",
-            Self::DnsQtype => "dns.qtype",
-            Self::DnsRcode => "dns.rcode",
-            Self::DnsLabelMaxLen => "dns.label_max_len",
-            Self::DnsQnameLen => "dns.qname_len",
-            Self::HttpMethod => "http.method",
-            Self::HttpHost => "http.host",
-            Self::HttpUri => "http.uri",
-            Self::HttpHostConflict => "http.host_conflict",
-            Self::HttpClTeConflict => "http.cl_te_conflict",
-            Self::HttpInvalidCtl => "http.invalid_ctl",
-            Self::HttpPathTraversal => "http.path_traversal",
-            Self::TlsSni => "tls.sni",
-            Self::TlsEtld1 => "tls.etld1",
-            Self::TlsAlpn => "tls.alpn",
-            Self::TlsJa4 => "tls.ja4",
-            Self::TlsHasSni => "tls.has_sni",
-            Self::TlsHasEch => "tls.has_ech",
-            Self::FetYes => "fet.yes",
-            Self::TcpOverlap => "evasion.tcp_overlap",
-            Self::DpiTruncated => "dpi.truncated",
-            Self::DnsCacheHit => "dns.cache_hit",
-            Self::DnsMismatch => "dns.mismatch",
-            Self::QuicIsQuic => "quic.is_quic",
-            Self::QuicVersion => "quic.version",
-            Self::QuicIs0Rtt => "quic.is_0rtt",
-            Self::QuicIsShortHeader => "quic.is_short_header",
-            Self::QuicMigrated => "quic.migrated",
-            Self::SshPresent => "ssh.present",
-            Self::SshVersion => "ssh.version",
-            Self::SshSoftware => "ssh.software",
-            Self::WgPresent => "wg.present",
-            Self::WgKind => "wg.kind",
-            Self::OvpnPresent => "ovpn.present",
-            Self::OvpnOpcode => "ovpn.opcode",
-            Self::OvpnIsControlReset => "ovpn.is_control_reset",
-            Self::PluginMatched => "plugin.matched",
-            Self::PluginProto => "plugin.proto",
-            Self::PluginDetail => "plugin.detail",
-            Self::PluginTag => "plugin.tag",
-            Self::PluginAux => "plugin.aux",
-            Self::TcpJa4t => "tcp.ja4t",
-            Self::TcpWindow => "tcp.window",
-            Self::TcpMss => "tcp.mss",
-            Self::TcpWscale => "tcp.wscale",
-            Self::NdpPresent => "ndp.present",
-            Self::NdpValidProto => "ndp.valid_proto",
-            Self::NdpType => "ndp.type",
-            Self::NdpRouterLifetime => "ndp.router_lifetime",
-            Self::NdpRaManaged => "ndp.ra_managed",
-            Self::NdpRaOther => "ndp.ra_other",
-            Self::NdpNaRouter => "ndp.na_router",
-            Self::NdpNaOverride => "ndp.na_override",
-            Self::NdpHasSlaac => "ndp.has_slaac",
-            Self::NdpHasRdnss => "ndp.has_rdnss",
-            Self::NdpMacMismatch => "ndp.mac_mismatch",
-            Self::NdpLinkMac => "ndp.link_mac",
-            Self::NdpTargetIp => "ndp.target_ip",
-            Self::TunnelPresent => "tunnel.present",
-            Self::TunnelDepth => "tunnel.depth",
-            Self::TunnelProto => "tunnel.proto",
-            Self::TunnelGreKey => "tunnel.gre_key",
-            Self::TunnelHasGreKey => "tunnel.has_gre_key",
-            Self::TunnelOuterSrcIp => "tunnel.outer_src_ip",
-            Self::TunnelOuterDstIp => "tunnel.outer_dst_ip",
-        }
-    }
-
-    /// Returns the static type of this field.
-    ///
-    /// Note that `dns.qtype` and `dns.rcode` are stored as numeric wire codes (`FieldType::U64`);
-    /// standard symbolic names are mapped to wire codes at compile time by the parser.
-    #[allow(clippy::trivially_copy_pass_by_ref)]
-    pub const fn field_type(&self) -> FieldType {
-        match self {
-            Self::SrcIp
-            | Self::DstIp
-            | Self::NdpTargetIp
-            | Self::TunnelOuterSrcIp
-            | Self::TunnelOuterDstIp => FieldType::Ip,
-            Self::IpProto
-            | Self::DstPort
-            | Self::SrcPort
-            | Self::VlanId
-            | Self::DnsQtype
-            | Self::DnsRcode
-            | Self::DnsLabelMaxLen
-            | Self::DnsQnameLen
-            | Self::QuicVersion
-            | Self::WgKind
-            | Self::OvpnOpcode
-            | Self::PluginTag
-            | Self::PluginAux
-            | Self::TcpWindow
-            | Self::TcpMss
-            | Self::TcpWscale
-            | Self::NdpType
-            | Self::NdpRouterLifetime
-            | Self::TunnelDepth
-            | Self::TunnelProto
-            | Self::TunnelGreKey => FieldType::U64,
-            Self::DnsQname
-            | Self::DnsEtld1
-            | Self::HttpMethod
-            | Self::HttpHost
-            | Self::HttpUri
-            | Self::TlsSni
-            | Self::TlsEtld1
-            | Self::TlsAlpn
-            | Self::TlsJa4
-            | Self::SshVersion
-            | Self::SshSoftware
-            | Self::PluginProto
-            | Self::PluginDetail
-            | Self::TcpJa4t
-            | Self::NdpLinkMac => FieldType::Str,
-            Self::DnsValidProto
-            | Self::DnsAd
-            | Self::DnsCd
-            | Self::DnsDo
-            | Self::DnsHasRrsig
-            | Self::HttpHostConflict
-            | Self::HttpClTeConflict
-            | Self::HttpInvalidCtl
-            | Self::HttpPathTraversal
-            | Self::TlsHasSni
-            | Self::TlsHasEch
-            | Self::FetYes
-            | Self::TcpOverlap
-            | Self::DpiTruncated
-            | Self::DnsCacheHit
-            | Self::DnsMismatch
-            | Self::QuicIsQuic
-            | Self::QuicIs0Rtt
-            | Self::QuicIsShortHeader
-            | Self::QuicMigrated
-            | Self::SshPresent
-            | Self::WgPresent
-            | Self::OvpnPresent
-            | Self::OvpnIsControlReset
-            | Self::PluginMatched
-            | Self::NdpPresent
-            | Self::NdpValidProto
-            | Self::NdpRaManaged
-            | Self::NdpRaOther
-            | Self::NdpNaRouter
-            | Self::NdpNaOverride
-            | Self::NdpHasSlaac
-            | Self::NdpHasRdnss
-            | Self::NdpMacMismatch
-            | Self::TunnelPresent
-            | Self::TunnelHasGreKey => FieldType::Bool,
-        }
-    }
-
-    /// Returns the `thunderwall_common::FACT_*` bit required before reading this field.
-    #[allow(clippy::trivially_copy_pass_by_ref)]
-    pub const fn required_fact_bit(&self) -> u32 {
-        match self {
-            Self::SrcIp
-            | Self::DstIp
-            | Self::IpProto
-            | Self::DstPort
-            | Self::SrcPort
-            | Self::VlanId => FACT_L3_L4,
-            Self::DnsValidProto
-            | Self::DnsAd
-            | Self::DnsCd
-            | Self::DnsDo
-            | Self::DnsHasRrsig
-            | Self::DnsQname
-            | Self::DnsEtld1
-            | Self::DnsQtype
-            | Self::DnsRcode
-            | Self::DnsLabelMaxLen
-            | Self::DnsQnameLen => FACT_DNS,
-            Self::HttpMethod
-            | Self::HttpHost
-            | Self::HttpUri
-            | Self::HttpHostConflict
-            | Self::HttpClTeConflict
-            | Self::HttpInvalidCtl
-            | Self::HttpPathTraversal => FACT_HTTP,
-            Self::TlsSni
-            | Self::TlsEtld1
-            | Self::TlsAlpn
-            | Self::TlsJa4
-            | Self::TlsHasSni
-            | Self::TlsHasEch => FACT_TLS,
-            Self::FetYes => FACT_FET,
-            Self::TcpOverlap => FACT_TCP_OVERLAP,
-            Self::DpiTruncated => FACT_DPI_TRUNCATED,
-            Self::DnsCacheHit => FACT_DNS_CACHE_HIT,
-            Self::DnsMismatch => FACT_DNS_MISMATCH,
-            Self::QuicIsQuic
-            | Self::QuicVersion
-            | Self::QuicIs0Rtt
-            | Self::QuicIsShortHeader
-            | Self::QuicMigrated => FACT_QUIC,
-            Self::SshPresent | Self::SshVersion | Self::SshSoftware => FACT_SSH,
-            Self::WgPresent | Self::WgKind => FACT_WIREGUARD,
-            Self::OvpnPresent | Self::OvpnOpcode | Self::OvpnIsControlReset => FACT_OPENVPN,
-            Self::PluginMatched
-            | Self::PluginProto
-            | Self::PluginDetail
-            | Self::PluginTag
-            | Self::PluginAux => FACT_PLUGIN,
-            Self::TcpJa4t | Self::TcpWindow | Self::TcpMss | Self::TcpWscale => FACT_JA4T,
-            Self::NdpPresent
-            | Self::NdpValidProto
-            | Self::NdpType
-            | Self::NdpRouterLifetime
-            | Self::NdpRaManaged
-            | Self::NdpRaOther
-            | Self::NdpNaRouter
-            | Self::NdpNaOverride
-            | Self::NdpHasSlaac
-            | Self::NdpHasRdnss
-            | Self::NdpMacMismatch
-            | Self::NdpLinkMac
-            | Self::NdpTargetIp => FACT_NDP,
-            Self::TunnelPresent
-            | Self::TunnelDepth
-            | Self::TunnelProto
-            | Self::TunnelGreKey
-            | Self::TunnelHasGreKey
-            | Self::TunnelOuterSrcIp
-            | Self::TunnelOuterDstIp => FACT_TUNNEL,
-        }
-    }
-
-    /// Returns `true` for ASCII case-insensitive string fields (domain and host names).
-    #[allow(clippy::trivially_copy_pass_by_ref)]
-    pub const fn is_case_insensitive_str(&self) -> bool {
-        matches!(
-            self,
-            Self::DnsQname
-                | Self::DnsEtld1
-                | Self::HttpHost
-                | Self::TlsSni
-                | Self::TlsEtld1
-                | Self::PluginProto
-                | Self::NdpLinkMac
-        )
-    }
+define_fields! {
+    SrcIp             => "src.ip",                 Ip,   FACT_L3_L4,         ci = false, ds = false;
+    DstIp             => "dst.ip",                 Ip,   FACT_L3_L4,         ci = false, ds = false;
+    IpProto           => "ip.proto",               U64,  FACT_L3_L4,         ci = false, ds = false;
+    DstPort           => "dst.port",               U64,  FACT_L3_L4,         ci = false, ds = false;
+    SrcPort           => "src.port",               U64,  FACT_L3_L4,         ci = false, ds = false;
+    VlanId            => "vlan.id",                U64,  FACT_L3_L4,         ci = false, ds = false;
+    DnsValidProto     => "dns.valid_proto",        Bool, FACT_DNS,           ci = false, ds = false;
+    DnsAd             => "dns.ad",                 Bool, FACT_DNS,           ci = false, ds = false;
+    DnsCd             => "dns.cd",                 Bool, FACT_DNS,           ci = false, ds = false;
+    DnsDo             => "dns.do",                 Bool, FACT_DNS,           ci = false, ds = false;
+    DnsHasRrsig       => "dns.has_rrsig",          Bool, FACT_DNS,           ci = false, ds = false;
+    DnsQname          => "dns.qname",              Str,  FACT_DNS,           ci = true,  ds = true;
+    DnsEtld1          => "dns.etld1",              Str,  FACT_DNS,           ci = true,  ds = true;
+    DnsQtype          => "dns.qtype",              U64,  FACT_DNS,           ci = false, ds = false;
+    DnsRcode          => "dns.rcode",              U64,  FACT_DNS,           ci = false, ds = false;
+    DnsLabelMaxLen    => "dns.label_max_len",      U64,  FACT_DNS,           ci = false, ds = false;
+    DnsQnameLen       => "dns.qname_len",          U64,  FACT_DNS,           ci = false, ds = false;
+    HttpMethod        => "http.method",            Str,  FACT_HTTP,          ci = false, ds = false;
+    HttpHost          => "http.host",              Str,  FACT_HTTP,          ci = true,  ds = true;
+    HttpUri           => "http.uri",               Str,  FACT_HTTP,          ci = false, ds = false;
+    HttpHostConflict  => "http.host_conflict",     Bool, FACT_HTTP,          ci = false, ds = false;
+    HttpClTeConflict  => "http.cl_te_conflict",    Bool, FACT_HTTP,          ci = false, ds = false;
+    HttpInvalidCtl    => "http.invalid_ctl",       Bool, FACT_HTTP,          ci = false, ds = false;
+    HttpPathTraversal => "http.path_traversal",    Bool, FACT_HTTP,          ci = false, ds = false;
+    TlsSni            => "tls.sni",                Str,  FACT_TLS,           ci = true,  ds = true;
+    TlsEtld1          => "tls.etld1",              Str,  FACT_TLS,           ci = true,  ds = true;
+    TlsAlpn           => "tls.alpn",               Str,  FACT_TLS,           ci = false, ds = false;
+    TlsJa4            => "tls.ja4",                Str,  FACT_TLS,           ci = false, ds = true;
+    TlsHasSni         => "tls.has_sni",            Bool, FACT_TLS,           ci = false, ds = false;
+    TlsHasEch         => "tls.has_ech",            Bool, FACT_TLS,           ci = false, ds = false;
+    FetYes            => "fet.yes",                Bool, FACT_FET,           ci = false, ds = false;
+    TcpOverlap        => "evasion.tcp_overlap",    Bool, FACT_TCP_OVERLAP,   ci = false, ds = false;
+    DpiTruncated      => "dpi.truncated",          Bool, FACT_DPI_TRUNCATED, ci = false, ds = false;
+    DnsCacheHit       => "dns.cache_hit",          Bool, FACT_DNS_CACHE_HIT, ci = false, ds = false;
+    DnsMismatch       => "dns.mismatch",           Bool, FACT_DNS_MISMATCH,  ci = false, ds = false;
+    QuicIsQuic        => "quic.is_quic",           Bool, FACT_QUIC,          ci = false, ds = false;
+    QuicVersion       => "quic.version",           U64,  FACT_QUIC,          ci = false, ds = false;
+    QuicIs0Rtt        => "quic.is_0rtt",           Bool, FACT_QUIC,          ci = false, ds = false;
+    QuicIsShortHeader => "quic.is_short_header",   Bool, FACT_QUIC,          ci = false, ds = false;
+    QuicMigrated      => "quic.migrated",          Bool, FACT_QUIC,          ci = false, ds = false;
+    SshPresent        => "ssh.present",            Bool, FACT_SSH,           ci = false, ds = false;
+    SshVersion        => "ssh.version",            Str,  FACT_SSH,           ci = false, ds = false;
+    SshSoftware       => "ssh.software",           Str,  FACT_SSH,           ci = false, ds = false;
+    WgPresent         => "wg.present",             Bool, FACT_WIREGUARD,     ci = false, ds = false;
+    WgKind            => "wg.kind",                U64,  FACT_WIREGUARD,     ci = false, ds = false;
+    OvpnPresent       => "ovpn.present",           Bool, FACT_OPENVPN,       ci = false, ds = false;
+    OvpnOpcode        => "ovpn.opcode",            U64,  FACT_OPENVPN,       ci = false, ds = false;
+    OvpnIsControlReset => "ovpn.is_control_reset", Bool, FACT_OPENVPN,       ci = false, ds = false;
+    PluginMatched     => "plugin.matched",         Bool, FACT_PLUGIN,        ci = false, ds = false;
+    PluginProto       => "plugin.proto",           Str,  FACT_PLUGIN,        ci = true,  ds = false;
+    PluginDetail      => "plugin.detail",          Str,  FACT_PLUGIN,        ci = false, ds = false;
+    PluginTag         => "plugin.tag",             U64,  FACT_PLUGIN,        ci = false, ds = false;
+    PluginAux         => "plugin.aux",             U64,  FACT_PLUGIN,        ci = false, ds = false;
+    TcpJa4t           => "tcp.ja4t",               Str,  FACT_JA4T,          ci = false, ds = true;
+    TcpWindow         => "tcp.window",             U64,  FACT_JA4T,          ci = false, ds = false;
+    TcpMss            => "tcp.mss",                U64,  FACT_JA4T,          ci = false, ds = false;
+    TcpWscale         => "tcp.wscale",             U64,  FACT_JA4T,          ci = false, ds = false;
+    NdpPresent        => "ndp.present",            Bool, FACT_NDP,           ci = false, ds = false;
+    NdpValidProto     => "ndp.valid_proto",        Bool, FACT_NDP,           ci = false, ds = false;
+    NdpType           => "ndp.type",               U64,  FACT_NDP,           ci = false, ds = false;
+    NdpRouterLifetime => "ndp.router_lifetime",    U64,  FACT_NDP,           ci = false, ds = false;
+    NdpRaManaged      => "ndp.ra_managed",         Bool, FACT_NDP,           ci = false, ds = false;
+    NdpRaOther        => "ndp.ra_other",           Bool, FACT_NDP,           ci = false, ds = false;
+    NdpNaRouter       => "ndp.na_router",          Bool, FACT_NDP,           ci = false, ds = false;
+    NdpNaOverride     => "ndp.na_override",        Bool, FACT_NDP,           ci = false, ds = false;
+    NdpHasSlaac       => "ndp.has_slaac",          Bool, FACT_NDP,           ci = false, ds = false;
+    NdpHasRdnss       => "ndp.has_rdnss",          Bool, FACT_NDP,           ci = false, ds = false;
+    NdpMacMismatch    => "ndp.mac_mismatch",       Bool, FACT_NDP,           ci = false, ds = false;
+    NdpLinkMac        => "ndp.link_mac",           Str,  FACT_NDP,           ci = true,  ds = false;
+    NdpTargetIp       => "ndp.target_ip",          Ip,   FACT_NDP,           ci = false, ds = false;
+    TunnelPresent     => "tunnel.present",         Bool, FACT_TUNNEL,        ci = false, ds = false;
+    TunnelDepth       => "tunnel.depth",           U64,  FACT_TUNNEL,        ci = false, ds = false;
+    TunnelProto       => "tunnel.proto",           U64,  FACT_TUNNEL,        ci = false, ds = false;
+    TunnelGreKey      => "tunnel.gre_key",         U64,  FACT_TUNNEL,        ci = false, ds = false;
+    TunnelHasGreKey   => "tunnel.has_gre_key",     Bool, FACT_TUNNEL,        ci = false, ds = false;
+    TunnelOuterSrcIp  => "tunnel.outer_src_ip",    Ip,   FACT_TUNNEL,        ci = false, ds = false;
+    TunnelOuterDstIp  => "tunnel.outer_dst_ip",    Ip,   FACT_TUNNEL,        ci = false, ds = false;
 }
 
 /// Zero-boxing view over extracted packet/flow facts implemented by callers.
@@ -483,6 +195,21 @@ pub enum CmpOp {
     Le,
     Gt,
     Ge,
+}
+
+impl CmpOp {
+    /// Evaluates this integer comparison operator on `lhs` and `rhs`.
+    #[inline]
+    pub const fn eval_u64(self, lhs: u64, rhs: u64) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::Ne => lhs != rhs,
+            Self::Lt => lhs < rhs,
+            Self::Le => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::Ge => lhs >= rhs,
+        }
+    }
 }
 
 /// String comparison operator.

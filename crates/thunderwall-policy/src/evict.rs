@@ -245,7 +245,9 @@ impl EvictionIndex {
             RuleAction::Allow => {
                 self.eligible_allow_count += 1;
             }
-            RuleAction::ShadowLog => return,
+            RuleAction::ShadowLog => {
+                unreachable!("EvictionIndex::build filters out ShadowLog rules")
+            }
         }
 
         let mut req_sni = Vec::new();
@@ -726,7 +728,7 @@ impl EvictionIndex {
             EvictNode::Bool(b) => from_bool(*b),
             EvictNode::Unknown => TriBool::Unknown,
             EvictNode::CmpMetaU64 { field, op, value } => {
-                from_bool(cmp_u64(read_meta_u64(*field, fp), *op, *value))
+                from_bool(op.eval_u64(read_meta_u64(*field, fp), *value))
             }
             EvictNode::InMetaU64List { field, range } => {
                 let actual = read_meta_u64(*field, fp);
@@ -873,7 +875,9 @@ impl PolicySnapshot {
                 return match self.rules[rule_idx].action {
                     RuleAction::Drop => Some(rule_idx),
                     RuleAction::Allow => None,
-                    RuleAction::ShadowLog => continue,
+                    RuleAction::ShadowLog => {
+                        unreachable!("EvictionIndex::build filters out ShadowLog rules")
+                    }
                 };
             }
         }
@@ -964,18 +968,6 @@ const fn tri_or(lhs: TriBool, rhs: TriBool) -> TriBool {
         (TriBool::True, _) | (_, TriBool::True) => TriBool::True,
         (TriBool::False, TriBool::False) => TriBool::False,
         _ => TriBool::Unknown,
-    }
-}
-
-#[inline]
-const fn cmp_u64(lhs: u64, op: CmpOp, rhs: u64) -> bool {
-    match op {
-        CmpOp::Eq => lhs == rhs,
-        CmpOp::Ne => lhs != rhs,
-        CmpOp::Lt => lhs < rhs,
-        CmpOp::Le => lhs <= rhs,
-        CmpOp::Gt => lhs > rhs,
-        CmpOp::Ge => lhs >= rhs,
     }
 }
 

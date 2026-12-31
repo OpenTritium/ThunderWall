@@ -461,6 +461,15 @@ impl Parser<'_> {
                 ),
             ));
         }
+        if is_dataset && !field.supports_dataset() {
+            return Err(ParseError::new(
+                ParseErrorKind::TypeMismatch,
+                format!(
+                    "method '{method}' is not supported on field '{}'",
+                    field.name()
+                ),
+            ));
+        }
         self.expect(&Token::LParen)?;
         let arg = match self.next() {
             Some(Token::Str(s)) => s.clone(),
@@ -529,30 +538,19 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_in_u64_list(&mut self, field: FieldId) -> Result<u32, ParseError> {
+    fn parse_bracketed_list<T>(
+        &mut self,
+        mut elem: impl FnMut(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<Vec<T>, ParseError> {
         let mut values = Vec::new();
         loop {
-            match self.next() {
-                Some(Token::Int(v)) => values.push(*v),
-                Some(Token::Str(s)) if is_symbolic_u64_field(field) => {
-                    values.push(parse_symbolic_u64(field, s)?);
-                }
-                Some(tok) => {
-                    return Err(ParseError::new(
-                        ParseErrorKind::TypeMismatch,
-                        format!(
-                            "expected integer literal in list for '{}', found {tok:?}",
-                            field.name()
-                        ),
-                    ));
-                }
-                None => {
-                    return Err(ParseError::new(
-                        ParseErrorKind::SyntaxError,
-                        "unterminated list literal",
-                    ));
-                }
+            if self.peek().is_none() {
+                return Err(ParseError::new(
+                    ParseErrorKind::SyntaxError,
+                    "unterminated list literal",
+                ));
             }
+            values.push(elem(self)?);
             if matches!(self.peek(), Some(Token::Comma)) {
                 self.pos += 1;
             } else {
@@ -560,39 +558,39 @@ impl Parser<'_> {
             }
         }
         self.expect(&Token::RBracket)?;
+        Ok(values)
+    }
+
+    fn parse_in_u64_list(&mut self, field: FieldId) -> Result<u32, ParseError> {
+        let values = self.parse_bracketed_list(|this| match this.next() {
+            Some(Token::Int(v)) => Ok(*v),
+            Some(Token::Str(s)) if is_symbolic_u64_field(field) => parse_symbolic_u64(field, s),
+            Some(tok) => Err(ParseError::new(
+                ParseErrorKind::TypeMismatch,
+                format!(
+                    "expected integer literal in list for '{}', found {tok:?}",
+                    field.name()
+                ),
+            )),
+            None => unreachable!("checked before calling elem"),
+        })?;
         self.needed_facts |= field.required_fact_bit();
         let range = self.arena.push_u64_list(&values);
         self.push_node(ExprNode::InU64List { field, range })
     }
 
     fn parse_in_str_list(&mut self, field: FieldId) -> Result<u32, ParseError> {
-        let mut values = Vec::new();
-        loop {
-            match self.next() {
-                Some(Token::Str(s)) => values.push(s.clone()),
-                Some(tok) => {
-                    return Err(ParseError::new(
-                        ParseErrorKind::TypeMismatch,
-                        format!(
-                            "expected string literal in list for '{}', found {tok:?}",
-                            field.name()
-                        ),
-                    ));
-                }
-                None => {
-                    return Err(ParseError::new(
-                        ParseErrorKind::SyntaxError,
-                        "unterminated list literal",
-                    ));
-                }
-            }
-            if matches!(self.peek(), Some(Token::Comma)) {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        self.expect(&Token::RBracket)?;
+        let values = self.parse_bracketed_list(|this| match this.next() {
+            Some(Token::Str(s)) => Ok(s.clone()),
+            Some(tok) => Err(ParseError::new(
+                ParseErrorKind::TypeMismatch,
+                format!(
+                    "expected string literal in list for '{}', found {tok:?}",
+                    field.name()
+                ),
+            )),
+            None => unreachable!("checked before calling elem"),
+        })?;
         self.needed_facts |= field.required_fact_bit();
         let range = self.arena.push_str_list(&values);
         self.push_node(ExprNode::InStrList {
@@ -603,48 +601,31 @@ impl Parser<'_> {
     }
 
     fn parse_in_cidr_list(&mut self, field: FieldId) -> Result<u32, ParseError> {
-        let mut values = Vec::new();
-        loop {
-            match self.next() {
-                Some(Token::Str(s)) => {
-                    let cidr = if s.contains('/') {
-                        Cidr::parse(s).map_err(|err| {
-                            ParseError::new(ParseErrorKind::InvalidCidr, err.to_string())
-                        })?
-                    } else {
-                        let ip = s.parse::<IpAddr>().map_err(|_| {
-                            ParseError::new(
-                                ParseErrorKind::InvalidCidr,
-                                format!("invalid IP or CIDR literal {s:?}"),
-                            )
-                        })?;
-                        Cidr::from_ip(ip)
-                    };
-                    values.push(cidr);
-                }
-                Some(tok) => {
-                    return Err(ParseError::new(
-                        ParseErrorKind::TypeMismatch,
-                        format!(
-                            "expected IP/CIDR string literal for '{}', found {tok:?}",
-                            field.name()
-                        ),
-                    ));
-                }
-                None => {
-                    return Err(ParseError::new(
-                        ParseErrorKind::SyntaxError,
-                        "unterminated list literal",
-                    ));
+        let values = self.parse_bracketed_list(|this| match this.next() {
+            Some(Token::Str(s)) => {
+                if s.contains('/') {
+                    Cidr::parse(s).map_err(|err| {
+                        ParseError::new(ParseErrorKind::InvalidCidr, err.to_string())
+                    })
+                } else {
+                    let ip = s.parse::<IpAddr>().map_err(|_| {
+                        ParseError::new(
+                            ParseErrorKind::InvalidCidr,
+                            format!("invalid IP or CIDR literal {s:?}"),
+                        )
+                    })?;
+                    Ok(Cidr::from_ip(ip))
                 }
             }
-            if matches!(self.peek(), Some(Token::Comma)) {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        self.expect(&Token::RBracket)?;
+            Some(tok) => Err(ParseError::new(
+                ParseErrorKind::TypeMismatch,
+                format!(
+                    "expected IP/CIDR string literal for '{}', found {tok:?}",
+                    field.name()
+                ),
+            )),
+            None => unreachable!("checked before calling elem"),
+        })?;
         self.needed_facts |= field.required_fact_bit();
         let range = self.arena.push_cidr_list(&values);
         self.push_node(ExprNode::InCidrList { field, range })
@@ -668,7 +649,7 @@ impl Parser<'_> {
                 )),
             },
             (Operand::U64Lit(a), Operand::U64Lit(b)) => {
-                self.push_node(ExprNode::BoolLit(cmp_u64(a, op, b)))
+                self.push_node(ExprNode::BoolLit(op.eval_u64(a, b)))
             }
             (Operand::StrLit(a), Operand::StrLit(b)) => match op {
                 CmpOp::Eq => self.push_node(ExprNode::BoolLit(a == b)),
@@ -921,13 +902,46 @@ fn parse_symbolic_u64(field: FieldId, symbol: &str) -> Result<u64, ParseError> {
     })
 }
 
-const fn cmp_u64(lhs: u64, op: CmpOp, rhs: u64) -> bool {
-    match op {
-        CmpOp::Eq => lhs == rhs,
-        CmpOp::Ne => lhs != rhs,
-        CmpOp::Lt => lhs < rhs,
-        CmpOp::Le => lhs <= rhs,
-        CmpOp::Gt => lhs > rhs,
-        CmpOp::Ge => lhs >= rhs,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_dataset_rejects_unsupported_string_fields_and_accepts_supported_fields() {
+        let supported = [
+            "tls.sni",
+            "tls.etld1",
+            "tls.ja4",
+            "http.host",
+            "dns.qname",
+            "dns.etld1",
+            "tcp.ja4t",
+        ];
+        for field in supported {
+            let expr = format!(r#"{field}.inDataSet("x")"#);
+            parse_expr(&expr).unwrap_or_else(|err| {
+                panic!("expected supported dataset field '{field}' to compile, got {err}");
+            });
+        }
+
+        let unsupported = [
+            "http.uri",
+            "ssh.software",
+            "http.method",
+            "tls.alpn",
+            "ssh.version",
+            "plugin.proto",
+            "plugin.detail",
+            "ndp.link_mac",
+        ];
+        for field in unsupported {
+            let expr = format!(r#"{field}.inDataSet("x")"#);
+            let err = parse_expr(&expr).unwrap_err();
+            assert_eq!(
+                err.kind,
+                ParseErrorKind::TypeMismatch,
+                "expected TypeMismatch for '{expr}', got {err}"
+            );
+        }
     }
 }

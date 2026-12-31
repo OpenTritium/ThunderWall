@@ -138,19 +138,85 @@ enum CoverOutcome {
     BudgetExceeded,
 }
 
+trait IpSpaceAddr: Ord + Copy {
+    const IP_VERSION: u8;
+    const ZERO: Self;
+    const MAX: Self;
+
+    fn cidr_range(cidr: &Cidr) -> Option<(Self, Self)>;
+    fn checked_next(self) -> Option<Self>;
+    fn to_ip_bytes(self) -> [u8; 16];
+}
+
+impl IpSpaceAddr for u32 {
+    const IP_VERSION: u8 = 4;
+    const ZERO: Self = 0;
+    const MAX: Self = Self::MAX;
+
+    fn cidr_range(cidr: &Cidr) -> Option<(Self, Self)> {
+        if cidr.ip_version != Self::IP_VERSION {
+            return None;
+        }
+        let start = Self::from_be_bytes([cidr.addr[0], cidr.addr[1], cidr.addr[2], cidr.addr[3]]);
+        let host_mask = match cidr.prefix_len {
+            0 => Self::MAX,
+            32 => 0,
+            p => !0 >> p,
+        };
+        Some((start, start | host_mask))
+    }
+
+    fn checked_next(self) -> Option<Self> {
+        self.checked_add(1)
+    }
+
+    fn to_ip_bytes(self) -> [u8; 16] {
+        let mut buf = [0u8; 16];
+        buf[..4].copy_from_slice(&self.to_be_bytes());
+        buf
+    }
+}
+
+impl IpSpaceAddr for u128 {
+    const IP_VERSION: u8 = 6;
+    const ZERO: Self = 0;
+    const MAX: Self = Self::MAX;
+
+    fn cidr_range(cidr: &Cidr) -> Option<(Self, Self)> {
+        if cidr.ip_version != Self::IP_VERSION {
+            return None;
+        }
+        let start = Self::from_be_bytes(cidr.addr);
+        let host_mask = match cidr.prefix_len {
+            0 => Self::MAX,
+            128 => 0,
+            p => !0 >> p,
+        };
+        Some((start, start | host_mask))
+    }
+
+    fn checked_next(self) -> Option<Self> {
+        self.checked_add(1)
+    }
+
+    fn to_ip_bytes(self) -> [u8; 16] {
+        self.to_be_bytes()
+    }
+}
+
 #[derive(Clone)]
-struct RuleSpaceV4 {
+struct RuleSpace<A: IpSpaceAddr> {
     rule_idx: usize,
-    src: Vec<(u32, u32)>,
-    dst: Vec<(u32, u32)>,
+    src: Vec<(A, A)>,
+    dst: Vec<(A, A)>,
     protos: [u64; 4],
     ports: Vec<(u16, u16)>,
 }
 
-impl RuleSpaceV4 {
+impl<A: IpSpaceAddr> RuleSpace<A> {
     fn from_rule(rule: &CompiledRule) -> Option<Self> {
-        let src = cidrs_to_ranges_v4(&rule.src_cidrs);
-        let dst = cidrs_to_ranges_v4(&rule.dst_cidrs);
+        let src = cidrs_to_ranges(&rule.src_cidrs);
+        let dst = cidrs_to_ranges(&rule.dst_cidrs);
         if src.is_empty() || dst.is_empty() {
             return None;
         }
@@ -170,47 +236,7 @@ impl RuleSpaceV4 {
             && ranges_intersect(&self.dst, &other.dst)
     }
 
-    fn matches(&self, src: u32, dst: u32, proto: u8, port: u16) -> bool {
-        mask_contains(self.protos, proto)
-            && range_contains(&self.ports, port)
-            && range_contains(&self.src, src)
-            && range_contains(&self.dst, dst)
-    }
-}
-
-#[derive(Clone)]
-struct RuleSpaceV6 {
-    rule_idx: usize,
-    src: Vec<(u128, u128)>,
-    dst: Vec<(u128, u128)>,
-    protos: [u64; 4],
-    ports: Vec<(u16, u16)>,
-}
-
-impl RuleSpaceV6 {
-    fn from_rule(rule: &CompiledRule) -> Option<Self> {
-        let src = cidrs_to_ranges_v6(&rule.src_cidrs);
-        let dst = cidrs_to_ranges_v6(&rule.dst_cidrs);
-        if src.is_empty() || dst.is_empty() {
-            return None;
-        }
-        Some(Self {
-            rule_idx: rule.index,
-            src,
-            dst,
-            protos: protos_to_mask(&rule.ip_protos),
-            ports: ports_to_ranges(&rule.dst_ports),
-        })
-    }
-
-    fn intersects(&self, other: &Self) -> bool {
-        mask_intersects(self.protos, other.protos)
-            && ranges_intersect(&self.ports, &other.ports)
-            && ranges_intersect(&self.src, &other.src)
-            && ranges_intersect(&self.dst, &other.dst)
-    }
-
-    fn matches(&self, src: u128, dst: u128, proto: u8, port: u16) -> bool {
+    fn matches(&self, src: A, dst: A, proto: u8, port: u16) -> bool {
         mask_contains(self.protos, proto)
             && range_contains(&self.ports, port)
             && range_contains(&self.src, src)
@@ -226,10 +252,10 @@ impl PolicySnapshot {
 
     /// Runs full static analysis (unreachable/shadowed rules plus wildcard count) on this snapshot.
     pub fn analyze(&self) -> PolicyAnalysis {
-        let spaces_v4: Vec<Option<RuleSpaceV4>> =
-            self.rules.iter().map(RuleSpaceV4::from_rule).collect();
-        let spaces_v6: Vec<Option<RuleSpaceV6>> =
-            self.rules.iter().map(RuleSpaceV6::from_rule).collect();
+        let spaces_v4: Vec<Option<RuleSpace<u32>>> =
+            self.rules.iter().map(RuleSpace::from_rule).collect();
+        let spaces_v6: Vec<Option<RuleSpace<u128>>> =
+            self.rules.iter().map(RuleSpace::from_rule).collect();
 
         let mut shadowed = Vec::new();
         let mut truncated = false;
@@ -260,7 +286,7 @@ impl PolicySnapshot {
             let mut hit_budget = false;
 
             if let Some(target_v4) = &spaces_v4[idx] {
-                let earlier_v4: Vec<&RuleSpaceV4> = self.rules[..idx]
+                let earlier_v4: Vec<&RuleSpace<u32>> = self.rules[..idx]
                     .iter()
                     .enumerate()
                     .filter(|&(_, cand)| {
@@ -269,7 +295,7 @@ impl PolicySnapshot {
                     .filter_map(|(j, _)| spaces_v4[j].as_ref())
                     .filter(|sp| sp.intersects(target_v4))
                     .collect();
-                match check_covered_v4(target_v4, &earlier_v4, &mut cells_checked) {
+                match check_covered(target_v4, &earlier_v4, &mut cells_checked) {
                     CoverOutcome::Covered(used) => blockers.extend(used),
                     CoverOutcome::Uncovered => reachable = true,
                     CoverOutcome::BudgetExceeded => hit_budget = true,
@@ -280,7 +306,7 @@ impl PolicySnapshot {
                 && !hit_budget
                 && let Some(target_v6) = &spaces_v6[idx]
             {
-                let earlier_v6: Vec<&RuleSpaceV6> = self.rules[..idx]
+                let earlier_v6: Vec<&RuleSpace<u128>> = self.rules[..idx]
                     .iter()
                     .enumerate()
                     .filter(|&(_, cand)| {
@@ -289,7 +315,7 @@ impl PolicySnapshot {
                     .filter_map(|(j, _)| spaces_v6[j].as_ref())
                     .filter(|sp| sp.intersects(target_v6))
                     .collect();
-                match check_covered_v6(target_v6, &earlier_v6, &mut cells_checked) {
+                match check_covered(target_v6, &earlier_v6, &mut cells_checked) {
                     CoverOutcome::Covered(used) => blockers.extend(used),
                     CoverOutcome::Uncovered => reachable = true,
                     CoverOutcome::BudgetExceeded => hit_budget = true,
@@ -329,119 +355,56 @@ impl PolicySnapshot {
     pub fn verify_invariant(&self, inv: &PolicyInvariant) -> InvariantResult {
         let mut cells_checked = 0usize;
 
-        let src_v4 = cidrs_to_ranges_v4(&inv.src_cidrs);
-        let dst_v4 = cidrs_to_ranges_v4(&inv.dst_cidrs);
-        if !src_v4.is_empty() && !dst_v4.is_empty() {
-            let target = RuleSpaceV4 {
-                rule_idx: usize::MAX,
-                src: src_v4,
-                dst: dst_v4,
-                protos: protos_to_mask(&inv.ip_protos),
-                ports: ports_to_ranges(&inv.dst_ports),
-            };
-            let matching: Vec<RuleSpaceV4> = self
-                .rules
-                .iter()
-                .filter(|r| !is_const_false(r, &self.arena))
-                .filter_map(RuleSpaceV4::from_rule)
-                .filter(|sp| sp.intersects(&target))
-                .collect();
-            let res = verify_invariant_v4(
-                self,
-                &target,
-                &matching,
-                inv.expectation,
-                &mut cells_checked,
-            );
-            if !matches!(res, InvariantResult::Proven) {
-                return res;
-            }
+        let res_v4 = self.verify_invariant_family::<u32>(inv, &mut cells_checked);
+        if !matches!(res_v4, InvariantResult::Proven) {
+            return res_v4;
         }
+        self.verify_invariant_family::<u128>(inv, &mut cells_checked)
+    }
 
-        let src_v6 = cidrs_to_ranges_v6(&inv.src_cidrs);
-        let dst_v6 = cidrs_to_ranges_v6(&inv.dst_cidrs);
-        if !src_v6.is_empty() && !dst_v6.is_empty() {
-            let target = RuleSpaceV6 {
-                rule_idx: usize::MAX,
-                src: src_v6,
-                dst: dst_v6,
-                protos: protos_to_mask(&inv.ip_protos),
-                ports: ports_to_ranges(&inv.dst_ports),
-            };
-            let matching: Vec<RuleSpaceV6> = self
-                .rules
-                .iter()
-                .filter(|r| !is_const_false(r, &self.arena))
-                .filter_map(RuleSpaceV6::from_rule)
-                .filter(|sp| sp.intersects(&target))
-                .collect();
-            return verify_invariant_v6(
-                self,
-                &target,
-                &matching,
-                inv.expectation,
-                &mut cells_checked,
-            );
+    fn verify_invariant_family<A: IpSpaceAddr>(
+        &self,
+        inv: &PolicyInvariant,
+        cells_checked: &mut usize,
+    ) -> InvariantResult {
+        let src = cidrs_to_ranges::<A>(&inv.src_cidrs);
+        let dst = cidrs_to_ranges::<A>(&inv.dst_cidrs);
+        if src.is_empty() || dst.is_empty() {
+            return InvariantResult::Proven;
         }
-
-        InvariantResult::Proven
+        let target = RuleSpace {
+            rule_idx: usize::MAX,
+            src,
+            dst,
+            protos: protos_to_mask(&inv.ip_protos),
+            ports: ports_to_ranges(&inv.dst_ports),
+        };
+        let matching: Vec<RuleSpace<A>> = self
+            .rules
+            .iter()
+            .filter(|r| !is_const_false(r, &self.arena))
+            .filter_map(RuleSpace::from_rule)
+            .filter(|sp| sp.intersects(&target))
+            .collect();
+        verify_invariant_space(self, &target, &matching, inv.expectation, cells_checked)
     }
 }
 
-fn check_covered_v4(
-    target: &RuleSpaceV4,
-    earlier: &[&RuleSpaceV4],
+fn check_covered<A: IpSpaceAddr>(
+    target: &RuleSpace<A>,
+    earlier: &[&RuleSpace<A>],
     cells_checked: &mut usize,
 ) -> CoverOutcome {
     if earlier.is_empty() {
         return CoverOutcome::Uncovered;
     }
-    let src_others: Vec<&[(u32, u32)]> = earlier.iter().map(|sp| sp.src.as_slice()).collect();
-    let dst_others: Vec<&[(u32, u32)]> = earlier.iter().map(|sp| sp.dst.as_slice()).collect();
+    let src_others: Vec<&[(A, A)]> = earlier.iter().map(|sp| sp.src.as_slice()).collect();
+    let dst_others: Vec<&[(A, A)]> = earlier.iter().map(|sp| sp.dst.as_slice()).collect();
     let port_others: Vec<&[(u16, u16)]> = earlier.iter().map(|sp| sp.ports.as_slice()).collect();
     let proto_masks: Vec<[u64; 4]> = earlier.iter().map(|sp| sp.protos).collect();
 
-    let src_reps = atomic_reps(&target.src, &src_others, |v| v.checked_add(1));
-    let dst_reps = atomic_reps(&target.dst, &dst_others, |v| v.checked_add(1));
-    let port_reps = atomic_reps(&target.ports, &port_others, |v| v.checked_add(1));
-    let proto_reps = proto_class_reps(target.protos, &proto_masks);
-
-    let mut used = BTreeSet::new();
-    for &src in &src_reps {
-        for &dst in &dst_reps {
-            for &proto in &proto_reps {
-                for &port in &port_reps {
-                    *cells_checked += 1;
-                    if *cells_checked > MAX_VERIFICATION_CELLS {
-                        return CoverOutcome::BudgetExceeded;
-                    }
-                    if let Some(hit) = earlier.iter().find(|sp| sp.matches(src, dst, proto, port)) {
-                        used.insert(hit.rule_idx);
-                    } else {
-                        return CoverOutcome::Uncovered;
-                    }
-                }
-            }
-        }
-    }
-    CoverOutcome::Covered(used)
-}
-
-fn check_covered_v6(
-    target: &RuleSpaceV6,
-    earlier: &[&RuleSpaceV6],
-    cells_checked: &mut usize,
-) -> CoverOutcome {
-    if earlier.is_empty() {
-        return CoverOutcome::Uncovered;
-    }
-    let src_others: Vec<&[(u128, u128)]> = earlier.iter().map(|sp| sp.src.as_slice()).collect();
-    let dst_others: Vec<&[(u128, u128)]> = earlier.iter().map(|sp| sp.dst.as_slice()).collect();
-    let port_others: Vec<&[(u16, u16)]> = earlier.iter().map(|sp| sp.ports.as_slice()).collect();
-    let proto_masks: Vec<[u64; 4]> = earlier.iter().map(|sp| sp.protos).collect();
-
-    let src_reps = atomic_reps(&target.src, &src_others, |v| v.checked_add(1));
-    let dst_reps = atomic_reps(&target.dst, &dst_others, |v| v.checked_add(1));
+    let src_reps = atomic_reps(&target.src, &src_others, A::checked_next);
+    let dst_reps = atomic_reps(&target.dst, &dst_others, A::checked_next);
     let port_reps = atomic_reps(&target.ports, &port_others, |v| v.checked_add(1));
     let proto_reps = proto_class_reps(target.protos, &proto_masks);
 
@@ -505,75 +468,20 @@ fn check_cell_invariant(
     }
 }
 
-fn verify_invariant_v4(
+fn verify_invariant_space<A: IpSpaceAddr>(
     snapshot: &PolicySnapshot,
-    target: &RuleSpaceV4,
-    matching: &[RuleSpaceV4],
+    target: &RuleSpace<A>,
+    matching: &[RuleSpace<A>],
     expectation: InvariantExpectation,
     cells_checked: &mut usize,
 ) -> InvariantResult {
-    let src_others: Vec<&[(u32, u32)]> = matching.iter().map(|sp| sp.src.as_slice()).collect();
-    let dst_others: Vec<&[(u32, u32)]> = matching.iter().map(|sp| sp.dst.as_slice()).collect();
+    let src_others: Vec<&[(A, A)]> = matching.iter().map(|sp| sp.src.as_slice()).collect();
+    let dst_others: Vec<&[(A, A)]> = matching.iter().map(|sp| sp.dst.as_slice()).collect();
     let port_others: Vec<&[(u16, u16)]> = matching.iter().map(|sp| sp.ports.as_slice()).collect();
     let proto_masks: Vec<[u64; 4]> = matching.iter().map(|sp| sp.protos).collect();
 
-    let src_reps = atomic_reps(&target.src, &src_others, |v| v.checked_add(1));
-    let dst_reps = atomic_reps(&target.dst, &dst_others, |v| v.checked_add(1));
-    let port_reps = atomic_reps(&target.ports, &port_others, |v| v.checked_add(1));
-    let proto_reps = proto_class_reps(target.protos, &proto_masks);
-
-    for &src in &src_reps {
-        for &dst in &dst_reps {
-            for &proto in &proto_reps {
-                for &port in &port_reps {
-                    *cells_checked += 1;
-                    if *cells_checked > MAX_VERIFICATION_CELLS {
-                        return InvariantResult::BudgetExceeded {
-                            cells_checked: *cells_checked,
-                        };
-                    }
-                    let hits = matching
-                        .iter()
-                        .filter(|sp| sp.matches(src, dst, proto, port))
-                        .map(|sp| sp.rule_idx);
-                    if let Some((matched_rule_id, conditional)) =
-                        check_cell_invariant(snapshot, hits, expectation)
-                    {
-                        let mut src_ip = [0u8; 16];
-                        let mut dst_ip = [0u8; 16];
-                        src_ip[..4].copy_from_slice(&src.to_be_bytes());
-                        dst_ip[..4].copy_from_slice(&dst.to_be_bytes());
-                        return InvariantResult::Violated(PolicyCounterexample {
-                            ip_version: 4,
-                            src_ip,
-                            dst_ip,
-                            ip_proto: proto,
-                            dst_port: port,
-                            matched_rule_id,
-                            conditional,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    InvariantResult::Proven
-}
-
-fn verify_invariant_v6(
-    snapshot: &PolicySnapshot,
-    target: &RuleSpaceV6,
-    matching: &[RuleSpaceV6],
-    expectation: InvariantExpectation,
-    cells_checked: &mut usize,
-) -> InvariantResult {
-    let src_others: Vec<&[(u128, u128)]> = matching.iter().map(|sp| sp.src.as_slice()).collect();
-    let dst_others: Vec<&[(u128, u128)]> = matching.iter().map(|sp| sp.dst.as_slice()).collect();
-    let port_others: Vec<&[(u16, u16)]> = matching.iter().map(|sp| sp.ports.as_slice()).collect();
-    let proto_masks: Vec<[u64; 4]> = matching.iter().map(|sp| sp.protos).collect();
-
-    let src_reps = atomic_reps(&target.src, &src_others, |v| v.checked_add(1));
-    let dst_reps = atomic_reps(&target.dst, &dst_others, |v| v.checked_add(1));
+    let src_reps = atomic_reps(&target.src, &src_others, A::checked_next);
+    let dst_reps = atomic_reps(&target.dst, &dst_others, A::checked_next);
     let port_reps = atomic_reps(&target.ports, &port_others, |v| v.checked_add(1));
     let proto_reps = proto_class_reps(target.protos, &proto_masks);
 
@@ -595,9 +503,9 @@ fn verify_invariant_v6(
                         check_cell_invariant(snapshot, hits, expectation)
                     {
                         return InvariantResult::Violated(PolicyCounterexample {
-                            ip_version: 6,
-                            src_ip: src.to_be_bytes(),
-                            dst_ip: dst.to_be_bytes(),
+                            ip_version: A::IP_VERSION,
+                            src_ip: src.to_ip_bytes(),
+                            dst_ip: dst.to_ip_bytes(),
                             ip_proto: proto,
                             dst_port: port,
                             matched_rule_id,
@@ -777,48 +685,12 @@ fn str_list_eq(arena: &ExprArena, ra: std::ops::Range<usize>, rb: std::ops::Rang
         .all(|(ia, ib)| arena.str_pool[ia.clone()] == arena.str_pool[ib.clone()])
 }
 
-fn cidrs_to_ranges_v4(cidrs: &[Cidr]) -> Vec<(u32, u32)> {
+fn cidrs_to_ranges<A: IpSpaceAddr>(cidrs: &[Cidr]) -> Vec<(A, A)> {
     if cidrs.is_empty() {
-        return vec![(0, u32::MAX)];
+        return vec![(A::ZERO, A::MAX)];
     }
-    let mut raw = Vec::new();
-    for cidr in cidrs {
-        if cidr.ip_version != 4 {
-            continue;
-        }
-        let start = u32::from_be_bytes([cidr.addr[0], cidr.addr[1], cidr.addr[2], cidr.addr[3]]);
-        let host_mask = if cidr.prefix_len == 0 {
-            u32::MAX
-        } else if cidr.prefix_len == 32 {
-            0
-        } else {
-            !0u32 >> cidr.prefix_len
-        };
-        raw.push((start, start | host_mask));
-    }
-    merge_ranges(raw, |v| v.checked_add(1))
-}
-
-fn cidrs_to_ranges_v6(cidrs: &[Cidr]) -> Vec<(u128, u128)> {
-    if cidrs.is_empty() {
-        return vec![(0, u128::MAX)];
-    }
-    let mut raw = Vec::new();
-    for cidr in cidrs {
-        if cidr.ip_version != 6 {
-            continue;
-        }
-        let start = u128::from_be_bytes(cidr.addr);
-        let host_mask = if cidr.prefix_len == 0 {
-            u128::MAX
-        } else if cidr.prefix_len == 128 {
-            0
-        } else {
-            !0u128 >> cidr.prefix_len
-        };
-        raw.push((start, start | host_mask));
-    }
-    merge_ranges(raw, |v| v.checked_add(1))
+    let raw: Vec<(A, A)> = cidrs.iter().filter_map(A::cidr_range).collect();
+    merge_ranges(raw, A::checked_next)
 }
 
 fn ports_to_ranges(ports: &[(u16, u16)]) -> Vec<(u16, u16)> {
@@ -880,10 +752,12 @@ fn atomic_reps<T: Ord + Copy>(
     let mut reps = Vec::new();
     for &(t_start, t_end) in target {
         reps.push(t_start);
-        for &cut in &cuts {
-            if cut > t_start && cut <= t_end {
-                reps.push(cut);
+        let first_after = cuts.partition_point(|&c| c <= t_start);
+        for &cut in &cuts[first_after..] {
+            if cut > t_end {
+                break;
             }
+            reps.push(cut);
         }
     }
     reps

@@ -4,7 +4,7 @@ use crate::RuleAction;
 use crate::RuleMode;
 use crate::compiler::PolicySnapshot;
 use crate::index::PacketMeta;
-use crate::ir::{CmpOp, ExprNode, FactView, FieldId, StrOp};
+use crate::ir::{ExprNode, FactView, FieldId, StrOp};
 
 /// Fixed evaluation stack capacity (zero recursion, zero heap allocation).
 ///
@@ -232,7 +232,7 @@ impl PolicySnapshot {
             ExprNode::BoolLit(b) => *b,
             ExprNode::CmpBool { field, eq } => view.get_bool(*field) == *eq,
             ExprNode::CmpU64 { field, op, value } => {
-                cmp_u64(read_u64(*field, meta, view), *op, *value)
+                op.eval_u64(read_u64(*field, meta, view), *value)
             }
             ExprNode::InU64List { field, range } => {
                 let actual = read_u64(*field, meta, view);
@@ -312,18 +312,6 @@ fn read_ip<V: FactView>(field: FieldId, meta: &PacketMeta, view: &V) -> ([u8; 16
         FieldId::SrcIp => (meta.src_ip, meta.ip_version),
         FieldId::DstIp => (meta.dst_ip, meta.ip_version),
         other => view.get_ip(other),
-    }
-}
-
-#[inline]
-const fn cmp_u64(lhs: u64, op: CmpOp, rhs: u64) -> bool {
-    match op {
-        CmpOp::Eq => lhs == rhs,
-        CmpOp::Ne => lhs != rhs,
-        CmpOp::Lt => lhs < rhs,
-        CmpOp::Le => lhs <= rhs,
-        CmpOp::Gt => lhs > rhs,
-        CmpOp::Ge => lhs >= rhs,
     }
 }
 
