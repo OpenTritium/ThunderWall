@@ -32,9 +32,26 @@ use thunderwall_io::{IoError, PacketIo};
 use thunderwall_policy::{LiveDataSetStore, PacketMeta, PolicySnapshot, RuleAction, RuleMode};
 
 use eval::{
-    evaluate_packet, expected_ack_for, packet_meta_from_parsed, peer_confirms_allow,
-    record_flow_decision, release_stage2_slot_parts, tracked_outcome, tunnel_identity_hash,
+    EvalCtx, EvalInput, evaluate_packet, expected_ack_for, packet_meta_from_parsed,
+    peer_confirms_allow, record_flow_decision, release_stage2_slot_parts, tracked_outcome,
+    tunnel_identity_hash,
 };
+
+macro_rules! eval_ctx {
+    ($self:expr, $now:expr) => {
+        EvalCtx {
+            policy: &$self.policy,
+            datasets: &$self.datasets,
+            eager_tls_fingerprints: $self.eager_tls_fingerprints,
+            eager_fet_telemetry: $self.eager_fet_telemetry,
+            eager_quic: &mut $self.eager_quic,
+            dns_cache: &$self.dns_cache,
+            tls_scratch: &mut $self.tls_scratch,
+            plugin_dispatcher: $self.plugin_dispatcher.as_deref_mut(),
+            now_sec: $now,
+        }
+    };
+}
 use pending_dns::{PendingDnsKey, PendingDnsTable};
 use quic::{UdpQuicCtx, peer_confirms_quic_allow};
 use types::{
@@ -377,7 +394,6 @@ impl InspectionPipeline {
             // Do not read or mutate the cached FlowSlab entry owned by a different outer tunnel
             // context (or untunneled flow); evaluate this frame statelessly without L0 offload.
             let is_tcp = pkt.ip_proto == IP_PROTO_TCP;
-            let is_syn_no_payload = is_tcp && pkt.l4_payload.is_empty();
             let pre_ja4t = if is_tcp
                 && (pkt.tcp_flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN
                 && (self.policy.all_needed_facts() & FACT_JA4T) != 0
@@ -386,30 +402,28 @@ impl InspectionPipeline {
             } else {
                 None
             };
-            let _ = evaluate_packet(
-                &self.policy,
-                &self.datasets,
-                self.eager_tls_fingerprints,
-                self.eager_fet_telemetry,
-                &mut self.eager_quic,
-                &self.dns_cache,
-                &mut self.tls_scratch,
-                None,
-                self.plugin_dispatcher.as_deref_mut(),
-                None,
-                &pkt,
-                &meta,
-                pkt.l4_payload,
-                is_tcp,
-                false,
-                false,
-                is_syn_no_payload,
-                None,
-                pre_ja4t,
-                None,
-                now,
-                report,
-            );
+            let input = if is_tcp {
+                if pkt.l4_payload.is_empty() {
+                    EvalInput::TcpNoPayload {
+                        flow_slot: None,
+                        ja4t: pre_ja4t,
+                    }
+                } else {
+                    EvalInput::TcpStream {
+                        payload: pkt.l4_payload,
+                        flow_slot: None,
+                        overlap: false,
+                        truncated: false,
+                        ja4t: pre_ja4t,
+                    }
+                }
+            } else {
+                EvalInput::OtherL3 {
+                    payload: pkt.l4_payload,
+                }
+            };
+            let mut ctx = eval_ctx!(self, now);
+            let _ = evaluate_packet(&mut ctx, &pkt, &meta, input, report);
             let enforced_drop = report
                 .decisions
                 .get(decisions_before..)
@@ -434,28 +448,14 @@ impl InspectionPipeline {
         } else if pkt.ip_proto == IP_PROTO_TCP {
             self.process_tcp(&pkt, &meta, cur_tunnel_hash, now, report)
         } else {
+            let mut ctx = eval_ctx!(self, now);
             let _ = evaluate_packet(
-                &self.policy,
-                &self.datasets,
-                self.eager_tls_fingerprints,
-                self.eager_fet_telemetry,
-                &mut self.eager_quic,
-                &self.dns_cache,
-                &mut self.tls_scratch,
-                None,
-                self.plugin_dispatcher.as_deref_mut(),
-                None,
+                &mut ctx,
                 &pkt,
                 &meta,
-                pkt.l4_payload,
-                false,
-                false,
-                false,
-                false,
-                None,
-                None,
-                None,
-                now,
+                EvalInput::OtherL3 {
+                    payload: pkt.l4_payload,
+                },
                 report,
             );
             (None, false)
@@ -555,28 +555,17 @@ impl InspectionPipeline {
             evicted_slots: [None; 2],
             evicted_len: 0,
         };
+        let mut ctx = eval_ctx!(self, now_sec);
         let eval = evaluate_packet(
-            &self.policy,
-            &self.datasets,
-            self.eager_tls_fingerprints,
-            self.eager_fet_telemetry,
-            &mut self.eager_quic,
-            &self.dns_cache,
-            &mut self.tls_scratch,
-            Some(&mut quic_ctx),
-            self.plugin_dispatcher.as_deref_mut(),
-            None,
+            &mut ctx,
             pkt,
             meta,
-            pkt.l4_payload,
-            false,
-            false,
-            false,
-            false,
-            None,
-            None,
-            Some((short_hdr, migrated_entry.as_ref())),
-            now_sec,
+            EvalInput::UdpQuic {
+                payload: pkt.l4_payload,
+                quic_ctx: &mut quic_ctx,
+                is_short_header: short_hdr,
+                migrated: migrated_entry.as_ref(),
+            },
             report,
         );
         let stateless_drop = quic_ctx.apply_eval(pkt.flow_key, now_sec, &eval, report);
@@ -619,28 +608,15 @@ impl InspectionPipeline {
                 }
             }
         }
+        let mut ctx = eval_ctx!(self, now_sec);
         let _ = evaluate_packet(
-            &self.policy,
-            &self.datasets,
-            self.eager_tls_fingerprints,
-            self.eager_fet_telemetry,
-            &mut self.eager_quic,
-            &self.dns_cache,
-            &mut self.tls_scratch,
-            None,
-            self.plugin_dispatcher.as_deref_mut(),
-            None,
+            &mut ctx,
             pkt,
             meta,
-            pkt.l4_payload,
-            false,
-            false,
-            false,
-            false,
-            Some(&dns),
-            None,
-            None,
-            now_sec,
+            EvalInput::UdpDns {
+                payload: pkt.l4_payload,
+                dns: &dns,
+            },
             report,
         );
     }
@@ -858,28 +834,18 @@ impl InspectionPipeline {
         let Some(new_idx) = self.stage2.alloc() else {
             // Stage2Slab exhausted: fail-closed immediately without buffering.
             report.reasm_pool_exhausted += 1;
+            let mut ctx = eval_ctx!(self, now_sec);
             let EvalResult::Decided { decision, .. } = evaluate_packet(
-                &self.policy,
-                &self.datasets,
-                self.eager_tls_fingerprints,
-                self.eager_fet_telemetry,
-                &mut self.eager_quic,
-                &self.dns_cache,
-                &mut self.tls_scratch,
-                None,
-                self.plugin_dispatcher.as_deref_mut(),
-                Some(flow_idx.as_usize()),
+                &mut ctx,
                 pkt,
                 meta,
-                pkt.l4_payload,
-                true,
-                false,
-                true,
-                false,
-                None,
-                self.flow_ja4t[flow_idx.as_usize()],
-                None,
-                now_sec,
+                EvalInput::TcpStream {
+                    payload: pkt.l4_payload,
+                    flow_slot: Some(flow_idx.as_usize()),
+                    overlap: false,
+                    truncated: true,
+                    ja4t: self.flow_ja4t[flow_idx.as_usize()],
+                },
                 report,
             ) else {
                 panic!("truncated evaluation must always emit a decision");
@@ -952,28 +918,15 @@ impl InspectionPipeline {
                 if let Some(entry) = self.flows.get_by_idx_mut(flow_idx) {
                     entry.meta.ja4t_hash = ja4t.map_or(0, |j| j.hash);
                 }
+                let mut ctx = eval_ctx!(self, now_sec);
                 let outcome = evaluate_packet(
-                    &self.policy,
-                    &self.datasets,
-                    self.eager_tls_fingerprints,
-                    self.eager_fet_telemetry,
-                    &mut self.eager_quic,
-                    &self.dns_cache,
-                    &mut self.tls_scratch,
-                    None,
-                    self.plugin_dispatcher.as_deref_mut(),
-                    Some(flow_idx.as_usize()),
+                    &mut ctx,
                     pkt,
                     meta,
-                    pkt.l4_payload,
-                    true,
-                    false,
-                    false,
-                    true,
-                    None,
-                    ja4t,
-                    None,
-                    now_sec,
+                    EvalInput::TcpNoPayload {
+                        flow_slot: Some(flow_idx.as_usize()),
+                        ja4t,
+                    },
                     report,
                 );
                 if let EvalResult::Decided { decision, .. } = outcome {
@@ -1051,28 +1004,18 @@ impl InspectionPipeline {
             &self.scratch[..copied]
         };
 
+        let mut ctx = eval_ctx!(self, now_sec);
         let outcome = evaluate_packet(
-            &self.policy,
-            &self.datasets,
-            self.eager_tls_fingerprints,
-            self.eager_fet_telemetry,
-            &mut self.eager_quic,
-            &self.dns_cache,
-            &mut self.tls_scratch,
-            None,
-            self.plugin_dispatcher.as_deref_mut(),
-            Some(flow_idx.as_usize()),
+            &mut ctx,
             pkt,
             meta,
-            eval_payload,
-            true,
-            overlap,
-            truncated,
-            false,
-            None,
-            self.flow_ja4t[flow_idx.as_usize()],
-            None,
-            now_sec,
+            EvalInput::TcpStream {
+                payload: eval_payload,
+                flow_slot: Some(flow_idx.as_usize()),
+                overlap,
+                truncated,
+                ja4t: self.flow_ja4t[flow_idx.as_usize()],
+            },
             report,
         );
 
@@ -1129,28 +1072,15 @@ impl InspectionPipeline {
             return (None, true);
         }
         let decisions_before = report.decisions.len();
+        let mut ctx = eval_ctx!(self, now_sec);
         let eval = evaluate_packet(
-            &self.policy,
-            &self.datasets,
-            self.eager_tls_fingerprints,
-            self.eager_fet_telemetry,
-            &mut self.eager_quic,
-            &self.dns_cache,
-            &mut self.tls_scratch,
-            None,
-            self.plugin_dispatcher.as_deref_mut(),
-            None,
+            &mut ctx,
             pkt,
             meta,
-            pkt.l4_payload,
-            true,
-            false,
-            false,
-            true,
-            None,
-            None,
-            None,
-            now_sec,
+            EvalInput::TcpNoPayload {
+                flow_slot: None,
+                ja4t: None,
+            },
             report,
         );
         if matches!(
