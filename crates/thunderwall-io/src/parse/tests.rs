@@ -1407,3 +1407,193 @@ fn parse_ip_packet_handles_v4_v6_partial_l4_csum_and_errors() {
     assert_eq!(parsed_v6.ip_version, 6);
     assert_eq!(parsed_v6.dst_port, 53);
 }
+
+fn build_ipv4_tcp_raw(
+    ip_opts: &[u8],
+    data_offset_lo: u8,
+    tcp_flags: u8,
+    tcp_opts: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    assert_eq!(ip_opts.len() % 4, 0);
+    assert_eq!(tcp_opts.len() % 4, 0);
+    let src = [10, 0, 0, 1];
+    let dst = [93, 184, 216, 34];
+    let tcp_hdr_len = 20 + tcp_opts.len();
+    let mut seg = Vec::with_capacity(tcp_hdr_len + payload.len());
+    seg.extend_from_slice(&40000u16.to_be_bytes());
+    seg.extend_from_slice(&443u16.to_be_bytes());
+    seg.extend_from_slice(&1u32.to_be_bytes());
+    seg.extend_from_slice(&1u32.to_be_bytes());
+    seg.push((((tcp_hdr_len / 4) as u8) << 4) | (data_offset_lo & 0x0F));
+    seg.push(tcp_flags);
+    seg.extend_from_slice(&65535u16.to_be_bytes());
+    seg.extend_from_slice(&[0, 0, 0, 0]);
+    seg.extend_from_slice(tcp_opts);
+    seg.extend_from_slice(payload);
+    let pseudo = ipv4_pseudo_sum(src, dst, IP_PROTO_TCP, seg.len() as u16);
+    let csum = ones_complement_checksum(pseudo, &seg);
+    seg[16..18].copy_from_slice(&csum.to_be_bytes());
+
+    let mut frame = build_eth_header(&[], ETH_TYPE_IPV4);
+    frame.extend_from_slice(&build_ipv4_header(
+        src,
+        dst,
+        IP_PROTO_TCP,
+        ip_opts,
+        0,
+        seg.len() as u16,
+    ));
+    frame.extend_from_slice(&seg);
+    frame
+}
+
+#[test]
+fn normalization_ipv4_options_source_route_and_malformed() {
+    // Valid NOP + EOOL padding.
+    let f_ok = build_ipv4_tcp_raw(&[1, 1, 0, 0], 0, TCP_SYN, &[], &[]);
+    let ParsedFrame::Ip(p_ok) = parse_frame(&f_ok).unwrap() else {
+        panic!("expected ip");
+    };
+    assert_eq!(p_ok.norm_flags, 0);
+
+    // LSRR (0x83, len=7) and SSRR (0x89, len=7) with trailing EOOL.
+    let f_lsrr = build_ipv4_tcp_raw(&[0x83, 7, 4, 1, 2, 3, 4, 0], 0, TCP_SYN, &[], &[]);
+    let ParsedFrame::Ip(p_lsrr) = parse_frame(&f_lsrr).unwrap() else {
+        panic!("expected ip");
+    };
+    assert_ne!(p_lsrr.norm_flags & NORM_IPV4_SOURCE_ROUTE, 0);
+
+    let f_strict = build_ipv4_tcp_raw(&[0x89, 7, 4, 1, 2, 3, 4, 0], 0, TCP_SYN, &[], &[]);
+    let ParsedFrame::Ip(p_strict) = parse_frame(&f_strict).unwrap() else {
+        panic!("expected ip");
+    };
+    assert_ne!(p_strict.norm_flags & NORM_IPV4_SOURCE_ROUTE, 0);
+
+    // Malformed TLV lengths: len=1 and len overflowing option slice.
+    let f_short = build_ipv4_tcp_raw(&[0x07, 1, 0, 0], 0, TCP_SYN, &[], &[]);
+    let ParsedFrame::Ip(p_short) = parse_frame(&f_short).unwrap() else {
+        panic!("expected ip");
+    };
+    assert_ne!(p_short.norm_flags & NORM_IPV4_MALFORMED_OPTS, 0);
+
+    let f_over = build_ipv4_tcp_raw(&[0x07, 8, 0, 0], 0, TCP_SYN, &[], &[]);
+    let ParsedFrame::Ip(p_over) = parse_frame(&f_over).unwrap() else {
+        panic!("expected ip");
+    };
+    assert_ne!(p_over.norm_flags & NORM_IPV4_MALFORMED_OPTS, 0);
+}
+
+#[test]
+fn normalization_tcp_reserved_bits_flags_and_options() {
+    // Reserved bits 0x0E flagged; AccECN bit 0x01 and RFC 3168 SYN|ECE|CWR (0xC2) preserved.
+    for bit in [0x02u8, 0x04, 0x08] {
+        let f = build_ipv4_tcp_raw(&[], bit, TCP_ACK, &[], &[]);
+        let ParsedFrame::Ip(p) = parse_frame(&f).unwrap() else {
+            panic!("expected ip");
+        };
+        assert_ne!(p.norm_flags & NORM_TCP_RESERVED_BITS, 0, "bit=0x{bit:02x}");
+    }
+    let f_acc = build_ipv4_tcp_raw(&[], 0x01, 0xC2, &[], &[]);
+    let ParsedFrame::Ip(p_acc) = parse_frame(&f_acc).unwrap() else {
+        panic!("expected ip");
+    };
+    assert_eq!(p_acc.norm_flags, 0);
+
+    // Invalid flag combos: NULL, SYN|FIN, SYN|RST, FIN|RST, FIN without ACK, Xmas (FIN|PSH|URG).
+    let invalid = [
+        0x00u8,
+        TCP_SYN | TCP_FIN,
+        TCP_SYN | TCP_RST,
+        TCP_FIN | TCP_RST,
+        TCP_FIN,
+        TCP_FIN | TCP_PSH | TCP_URG,
+    ];
+    for flags in invalid {
+        let f = build_ipv4_tcp_raw(&[], 0, flags, &[], &[]);
+        let ParsedFrame::Ip(p) = parse_frame(&f).unwrap() else {
+            panic!("expected ip");
+        };
+        assert_ne!(
+            p.norm_flags & NORM_TCP_INVALID_FLAGS,
+            0,
+            "flags=0x{flags:02x}"
+        );
+    }
+
+    // Valid control combos stay clean.
+    for flags in [
+        TCP_SYN,
+        TCP_SYN | TCP_ACK,
+        TCP_ACK,
+        TCP_PSH | TCP_ACK,
+        TCP_FIN | TCP_ACK,
+        TCP_RST,
+        TCP_RST | TCP_ACK,
+        TCP_URG | TCP_ACK,
+        0x52, // SYN|ACK|ECE
+    ] {
+        let f = build_ipv4_tcp_raw(&[], 0, flags, &[], &[]);
+        let ParsedFrame::Ip(p) = parse_frame(&f).unwrap() else {
+            panic!("expected ip");
+        };
+        assert_eq!(p.norm_flags, 0, "flags=0x{flags:02x}");
+    }
+
+    // Valid TCP options: MSS(4) + SACKPerm(2) + NOP + WScale(3) + NOP + NOP + Timestamp(10) + EOL.
+    let valid_opts = [
+        2, 4, 0x05, 0xb4, 4, 2, 1, 3, 3, 7, 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0,
+    ];
+    let f_opts_ok = build_ipv4_tcp_raw(&[], 0, TCP_SYN, &valid_opts, &[]);
+    let ParsedFrame::Ip(p_opts_ok) = parse_frame(&f_opts_ok).unwrap() else {
+        panic!("expected ip");
+    };
+    assert_eq!(p_opts_ok.norm_flags, 0);
+
+    // Malformed TCP options: len=0, len overflow, and wrong MSS length (6).
+    for bad_opts in [
+        [2, 0, 0, 0].as_slice(),
+        [2, 8, 0, 0].as_slice(),
+        [2, 6, 0x05, 0xb4, 0, 0, 0, 0].as_slice(),
+    ] {
+        let f = build_ipv4_tcp_raw(&[], 0, TCP_SYN, bad_opts, &[]);
+        let ParsedFrame::Ip(p) = parse_frame(&f).unwrap() else {
+            panic!("expected ip");
+        };
+        assert_ne!(
+            p.norm_flags & NORM_TCP_MALFORMED_OPTS,
+            0,
+            "opts={bad_opts:?}"
+        );
+    }
+}
+
+#[test]
+fn normalization_propagates_outer_tunnel_ipv4_lsrr() {
+    let inner_tcp = build_tcp_segment(
+        ipv4_pseudo_sum([10, 1, 0, 1], [10, 2, 0, 2], IP_PROTO_TCP, 20),
+        12345,
+        80,
+        (1, 1),
+        TCP_ACK,
+        &[],
+        &[],
+    );
+    let inner_ip = build_ipv4_pkt([10, 1, 0, 1], [10, 2, 0, 2], IP_PROTO_TCP, &inner_tcp);
+    let outer_hdr = build_ipv4_header(
+        [192, 0, 2, 1],
+        [192, 0, 2, 2],
+        IP_PROTO_IPIP,
+        &[0x83, 7, 4, 1, 2, 3, 4, 0],
+        0,
+        inner_ip.len() as u16,
+    );
+    let mut frame = build_eth_header(&[], ETH_TYPE_IPV4);
+    frame.extend_from_slice(&outer_hdr);
+    frame.extend_from_slice(&inner_ip);
+    let ParsedFrame::Ip(p) = parse_frame(&frame).unwrap() else {
+        panic!("expected ip");
+    };
+    assert_eq!(p.tunnel.depth, 1);
+    assert_ne!(p.norm_flags & NORM_IPV4_SOURCE_ROUTE, 0);
+}

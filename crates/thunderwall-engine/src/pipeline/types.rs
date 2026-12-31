@@ -25,6 +25,7 @@ pub const DEFAULT_STAGE2_REASM_TIMEOUT_SEC: u32 = 2;
 
 /// Configuration for [`InspectionPipeline`].
 #[derive(Clone, Debug)]
+#[expect(clippy::struct_excessive_bools)]
 pub struct PipelineConfig {
     /// Fixed capacity of `FlowSlab` (128B `FlowEntry` records).
     pub flow_capacity: usize,
@@ -56,6 +57,12 @@ pub struct PipelineConfig {
     pub quic_cid_ttl_sec: u32,
     /// Independent timeout (seconds) for undecided `Stage2` TCP/QUIC reassembly slots (`0` disables).
     pub stage2_reasm_timeout_sec: u32,
+    /// When `true` (default), drop unambiguous L3/L4 normalization anomalies before any slab or DPI state mutation.
+    pub strict_normalization: bool,
+    /// Minimum `IPv4` TTL / `IPv6` Hop Limit accepted on non-fragmented TCP segments with payload (`0` disables).
+    pub min_tcp_payload_ttl: u8,
+    /// When `true`, drop TCP `SYN` segments carrying payload (e.g., TFO). Defaults to `false`.
+    pub drop_syn_with_payload: bool,
 }
 
 impl Default for PipelineConfig {
@@ -74,6 +81,9 @@ impl Default for PipelineConfig {
             quic_cid_capacity: DEFAULT_QUIC_CID_CAPACITY,
             quic_cid_ttl_sec: DEFAULT_QUIC_CID_TTL_SEC,
             stage2_reasm_timeout_sec: DEFAULT_STAGE2_REASM_TIMEOUT_SEC,
+            strict_normalization: true,
+            min_tcp_payload_ttl: 2,
+            drop_syn_with_payload: false,
         }
     }
 }
@@ -186,6 +196,8 @@ pub struct PipelineReport {
     pub arp_frames: u64,
     pub dropped_malformed: u64,
     pub dropped_bad_csum: u64,
+    /// Packets rejected by strict L3/L4 traffic normalization before any slab/DPI mutation.
+    pub dropped_normalized: u64,
     pub ip_fragments: u64,
     pub pending_segments: u64,
     pub reasm_pool_exhausted: u64,

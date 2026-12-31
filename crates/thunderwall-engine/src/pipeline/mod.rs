@@ -26,8 +26,8 @@ use thunderwall_dpi::{
     AppPluginDispatcher, DnsCache, DnsEntry, FlowIdx, Stage2Idx, parsers::tls::TlsScratch,
 };
 use thunderwall_io::parse::{
-    IP_PROTO_TCP, IP_PROTO_UDP, ParsedFrame, ParsedIp, TCP_ACK, TCP_RST, TCP_SYN, parse_frame,
-    parse_ip_packet_with_l4_csum,
+    IP_PROTO_TCP, IP_PROTO_UDP, NORM_STRICT_REJECT_MASK, ParsedFrame, ParsedIp, TCP_ACK, TCP_RST,
+    TCP_SYN, parse_frame, parse_ip_packet_with_l4_csum,
 };
 use thunderwall_io::{IoError, PacketIo};
 use thunderwall_policy::{LiveDataSetStore, PacketMeta, PolicySnapshot, RuleAction, RuleMode};
@@ -67,11 +67,15 @@ pub use types::{
 };
 
 /// Single-worker L1 packet inspection pipeline.
+#[expect(clippy::struct_excessive_bools)]
 pub struct InspectionPipeline {
     policy: PolicySnapshot,
     datasets: Arc<LiveDataSetStore>,
     eager_tls_fingerprints: bool,
     eager_fet_telemetry: bool,
+    strict_normalization: bool,
+    min_tcp_payload_ttl: u8,
+    drop_syn_with_payload: bool,
     eager_quic: QuicCryptoReasm,
     quic_cids: QuicCidTable,
     flows: FlowSlab,
@@ -134,6 +138,9 @@ impl InspectionPipeline {
             datasets: Arc::new(LiveDataSetStore::default()),
             eager_tls_fingerprints: config.eager_tls_fingerprints,
             eager_fet_telemetry: config.eager_fet_telemetry,
+            strict_normalization: config.strict_normalization,
+            min_tcp_payload_ttl: config.min_tcp_payload_ttl,
+            drop_syn_with_payload: config.drop_syn_with_payload,
             eager_quic: QuicCryptoReasm::new(),
             quic_cids: QuicCidTable::new(config.quic_cid_capacity, config.quic_cid_ttl_sec),
             flows,
@@ -452,6 +459,16 @@ impl InspectionPipeline {
         self.process_parsed_ip(pkt, now_sec, report)
     }
 
+    fn should_drop_normalized(&self, pkt: &ParsedIp<'_>) -> bool {
+        (pkt.norm_flags & NORM_STRICT_REJECT_MASK) != 0
+            || (self.min_tcp_payload_ttl > 0
+                && !pkt.is_fragment
+                && pkt.ip_proto == IP_PROTO_TCP
+                && !pkt.l4_payload.is_empty()
+                && pkt.hop_limit < self.min_tcp_payload_ttl)
+            || (self.drop_syn_with_payload && pkt.syn_with_payload)
+    }
+
     #[expect(clippy::too_many_lines)]
     fn process_parsed_ip(
         &mut self,
@@ -462,6 +479,10 @@ impl InspectionPipeline {
         // Drop desync / bad-checksum decoys before any DPI or AllowFlowMap insertion.
         if !pkt.csum_valid {
             report.dropped_bad_csum += 1;
+            return PacketOutcome::drop();
+        }
+        if self.strict_normalization && self.should_drop_normalized(&pkt) {
+            report.dropped_normalized += 1;
             return PacketOutcome::drop();
         }
         if pkt.is_fragment {

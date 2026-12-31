@@ -2106,3 +2106,217 @@ fn inspect_ip_packet_mirrors_frame_verdicts_and_partial_l4_csum() {
     );
     assert_eq!(rep.dropped_bad_csum, dropped_hdr + 1);
 }
+
+fn custom_tcp_frame(
+    addrs: ([u8; 4], [u8; 4]),
+    ports: (u16, u16),
+    ttl: u8,
+    ip_opts: &[u8],
+    tcp_hdr: (u8, u8, &[u8]),
+    payload: &[u8],
+) -> Vec<u8> {
+    let (src, dst) = addrs;
+    let (data_offset_lo, flags, tcp_opts) = tcp_hdr;
+    assert_eq!(ip_opts.len() % 4, 0);
+    assert_eq!(tcp_opts.len() % 4, 0);
+    let (sp, dp) = ports;
+    let tcp_hdr_len = 20 + tcp_opts.len();
+    let mut tcp = vec![0u8; tcp_hdr_len + payload.len()];
+    tcp[0..2].copy_from_slice(&sp.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dp.to_be_bytes());
+    tcp[4..8].copy_from_slice(&1u32.to_be_bytes());
+    tcp[8..12].copy_from_slice(&1u32.to_be_bytes());
+    tcp[12] = (((tcp_hdr_len / 4) as u8) << 4) | (data_offset_lo & 0x0F);
+    tcp[13] = flags;
+    tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+    tcp[20..tcp_hdr_len].copy_from_slice(tcp_opts);
+    tcp[tcp_hdr_len..].copy_from_slice(payload);
+    let mut pseudo = Vec::new();
+    pseudo.extend_from_slice(&src);
+    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&[0, 6]);
+    pseudo.extend_from_slice(&(tcp.len() as u16).to_be_bytes());
+    pseudo.extend_from_slice(&tcp);
+    let tcp_csum = internet_checksum(&pseudo);
+    tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+
+    let ip_hdr_len = 20 + ip_opts.len();
+    let ip_len = ip_hdr_len + tcp.len();
+    let mut ip = vec![0u8; ip_hdr_len];
+    ip[0] = 0x40 | ((ip_hdr_len / 4) as u8);
+    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+    ip[8] = ttl;
+    ip[9] = 6;
+    ip[12..16].copy_from_slice(&src);
+    ip[16..20].copy_from_slice(&dst);
+    ip[20..ip_hdr_len].copy_from_slice(ip_opts);
+    let ip_csum = internet_checksum(&ip);
+    ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    let mut f = Vec::with_capacity(14 + ip_len);
+    f.extend_from_slice(&[0xaa; 6]);
+    f.extend_from_slice(&[0xbb; 6]);
+    f.extend_from_slice(&0x0800u16.to_be_bytes());
+    f.extend_from_slice(&ip);
+    f.extend_from_slice(&tcp);
+    f
+}
+
+#[test]
+fn strict_normalization_blocks_low_ttl_decoy_and_anomalies_without_poisoning_slabs() {
+    let deny = spec(
+        "deny-sni",
+        443,
+        6,
+        r#"tls.sni == "blocked.example""#,
+        RuleMode::Enforce,
+    );
+    let mut p = pipeline(&[deny]);
+    let mut rep = PipelineReport::default();
+
+    // 1. Low-TTL fake allowed ClientHello decoy must drop before FlowSlab/ReasmSlab allocation,
+    //    then the real TTL=64 blocked ClientHello at seq=1 must still be blocked by deny-sni.
+    let decoy = custom_tcp_frame(
+        (CLIENT, SERVER),
+        (53001, 443),
+        1,
+        &[],
+        (0, 0x18, &[]),
+        &client_hello_record("allowed.example"),
+    );
+    let real = custom_tcp_frame(
+        (CLIENT, SERVER),
+        (53001, 443),
+        64,
+        &[],
+        (0, 0x18, &[]),
+        &client_hello_record("blocked.example"),
+    );
+    assert_eq!(
+        p.inspect_frame(&decoy, 10, &mut rep).verdict,
+        PacketVerdict::Drop
+    );
+    assert_eq!(rep.dropped_normalized, 1);
+    assert_eq!(p.active_flows(), 0);
+    assert_eq!(p.active_stage2_slots(), 0);
+    let real_out = p.inspect_frame(&real, 10, &mut rep);
+    assert_eq!(real_out.verdict, PacketVerdict::Drop);
+    assert_eq!(real_out.offload.unwrap().action, RuleAction::Drop);
+
+    // 2. Bare TTL=1 TCP SYN (empty payload, e.g., tcptraceroute) is NOT dropped.
+    let syn_ttl1 = custom_tcp_frame((CLIENT, SERVER), (53002, 443), 1, &[], (0, 0x02, &[]), &[]);
+    assert_eq!(
+        p.inspect_frame(&syn_ttl1, 10, &mut rep).verdict,
+        PacketVerdict::Forward
+    );
+    assert_eq!(rep.dropped_normalized, 1);
+
+    // 3. Invalid flags (SYN|FIN, Xmas), reserved bit 0x02, malformed TCP option, and IPv4 LSRR.
+    let anomalies = [
+        custom_tcp_frame((CLIENT, SERVER), (53003, 443), 64, &[], (0, 0x03, &[]), &[]),
+        custom_tcp_frame((CLIENT, SERVER), (53004, 443), 64, &[], (0, 0x29, &[]), &[]),
+        custom_tcp_frame(
+            (CLIENT, SERVER),
+            (53005, 443),
+            64,
+            &[],
+            (0x02, 0x10, &[]),
+            &[],
+        ),
+        custom_tcp_frame(
+            (CLIENT, SERVER),
+            (53006, 443),
+            64,
+            &[],
+            (0, 0x02, &[2, 6, 0, 0]),
+            &[],
+        ),
+        custom_tcp_frame(
+            (CLIENT, SERVER),
+            (53007, 443),
+            64,
+            &[0x83, 7, 4, 1, 2, 3, 4, 0],
+            (0, 0x10, &[]),
+            &[],
+        ),
+    ];
+    let flows_before = p.active_flows();
+    for (idx, frame) in anomalies.iter().enumerate() {
+        assert_eq!(
+            p.inspect_frame(frame, 10, &mut rep).verdict,
+            PacketVerdict::Drop,
+            "anomaly idx={idx}"
+        );
+    }
+    assert_eq!(rep.dropped_normalized, 1 + anomalies.len() as u64);
+    assert_eq!(p.active_flows(), flows_before);
+
+    // 4. AccECN bit 0x01 and RFC 3168 SYN|ECE|CWR (0xC2) pass normalization cleanly.
+    let accecn = custom_tcp_frame(
+        (CLIENT, SERVER),
+        (53008, 443),
+        64,
+        &[],
+        (0x01, 0xC2, &[]),
+        &[],
+    );
+    assert_eq!(
+        p.inspect_frame(&accecn, 10, &mut rep).verdict,
+        PacketVerdict::Forward
+    );
+    assert_eq!(rep.dropped_normalized, 1 + anomalies.len() as u64);
+}
+
+#[test]
+fn strict_normalization_tfo_and_disable_knobs() {
+    let allow_all = PolicyCompiler::compile(&[], RuleAction::Allow).expect("compile");
+    let tfo = custom_tcp_frame(
+        (CLIENT, SERVER),
+        (53010, 443),
+        64,
+        &[],
+        (0, 0x02, &[]),
+        b"hi",
+    );
+
+    // Default: drop_syn_with_payload is false, so TFO passes normalization.
+    let mut p_default = InspectionPipeline::new(allow_all.clone(), &PipelineConfig::default());
+    let mut rep_default = PipelineReport::default();
+    assert_eq!(
+        p_default.inspect_frame(&tfo, 10, &mut rep_default).verdict,
+        PacketVerdict::Forward
+    );
+    assert_eq!(rep_default.dropped_normalized, 0);
+
+    // Opt-in drop_syn_with_payload rejects TFO SYN+payload.
+    let mut p_drop_tfo = InspectionPipeline::new(
+        allow_all.clone(),
+        &PipelineConfig {
+            drop_syn_with_payload: true,
+            ..PipelineConfig::default()
+        },
+    );
+    let mut rep_tfo = PipelineReport::default();
+    assert_eq!(
+        p_drop_tfo.inspect_frame(&tfo, 10, &mut rep_tfo).verdict,
+        PacketVerdict::Drop
+    );
+    assert_eq!(rep_tfo.dropped_normalized, 1);
+
+    // strict_normalization = false bypasses all normalization checks (including invalid flags).
+    let syn_fin = custom_tcp_frame((CLIENT, SERVER), (53011, 443), 64, &[], (0, 0x03, &[]), &[]);
+    let mut p_off = InspectionPipeline::new(
+        allow_all,
+        &PipelineConfig {
+            strict_normalization: false,
+            drop_syn_with_payload: true,
+            ..PipelineConfig::default()
+        },
+    );
+    let mut rep_off = PipelineReport::default();
+    assert_eq!(
+        p_off.inspect_frame(&syn_fin, 10, &mut rep_off).verdict,
+        PacketVerdict::Forward
+    );
+    assert_eq!(rep_off.dropped_normalized, 0);
+}

@@ -449,6 +449,40 @@ fn inject_tls_chaos(
     }
 }
 
+fn inject_normalization_decoy(
+    rng: &mut SplitMix64,
+    p: &mut InspectionPipeline,
+    client: [u8; 4],
+    server: [u8; 4],
+    sport: u16,
+    now_sec: u32,
+    report: &mut PipelineReport,
+) {
+    // Inject invalid flags or TTL=1 desync decoys; strict normalization must drop
+    // them without leaking FlowSlab / Stage2Slab / ReasmSlab slots.
+    let decoy = if rng.range(2) == 0 {
+        build_tcp_frame(client, server, (sport, 443), 1, 0, 0x03, &[])
+    } else {
+        let mut f = build_tcp_frame(
+            client,
+            server,
+            (sport, 443),
+            1,
+            1,
+            0x18,
+            &client_hello_record("allowed.example"),
+        );
+        f[14 + 8] = 1;
+        f[14 + 10] = 0;
+        f[14 + 11] = 0;
+        let ip_csum = internet_checksum(&f[14..34]);
+        f[14 + 10..14 + 12].copy_from_slice(&ip_csum.to_be_bytes());
+        f
+    };
+    let out = p.inspect_frame(&decoy, now_sec, report);
+    assert_eq!(out.verdict, PacketVerdict::Drop);
+}
+
 fn inject_chaos_event(
     rng: &mut SplitMix64,
     p: &mut InspectionPipeline,
@@ -460,7 +494,7 @@ fn inject_chaos_event(
     let server = [93, 184, 216, 1 + (rng.range(4) as u8)];
     let sport = 40_000 + (rng.range(24) as u16);
 
-    match rng.range(10) {
+    match rng.range(11) {
         0..=2 => inject_tls_chaos(rng, p, client, server, sport, *now_sec, report),
         3 => {
             let banner = b"SSH-2.0-OpenSSH_9.9\r\n";
@@ -530,6 +564,7 @@ fn inject_chaos_event(
                 .expect("patch dataset");
             p.replace_datasets(Arc::new(ds));
         }
+        9 => inject_normalization_decoy(rng, p, client, server, sport, *now_sec, report),
         _ => {
             let _ = p.reap_expired_flows(*now_sec, 10, 8);
         }

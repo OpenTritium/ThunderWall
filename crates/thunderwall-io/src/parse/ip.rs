@@ -6,7 +6,8 @@ use super::l4::{L4Info, ones_complement_valid, parse_l4, sum_bytes};
 use super::{
     ETH_TYPE_IPV4, ETH_TYPE_IPV6, ETH_TYPE_TEB, IP_PROTO_AH, IP_PROTO_DSTOPT, IP_PROTO_FRAGMENT,
     IP_PROTO_GRE, IP_PROTO_HOPOPT, IP_PROTO_IPIP, IP_PROTO_IPV6_ENCAP, IP_PROTO_ROUTING,
-    MAX_IPV6_EXT_HEADERS, MAX_TUNNEL_LAYERS, ParseError, ParsedIp, TunnelMeta, parse_eth_header,
+    MAX_IPV6_EXT_HEADERS, MAX_TUNNEL_LAYERS, NORM_IPV4_MALFORMED_OPTS, NORM_IPV4_SOURCE_ROUTE,
+    ParseError, ParsedIp, TunnelMeta, parse_eth_header,
 };
 
 struct IpLayer<'a> {
@@ -18,6 +19,7 @@ struct IpLayer<'a> {
     frag_offset: u16,
     more_fragments: bool,
     hdr_csum_valid: bool,
+    norm_flags: u16,
     payload: &'a [u8],
 }
 
@@ -31,6 +33,7 @@ pub(super) fn parse_ip_bounded(
 ) -> Result<ParsedIp<'_>, ParseError> {
     let mut tunnel = TunnelMeta::default();
     let mut outer_csum_valid = true;
+    let mut outer_norm_flags = 0u16;
 
     loop {
         let layer = match ethertype {
@@ -49,6 +52,7 @@ pub(super) fn parse_ip_bounded(
                 return Err(ParseError::TooManyTunnels);
             }
             outer_csum_valid &= layer.hdr_csum_valid;
+            outer_norm_flags |= layer.norm_flags;
             let (outer_src_ip, outer_dst_ip) = layer.addrs.as_ipv6_bytes();
             let (next_mac, next_vlan, next_et, next_payload, gre_key, has_gre_key) = match layer
                 .ip_proto
@@ -119,6 +123,7 @@ pub(super) fn parse_ip_bounded(
                 ack: 0,
                 syn_with_payload: false,
                 csum_valid: true,
+                norm_flags: 0,
                 l4_payload: layer.payload,
             }
         } else {
@@ -163,6 +168,7 @@ pub(super) fn parse_ip_bounded(
             csum_valid: outer_csum_valid
                 && layer.hdr_csum_valid
                 && (trust_l4_csum || l4.csum_valid),
+            norm_flags: outer_norm_flags | layer.norm_flags | l4.norm_flags,
             tunnel,
             l4_payload: l4.l4_payload,
         });
@@ -278,6 +284,7 @@ fn parse_ipv4_layer(ip: &[u8]) -> Result<IpLayer<'_>, ParseError> {
     }
 
     let hdr_csum_valid = ones_complement_valid(0, &ip[..ihl_len]);
+    let norm_flags = validate_ipv4_options(&ip[20..ihl_len]);
     let flags_frag = u16::from_be_bytes([ip[6], ip[7]]);
     let more_fragments = (flags_frag & 0x2000) != 0;
     let frag_offset = (flags_frag & 0x1FFF) * 8;
@@ -297,8 +304,38 @@ fn parse_ipv4_layer(ip: &[u8]) -> Result<IpLayer<'_>, ParseError> {
         frag_offset,
         more_fragments,
         hdr_csum_valid,
+        norm_flags,
         payload: &ip[ihl_len..total_len_usize],
     })
+}
+
+fn validate_ipv4_options(opts: &[u8]) -> u16 {
+    let mut flags = 0u16;
+    let mut pos = 0usize;
+    while pos < opts.len() {
+        let kind = opts[pos];
+        if kind == 0 {
+            break;
+        }
+        if kind == 1 {
+            pos += 1;
+            continue;
+        }
+        if pos + 1 >= opts.len() {
+            flags |= NORM_IPV4_MALFORMED_OPTS;
+            break;
+        }
+        let len = usize::from(opts[pos + 1]);
+        if len < 2 || pos + len > opts.len() {
+            flags |= NORM_IPV4_MALFORMED_OPTS;
+            break;
+        }
+        if kind == 0x83 || kind == 0x89 {
+            flags |= NORM_IPV4_SOURCE_ROUTE;
+        }
+        pos += len;
+    }
+    flags
 }
 
 fn parse_ipv6_layer(ip: &[u8]) -> Result<IpLayer<'_>, ParseError> {
@@ -336,6 +373,7 @@ fn parse_ipv6_layer(ip: &[u8]) -> Result<IpLayer<'_>, ParseError> {
         frag_offset: ext.frag_offset,
         more_fragments: ext.more_fragments,
         hdr_csum_valid: true,
+        norm_flags: 0,
         payload: ext.rest,
     })
 }

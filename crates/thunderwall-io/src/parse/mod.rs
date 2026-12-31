@@ -59,6 +59,25 @@ pub const TCP_RST: u8 = 0x04;
 pub const TCP_PSH: u8 = 0x08;
 /// `TCP` ACK flag.
 pub const TCP_ACK: u8 = 0x10;
+/// `TCP` URG flag.
+pub const TCP_URG: u8 = 0x20;
+
+/// IPv4 options contain Loose or Strict Source Routing (`LSRR` `0x83` / `SSRR` `0x89`).
+pub const NORM_IPV4_SOURCE_ROUTE: u16 = 1 << 0;
+/// IPv4 options are truncated or contain an invalid TLV length.
+pub const NORM_IPV4_MALFORMED_OPTS: u16 = 1 << 1;
+/// TCP header reserved bits (`byte[12] & 0x0E`) are non-zero (preserves RFC 3540/9331 `0x01` `AccECN`).
+pub const NORM_TCP_RESERVED_BITS: u16 = 1 << 2;
+/// TCP control flags form an invalid or evasion combination.
+pub const NORM_TCP_INVALID_FLAGS: u16 = 1 << 3;
+/// TCP options are truncated, out-of-bounds, or violate fixed RFC option lengths.
+pub const NORM_TCP_MALFORMED_OPTS: u16 = 1 << 4;
+/// Bitmask of unambiguous L3/L4 normalization violations rejected in strict mode.
+pub const NORM_STRICT_REJECT_MASK: u16 = NORM_IPV4_SOURCE_ROUTE
+    | NORM_IPV4_MALFORMED_OPTS
+    | NORM_TCP_RESERVED_BITS
+    | NORM_TCP_INVALID_FLAGS
+    | NORM_TCP_MALFORMED_OPTS;
 
 /// Decoded Ethernet frame returned by [`parse_frame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +129,8 @@ pub struct ParsedIp<'a> {
     /// For fragmented packets with `MF == 1` or `frag_offset > 0`, L4 checksum cannot be
     /// verified per fragment so `csum_valid` reflects the L3 header check only.
     pub csum_valid: bool,
+    /// Bitmask of `NORM_*` L3/L4 normalization anomalies observed across outer and inner layers.
+    pub norm_flags: u16,
     pub tunnel: TunnelMeta,
     pub l4_payload: &'a [u8],
 }

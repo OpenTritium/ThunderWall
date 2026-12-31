@@ -1,7 +1,10 @@
 //! L4 (`TCP`/`UDP`) parsing and Internet checksum validation.
 
 use super::ip::IpAddrPair;
-use super::{IP_PROTO_TCP, IP_PROTO_UDP, ParseError, TCP_SYN};
+use super::{
+    IP_PROTO_TCP, IP_PROTO_UDP, NORM_TCP_INVALID_FLAGS, NORM_TCP_MALFORMED_OPTS,
+    NORM_TCP_RESERVED_BITS, ParseError, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, TCP_URG,
+};
 
 pub(super) struct L4Info<'a> {
     pub(super) src_port: u16,
@@ -13,6 +16,7 @@ pub(super) struct L4Info<'a> {
     pub(super) ack: u32,
     pub(super) syn_with_payload: bool,
     pub(super) csum_valid: bool,
+    pub(super) norm_flags: u16,
     pub(super) l4_payload: &'a [u8],
 }
 
@@ -35,6 +39,7 @@ pub(super) fn parse_l4<'a>(
             ack: 0,
             syn_with_payload: false,
             csum_valid: true,
+            norm_flags: 0,
             l4_payload: payload,
         }),
     }
@@ -66,6 +71,7 @@ fn parse_tcp<'a>(
     let tcp_options = &payload[20..data_offset];
     let l4_payload = &payload[data_offset..];
     let syn_with_payload = (tcp_flags & TCP_SYN) != 0 && !l4_payload.is_empty();
+    let norm_flags = validate_tcp_norm(payload[12], tcp_flags, tcp_options);
 
     let csum_valid = if skip_l4_csum {
         true
@@ -84,8 +90,54 @@ fn parse_tcp<'a>(
         ack,
         syn_with_payload,
         csum_valid,
+        norm_flags,
         l4_payload,
     })
+}
+
+fn validate_tcp_norm(data_offset_byte: u8, tcp_flags: u8, tcp_options: &[u8]) -> u16 {
+    let mut flags = 0u16;
+    // RFC 3540 / RFC 9331 preserve bit 0x01 (NS/AccECN); only 0x0E are strictly reserved.
+    if (data_offset_byte & 0x0E) != 0 {
+        flags |= NORM_TCP_RESERVED_BITS;
+    }
+
+    let null_flags = tcp_flags.trailing_zeros() >= 6;
+    let syn_fin = (tcp_flags & (TCP_SYN | TCP_FIN)) == (TCP_SYN | TCP_FIN);
+    let syn_rst = (tcp_flags & (TCP_SYN | TCP_RST)) == (TCP_SYN | TCP_RST);
+    let fin_rst = (tcp_flags & (TCP_FIN | TCP_RST)) == (TCP_FIN | TCP_RST);
+    let fin_no_ack = (tcp_flags & TCP_FIN) != 0 && (tcp_flags & TCP_ACK) == 0;
+    let urg_no_ack = (tcp_flags & TCP_URG) != 0 && (tcp_flags & TCP_ACK) == 0;
+    if null_flags || syn_fin || syn_rst || fin_rst || fin_no_ack || urg_no_ack {
+        flags |= NORM_TCP_INVALID_FLAGS;
+    }
+
+    let mut pos = 0usize;
+    while pos < tcp_options.len() {
+        let kind = tcp_options[pos];
+        if kind == 0 {
+            break;
+        }
+        if kind == 1 {
+            pos += 1;
+            continue;
+        }
+        if pos + 1 >= tcp_options.len() {
+            flags |= NORM_TCP_MALFORMED_OPTS;
+            break;
+        }
+        let len = usize::from(tcp_options[pos + 1]);
+        let bad_fixed = (kind == 2 && len != 4)
+            || (kind == 3 && len != 3)
+            || (kind == 4 && len != 2)
+            || (kind == 8 && len != 10);
+        if len < 2 || pos + len > tcp_options.len() || bad_fixed {
+            flags |= NORM_TCP_MALFORMED_OPTS;
+            break;
+        }
+        pos += len;
+    }
+    flags
 }
 
 fn parse_udp<'a>(
@@ -128,6 +180,7 @@ fn parse_udp<'a>(
         ack: 0,
         syn_with_payload: false,
         csum_valid,
+        norm_flags: 0,
         l4_payload: &udp_pkt[8..],
     })
 }

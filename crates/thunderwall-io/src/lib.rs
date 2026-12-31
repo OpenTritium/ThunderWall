@@ -22,8 +22,9 @@ pub use afxdp_abi::{
 };
 pub use nfqueue_abi::{NetlinkEvent, NfqueueConfig, NfqueueConfigError, NfqueuePacket};
 pub use parse::{
-    ArpInfo, ParseError, ParsedFrame, ParsedIp, TunnelMeta, parse_frame, parse_ip_packet,
-    parse_ip_packet_with_l4_csum,
+    ArpInfo, NORM_IPV4_MALFORMED_OPTS, NORM_IPV4_SOURCE_ROUTE, NORM_STRICT_REJECT_MASK,
+    NORM_TCP_INVALID_FLAGS, NORM_TCP_MALFORMED_OPTS, NORM_TCP_RESERVED_BITS, ParseError,
+    ParsedFrame, ParsedIp, TunnelMeta, parse_frame, parse_ip_packet, parse_ip_packet_with_l4_csum,
 };
 pub use pcap::{PcapByteOrder, PcapIo, PcapTimestampUnit, PcapWriter, write_pcap};
 pub use poller::{AdaptivePoller, PollAction};
