@@ -6,123 +6,94 @@
 //! - `tw-wasm-pack verify --dir <DIR> [--fuel <N>] [--max-mem-kib <K>]`
 
 use std::collections::BTreeSet;
-use std::env;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use thunderwall_dpi::sha256;
+use clap::{Args, Parser, Subcommand};
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
 use thunderwall_wasm::{PluginFilter, SandboxConfig, WasmPluginRuntime};
 
 const DEFAULT_FUEL: u64 = 50_000;
 const DEFAULT_MAX_MEM_KIB: usize = 256;
+const MIN_MAX_MEM_KIB: usize = 64;
 const MANIFEST_NAME: &str = "manifest.sha256";
 
+#[derive(Debug, Parser)]
+#[command(
+    name = "tw-wasm-pack",
+    about = "Precompile and verify ThunderWall Tier B zero-import Wasm plugins"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Args)]
+struct RuntimeArgs {
+    /// Per-call fuel quota (must be >= 1).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_FUEL,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    fuel: u64,
+    /// Linear memory limit in KiB (must be >= 64).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_MEM_KIB,
+        value_parser = parse_max_mem_kib
+    )]
+    max_mem_kib: usize,
+}
+
+impl RuntimeArgs {
+    fn max_mem_bytes(&self) -> Result<usize, String> {
+        self.max_mem_kib
+            .checked_mul(1024)
+            .ok_or_else(|| "--max-mem-kib overflow".to_owned())
+    }
+}
+
+#[derive(Debug, Subcommand)]
 enum Command {
+    /// Compile `.wat`/`.wasm` plugins into AOT `.cwasm` artifacts and `manifest.sha256`.
     Build {
+        #[arg(long)]
         input_dir: PathBuf,
+        #[arg(long)]
         out_dir: PathBuf,
-        fuel: u64,
-        max_mem_bytes: usize,
+        #[command(flatten)]
+        runtime: RuntimeArgs,
+        #[arg(long)]
         emit_wasm: bool,
     },
+    /// Verify `manifest.sha256` digests and deserialize/instantiate every `.cwasm` artifact.
     Verify {
+        #[arg(long)]
         dir: PathBuf,
-        fuel: u64,
-        max_mem_bytes: usize,
+        #[command(flatten)]
+        runtime: RuntimeArgs,
     },
 }
 
-fn parse_u64_flag(val: Option<String>, flag: &str) -> Result<u64, String> {
-    let raw = val.ok_or_else(|| format!("missing value for {flag}"))?;
-    let parsed = raw
-        .parse::<u64>()
-        .map_err(|err| format!("invalid {flag} value {raw:?}: {err}"))?;
-    if parsed == 0 {
-        return Err(format!("{flag} must be > 0"));
-    }
-    Ok(parsed)
-}
-
-fn parse_max_mem_flag(val: Option<String>) -> Result<usize, String> {
-    let raw = val.ok_or_else(|| "missing value for --max-mem-kib".to_owned())?;
+fn parse_max_mem_kib(raw: &str) -> Result<usize, String> {
     let kib = raw
         .parse::<usize>()
         .map_err(|err| format!("invalid --max-mem-kib value {raw:?}: {err}"))?;
-    if kib < 64 {
-        return Err("--max-mem-kib must be >= 64".to_owned());
+    if kib < MIN_MAX_MEM_KIB {
+        return Err(format!("--max-mem-kib must be >= {MIN_MAX_MEM_KIB}"));
     }
     kib.checked_mul(1024)
-        .ok_or_else(|| "--max-mem-kib overflow".to_owned())
+        .ok_or_else(|| "--max-mem-kib overflow".to_owned())?;
+    Ok(kib)
 }
 
-fn parse_args(args: &[String]) -> Result<Command, String> {
-    let Some((sub, rest)) = args.split_first() else {
-        return Err(usage().to_owned());
-    };
-    let mut it = rest.iter().cloned();
-    let mut fuel = DEFAULT_FUEL;
-    let mut max_mem_bytes = DEFAULT_MAX_MEM_KIB * 1024;
-
-    match sub.as_str() {
-        "build" => {
-            let mut input_dir: Option<PathBuf> = None;
-            let mut out_dir: Option<PathBuf> = None;
-            let mut emit_wasm = false;
-            while let Some(arg) = it.next() {
-                match arg.as_str() {
-                    "--input-dir" => {
-                        input_dir = Some(PathBuf::from(
-                            it.next().ok_or("missing value for --input-dir")?,
-                        ));
-                    }
-                    "--out-dir" => {
-                        out_dir = Some(PathBuf::from(
-                            it.next().ok_or("missing value for --out-dir")?,
-                        ));
-                    }
-                    "--fuel" => fuel = parse_u64_flag(it.next(), "--fuel")?,
-                    "--max-mem-kib" => max_mem_bytes = parse_max_mem_flag(it.next())?,
-                    "--emit-wasm" => emit_wasm = true,
-                    other => return Err(format!("unknown flag for build: {other}\n{}", usage())),
-                }
-            }
-            let input_dir = input_dir.ok_or("build requires --input-dir <DIR>")?;
-            let out_dir = out_dir.ok_or("build requires --out-dir <DIR>")?;
-            Ok(Command::Build {
-                input_dir,
-                out_dir,
-                fuel,
-                max_mem_bytes,
-                emit_wasm,
-            })
-        }
-        "verify" => {
-            let mut dir: Option<PathBuf> = None;
-            while let Some(arg) = it.next() {
-                match arg.as_str() {
-                    "--dir" => {
-                        dir = Some(PathBuf::from(it.next().ok_or("missing value for --dir")?));
-                    }
-                    "--fuel" => fuel = parse_u64_flag(it.next(), "--fuel")?,
-                    "--max-mem-kib" => max_mem_bytes = parse_max_mem_flag(it.next())?,
-                    other => return Err(format!("unknown flag for verify: {other}\n{}", usage())),
-                }
-            }
-            let dir = dir.ok_or("verify requires --dir <DIR>")?;
-            Ok(Command::Verify {
-                dir,
-                fuel,
-                max_mem_bytes,
-            })
-        }
-        other => Err(format!("unknown subcommand {other:?}\n{}", usage())),
-    }
-}
-
-const fn usage() -> &'static str {
-    "usage:\n  tw-wasm-pack build --input-dir <DIR> --out-dir <DIR> [--fuel <N>] [--max-mem-kib <K>] [--emit-wasm]\n  tw-wasm-pack verify --dir <DIR> [--fuel <N>] [--max-mem-kib <K>]"
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -134,16 +105,28 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    let file_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("invalid output path {}", dest.display()))?;
-    let tmp = dest.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes).map_err(|err| format!("write {}: {err}", tmp.display()))?;
-    fs::rename(&tmp, dest).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename {} -> {}: {err}", tmp.display(), dest.display())
-    })
+    if dest.file_name().is_none() {
+        return Err(format!("invalid output path {}", dest.display()));
+    }
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut tmp = NamedTempFile::new_in(parent)
+        .map_err(|err| format!("create temp file in {}: {err}", parent.display()))?;
+    tmp.write_all(bytes)
+        .map_err(|err| format!("write temp file for {}: {err}", dest.display()))?;
+    tmp.flush()
+        .map_err(|err| format!("flush temp file for {}: {err}", dest.display()))?;
+    tmp.persist(dest).map_err(|err| {
+        format!(
+            "persist {} -> {}: {}",
+            err.file.path().display(),
+            dest.display(),
+            err.error
+        )
+    })?;
+    Ok(())
 }
 
 fn run_build(
@@ -229,12 +212,11 @@ fn run_build(
         }
         let out_name = format!("{stem}.cwasm");
         write_atomic(&out_dir.join(&out_name), &cwasm)?;
-        let digest = sha256(&cwasm);
-        let _ = writeln!(manifest, "{}  {out_name}", hex_lower(&digest));
+        let digest_hex = hex_lower(&sha256_bytes(&cwasm));
+        let _ = writeln!(manifest, "{digest_hex}  {out_name}");
         println!(
-            "PACKED plugin={stem} file={out_name} bytes={} sha256={}",
-            cwasm.len(),
-            hex_lower(&digest)
+            "PACKED plugin={stem} file={out_name} bytes={} sha256={digest_hex}",
+            cwasm.len()
         );
     }
 
@@ -288,7 +270,7 @@ fn run_verify(dir: &Path, fuel: u64, max_mem_bytes: usize) -> Result<(), String>
         let artifact = dir.join(file_name);
         let bytes =
             fs::read(&artifact).map_err(|err| format!("read {}: {err}", artifact.display()))?;
-        let actual_hex = hex_lower(&sha256(&bytes));
+        let actual_hex = hex_lower(&sha256_bytes(&bytes));
         if actual_hex != expected_hex.to_ascii_lowercase() {
             return Err(format!(
                 "sha256 mismatch for {file_name}: expected {expected_hex}, got {actual_hex}"
@@ -321,26 +303,241 @@ fn run_verify(dir: &Path, fuel: u64, max_mem_bytes: usize) -> Result<(), String>
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let result = parse_args(&args).and_then(|cmd| match cmd {
+    let cli = Cli::parse();
+    let result = match cli.command {
         Command::Build {
             input_dir,
             out_dir,
-            fuel,
-            max_mem_bytes,
+            runtime,
             emit_wasm,
-        } => run_build(&input_dir, &out_dir, fuel, max_mem_bytes, emit_wasm),
-        Command::Verify {
-            dir,
-            fuel,
-            max_mem_bytes,
-        } => run_verify(&dir, fuel, max_mem_bytes),
-    });
+        } => runtime.max_mem_bytes().and_then(|max_mem_bytes| {
+            run_build(&input_dir, &out_dir, runtime.fuel, max_mem_bytes, emit_wasm)
+        }),
+        Command::Verify { dir, runtime } => runtime
+            .max_mem_bytes()
+            .and_then(|max_mem_bytes| run_verify(&dir, runtime.fuel, max_mem_bytes)),
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_build_defaults_and_overrides() {
+        let cli = Cli::try_parse_from([
+            "tw-wasm-pack",
+            "build",
+            "--input-dir",
+            "/in",
+            "--out-dir",
+            "/out",
+        ])
+        .expect("parse build defaults");
+        match cli.command {
+            Command::Build {
+                input_dir,
+                out_dir,
+                runtime,
+                emit_wasm,
+            } => {
+                assert_eq!(input_dir, PathBuf::from("/in"));
+                assert_eq!(out_dir, PathBuf::from("/out"));
+                assert_eq!(runtime.fuel, DEFAULT_FUEL);
+                assert_eq!(runtime.max_mem_kib, DEFAULT_MAX_MEM_KIB);
+                assert_eq!(
+                    runtime.max_mem_bytes().expect("bytes"),
+                    DEFAULT_MAX_MEM_KIB * 1024
+                );
+                assert!(!emit_wasm);
+            }
+            Command::Verify { .. } => panic!("expected build subcommand"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "tw-wasm-pack",
+            "build",
+            "--input-dir",
+            "/in",
+            "--out-dir",
+            "/out",
+            "--fuel",
+            "1234",
+            "--max-mem-kib",
+            "128",
+            "--emit-wasm",
+        ])
+        .expect("parse build overrides");
+        match cli.command {
+            Command::Build {
+                runtime, emit_wasm, ..
+            } => {
+                assert_eq!(runtime.fuel, 1234);
+                assert_eq!(runtime.max_mem_kib, 128);
+                assert_eq!(runtime.max_mem_bytes().expect("bytes"), 128 * 1024);
+                assert!(emit_wasm);
+            }
+            Command::Verify { .. } => panic!("expected build subcommand"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_verify_defaults_and_overrides() {
+        let cli = Cli::try_parse_from(["tw-wasm-pack", "verify", "--dir", "/bundle"])
+            .expect("parse verify defaults");
+        match cli.command {
+            Command::Verify { dir, runtime } => {
+                assert_eq!(dir, PathBuf::from("/bundle"));
+                assert_eq!(runtime.fuel, DEFAULT_FUEL);
+                assert_eq!(runtime.max_mem_kib, DEFAULT_MAX_MEM_KIB);
+            }
+            Command::Build { .. } => panic!("expected verify subcommand"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "tw-wasm-pack",
+            "verify",
+            "--dir",
+            "/bundle",
+            "--fuel",
+            "1",
+            "--max-mem-kib",
+            "64",
+        ])
+        .expect("parse verify min bounds");
+        match cli.command {
+            Command::Verify { runtime, .. } => {
+                assert_eq!(runtime.fuel, 1);
+                assert_eq!(runtime.max_mem_kib, 64);
+                assert_eq!(runtime.max_mem_bytes().expect("bytes"), 64 * 1024);
+            }
+            Command::Build { .. } => panic!("expected verify subcommand"),
+        }
+    }
+
+    #[test]
+    fn cli_rejects_invalid_limits_and_missing_args() {
+        assert!(Cli::try_parse_from(["tw-wasm-pack"]).is_err());
+        assert!(
+            Cli::try_parse_from(["tw-wasm-pack", "build", "--input-dir", "/in"]).is_err(),
+            "missing --out-dir must fail"
+        );
+        assert!(
+            Cli::try_parse_from(["tw-wasm-pack", "build", "--out-dir", "/out"]).is_err(),
+            "missing --input-dir must fail"
+        );
+        assert!(
+            Cli::try_parse_from(["tw-wasm-pack", "verify"]).is_err(),
+            "missing --dir must fail"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "tw-wasm-pack",
+                "build",
+                "--input-dir",
+                "/in",
+                "--out-dir",
+                "/out",
+                "--fuel",
+                "0",
+            ])
+            .is_err(),
+            "build --fuel 0 must fail"
+        );
+        assert!(
+            Cli::try_parse_from(["tw-wasm-pack", "verify", "--dir", "/bundle", "--fuel", "0"])
+                .is_err(),
+            "verify --fuel 0 must fail"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "tw-wasm-pack",
+                "build",
+                "--input-dir",
+                "/in",
+                "--out-dir",
+                "/out",
+                "--max-mem-kib",
+                "32",
+            ])
+            .is_err(),
+            "--max-mem-kib 32 must fail"
+        );
+        let overflow = usize::MAX.to_string();
+        let err = Cli::try_parse_from([
+            "tw-wasm-pack",
+            "verify",
+            "--dir",
+            "/bundle",
+            "--max-mem-kib",
+            &overflow,
+        ])
+        .expect_err("--max-mem-kib overflow must fail");
+        assert!(
+            err.to_string().contains("overflow"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn write_atomic_roundtrips_replaces_and_leaves_no_tempfiles() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let target = dir.path().join("plugin.cwasm");
+
+        write_atomic(&target, b"first payload").expect("initial atomic write");
+        assert_eq!(fs::read(&target).expect("read first"), b"first payload");
+
+        write_atomic(&target, b"second payload").expect("replace atomic write");
+        assert_eq!(fs::read(&target).expect("read second"), b"second payload");
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .expect("read tempdir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("plugin.cwasm")]);
+
+        assert!(
+            write_atomic(Path::new("/"), b"nope").is_err(),
+            "root path without file name must fail"
+        );
+
+        let subdir = dir.path().join("existing_dir");
+        fs::create_dir(&subdir).expect("create subdir");
+        assert!(
+            write_atomic(&subdir, b"nope").is_err(),
+            "persisting onto an existing directory must fail"
+        );
+        let mut entries: Vec<_> = fs::read_dir(dir.path())
+            .expect("read tempdir after failed persist")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                std::ffi::OsString::from("existing_dir"),
+                std::ffi::OsString::from("plugin.cwasm"),
+            ]
+        );
+    }
+
+    #[test]
+    fn sha2_matches_thunderwall_dpi_sha256() {
+        let long = vec![0xabu8; 1024 + 17];
+        for sample in [
+            b"".as_slice(),
+            b"abc".as_slice(),
+            b"The quick brown fox jumps over the lazy dog".as_slice(),
+            long.as_slice(),
+        ] {
+            assert_eq!(sha256_bytes(sample), thunderwall_dpi::sha256(sample));
         }
     }
 }

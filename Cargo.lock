@@ -1758,6 +1758,9 @@ dependencies = [
 name = "thunderwall-wasm"
 version = "0.1.0"
 dependencies = [
+ "clap",
+ "sha2",
+ "tempfile",
  "thunderwall-dpi",
  "thunderwall-engine",
  "thunderwall-policy",

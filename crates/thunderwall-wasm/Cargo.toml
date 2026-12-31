@@ -13,9 +13,12 @@ required-features = ["pack"]
 [features]
 default = ["compile"]
 compile = ["wasmtime/cranelift"]
-pack = ["compile", "dep:wat"]
+pack = ["compile", "dep:wat", "dep:clap", "dep:sha2", "dep:tempfile"]
 
 [dependencies]
+clap = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 thunderwall-dpi.workspace = true
 wasmtime.workspace = true
 wat = { workspace = true, optional = true }
