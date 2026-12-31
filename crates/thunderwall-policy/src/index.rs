@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use foldhash::fast::RandomState;
+
 use crate::CandidateMask2048;
 use crate::cidr::{Cidr, mask_ipv4, mask_ipv6};
 
@@ -69,13 +71,15 @@ impl PacketMeta {
     }
 }
 
+type CidrBucketMap<K> = HashMap<K, CandidateMask2048, RandomState>;
+
 #[derive(Clone, Debug, Default)]
 struct CidrIndex {
     any: CandidateMask2048,
     v4_any: CandidateMask2048,
     v6_any: CandidateMask2048,
-    v4_groups: Vec<(u8, HashMap<[u8; 4], CandidateMask2048>)>,
-    v6_groups: Vec<(u8, HashMap<[u8; 16], CandidateMask2048>)>,
+    v4_groups: Vec<(u8, CidrBucketMap<[u8; 4]>)>,
+    v6_groups: Vec<(u8, CidrBucketMap<[u8; 16]>)>,
 }
 
 impl CidrIndex {
@@ -97,7 +101,8 @@ impl CidrIndex {
                     {
                         map
                     } else {
-                        self.v4_groups.push((prefix_len, HashMap::new()));
+                        self.v4_groups
+                            .push((prefix_len, HashMap::with_hasher(RandomState::default())));
                         &mut self.v4_groups.last_mut().expect("just pushed").1
                     };
                     map.entry(key).or_default().set(rule_idx);
@@ -110,7 +115,8 @@ impl CidrIndex {
                     {
                         map
                     } else {
-                        self.v6_groups.push((prefix_len, HashMap::new()));
+                        self.v6_groups
+                            .push((prefix_len, HashMap::with_hasher(RandomState::default())));
                         &mut self.v6_groups.last_mut().expect("just pushed").1
                     };
                     map.entry(cidr.addr).or_default().set(rule_idx);

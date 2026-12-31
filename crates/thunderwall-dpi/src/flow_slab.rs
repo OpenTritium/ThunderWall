@@ -1,16 +1,18 @@
 //! Fixed-capacity L1 flow and auxiliary metadata slabs with zero post-init heap allocation.
 //!
 //! Includes:
-//! - [`FlowSlab`]: open-addressing hash index (`fnv1a_64` + backward-shift deletion, zero
-//!   tombstones) paired with an intrusive doubly-linked LRU list in [`FlowEntryMeta`]
+//! - [`FlowSlab`]: open-addressing hash index (seeded `foldhash::fast::RandomState` +
+//!   backward-shift deletion, zero tombstones) paired with an intrusive doubly-linked LRU list
+//!   in [`FlowEntryMeta`]
 //! - [`Stage2Slab`]: O(1) zero-payload index free-list pool for lazily allocated Stage 2 slots
 
 use core::fmt;
+use core::hash::BuildHasher;
 
+use foldhash::fast::RandomState;
 use thunderwall_common::{CanonicalFlowKey, MonotonicSec};
 
 use crate::flow::FlowEntry;
-use crate::lru_map::FixedHashKey;
 use crate::types::{FlowIdx, Stage2Idx};
 
 const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
@@ -40,6 +42,7 @@ pub struct FlowSlab {
     len: usize,
     lru_head: FlowIdx,
     lru_tail: FlowIdx,
+    hasher: RandomState,
 }
 
 impl fmt::Debug for FlowSlab {
@@ -91,6 +94,7 @@ impl FlowSlab {
             len: 0,
             lru_head: FlowIdx::NONE,
             lru_tail: FlowIdx::NONE,
+            hasher: RandomState::default(),
         }
     }
 
@@ -284,7 +288,9 @@ impl FlowSlab {
 
     #[inline]
     fn bucket_for_key(&self, key: &CanonicalFlowKey) -> usize {
-        (key.fixed_hash() as usize) & self.index_mask
+        #[expect(clippy::cast_possible_truncation)]
+        let bucket = (self.hasher.hash_one(key) as usize) & self.index_mask;
+        bucket
     }
 
     fn find_index_pos(&self, key: &CanonicalFlowKey) -> Option<usize> {

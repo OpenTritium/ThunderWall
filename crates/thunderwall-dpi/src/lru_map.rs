@@ -5,34 +5,12 @@
 //! (`head` = MRU, `tail` = LRU).
 
 use core::fmt;
+use core::hash::{BuildHasher, Hash};
 
-use thunderwall_common::CanonicalFlowKey;
-
-use crate::hash::fnv1a_64;
+use foldhash::fast::RandomState;
 
 const NONE_IDX: u32 = u32::MAX;
 const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
-
-/// Hash contract for keys stored in [`FixedLruMap`].
-pub trait FixedHashKey: Copy + Default + Eq {
-    /// Returns a deterministic 64-bit hash for open-addressing bucket selection.
-    fn fixed_hash(&self) -> u64;
-}
-
-impl FixedHashKey for CanonicalFlowKey {
-    #[inline]
-    fn fixed_hash(&self) -> u64 {
-        let mut buf = [0u8; 40];
-        buf[..16].copy_from_slice(&self.ep0_ip);
-        buf[16..32].copy_from_slice(&self.ep1_ip);
-        buf[32..34].copy_from_slice(&self.ep0_port.to_ne_bytes());
-        buf[34..36].copy_from_slice(&self.ep1_port.to_ne_bytes());
-        buf[36..38].copy_from_slice(&self.vlan_id.to_ne_bytes());
-        buf[38] = self.ip_proto;
-        buf[39] = self.ip_version;
-        fnv1a_64(&buf)
-    }
-}
 
 #[derive(Clone)]
 struct LruSlot<K, V> {
@@ -56,7 +34,7 @@ impl<K: Default, V: Default> Default for LruSlot<K, V> {
 /// Fixed-capacity open-addressing hash map with intrusive O(1) LRU eviction and zero post-init
 /// heap allocation.
 #[derive(Clone)]
-pub struct FixedLruMap<K, V> {
+pub struct FixedLruMap<K, V, S = RandomState> {
     slots: Box<[LruSlot<K, V>]>,
     index_slots: Box<[u32]>,
     index_mask: usize,
@@ -65,9 +43,10 @@ pub struct FixedLruMap<K, V> {
     len: usize,
     head: u32,
     tail: u32,
+    hasher: S,
 }
 
-impl<K, V> fmt::Debug for FixedLruMap<K, V> {
+impl<K, V, S> fmt::Debug for FixedLruMap<K, V, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FixedLruMap")
             .field("capacity", &self.slots.len())
@@ -77,12 +56,23 @@ impl<K, V> fmt::Debug for FixedLruMap<K, V> {
     }
 }
 
-impl<K: FixedHashKey, V: Default> FixedLruMap<K, V> {
-    /// Allocates a new fixed-capacity LRU map with all backing memory initialized upfront.
+impl<K: Copy + Default + Eq + Hash, V: Default> FixedLruMap<K, V, RandomState> {
+    /// Allocates a new fixed-capacity LRU map with all backing memory initialized upfront
+    /// and a seeded DoS-resistant [`RandomState`] hasher.
     ///
     /// # Panics
     /// Panics if `capacity == 0`, exceeds `u32::MAX - 1`, or the index table overflows `usize`.
     pub fn new(capacity: usize) -> Self {
+        Self::with_hasher(capacity, RandomState::default())
+    }
+}
+
+impl<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> FixedLruMap<K, V, S> {
+    /// Allocates a new fixed-capacity LRU map using `hasher` for bucket selection.
+    ///
+    /// # Panics
+    /// Panics if `capacity == 0`, exceeds `u32::MAX - 1`, or the index table overflows `usize`.
+    pub fn with_hasher(capacity: usize, hasher: S) -> Self {
         assert!(capacity > 0, "FixedLruMap capacity must be at least 1");
         assert!(
             capacity <= MAX_CAPACITY,
@@ -106,6 +96,7 @@ impl<K: FixedHashKey, V: Default> FixedLruMap<K, V> {
             len: 0,
             head: NONE_IDX,
             tail: NONE_IDX,
+            hasher,
         }
     }
 
@@ -272,7 +263,7 @@ impl<K: FixedHashKey, V: Default> FixedLruMap<K, V> {
 
     /// Iterates live entries from MRU head to LRU tail in `O(len)` time.
     #[inline]
-    pub const fn iter(&self) -> FixedLruIter<'_, K, V> {
+    pub const fn iter(&self) -> FixedLruIter<'_, K, V, S> {
         FixedLruIter {
             map: self,
             cur: self.head,
@@ -282,7 +273,7 @@ impl<K: FixedHashKey, V: Default> FixedLruMap<K, V> {
     #[inline]
     fn bucket_for_key(&self, key: &K) -> usize {
         #[expect(clippy::cast_possible_truncation)]
-        let bucket = (key.fixed_hash() as usize) & self.index_mask;
+        let bucket = (self.hasher.hash_one(key) as usize) & self.index_mask;
         bucket
     }
 
@@ -363,9 +354,11 @@ impl<K: FixedHashKey, V: Default> FixedLruMap<K, V> {
     }
 }
 
-impl<'a, K: FixedHashKey, V: Default> IntoIterator for &'a FixedLruMap<K, V> {
+impl<'a, K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher> IntoIterator
+    for &'a FixedLruMap<K, V, S>
+{
     type Item = (&'a K, &'a V);
-    type IntoIter = FixedLruIter<'a, K, V>;
+    type IntoIter = FixedLruIter<'a, K, V, S>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
@@ -375,12 +368,12 @@ impl<'a, K: FixedHashKey, V: Default> IntoIterator for &'a FixedLruMap<K, V> {
 
 /// Iterator visiting [`FixedLruMap`] entries from MRU head to LRU tail.
 #[derive(Clone, Debug)]
-pub struct FixedLruIter<'a, K, V> {
-    map: &'a FixedLruMap<K, V>,
+pub struct FixedLruIter<'a, K, V, S = RandomState> {
+    map: &'a FixedLruMap<K, V, S>,
     cur: u32,
 }
 
-impl<'a, K, V> Iterator for FixedLruIter<'a, K, V> {
+impl<'a, K, V, S> Iterator for FixedLruIter<'a, K, V, S> {
     type Item = (&'a K, &'a V);
 
     #[inline]
@@ -396,6 +389,7 @@ impl<'a, K, V> Iterator for FixedLruIter<'a, K, V> {
 
 #[cfg(test)]
 mod tests {
+    use core::hash::Hasher;
     use std::collections::HashMap;
 
     use super::*;
@@ -403,14 +397,40 @@ mod tests {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     struct CollidingKey(u32);
 
-    impl FixedHashKey for CollidingKey {
-        fn fixed_hash(&self) -> u64 {
+    #[derive(Default)]
+    struct LowBitHasher(u64);
+
+    impl Hasher for LowBitHasher {
+        fn write(&mut self, bytes: &[u8]) {
+            if let Some(&first) = bytes.first() {
+                self.0 = u64::from(first & 1);
+            }
+        }
+
+        fn write_u32(&mut self, i: u32) {
             // Force heavy linear-probe collisions to stress backward-shift deletion.
-            u64::from(self.0 & 1)
+            self.0 = u64::from(i & 1);
+        }
+
+        fn finish(&self) -> u64 {
+            self.0
         }
     }
 
-    fn assert_invariants<K: FixedHashKey, V: Default>(map: &FixedLruMap<K, V>) {
+    #[derive(Clone, Copy, Debug, Default)]
+    struct LowBitBuildHasher;
+
+    impl BuildHasher for LowBitBuildHasher {
+        type Hasher = LowBitHasher;
+
+        fn build_hasher(&self) -> Self::Hasher {
+            LowBitHasher::default()
+        }
+    }
+
+    fn assert_invariants<K: Copy + Default + Eq + Hash, V: Default, S: BuildHasher>(
+        map: &FixedLruMap<K, V, S>,
+    ) {
         let occupied = map.index_slots.iter().filter(|&&s| s != NONE_IDX).count();
         assert_eq!(occupied, map.len);
         assert_eq!(map.free_top + map.len, map.capacity());
@@ -489,7 +509,7 @@ mod tests {
     #[test]
     fn randomized_collision_churn_matches_reference_lru() {
         const CAP: usize = 32;
-        let mut map = FixedLruMap::new(CAP);
+        let mut map = FixedLruMap::with_hasher(CAP, LowBitBuildHasher);
         let mut model: HashMap<CollidingKey, u32> = HashMap::new();
         let mut order: Vec<CollidingKey> = Vec::new(); // front = LRU, back = MRU
         let mut rng: u64 = 0xdead_beef_cafe_babe;

@@ -9,10 +9,12 @@
 //! Security boundary: `DnsCache` MUST NOT be used alone as an `ALLOW` bypass signal; it
 //! is strictly for blocking enrichment (e.g., DNS-less direct IP / SNI mismatch) and audit.
 
+use core::hash::BuildHasher;
 use core::hint::spin_loop;
 use core::mem::{align_of, size_of};
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
+use foldhash::fast::RandomState;
 use thunderwall_common::{DomainHash, Etld1Hash, MonotonicSec};
 
 const WAYS: usize = 4;
@@ -152,6 +154,7 @@ pub struct DnsCache {
     slots: Box<[CacheSlot]>,
     set_mask: usize,
     seed: u64,
+    hasher: RandomState,
 }
 
 impl std::fmt::Debug for DnsCache {
@@ -180,6 +183,7 @@ impl DnsCache {
             slots,
             set_mask: num_sets - 1,
             seed,
+            hasher: RandomState::default(),
         }
     }
 
@@ -190,19 +194,8 @@ impl DnsCache {
 
     #[inline]
     fn set_base(&self, client_ip: &[u8; 16], resolved_ip: &[u8; 16]) -> usize {
-        // Lightweight seeded mixing (replace with SipHash/ahash if exposed to adversarial keys).
-        let mut h = self.seed ^ 0x9e37_79b9_7f4a_7c15;
-        for chunk in client_ip
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .chain(resolved_ip.as_chunks::<8>().0.iter())
-        {
-            h ^= u64::from_ne_bytes(*chunk);
-            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            h ^= h >> 30;
-        }
-        ((h as usize) & self.set_mask) * WAYS
+        let hash = self.hasher.hash_one((client_ip, resolved_ip)) ^ self.seed;
+        ((hash as usize) & self.set_mask) * WAYS
     }
 
     /// Looks up `(client_ip, resolved_ip)` without blocking or mutating cache lines.

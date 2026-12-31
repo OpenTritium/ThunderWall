@@ -40,7 +40,7 @@ pub use frag::{
 pub use hash::{
     extract_etld1, fnv1a_32, fnv1a_64, fnv1a_64_ascii_lower, sha256, sha256_trunc12_hex,
 };
-pub use lru_map::{FixedHashKey, FixedLruIter, FixedLruMap};
+pub use lru_map::{FixedLruIter, FixedLruMap};
 pub use parsers::dns::{DnsAnswer, DnsFacts, parse_dns, parse_dns_tcp};
 pub use parsers::http::{HttpFacts, HttpParseStatus, MAX_HTTP_HEADER_BYTES, parse_http1_request};
 pub use parsers::ja4t::{Ja4tFacts, MAX_JA4T_LEN, parse_ja4t};

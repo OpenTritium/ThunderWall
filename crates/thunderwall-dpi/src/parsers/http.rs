@@ -3,6 +3,9 @@
 /// Maximum HTTP/1.x request head size including terminating `\r\n\r\n` (32 KiB).
 pub const MAX_HTTP_HEADER_BYTES: usize = 32_768;
 
+/// Maximum headers parsed on the zero-allocation `httparse` stack fast path.
+const MAX_FAST_HEADERS: usize = 64;
+
 /// Maximum raw URI path bytes inspected for single-pass percent-decoding (2 KiB).
 const MAX_URI_SCAN_BYTES: usize = 2_048;
 
@@ -45,7 +48,10 @@ pub enum HttpParseStatus<'a> {
 }
 
 /// Parses an HTTP/1.0 or HTTP/1.1 request head without allocating.
-#[expect(clippy::too_many_lines)]
+///
+/// Uses `httparse` on a fixed 64-header stack buffer on the fast path, and falls back to a
+/// bounded header-line scanner with `invalid_ctl = true` when `httparse` rejects strict RFC
+/// violations or exceeds 64 headers after a valid HTTP/1.x request line and `\r\n\r\n` terminator.
 pub fn parse_http1_request(payload: &[u8]) -> HttpParseStatus<'_> {
     if payload.is_empty() {
         return HttpParseStatus::NeedMore;
@@ -58,20 +64,72 @@ pub fn parse_http1_request(payload: &[u8]) -> HttpParseStatus<'_> {
     }
 
     let scan_limit = payload.len().min(MAX_HTTP_HEADER_BYTES);
-    let Some(req_line_end) = find_crlf(&payload[..scan_limit]) else {
+    let head_slice = &payload[..scan_limit];
+    let mut headers = [httparse::EMPTY_HEADER; MAX_FAST_HEADERS];
+    let mut req = httparse::Request::new(&mut headers);
+    match req.parse(head_slice) {
+        Ok(httparse::Status::Complete(header_len)) => {
+            let (Some(method), Some(uri), Some(version_minor)) =
+                (req.method, req.path, req.version)
+            else {
+                return HttpParseStatus::NotHttp;
+            };
+            if !matches!(version_minor, 0 | 1) || !is_allowed_method(method) {
+                return HttpParseStatus::NotHttp;
+            }
+            let (path_traversal, uri_decoded_ctl) = inspect_uri_path(uri.as_bytes());
+            let mut acc =
+                HeaderAccum::new(uri_decoded_ctl || has_bare_lf(&head_slice[..header_len]));
+            for hdr in &*req.headers {
+                if acc.process_header(hdr.name.as_bytes(), hdr.value).is_err() {
+                    return HttpParseStatus::NotHttp;
+                }
+            }
+            HttpParseStatus::Complete(acc.finish(
+                method,
+                uri,
+                version_minor,
+                header_len,
+                path_traversal,
+            ))
+        }
+        Ok(httparse::Status::Partial) => {
+            if payload.len() >= MAX_HTTP_HEADER_BYTES {
+                HttpParseStatus::Truncated
+            } else {
+                HttpParseStatus::NeedMore
+            }
+        }
+        Err(
+            httparse::Error::TooManyHeaders
+            | httparse::Error::HeaderName
+            | httparse::Error::HeaderValue
+            | httparse::Error::Token
+            | httparse::Error::NewLine
+            | httparse::Error::Version,
+        ) => fallback_parse_http1_request(payload, head_slice),
+        Err(httparse::Error::Status) => HttpParseStatus::NotHttp,
+    }
+}
+
+fn fallback_parse_http1_request<'a>(
+    payload: &'a [u8],
+    head_slice: &'a [u8],
+) -> HttpParseStatus<'a> {
+    let Some((req_line_end, headers_start)) = find_line_end(head_slice) else {
         if payload.len() >= MAX_HTTP_HEADER_BYTES {
             return HttpParseStatus::Truncated;
         }
         return validate_partial_request_line(payload);
     };
 
-    let Some((method, uri, version_minor, uri_bad_ctl)) =
-        parse_request_line(&payload[..req_line_end])
+    let Some((method, uri, version_minor, _uri_bad_ctl)) =
+        parse_request_line(&head_slice[..req_line_end])
     else {
         return HttpParseStatus::NotHttp;
     };
 
-    let Some(hdr_end_rel) = find_header_end(&payload[req_line_end..scan_limit]) else {
+    let Some(hdr_end_rel) = find_header_end(&head_slice[req_line_end..]) else {
         if payload.len() >= MAX_HTTP_HEADER_BYTES {
             return HttpParseStatus::Truncated;
         }
@@ -80,132 +138,168 @@ pub fn parse_http1_request(payload: &[u8]) -> HttpParseStatus<'_> {
     let hdr_end = req_line_end + hdr_end_rel;
     let header_len = hdr_end + 4;
 
-    let (path_traversal, uri_decoded_ctl) = inspect_uri_path(uri.as_bytes());
-    let mut host: Option<&str> = None;
-    let mut host_conflict = false;
-    let mut content_length: Option<u64> = None;
-    let mut has_content_length = false;
-    let mut has_transfer_encoding = false;
-    let mut cl_te_conflict = false;
-    let mut invalid_ctl = uri_bad_ctl || uri_decoded_ctl;
-    let mut conn_close = false;
-    let mut conn_keep_alive = false;
+    let (path_traversal, _uri_decoded_ctl) = inspect_uri_path(uri.as_bytes());
+    let mut acc = HeaderAccum::new(true);
 
-    let headers_start = req_line_end + 2;
     if headers_start < hdr_end {
-        let mut cursor = headers_start;
-        while cursor < hdr_end {
-            let line_end = find_crlf(&payload[cursor..hdr_end]).map_or(hdr_end, |rel| cursor + rel);
-            let line = &payload[cursor..line_end];
+        for raw_line in head_slice[headers_start..hdr_end].split(|&b| b == b'\n') {
+            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
             if line.first().is_some_and(|&b| b == b' ' || b == b'\t') {
-                invalid_ctl = true;
-            } else if let Some(colon) = line.iter().position(|&b| b == b':') {
-                let raw_name = &line[..colon];
-                let name = trim_trailing_ows(raw_name);
-                if name.len() != raw_name.len() {
-                    invalid_ctl = true;
-                }
-                if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
-                    invalid_ctl = true;
-                } else {
-                    let raw_val = trim_ows(&line[colon + 1..]);
-                    let val_bad_ctl = raw_val
-                        .iter()
-                        .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f);
-                    if val_bad_ctl {
-                        invalid_ctl = true;
-                    }
-                    let val_utf8 = core::str::from_utf8(raw_val).ok();
-
-                    if name.eq_ignore_ascii_case(b"host") {
-                        if let Some(val) = val_utf8 {
-                            if let Some(prev) = host {
-                                if !prev.eq_ignore_ascii_case(val) {
-                                    host_conflict = true;
-                                }
-                            } else {
-                                host = Some(val);
-                            }
-                        } else {
-                            invalid_ctl = true;
-                        }
-                    } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-                        has_transfer_encoding = true;
-                    } else if name.eq_ignore_ascii_case(b"connection") {
-                        if let Some(val) = val_utf8 {
-                            for token in val.split(',') {
-                                let tok = token.trim_matches(|c: char| c == ' ' || c == '\t');
-                                if tok.eq_ignore_ascii_case("close") {
-                                    conn_close = true;
-                                } else if tok.eq_ignore_ascii_case("keep-alive") {
-                                    conn_keep_alive = true;
-                                }
-                            }
-                        }
-                    } else if name.eq_ignore_ascii_case(b"content-length") {
-                        has_content_length = true;
-                        if !val_bad_ctl {
-                            if let Some(val) = val_utf8 {
-                                if val.is_empty() {
-                                    return HttpParseStatus::NotHttp;
-                                }
-                                for part in val.split(',') {
-                                    let item = part.trim_matches(|c: char| c == ' ' || c == '\t');
-                                    if item.is_empty() || !item.bytes().all(|b| b.is_ascii_digit())
-                                    {
-                                        return HttpParseStatus::NotHttp;
-                                    }
-                                    let Ok(len) = item.parse::<u64>() else {
-                                        return HttpParseStatus::NotHttp;
-                                    };
-                                    if let Some(prev) = content_length {
-                                        if prev != len {
-                                            cl_te_conflict = true;
-                                        }
-                                    } else {
-                                        content_length = Some(len);
-                                    }
-                                }
-                            } else {
-                                invalid_ctl = true;
-                            }
-                        }
-                    }
-                }
-            } else {
-                invalid_ctl = true;
+                continue;
             }
-
-            if line_end == hdr_end {
-                break;
+            let Some(colon) = line.iter().position(|&b| b == b':') else {
+                continue;
+            };
+            let name = trim_trailing_ows(&line[..colon]);
+            if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+                continue;
             }
-            cursor = line_end + 2;
+            if acc.process_header(name, &line[colon + 1..]).is_err() {
+                return HttpParseStatus::NotHttp;
+            }
         }
     }
 
-    if has_content_length && has_transfer_encoding {
-        cl_te_conflict = true;
+    HttpParseStatus::Complete(acc.finish(method, uri, version_minor, header_len, path_traversal))
+}
+
+#[expect(clippy::struct_excessive_bools)]
+struct HeaderAccum<'a> {
+    host: Option<&'a str>,
+    host_conflict: bool,
+    content_length: Option<u64>,
+    has_content_length: bool,
+    has_transfer_encoding: bool,
+    cl_te_conflict: bool,
+    invalid_ctl: bool,
+    conn_close: bool,
+    conn_keep_alive: bool,
+}
+
+impl<'a> HeaderAccum<'a> {
+    const fn new(invalid_ctl: bool) -> Self {
+        Self {
+            host: None,
+            host_conflict: false,
+            content_length: None,
+            has_content_length: false,
+            has_transfer_encoding: false,
+            cl_te_conflict: false,
+            invalid_ctl,
+            conn_close: false,
+            conn_keep_alive: false,
+        }
     }
 
-    let keep_alive = if version_minor == 1 {
-        !conn_close
-    } else {
-        conn_keep_alive && !conn_close
-    };
+    fn process_header(&mut self, name: &[u8], value: &'a [u8]) -> Result<(), ()> {
+        let raw_val = trim_ows(value);
+        let val_bad_ctl = raw_val
+            .iter()
+            .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f);
+        if val_bad_ctl {
+            self.invalid_ctl = true;
+        }
+        let val_utf8 = core::str::from_utf8(raw_val).ok();
 
-    HttpParseStatus::Complete(HttpFacts {
-        method,
-        uri,
-        version_minor,
-        host,
-        keep_alive,
-        content_length,
-        header_len,
-        host_conflict,
-        cl_te_conflict,
-        invalid_ctl,
-        path_traversal,
-    })
+        if name.eq_ignore_ascii_case(b"host") {
+            if let Some(val) = val_utf8 {
+                if let Some(prev) = self.host {
+                    if !prev.eq_ignore_ascii_case(val) {
+                        self.host_conflict = true;
+                    }
+                } else {
+                    self.host = Some(val);
+                }
+            } else {
+                self.invalid_ctl = true;
+            }
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            self.has_transfer_encoding = true;
+        } else if name.eq_ignore_ascii_case(b"connection") {
+            if let Some(val) = val_utf8 {
+                for token in val.split(',') {
+                    let tok = token.trim_matches(|c: char| c == ' ' || c == '\t');
+                    if tok.eq_ignore_ascii_case("close") {
+                        self.conn_close = true;
+                    } else if tok.eq_ignore_ascii_case("keep-alive") {
+                        self.conn_keep_alive = true;
+                    }
+                }
+            }
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            self.has_content_length = true;
+            if !val_bad_ctl {
+                if let Some(val) = val_utf8 {
+                    if val.is_empty() {
+                        return Err(());
+                    }
+                    for part in val.split(',') {
+                        let item = part.trim_matches(|c: char| c == ' ' || c == '\t');
+                        if item.is_empty() || !item.bytes().all(|b| b.is_ascii_digit()) {
+                            return Err(());
+                        }
+                        let len = item.parse::<u64>().map_err(|_| ())?;
+                        if let Some(prev) = self.content_length {
+                            if prev != len {
+                                self.cl_te_conflict = true;
+                            }
+                        } else {
+                            self.content_length = Some(len);
+                        }
+                    }
+                } else {
+                    self.invalid_ctl = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        method: &'a str,
+        uri: &'a str,
+        version_minor: u8,
+        header_len: usize,
+        path_traversal: bool,
+    ) -> HttpFacts<'a> {
+        let cl_te_conflict =
+            self.cl_te_conflict || (self.has_content_length && self.has_transfer_encoding);
+        let keep_alive = if version_minor == 1 {
+            !self.conn_close
+        } else {
+            self.conn_keep_alive && !self.conn_close
+        };
+        HttpFacts {
+            method,
+            uri,
+            version_minor,
+            host: self.host,
+            keep_alive,
+            content_length: self.content_length,
+            header_len,
+            host_conflict: self.host_conflict,
+            cl_te_conflict,
+            invalid_ctl: self.invalid_ctl,
+            path_traversal,
+        }
+    }
+}
+
+#[inline]
+fn is_allowed_method(method: &str) -> bool {
+    let bytes = method.as_bytes();
+    METHODS
+        .iter()
+        .any(|m| m.len() == bytes.len() + 1 && &m[..bytes.len()] == bytes)
+}
+
+#[inline]
+fn has_bare_lf(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -378,9 +472,16 @@ fn trim_trailing_ows(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+/// Returns `(line_end, next_line_start)` for the first `\r\n` or bare `\n`.
 #[inline]
-fn find_crlf(data: &[u8]) -> Option<usize> {
-    data.windows(2).position(|w| w == b"\r\n")
+fn find_line_end(data: &[u8]) -> Option<(usize, usize)> {
+    let lf = data.iter().position(|&b| b == b'\n')?;
+    let line_end = if lf > 0 && data[lf - 1] == b'\r' {
+        lf - 1
+    } else {
+        lf
+    };
+    Some((line_end, lf + 1))
 }
 
 #[inline]
@@ -659,5 +760,57 @@ mod tests {
             panic!("expected Complete for non-UTF8 Content-Length header");
         };
         assert!(f_cl.invalid_ctl);
+    }
+
+    #[test]
+    fn fallback_catches_over_64_headers_bare_lf_bad_ctl_and_obs_text_name_smuggling() {
+        // 65+ headers with Host conflict and CL.TE past header #64.
+        let mut many =
+            b"POST /smuggle HTTP/1.1\r\nHost: good.test\r\nContent-Length: 4\r\n".to_vec();
+        for i in 0..64 {
+            many.extend_from_slice(format!("X-Pad-{i}: v\r\n").as_bytes());
+        }
+        many.extend_from_slice(b"Host: evil.test\r\nTransfer-Encoding: chunked\r\n\r\n");
+        let HttpParseStatus::Complete(f_many) = parse_http1_request(&many) else {
+            panic!("expected Complete for >64 headers");
+        };
+        assert!(f_many.invalid_ctl);
+        assert_eq!(f_many.host, Some("good.test"));
+        assert!(f_many.host_conflict);
+        assert!(f_many.cl_te_conflict);
+        assert_eq!(f_many.content_length, Some(4));
+        assert_eq!(f_many.header_len, many.len());
+
+        // Incomplete >64-header request stays NeedMore until \r\n\r\n arrives.
+        assert_eq!(
+            parse_http1_request(&many[..many.len() - 2]),
+            HttpParseStatus::NeedMore
+        );
+
+        // Bare LF line terminators flag invalid_ctl while preserving Host and CL.TE detection.
+        let bare_lf =
+            b"POST /x HTTP/1.1\nHost: a.test\nContent-Length: 4\nTransfer-Encoding: chunked\n\n";
+        let HttpParseStatus::Complete(f_lf) = parse_http1_request(bare_lf) else {
+            panic!("expected Complete for bare LF request");
+        };
+        assert!(f_lf.invalid_ctl);
+        assert_eq!(f_lf.host, Some("a.test"));
+        assert!(f_lf.cl_te_conflict);
+        assert_eq!(f_lf.header_len, bare_lf.len());
+
+        // Bad CTL bytes (0x01 / 0x7f) and obs-text in header name fall back cleanly.
+        for bad_hdr in [
+            b"GET / HTTP/1.1\r\nHost: a.test\r\nX-Ctl: a\x01b\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: a.test\r\nX-Del: a\x7fb\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: a.test\r\nX-\xff: 1\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\nHost: a.test\r\nX-Mix: \x01\r\n\r\n".as_slice(),
+        ] {
+            let HttpParseStatus::Complete(facts) = parse_http1_request(bad_hdr) else {
+                panic!("expected Complete for malformed header {bad_hdr:?}");
+            };
+            assert!(facts.invalid_ctl, "missing invalid_ctl for {bad_hdr:?}");
+            assert_eq!(facts.host, Some("a.test"));
+            assert_eq!(facts.header_len, bad_hdr.len());
+        }
     }
 }

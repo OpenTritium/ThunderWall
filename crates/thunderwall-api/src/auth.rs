@@ -5,7 +5,8 @@
 //! through [`fmt::Debug`] or [`fmt::Display`].
 
 use std::fmt;
-use std::hint::black_box;
+
+use subtle::{Choice, ConstantTimeEq};
 
 /// Authorization role bound to a control-plane Bearer token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -127,18 +128,18 @@ impl std::error::Error for AuthError {}
 
 /// Compares two byte slices without returning early on the first differing byte.
 ///
-/// Traverses `max(a.len(), b.len())` bytes and folds both the length mismatch and
-/// every bytewise XOR into the accumulator. `black_box` discourages the optimizer
-/// from reintroducing short-circuiting comparisons.
+/// Traverses `max(a.len(), b.len())` bytes and folds both the length comparison and
+/// every bytewise comparison into a [`Choice`] accumulator without short-circuiting
+/// on length mismatch.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let max_len = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
+    let mut eq: Choice = a.len().ct_eq(&b.len());
     for i in 0..max_len {
         let lhs = a.get(i).copied().unwrap_or(0);
         let rhs = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(black_box(lhs ^ rhs));
+        eq &= lhs.ct_eq(&rhs);
     }
-    black_box(diff) == 0
+    bool::from(eq)
 }
 
 /// Configured Bearer token paired with its authorized [`Scope`].

@@ -1,8 +1,7 @@
 //! Fixed-capacity intrusive-LRU table tracking in-flight DNS queries.
 
 use thunderwall_common::{DomainHash, MonotonicSec};
-use thunderwall_dpi::hash::fnv1a_64;
-use thunderwall_dpi::{FixedHashKey, FixedLruMap};
+use thunderwall_dpi::FixedLruMap;
 
 /// Scoped lookup key for matching a DNS response back to its originating query.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -10,17 +9,6 @@ pub(super) struct PendingDnsKey {
     pub(super) client_ip: [u8; 16],
     pub(super) src_port: u16,
     pub(super) txid: u16,
-}
-
-impl FixedHashKey for PendingDnsKey {
-    #[inline]
-    fn fixed_hash(&self) -> u64 {
-        let mut buf = [0u8; 20];
-        buf[..16].copy_from_slice(&self.client_ip);
-        buf[16..18].copy_from_slice(&self.src_port.to_ne_bytes());
-        buf[18..20].copy_from_slice(&self.txid.to_ne_bytes());
-        fnv1a_64(&buf)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

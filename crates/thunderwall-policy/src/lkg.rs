@@ -844,26 +844,24 @@ mod tests {
         ));
 
         // Atomic file roundtrip.
-        let dir = std::env::temp_dir().join(format!("tw_ds_lkg_{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let path = dir.join("datasets.lkg");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("datasets.lkg");
         save_datasets_lkg_atomic(&path, &store).unwrap();
         assert_eq!(load_datasets_lkg_file(&path).unwrap(), store);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn write_atomic_handles_sibling_temp_collision_without_deleting_existing_file() {
-        let dir = std::env::temp_dir().join(format!("tw_lkg_collision_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("rules.lkg");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.lkg");
 
         let seq = TEMP_COUNTER.load(Ordering::Relaxed);
         let pid = std::process::id();
         let mut decoys = Vec::new();
         for offset in 0..4u64 {
-            let decoy = dir.join(format!(".rules.lkg.tmp.{pid}.{}", seq + offset));
+            let decoy = dir
+                .path()
+                .join(format!(".rules.lkg.tmp.{pid}.{}", seq + offset));
             fs::write(&decoy, b"keep-me").unwrap();
             decoys.push(decoy);
         }
@@ -878,7 +876,7 @@ mod tests {
             );
         }
 
-        let mut remaining: Vec<String> = fs::read_dir(&dir)
+        let mut remaining: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
@@ -890,18 +888,14 @@ mod tests {
         expected.push("rules.lkg".to_owned());
         expected.sort();
         assert_eq!(remaining, expected, "no leftover temp file allowed");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn write_atomic_retries_on_already_exists_and_succeeds() {
-        let dir = std::env::temp_dir().join(format!("tw_lkg_retry_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("rules.lkg");
-        let existing_tmp = dir.join(".rules.lkg.tmp.colliding");
-        let fresh_tmp = dir.join(".rules.lkg.tmp.fresh");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.lkg");
+        let existing_tmp = dir.path().join(".rules.lkg.tmp.colliding");
+        let fresh_tmp = dir.path().join(".rules.lkg.tmp.fresh");
         fs::write(&existing_tmp, b"other-writer").unwrap();
 
         let mut attempt = 0usize;
@@ -919,7 +913,5 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"payload");
         assert_eq!(fs::read(&existing_tmp).unwrap(), b"other-writer");
         assert!(!fresh_tmp.exists());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

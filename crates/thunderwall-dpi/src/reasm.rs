@@ -1,6 +1,9 @@
 //! Fixed-capacity TCP reassembly slab with strict overlap detection (zero heap allocation on push).
 
 use core::fmt;
+use core::hash::BuildHasher;
+
+use foldhash::fast::RandomState;
 
 /// Fixed page size in bytes.
 pub const PAGE_SIZE: usize = 1024;
@@ -184,6 +187,7 @@ pub struct ReasmSlab {
     max_pages_per_source: Option<usize>,
     src_quotas: Box<[SrcQuotaEntry]>,
     src_mask: usize,
+    src_hasher: RandomState,
 }
 
 impl fmt::Debug for ReasmSlab {
@@ -250,6 +254,7 @@ impl ReasmSlab {
             max_pages_per_source,
             src_quotas,
             src_mask,
+            src_hasher: RandomState::default(),
         }
     }
 
@@ -469,8 +474,9 @@ impl ReasmSlab {
 
     #[inline]
     fn src_hash(&self, src_id: u64) -> usize {
-        let mixed = src_id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        ((mixed ^ (mixed >> 32)) as usize) & self.src_mask
+        #[expect(clippy::cast_possible_truncation)]
+        let bucket = (self.src_hasher.hash_one(src_id) as usize) & self.src_mask;
+        bucket
     }
 
     fn source_pages_used(&self, src_id: u64) -> usize {

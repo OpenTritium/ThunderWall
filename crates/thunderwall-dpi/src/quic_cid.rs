@@ -5,8 +5,7 @@ use core::fmt;
 
 use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash, MonotonicSec};
 
-use crate::hash::fnv1a_64;
-use crate::lru_map::{FixedHashKey, FixedLruMap};
+use crate::lru_map::FixedLruMap;
 use crate::parsers::quic::is_quic_short_header;
 
 /// Minimum Connection ID length accepted into [`QuicCidTable`] to limit accidental collisions.
@@ -46,19 +45,6 @@ impl QuicCidKey {
             cid_len,
             cid: buf,
         })
-    }
-}
-
-impl FixedHashKey for QuicCidKey {
-    #[inline]
-    fn fixed_hash(&self) -> u64 {
-        let mut buf = [0u8; 40];
-        buf[..16].copy_from_slice(&self.server_ip);
-        buf[16..18].copy_from_slice(&self.server_port.to_ne_bytes());
-        buf[18] = self.ip_version;
-        buf[19] = self.cid_len;
-        buf[20..40].copy_from_slice(&self.cid);
-        fnv1a_64(&buf)
     }
 }
 
