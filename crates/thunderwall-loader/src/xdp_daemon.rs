@@ -312,9 +312,13 @@ fn attach_dir_reloader(
     watch_dir: Option<PathBuf>,
     ctx: &mut CoordinatorCtx,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut ctrl = ctx.control_ctx();
-    let reloader = init_dir_reloader(watch_dir, &mut ctrl)?;
-    ctx.dir_reloader = reloader;
+    let datasets_store = std::mem::take(&mut ctx.datasets_store);
+    let reloader_res = {
+        let mut ctrl = ctx.control_ctx();
+        init_dir_reloader(watch_dir, &mut ctrl, &datasets_store)
+    };
+    ctx.datasets_store = datasets_store;
+    ctx.dir_reloader = reloader_res?;
     Ok(())
 }
 
@@ -430,7 +434,6 @@ struct CoordinatorCtx {
     workers: Vec<WorkerHandle>,
     watch_dir_owns_policy: bool,
     lkg_dir: Option<PathBuf>,
-    #[cfg(feature = "rpc")]
     datasets_store: LiveDataSetStore,
     #[cfg(feature = "rpc")]
     rpc_session: Option<RpcSession>,
@@ -497,7 +500,15 @@ fn run_coordinator_loop(
         if let Some(mut reloader) = ctx.dir_reloader.take() {
             if last_watch_poll.elapsed() >= reloader.poll_interval() {
                 match reloader.poll() {
-                    Ok(Some(event)) => ctx.control_ctx().apply_file_reload_event(event, now_sec),
+                    Ok(Some(event)) => {
+                        let datasets_store = std::mem::take(&mut ctx.datasets_store);
+                        ctx.control_ctx().apply_file_reload_event(
+                            event,
+                            Some(&datasets_store),
+                            now_sec,
+                        );
+                        ctx.datasets_store = datasets_store;
+                    }
                     Ok(None) => {}
                     Err(err) => tracing::warn!(%err, "WARN WATCH_POLL"),
                 }
@@ -684,7 +695,6 @@ pub(crate) fn run_xdp_daemon(
     let initial_datasets = init.datasets;
     let evict_policy = initial_policy.clone();
     let policy_arc = Arc::new(initial_policy);
-    #[cfg(feature = "rpc")]
     let datasets_store = initial_datasets.clone();
     let datasets_arc = Arc::new(initial_datasets);
 
@@ -752,7 +762,6 @@ pub(crate) fn run_xdp_daemon(
         workers,
         watch_dir_owns_policy,
         lkg_dir,
-        #[cfg(feature = "rpc")]
         datasets_store,
         #[cfg(feature = "rpc")]
         rpc_session,

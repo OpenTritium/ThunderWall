@@ -95,7 +95,12 @@ impl Core0ControlCtx<'_> {
     }
 
     /// Applies a validated [`FileReloadEvent`] on Core 0 and broadcasts policy updates to workers.
-    pub fn apply_file_reload_event(&mut self, event: FileReloadEvent, now_sec: u32) {
+    pub fn apply_file_reload_event(
+        &mut self,
+        event: FileReloadEvent,
+        datasets: Option<&LiveDataSetStore>,
+        now_sec: u32,
+    ) {
         for warning in event.warnings {
             tracing::warn!("WARN WATCH_RELOAD {warning}");
         }
@@ -103,7 +108,7 @@ impl Core0ControlCtx<'_> {
             let rule_count = parsed.snapshot.rule_count();
             let snap_arc = Arc::new(parsed.snapshot);
             let evicted =
-                self.swap_policy_and_evict(&snap_arc, None, parsed.evict_existing, now_sec);
+                self.swap_policy_and_evict(&snap_arc, datasets, parsed.evict_existing, now_sec);
             let default_label = match self.evict_policy.default_action() {
                 RuleAction::Allow => "allow",
                 RuleAction::Drop => "drop",

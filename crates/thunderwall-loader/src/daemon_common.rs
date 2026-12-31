@@ -327,6 +327,7 @@ pub(crate) fn update_rpc_metrics(
 pub(crate) fn init_dir_reloader(
     watch_dir: Option<PathBuf>,
     ctrl: &mut Core0ControlCtx<'_>,
+    datasets: &LiveDataSetStore,
 ) -> Result<Option<DirReloader>, Box<dyn std::error::Error>> {
     let Some(dir) = watch_dir else {
         return Ok(None);
@@ -334,7 +335,7 @@ pub(crate) fn init_dir_reloader(
     let mut reloader = DirReloader::new(dir, WATCH_POLL_INTERVAL)?;
     if let Some(event) = reloader.poll()? {
         let watch_sec = (clock_monotonic_ns()? / 1_000_000_000) as u32;
-        ctrl.apply_file_reload_event(event, watch_sec);
+        ctrl.apply_file_reload_event(event, Some(datasets), watch_sec);
     }
     Ok(Some(reloader))
 }

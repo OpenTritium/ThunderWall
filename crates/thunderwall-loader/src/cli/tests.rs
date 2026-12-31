@@ -448,3 +448,22 @@ fn wasm_flags_parse_and_validate_min_memory() {
         .is_err()
     );
 }
+
+#[test]
+fn nfqueue_modes_reject_loopback_iface() {
+    let host_err = parse_args_from(
+        ["--mode", "host", "--iface", "lo"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .unwrap_err();
+    assert!(host_err.contains("'lo'"), "unexpected error: {host_err}");
+
+    let sr_err = parse_args_from(
+        ["--mode", "side-router", "--iface", "lo"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .unwrap_err();
+    assert!(sr_err.contains("'lo'"), "unexpected error: {sr_err}");
+}

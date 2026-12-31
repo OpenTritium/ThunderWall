@@ -106,6 +106,24 @@ pub fn validate_iface_name(iface: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a Linux network interface name for single-interface `NFQUEUE` modes.
+///
+/// Rejects the loopback interface `'lo'` because `host` mode unconditionally bypasses `'lo'` and
+/// `side-router` mode cannot forward across loopback.
+///
+/// # Errors
+/// Returns an error if `iface` fails [`validate_iface_name`] or equals `"lo"`.
+pub fn validate_nfqueue_iface(iface: &str) -> Result<(), String> {
+    validate_iface_name(iface)?;
+    if iface == "lo" {
+        return Err(
+            "--iface cannot be loopback 'lo' (host mode already bypasses 'lo' unconditionally; omit --iface to inspect all non-loopback interfaces)"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn format_queue_stmt(nfq_base: u16, queues: u32, fail_mode: FailMode) -> Result<String, String> {
     if queues == 0 {
         return Err("NFQUEUE queue count must be >= 1".to_owned());
@@ -257,7 +275,7 @@ pub fn render_nft_ruleset(cfg: &NftRenderConfig) -> Result<String, String> {
             mgmt_tcp_ports,
         } => {
             if let Some(ifname) = iface {
-                validate_iface_name(ifname)?;
+                validate_nfqueue_iface(ifname)?;
             }
             write_host_chains(
                 &mut out,
@@ -268,7 +286,7 @@ pub fn render_nft_ruleset(cfg: &NftRenderConfig) -> Result<String, String> {
             );
         }
         NftMode::SideRouter { iface, snat_ipv4 } => {
-            validate_iface_name(iface)?;
+            validate_nfqueue_iface(iface)?;
             write_side_router_chains(&mut out, iface, *snat_ipv4, a_mark, &queue_stmt);
         }
     }
@@ -515,6 +533,28 @@ mod tests {
             ..with_nat
         };
         assert!(render_nft_ruleset(&overflow).is_err());
+
+        let host_lo = NftRenderConfig {
+            table_name: "tw_lo".to_owned(),
+            mode: NftMode::Host {
+                iface: Some("lo".to_owned()),
+                mgmt_tcp_ports: vec![22],
+            },
+            nfq_base: 0,
+            queues: 1,
+            fail_mode: FailMode::Open,
+            allow_gen: 1,
+        };
+        assert!(render_nft_ruleset(&host_lo).unwrap_err().contains("'lo'"));
+
+        let sr_lo = NftRenderConfig {
+            mode: NftMode::SideRouter {
+                iface: "lo".to_owned(),
+                snat_ipv4: true,
+            },
+            ..host_lo
+        };
+        assert!(render_nft_ruleset(&sr_lo).unwrap_err().contains("'lo'"));
     }
 
     #[test]

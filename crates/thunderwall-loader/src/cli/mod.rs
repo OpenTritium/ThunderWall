@@ -10,7 +10,7 @@ use thunderwall_common::FailMode;
 use thunderwall_io::afxdp_linux::parse_cpu_list;
 use thunderwall_policy::RuleAction;
 
-use crate::nft::{validate_iface_name, validate_nft_table_name};
+use crate::nft::{validate_nfqueue_iface, validate_nft_table_name};
 #[cfg(feature = "rpc")]
 use crate::rpc_runtime::RpcRuntimeConfig;
 #[cfg(feature = "wasm-aot")]
@@ -487,7 +487,7 @@ fn validate_and_resolve_mode(core: &RawCoreArgs) -> Result<DeployMode, String> {
     let nft_table = core.nft_table.as_deref().unwrap_or(DEFAULT_NFT_TABLE);
     validate_nft_table_name(nft_table)?;
     if let Some(ifname) = core.iface.as_deref() {
-        validate_iface_name(ifname)?;
+        validate_nfqueue_iface(ifname)?;
     }
     let nfq_base = core.nfq_base.unwrap_or(0);
     let end = u32::from(nfq_base)
