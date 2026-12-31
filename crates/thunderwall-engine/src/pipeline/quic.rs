@@ -29,6 +29,8 @@ pub(super) struct UdpQuicCtx<'a> {
     pub(super) initiator_is_forward: bool,
     pub(super) cur_tunnel_hash: u64,
     pub(super) stage2: &'a mut Stage2Slab,
+    pub(super) stage2_owner: &'a mut [FlowIdx],
+    pub(super) stage2_alloc_sec: &'a mut [MonotonicSec],
     pub(super) reasm: &'a mut ReasmSlab,
     pub(super) reasm_streams: &'a mut [ReasmStream],
     pub(super) quic_reasms: &'a mut [QuicCryptoReasm],
@@ -48,6 +50,7 @@ impl UdpQuicCtx<'_> {
         release_stage2_slot_parts(
             stage2_idx,
             self.stage2,
+            self.stage2_owner,
             self.reasm,
             self.reasm_streams,
             self.quic_reasms,
@@ -99,6 +102,8 @@ impl UdpQuicCtx<'_> {
         };
         self.quic_reasms[new_idx.as_usize()].reset();
         self.quic_active[new_idx.as_usize()] = true;
+        self.stage2_owner[new_idx.as_usize()] = flow_idx;
+        self.stage2_alloc_sec[new_idx.as_usize()] = now_sec;
         let entry = self
             .flows
             .get_by_idx_mut(flow_idx)

@@ -94,6 +94,7 @@ pub struct WorkerCounters {
     pub tx_packets: AtomicU64,
     pub drop_packets: AtomicU64,
     pub active_flows: AtomicU64,
+    pub stage2_flows: AtomicU64,
     pub last_heartbeat_ns: AtomicU64,
     pub overloaded: AtomicBool,
     pub rst_sent: AtomicU64,
@@ -796,6 +797,7 @@ impl WorkerCore {
                 FLOW_IDLE_TIMEOUT_SEC,
                 FLOW_REAP_MAX_STEPS,
             );
+            let _ = self.pipeline.reap_stale_stage2(now_sec, 256);
             self.last_reap = Instant::now();
         }
     }
@@ -918,6 +920,9 @@ impl WorkerCore {
         counters
             .active_flows
             .store(self.pipeline.active_flows() as u64, Ordering::Relaxed);
+        counters
+            .stage2_flows
+            .store(self.pipeline.active_stage2_slots() as u64, Ordering::Relaxed);
     }
 }
 

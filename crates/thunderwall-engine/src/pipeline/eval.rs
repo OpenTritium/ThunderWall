@@ -45,6 +45,7 @@ use super::types::{
 pub(super) fn release_stage2_slot_parts(
     stage2_idx: Stage2Idx,
     stage2: &mut Stage2Slab,
+    stage2_owner: &mut [FlowIdx],
     reasm: &mut ReasmSlab,
     reasm_streams: &mut [ReasmStream],
     quic_reasms: &mut [QuicCryptoReasm],
@@ -54,6 +55,9 @@ pub(super) fn release_stage2_slot_parts(
         return;
     }
     let idx = stage2_idx.as_usize();
+    if let Some(owner) = stage2_owner.get_mut(idx) {
+        *owner = FlowIdx::NONE;
+    }
     if let Some(active) = quic_active.get_mut(idx)
         && *active
     {

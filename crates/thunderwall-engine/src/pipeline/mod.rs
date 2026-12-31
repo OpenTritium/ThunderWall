@@ -61,7 +61,8 @@ use types::{
 };
 
 pub use types::{
-    FlowDecision, FlowOffload, PacketOutcome, PacketVerdict, PipelineConfig, PipelineReport,
+    DEFAULT_STAGE2_REASM_TIMEOUT_SEC, FlowDecision, FlowOffload, PacketOutcome, PacketVerdict,
+    PipelineConfig, PipelineReport,
 };
 
 /// Single-worker L1 packet inspection pipeline.
@@ -77,6 +78,10 @@ pub struct InspectionPipeline {
     flow_ja4t: Box<[Option<Ja4tFacts>]>,
     flow_tunnel_hash: Box<[u64]>,
     stage2: Stage2Slab,
+    stage2_owner: Box<[FlowIdx]>,
+    stage2_alloc_sec: Box<[MonotonicSec]>,
+    stage2_reasm_timeout_sec: u32,
+    stage2_reap_cursor: usize,
     reasm: ReasmSlab,
     reasm_streams: Box<[ReasmStream]>,
     quic_reasms: Box<[QuicCryptoReasm]>,
@@ -110,6 +115,8 @@ impl InspectionPipeline {
         let flow_ja4t = vec![None; config.flow_capacity].into_boxed_slice();
         let flow_tunnel_hash = vec![0u64; config.flow_capacity].into_boxed_slice();
         let stage2 = Stage2Slab::new(config.stage2_capacity);
+        let stage2_owner = vec![FlowIdx::NONE; config.stage2_capacity].into_boxed_slice();
+        let stage2_alloc_sec = vec![MonotonicSec::new(0); config.stage2_capacity].into_boxed_slice();
         let reasm = ReasmSlab::with_limits(
             config.reasm_pages,
             DEFAULT_MAX_FLOW_BYTES,
@@ -132,6 +139,10 @@ impl InspectionPipeline {
             flow_ja4t,
             flow_tunnel_hash,
             stage2,
+            stage2_owner,
+            stage2_alloc_sec,
+            stage2_reasm_timeout_sec: config.stage2_reasm_timeout_sec,
+            stage2_reap_cursor: 0,
             reasm,
             reasm_streams,
             quic_reasms,
@@ -207,6 +218,47 @@ impl InspectionPipeline {
         }
         let _ = self.pending_dns.reap_expired(now, max_steps);
         let _ = self.quic_cids.reap_expired(now, max_steps);
+        let _ = self.reap_stale_stage2(now_sec, max_steps.max(64));
+        reaped
+    }
+
+    /// Incrementally reaps up to `max_steps` stalled undecided `Stage2` reassembly slots whose
+    /// allocation timestamp is strictly older than `stage2_reasm_timeout_sec`.
+    ///
+    /// Timed-out slots release their `Stage2Slab`, `ReasmSlab`, and `QuicCryptoReasm` state and
+    /// mark the owning undecided flow fail-closed (`FLOW_DECIDED | FLOW_ACTION_DROP`) so a slow
+    /// sender cannot bypass DPI after timeout. Returns the number of slots reaped.
+    pub fn reap_stale_stage2(&mut self, now_sec: u32, max_steps: usize) -> usize {
+        let cap = self.stage2_owner.len();
+        if self.stage2_reasm_timeout_sec == 0 || cap == 0 || max_steps == 0 {
+            return 0;
+        }
+        let now = MonotonicSec::new(now_sec);
+        let timeout = self.stage2_reasm_timeout_sec;
+        let steps = max_steps.min(cap);
+        let mut cursor = self.stage2_reap_cursor % cap;
+        let mut reaped = 0usize;
+        for _ in 0..steps {
+            let slot = cursor;
+            cursor = (cursor + 1) % cap;
+            let owner = self.stage2_owner[slot];
+            if owner.is_none() || now.elapsed_since(self.stage2_alloc_sec[slot]) <= timeout {
+                continue;
+            }
+            let s2_idx = Stage2Idx::new(slot as u32);
+            self.release_stage2_slot(s2_idx);
+            if let Some(entry) = self.flows.get_by_idx_mut(owner)
+                && entry.hot.stage2_idx == s2_idx
+            {
+                entry.hot.stage2_idx = Stage2Idx::NONE;
+                if (entry.hot.flags & FLOW_DECIDED) == 0 {
+                    entry.hot.flags = FLOW_DECIDED | FLOW_ACTION_DROP;
+                    self.pending_allows[owner.as_usize()] = None;
+                }
+            }
+            reaped += 1;
+        }
+        self.stage2_reap_cursor = cursor;
         reaped
     }
 
@@ -266,6 +318,7 @@ impl InspectionPipeline {
                 release_stage2_slot_parts(
                     stage2_idx,
                     &mut self.stage2,
+                    &mut self.stage2_owner,
                     &mut self.reasm,
                     &mut self.reasm_streams,
                     &mut self.quic_reasms,
@@ -306,6 +359,14 @@ impl InspectionPipeline {
     #[inline]
     pub const fn free_stage2_slots(&self) -> usize {
         self.stage2.free_count()
+    }
+
+    /// Returns the number of currently allocated `Stage2Slab` slots.
+    #[inline]
+    pub fn active_stage2_slots(&self) -> usize {
+        self.stage2_owner
+            .len()
+            .saturating_sub(self.stage2.free_count())
     }
 
     /// Returns the number of free 1 KiB pages available in `ReasmSlab`.
@@ -548,6 +609,8 @@ impl InspectionPipeline {
             initiator_is_forward: pkt.is_forward,
             cur_tunnel_hash,
             stage2: &mut self.stage2,
+            stage2_owner: &mut self.stage2_owner,
+            stage2_alloc_sec: &mut self.stage2_alloc_sec,
             reasm: &mut self.reasm,
             reasm_streams: &mut self.reasm_streams,
             quic_reasms: &mut self.quic_reasms,
@@ -669,6 +732,7 @@ impl InspectionPipeline {
         release_stage2_slot_parts(
             stage2_idx,
             &mut self.stage2,
+            &mut self.stage2_owner,
             &mut self.reasm,
             &mut self.reasm_streams,
             &mut self.quic_reasms,
@@ -855,6 +919,8 @@ impl InspectionPipeline {
         };
         let src_id = fnv1a_64_ascii_lower(&meta.src_ip);
         self.reasm_streams[new_idx.as_usize()] = ReasmStream::for_source(src_id);
+        self.stage2_owner[new_idx.as_usize()] = flow_idx;
+        self.stage2_alloc_sec[new_idx.as_usize()] = now_sec;
         let entry = self
             .flows
             .get_by_idx_mut(flow_idx)

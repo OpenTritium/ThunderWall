@@ -514,6 +514,7 @@ fn reap_expired_flows_releases_stage2_reasm_pending_dns_and_bounds_steps() {
         flow_capacity: 16,
         stage2_capacity: 8,
         reasm_pages: 16,
+        stage2_reasm_timeout_sec: 0,
         ..PipelineConfig::default()
     };
     let mut pipeline = InspectionPipeline::new(snapshot, &config);
@@ -573,4 +574,73 @@ fn reap_expired_flows_releases_stage2_reasm_pending_dns_and_bounds_steps() {
 
     assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity - 1);
     assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages - 1);
+}
+
+#[test]
+fn stage2_independent_timeout_reaps_stalled_tcp_and_fails_closed() {
+    let rules = vec![rule(10, "inspect-tls", "tls.has_sni", RuleAction::Allow)];
+    let snapshot = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
+    let config = PipelineConfig {
+        flow_capacity: 8,
+        stage2_capacity: 4,
+        reasm_pages: 8,
+        stage2_reasm_timeout_sec: 2,
+        ..PipelineConfig::default()
+    };
+    let mut pipeline = InspectionPipeline::new(snapshot, &config);
+    let ch = build_tls_client_hello("slow.example.com");
+    let split = 20;
+    let mut report = thunderwall_engine::PipelineReport::default();
+
+    let seg1 = build_eth_ipv4_tcp([10, 0, 9, 1], [1, 1, 1, 1], 56_001, 443, 1, 0x10, &ch[..split]);
+    let seg2 = build_eth_ipv4_tcp(
+        [10, 0, 9, 1],
+        [1, 1, 1, 1],
+        56_001,
+        443,
+        1 + split as u32,
+        0x18,
+        &ch[split..],
+    );
+    let o1 = pipeline.inspect_frame(&seg1, 10, &mut report);
+    assert_eq!(o1.verdict, thunderwall_engine::PacketVerdict::Forward);
+    assert_eq!(pipeline.active_stage2_slots(), 1);
+    assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages - 1);
+
+    // At elapsed == 2 (<= timeout 2), weak-network RTO window keeps the Stage2 slot alive.
+    assert_eq!(pipeline.reap_stale_stage2(12, 8), 0);
+    assert_eq!(pipeline.active_stage2_slots(), 1);
+
+    // At elapsed == 3 (> timeout 2), Stage2 + Reasm are reclaimed and flow is fail-closed.
+    assert_eq!(pipeline.reap_stale_stage2(13, 8), 1);
+    assert_eq!(pipeline.active_stage2_slots(), 0);
+    assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity);
+    assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages);
+    assert_eq!(pipeline.active_flows(), 1);
+
+    // Late segment 2 arriving after timeout must be dropped rather than bypassing TLS inspection.
+    report.decisions.clear();
+    let o2 = pipeline.inspect_frame(&seg2, 14, &mut report);
+    assert_eq!(o2.verdict, thunderwall_engine::PacketVerdict::Drop);
+    assert!(report.decisions.is_empty());
+
+    // Disabled timeout (0) never reaps even long-stalled Stage2 slots.
+    let disabled_cfg = PipelineConfig {
+        stage2_reasm_timeout_sec: 0,
+        ..config.clone()
+    };
+    let mut disabled = InspectionPipeline::new(
+        PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
+        &disabled_cfg,
+    );
+    let _ = disabled.inspect_frame(&seg1, 10, &mut report);
+    assert_eq!(disabled.reap_stale_stage2(1_000, 8), 0);
+    assert_eq!(disabled.active_stage2_slots(), 1);
+
+    // Already-decided flow is unaffected by Stage2 timeout reaping.
+    let full = build_eth_ipv4_tcp([10, 0, 9, 2], [1, 1, 1, 1], 56_002, 443, 1, 0x18, &ch);
+    let o_full = pipeline.inspect_frame(&full, 20, &mut report);
+    assert_eq!(o_full.verdict, thunderwall_engine::PacketVerdict::Forward);
+    assert_eq!(pipeline.active_stage2_slots(), 0);
+    assert_eq!(pipeline.reap_stale_stage2(100, 8), 0);
 }

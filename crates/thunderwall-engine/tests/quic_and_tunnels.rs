@@ -1436,3 +1436,67 @@ fn quic_retry_dcid_change_resets_crypto_buffer_in_pipeline() {
     assert!(!report.decisions[0].tcp_overlap);
     assert_eq!(pipe.free_stage2_slots(), cfg.stage2_capacity);
 }
+
+#[test]
+fn quic_stage2_independent_timeout_reaps_stalled_initial_and_fails_closed() {
+    let rules = vec![RuleSpec {
+        priority: 1,
+        id: "allow-tls".to_owned(),
+        src_cidrs: Vec::new(),
+        dst_cidrs: Vec::new(),
+        ip_protos: vec![17],
+        dst_ports: vec![(443, 443)],
+        cel_expr: "tls.has_sni".to_owned(),
+        action: RuleAction::Allow,
+        mode: RuleMode::Enforce,
+        max_packets: 16,
+        max_bytes: 16_384,
+    }];
+    let cfg = PipelineConfig {
+        flow_capacity: 8,
+        stage2_capacity: 2,
+        stage2_reasm_timeout_sec: 2,
+        ..PipelineConfig::default()
+    };
+    let mut pipe = InspectionPipeline::new(
+        PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
+        &cfg,
+    );
+    let dcid = [0x61u8; 8];
+    let hs = build_client_hello("stalled-quic.example", 1600, false);
+    let split = 900usize;
+    let p1 = seal_initial_packet(
+        QUIC_VERSION_1,
+        &dcid,
+        &[1, 2, 3, 4],
+        0,
+        2,
+        &crypto_frame(0, &hs[..split]),
+    );
+    let p2 = seal_initial_packet(
+        QUIC_VERSION_1,
+        &dcid,
+        &[1, 2, 3, 4],
+        1,
+        2,
+        &crypto_frame(split, &hs[split..]),
+    );
+    let f1 = build_eth_ipv4_udp([10, 0, 9, 5], [1, 1, 1, 1], 59_005, 443, &p1);
+    let f2 = build_eth_ipv4_udp([10, 0, 9, 5], [1, 1, 1, 1], 59_005, 443, &p2);
+    let mut report = PipelineReport::default();
+
+    let o1 = pipe.inspect_frame(&f1, 10, &mut report);
+    assert_eq!(o1.verdict, thunderwall_engine::PacketVerdict::Forward);
+    assert_eq!(pipe.active_stage2_slots(), 1);
+
+    assert_eq!(pipe.reap_expired_flows(12, 300, 8), 0);
+    assert_eq!(pipe.active_stage2_slots(), 1);
+
+    assert_eq!(pipe.reap_expired_flows(13, 300, 8), 0);
+    assert_eq!(pipe.active_stage2_slots(), 0);
+    assert_eq!(pipe.free_stage2_slots(), cfg.stage2_capacity);
+    assert_eq!(pipe.active_flows(), 1);
+
+    let o2 = pipe.inspect_frame(&f2, 14, &mut report);
+    assert_eq!(o2.verdict, thunderwall_engine::PacketVerdict::Drop);
+}

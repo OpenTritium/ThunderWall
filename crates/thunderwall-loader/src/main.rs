@@ -478,7 +478,7 @@ fn update_rpc_metrics(
                 overloaded: w.counters.overloaded.load(Ordering::Relaxed),
                 rx_packets: w.counters.rx_packets.load(Ordering::Relaxed),
                 active_flows: w.counters.active_flows.load(Ordering::Relaxed),
-                stage2_flows: 0,
+                stage2_flows: w.counters.stage2_flows.load(Ordering::Relaxed),
                 dropped_low_prio_events: drop_low,
                 dropped_high_prio_events: drop_high,
                 ..WorkerStatus::default()

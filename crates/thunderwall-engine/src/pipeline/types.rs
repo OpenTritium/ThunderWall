@@ -20,6 +20,9 @@ pub(super) const FLOW_ALLOW_PENDING: u32 = 1 << 4;
 pub(super) const FLOW_KEEPALIVE_HTTP: u32 = 1 << 5;
 pub(super) const FLOW_HTTP_INIT_FWD: u32 = 1 << 6;
 
+/// Default independent idle timeout (seconds) for pending `Stage2` reassembly slots.
+pub const DEFAULT_STAGE2_REASM_TIMEOUT_SEC: u32 = 2;
+
 /// Configuration for [`InspectionPipeline`].
 #[derive(Clone, Debug)]
 pub struct PipelineConfig {
@@ -51,6 +54,8 @@ pub struct PipelineConfig {
     pub quic_cid_capacity: usize,
     /// Lazy expiry TTL (seconds) for entries stored in `QuicCidTable`.
     pub quic_cid_ttl_sec: u32,
+    /// Independent timeout (seconds) for undecided `Stage2` TCP/QUIC reassembly slots (`0` disables).
+    pub stage2_reasm_timeout_sec: u32,
 }
 
 impl Default for PipelineConfig {
@@ -68,6 +73,7 @@ impl Default for PipelineConfig {
             eager_fet_telemetry: false,
             quic_cid_capacity: DEFAULT_QUIC_CID_CAPACITY,
             quic_cid_ttl_sec: DEFAULT_QUIC_CID_TTL_SEC,
+            stage2_reasm_timeout_sec: DEFAULT_STAGE2_REASM_TIMEOUT_SEC,
         }
     }
 }
