@@ -58,13 +58,18 @@ use quic::{UdpQuicCtx, peer_confirms_quic_allow};
 use types::{
     EvalResult, FLOW_ACTION_ALLOW, FLOW_ACTION_DROP, FLOW_ALLOW_PENDING, FLOW_DECIDED,
     FLOW_HTTP_INIT_FWD, FLOW_KEEPALIVE_HTTP, FLOW_MODE_SHADOW, NO_MATCHED_RULE, PendingAllow,
-    PendingTcpAllow, UdpOutcome,
+    PendingTcpAllow, TrackOutcome,
 };
 
 pub use types::{
     DEFAULT_STAGE2_REASM_TIMEOUT_SEC, FlowDecision, FlowOffload, PacketOutcome, PacketVerdict,
     PipelineConfig, PipelineReport,
 };
+
+enum Stage2Slot {
+    Ready(Stage2Idx),
+    Exhausted(FlowDecision),
+}
 
 /// Single-worker L1 packet inspection pipeline.
 #[expect(clippy::struct_excessive_bools)]
@@ -194,7 +199,6 @@ impl InspectionPipeline {
                 EvictedFlow {
                     key: *key,
                     stage2_idx: removed.hot.stage2_idx,
-                    meta_idx: removed.meta.meta_idx,
                 },
             );
             return true;
@@ -317,7 +321,7 @@ impl InspectionPipeline {
                         | FLOW_ACTION_ALLOW
                         | FLOW_ACTION_DROP
                         | FLOW_MODE_SHADOW);
-                    entry.hot.eval_cursor = 0;
+                    entry.hot.matched_rule_id = 0;
                     entry.meta.sni_hash = DomainHash::ZERO;
                     entry.meta.etld1_hash = Etld1Hash::ZERO;
                     entry.meta.ja4_hash = Ja4Hash::ZERO;
@@ -398,10 +402,11 @@ impl InspectionPipeline {
         Ok(report)
     }
 
-    /// Inspects one live frame and returns its forwarding verdict plus an optional L0 offload hint.
+    /// Inspects one live frame and returns its forwarding verdict, optional L0 offload hint,
+    /// and any newly emitted [`FlowDecision`].
     ///
-    /// Callers should `report.decisions.clear()` between frames: every decided frame appends a
-    /// [`FlowDecision`] and the vector is otherwise unbounded.
+    /// Callers may `report.decisions.clear()` between frames: every committed decision is also
+    /// returned directly in [`PacketOutcome::decision`].
     pub fn inspect_frame(
         &mut self,
         frame: &[u8],
@@ -410,6 +415,18 @@ impl InspectionPipeline {
     ) -> PacketOutcome {
         report.total_packets += 1;
         self.process_frame(frame, now_sec, report)
+    }
+
+    /// Inspects an already-parsed L3 packet and returns its forwarding verdict, optional L0
+    /// offload hint, and any newly emitted [`FlowDecision`].
+    pub fn inspect_parsed(
+        &mut self,
+        pkt: ParsedIp<'_>,
+        now_sec: u32,
+        report: &mut PipelineReport,
+    ) -> PacketOutcome {
+        report.total_packets += 1;
+        self.process_parsed_ip(pkt, now_sec, report)
     }
 
     /// Inspects one raw L3 `IPv4`/`IPv6` packet (without Ethernet header) and returns its
@@ -495,8 +512,6 @@ impl InspectionPipeline {
         let tracked = pkt.ip_proto == IP_PROTO_TCP || (pkt.ip_proto == IP_PROTO_UDP && !is_dns);
         let now = MonotonicSec::new(now_sec);
         let cur_tunnel_hash = tunnel_identity_hash(&pkt.tunnel);
-        let decisions_before = report.decisions.len();
-        let zero_rtt_before = report.quic_0rtt_held;
 
         let tunnel_collision = tracked
             && self
@@ -536,16 +551,23 @@ impl InspectionPipeline {
                 }
             };
             let mut ctx = eval_ctx!(self, now);
-            let _ = evaluate_packet(&mut ctx, &pkt, &meta, input, report);
-            let enforced_drop = report
-                .decisions
-                .get(decisions_before..)
-                .and_then(<[FlowDecision]>::last)
+            let decision = match evaluate_packet(&mut ctx, &pkt, &meta, input, report) {
+                EvalResult::Decided { decision, .. } => {
+                    report.decisions.push(decision);
+                    Some(decision)
+                }
+                EvalResult::Pending { .. } => None,
+            };
+            let enforced_drop = decision
                 .is_some_and(|d| d.action == RuleAction::Drop && d.mode == RuleMode::Enforce);
-            return if enforced_drop {
-                PacketOutcome::drop()
-            } else {
-                PacketOutcome::forward()
+            return PacketOutcome {
+                verdict: if enforced_drop {
+                    PacketVerdict::Drop
+                } else {
+                    PacketVerdict::Forward
+                },
+                offload: None,
+                decision,
             };
         }
 
@@ -555,14 +577,13 @@ impl InspectionPipeline {
             0
         };
 
-        let (confirmed_allow, stateless_drop) = if pkt.ip_proto == IP_PROTO_UDP {
-            let udp = self.process_udp(&pkt, &meta, cur_tunnel_hash, now, report);
-            (udp.confirmed_allow, udp.stateless_drop)
+        let track = if pkt.ip_proto == IP_PROTO_UDP {
+            self.process_udp(&pkt, &meta, cur_tunnel_hash, now, report)
         } else if pkt.ip_proto == IP_PROTO_TCP {
             self.process_tcp(&pkt, &meta, cur_tunnel_hash, now, report)
         } else {
             let mut ctx = eval_ctx!(self, now);
-            let _ = evaluate_packet(
+            let decision = match evaluate_packet(
                 &mut ctx,
                 &pkt,
                 &meta,
@@ -570,21 +591,22 @@ impl InspectionPipeline {
                     payload: pkt.l4_payload,
                 },
                 report,
-            );
-            (None, false)
+            ) {
+                EvalResult::Decided { decision, .. } => {
+                    report.decisions.push(decision);
+                    Some(decision)
+                }
+                EvalResult::Pending { .. } => None,
+            };
+            TrackOutcome {
+                decision,
+                ..TrackOutcome::none()
+            }
         };
 
         if tracked {
             let flags_after = self.flow_flags(&pkt.flow_key);
-            let mut outcome = tracked_outcome(
-                flags_before,
-                flags_after,
-                confirmed_allow,
-                stateless_drop,
-                decisions_before,
-                zero_rtt_before,
-                report,
-            );
+            let mut outcome = tracked_outcome(flags_before, flags_after, &track);
             if pkt.tunnel.depth > 0 {
                 // Keep decapsulated L3 tunnel traffic in L1 so outer/inner flows cannot hijack
                 // or smuggle past L0 maps.
@@ -592,15 +614,17 @@ impl InspectionPipeline {
             }
             outcome
         } else {
-            let enforced_drop = report
-                .decisions
-                .get(decisions_before..)
-                .and_then(<[FlowDecision]>::last)
+            let enforced_drop = track
+                .decision
                 .is_some_and(|d| d.action == RuleAction::Drop && d.mode == RuleMode::Enforce);
-            if enforced_drop {
-                PacketOutcome::drop()
-            } else {
-                PacketOutcome::forward()
+            PacketOutcome {
+                verdict: if enforced_drop {
+                    PacketVerdict::Drop
+                } else {
+                    PacketVerdict::Forward
+                },
+                offload: None,
+                decision: track.decision,
             }
         }
     }
@@ -612,10 +636,13 @@ impl InspectionPipeline {
         cur_tunnel_hash: u64,
         now_sec: MonotonicSec,
         report: &mut PipelineReport,
-    ) -> UdpOutcome {
+    ) -> TrackOutcome {
         if pkt.dst_port == 53 || pkt.src_port == 53 {
-            self.process_udp_dns(pkt, meta, now_sec, report);
-            return UdpOutcome::none();
+            let decision = self.process_udp_dns(pkt, meta, now_sec, report);
+            return TrackOutcome {
+                decision,
+                ..TrackOutcome::none()
+            };
         }
 
         if let Some(flow_idx) = self.flows.index_of(&pkt.flow_key) {
@@ -627,13 +654,13 @@ impl InspectionPipeline {
                 .hot
                 .flags;
             if (flags & FLOW_ALLOW_PENDING) != 0 {
-                return UdpOutcome {
+                return TrackOutcome {
                     confirmed_allow: self.try_confirm_pending_quic_allow(flow_idx, pkt, now_sec),
-                    stateless_drop: false,
+                    ..TrackOutcome::none()
                 };
             }
             if (flags & FLOW_DECIDED) != 0 {
-                return UdpOutcome::none();
+                return TrackOutcome::none();
             }
         }
 
@@ -691,9 +718,18 @@ impl InspectionPipeline {
                 dispatcher.reset_flow(slot.as_usize());
             }
         }
-        UdpOutcome {
+        let (decision, held_0rtt) = match eval {
+            EvalResult::Decided { decision, .. } => {
+                report.decisions.push(decision);
+                (Some(decision), false)
+            }
+            EvalResult::Pending { held_0rtt, .. } => (None, held_0rtt),
+        };
+        TrackOutcome {
             confirmed_allow: None,
+            decision,
             stateless_drop,
+            held_0rtt,
         }
     }
 
@@ -703,7 +739,7 @@ impl InspectionPipeline {
         meta: &PacketMeta,
         now_sec: MonotonicSec,
         report: &mut PipelineReport,
-    ) {
+    ) -> Option<FlowDecision> {
         let dns = parse_dns(pkt.l4_payload);
         if dns.valid_proto {
             if dns.is_response {
@@ -724,7 +760,7 @@ impl InspectionPipeline {
             }
         }
         let mut ctx = eval_ctx!(self, now_sec);
-        let _ = evaluate_packet(
+        match evaluate_packet(
             &mut ctx,
             pkt,
             meta,
@@ -733,13 +769,19 @@ impl InspectionPipeline {
                 dns: &dns,
             },
             report,
-        );
+        ) {
+            EvalResult::Decided { decision, .. } => {
+                report.decisions.push(decision);
+                Some(decision)
+            }
+            EvalResult::Pending { .. } => None,
+        }
     }
 
     fn record_dns_response(
         &mut self,
         meta: &PacketMeta,
-        dns: &DnsFacts<'_>,
+        dns: &DnsFacts,
         now_sec: MonotonicSec,
         report: &mut PipelineReport,
     ) {
@@ -819,7 +861,7 @@ impl InspectionPipeline {
                 } else {
                     0
                 };
-            entry.hot.eval_cursor = decision
+            entry.hot.matched_rule_id = decision
                 .matched_rule_id
                 .and_then(|id| u32::try_from(id).ok())
                 .unwrap_or(NO_MATCHED_RULE);
@@ -841,7 +883,7 @@ impl InspectionPipeline {
                 .expect("flow slot must remain live");
             entry.hot.stage2_idx = Stage2Idx::NONE;
             entry.hot.flags = 0;
-            entry.hot.eval_cursor = decision
+            entry.hot.matched_rule_id = decision
                 .matched_rule_id
                 .and_then(|id| u32::try_from(id).ok())
                 .unwrap_or(NO_MATCHED_RULE);
@@ -943,9 +985,9 @@ impl InspectionPipeline {
         meta: &PacketMeta,
         now_sec: MonotonicSec,
         report: &mut PipelineReport,
-    ) -> Option<Stage2Idx> {
+    ) -> Stage2Slot {
         if existing_stage2_idx.is_some() {
-            return Some(existing_stage2_idx);
+            return Stage2Slot::Ready(existing_stage2_idx);
         }
         let Some(new_idx) = self.stage2.alloc() else {
             // Stage2Slab exhausted: fail-closed immediately without buffering.
@@ -966,8 +1008,9 @@ impl InspectionPipeline {
             ) else {
                 panic!("truncated evaluation must always emit a decision");
             };
+            report.decisions.push(decision);
             self.apply_tcp_decision(flow_idx, pkt, &decision);
-            return None;
+            return Stage2Slot::Exhausted(decision);
         };
         let src_id = fnv1a_64_ascii_lower(&meta.src_ip);
         self.reasm_streams[new_idx.as_usize()] = ReasmStream::for_source(src_id);
@@ -978,7 +1021,7 @@ impl InspectionPipeline {
             .get_by_idx_mut(flow_idx)
             .expect("flow slot must remain live");
         entry.hot.stage2_idx = new_idx;
-        Some(new_idx)
+        Stage2Slot::Ready(new_idx)
     }
 
     #[expect(clippy::too_many_lines)]
@@ -989,7 +1032,7 @@ impl InspectionPipeline {
         cur_tunnel_hash: u64,
         now_sec: MonotonicSec,
         report: &mut PipelineReport,
-    ) -> (Option<FlowOffload>, bool) {
+    ) -> TrackOutcome {
         let is_pure_syn = (pkt.tcp_flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN;
         let wants_ja4t = (self.policy.all_needed_facts() & FACT_JA4T) != 0;
 
@@ -1009,7 +1052,7 @@ impl InspectionPipeline {
                     {
                         return self.eval_syn_default_deny(pkt, meta, now_sec, report);
                     }
-                    return (None, false);
+                    return TrackOutcome::none();
                 }
                 let ja4t = parse_ja4t(pkt.tcp_flags, pkt.tcp_window, pkt.tcp_options);
                 let (flow_idx, evicted) = self.flows.insert_or_evict(pkt.flow_key, now_sec);
@@ -1027,10 +1070,13 @@ impl InspectionPipeline {
                     self.flow_tunnel_hash[flow_idx.as_usize()] = cur_tunnel_hash;
                 }
                 if (existing_flags & FLOW_ALLOW_PENDING) != 0 {
-                    return (self.try_confirm_pending_allow(flow_idx, pkt), false);
+                    return TrackOutcome {
+                        confirmed_allow: self.try_confirm_pending_allow(flow_idx, pkt),
+                        ..TrackOutcome::none()
+                    };
                 }
                 if (existing_flags & FLOW_DECIDED) != 0 {
-                    return (None, false);
+                    return TrackOutcome::none();
                 }
                 self.flow_ja4t[flow_idx.as_usize()] = ja4t;
                 if let Some(entry) = self.flows.get_by_idx_mut(flow_idx) {
@@ -1048,9 +1094,14 @@ impl InspectionPipeline {
                     report,
                 );
                 if let EvalResult::Decided { decision, .. } = outcome {
+                    report.decisions.push(decision);
                     self.apply_tcp_decision(flow_idx, pkt, &decision);
+                    return TrackOutcome {
+                        decision: Some(decision),
+                        ..TrackOutcome::none()
+                    };
                 }
-                return (None, false);
+                return TrackOutcome::none();
             }
         }
 
@@ -1071,17 +1122,20 @@ impl InspectionPipeline {
             self.flow_tunnel_hash[flow_idx.as_usize()] = cur_tunnel_hash;
         }
         if (existing_flags & FLOW_ALLOW_PENDING) != 0 {
-            return (self.try_confirm_pending_allow(flow_idx, pkt), false);
+            return TrackOutcome {
+                confirmed_allow: self.try_confirm_pending_allow(flow_idx, pkt),
+                ..TrackOutcome::none()
+            };
         }
         if (existing_flags & FLOW_DECIDED) != 0 {
-            return (None, false);
+            return TrackOutcome::none();
         }
         if (existing_flags & FLOW_KEEPALIVE_HTTP) != 0 {
             let init_fwd = (existing_flags & FLOW_HTTP_INIT_FWD) != 0;
             if pkt.is_forward != init_fwd {
                 // Skip reverse-direction server responses on HTTP keep-alive flows so they do
                 // not corrupt the client reassembly stream or trigger a non-HTTP ALLOW offload.
-                return (None, false);
+                return TrackOutcome::none();
             }
         }
         if is_pure_syn && wants_ja4t && self.flow_ja4t[flow_idx.as_usize()].is_none() {
@@ -1092,10 +1146,21 @@ impl InspectionPipeline {
             }
         }
 
-        let Some(stage2_idx) =
-            self.ensure_tcp_stage2_slot(flow_idx, existing_stage2_idx, pkt, meta, now_sec, report)
-        else {
-            return (None, false);
+        let stage2_idx = match self.ensure_tcp_stage2_slot(
+            flow_idx,
+            existing_stage2_idx,
+            pkt,
+            meta,
+            now_sec,
+            report,
+        ) {
+            Stage2Slot::Ready(idx) => idx,
+            Stage2Slot::Exhausted(decision) => {
+                return TrackOutcome {
+                    decision: Some(decision),
+                    ..TrackOutcome::none()
+                };
+            }
         };
 
         let mut overlap = false;
@@ -1138,12 +1203,17 @@ impl InspectionPipeline {
         );
 
         if let EvalResult::Decided { decision, .. } = outcome {
+            report.decisions.push(decision);
             self.release_stage2_slot(stage2_idx);
             self.apply_tcp_decision(flow_idx, pkt, &decision);
+            TrackOutcome {
+                decision: Some(decision),
+                ..TrackOutcome::none()
+            }
         } else {
             report.pending_segments += 1;
+            TrackOutcome::none()
         }
-        (None, false)
     }
 
     fn eval_syn_default_deny(
@@ -1152,7 +1222,7 @@ impl InspectionPipeline {
         meta: &PacketMeta,
         now_sec: MonotonicSec,
         report: &mut PipelineReport,
-    ) -> (Option<FlowOffload>, bool) {
+    ) -> TrackOutcome {
         let mut candidates = self.policy.index().candidates(meta);
         let mut can_pass = false;
         while let Some(idx) = candidates.pop_next() {
@@ -1163,7 +1233,7 @@ impl InspectionPipeline {
             }
         }
         if !can_pass {
-            report.decisions.push(FlowDecision {
+            let decision = FlowDecision {
                 flow_key: pkt.flow_key,
                 action: RuleAction::Drop,
                 mode: RuleMode::Enforce,
@@ -1186,10 +1256,14 @@ impl InspectionPipeline {
                 dns_rcode: 0,
                 src_is_ep0: pkt.is_forward,
                 evasion_signals: 0,
-            });
-            return (None, true);
+            };
+            report.decisions.push(decision);
+            return TrackOutcome {
+                decision: Some(decision),
+                stateless_drop: true,
+                ..TrackOutcome::none()
+            };
         }
-        let decisions_before = report.decisions.len();
         let mut ctx = eval_ctx!(self, now_sec);
         let eval = evaluate_packet(
             &mut ctx,
@@ -1201,14 +1275,17 @@ impl InspectionPipeline {
             },
             report,
         );
-        if matches!(
-            eval,
-            EvalResult::Decided { decision, .. }
-                if decision.mode == RuleMode::Enforce && decision.action == RuleAction::Drop
-        ) {
-            return (None, true);
+        if let EvalResult::Decided { decision, .. } = eval
+            && decision.mode == RuleMode::Enforce
+            && decision.action == RuleAction::Drop
+        {
+            report.decisions.push(decision);
+            return TrackOutcome {
+                decision: Some(decision),
+                stateless_drop: true,
+                ..TrackOutcome::none()
+            };
         }
-        report.decisions.truncate(decisions_before);
-        (None, false)
+        TrackOutcome::none()
     }
 }

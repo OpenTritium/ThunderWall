@@ -1,7 +1,5 @@
 //! Zero-allocation DNS wire parser extracting objective atomic fields.
 
-use core::marker::PhantomData;
-
 use crate::hash::extract_etld1;
 
 const DNS_HEADER_LEN: usize = 12;
@@ -26,7 +24,7 @@ pub struct DnsAnswer {
 /// Objective atomic facts decoded from one DNS message.
 #[expect(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DnsFacts<'a> {
+pub struct DnsFacts {
     pub valid_proto: bool,
     pub is_response: bool,
     pub ad: bool,
@@ -41,16 +39,15 @@ pub struct DnsFacts<'a> {
     pub label_max_len: u8,
     pub answers: [DnsAnswer; MAX_ANSWERS],
     pub answer_count: u8,
-    _lifetime: PhantomData<&'a [u8]>,
 }
 
-impl Default for DnsFacts<'_> {
+impl Default for DnsFacts {
     fn default() -> Self {
         Self::invalid()
     }
 }
 
-impl DnsFacts<'_> {
+impl DnsFacts {
     const fn invalid() -> Self {
         Self {
             valid_proto: false,
@@ -71,7 +68,6 @@ impl DnsFacts<'_> {
                 ttl: 0,
             }; MAX_ANSWERS],
             answer_count: 0,
-            _lifetime: PhantomData,
         }
     }
 
@@ -89,7 +85,7 @@ impl DnsFacts<'_> {
 }
 
 /// Parses a DNS-over-TCP message by validating and stripping its 2-byte length prefix.
-pub fn parse_dns_tcp(payload: &[u8]) -> DnsFacts<'_> {
+pub fn parse_dns_tcp(payload: &[u8]) -> DnsFacts {
     if payload.len() < 2 {
         return DnsFacts::invalid();
     }
@@ -104,7 +100,7 @@ pub fn parse_dns_tcp(payload: &[u8]) -> DnsFacts<'_> {
 }
 
 /// Parses a raw UDP DNS message into objective atomic facts (zero heap allocation).
-pub fn parse_dns(payload: &[u8]) -> DnsFacts<'_> {
+pub fn parse_dns(payload: &[u8]) -> DnsFacts {
     if payload.len() < DNS_HEADER_LEN {
         return DnsFacts::invalid();
     }
@@ -210,7 +206,7 @@ impl RrCursor<'_> {
         &mut self,
         count: u16,
         section: RrSection,
-        facts: &mut DnsFacts<'_>,
+        facts: &mut DnsFacts,
     ) -> SectionStatus {
         for _ in 0..count {
             if self.scanned >= MAX_SCAN_RRS {

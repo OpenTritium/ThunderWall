@@ -1,5 +1,6 @@
 //! Zero-allocation multi-record TLS `ClientHello` parser with `FoxIO` `JA4` fingerprinting.
 
+use core::cell::Cell;
 use core::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::hash::{extract_etld1, sha256_trunc12_hex};
@@ -25,8 +26,9 @@ const MAX_SIGALGS: usize = 64;
 const MAX_TLS_STR_BYTES: usize = 255;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
-/// Caller-provided scratch storage used by [`parse_tls_client_hello_buffered`] to reassemble
-/// `SNI` and `ALPN` strings split across TLS record boundaries without heap allocation.
+/// Caller-provided scratch storage used by [`parse_tls_client_hello_buffered`] and
+/// [`parse_client_hello_body`] to reassemble `SNI` and `ALPN` strings split across TLS record
+/// boundaries without heap allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TlsScratch {
     sni: [u8; MAX_TLS_STR_BYTES],
@@ -87,7 +89,8 @@ pub struct TlsFacts<'a> {
     pub ja4: [u8; 36],
 }
 
-/// Incremental parse outcome for [`parse_tls_client_hello`].
+/// Incremental parse outcome for [`parse_tls_client_hello_buffered`] and
+/// [`parse_client_hello_body`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TlsParseStatus<'a> {
     Complete(TlsFacts<'a>),
@@ -103,24 +106,58 @@ struct RecordSpan {
     len: usize,
 }
 
-struct HandshakeView<'a> {
+struct HandshakeView<'a, 'r> {
     payload: &'a [u8],
-    spans: [RecordSpan; MAX_RECORDS],
-    span_count: usize,
+    spans: &'r [RecordSpan],
     total_len: usize,
+    span_hint: Cell<usize>,
 }
 
-impl<'a> HandshakeView<'a> {
-    fn byte_at(&self, hs_offset: usize) -> Option<u8> {
-        if hs_offset >= self.total_len {
+impl HandshakeView<'_, '_> {
+    fn new<'a, 'r>(
+        payload: &'a [u8],
+        spans: &'r [RecordSpan],
+        total_len: usize,
+    ) -> HandshakeView<'a, 'r> {
+        HandshakeView {
+            payload,
+            spans,
+            total_len,
+            span_hint: Cell::new(0),
+        }
+    }
+
+    fn span_index_for(&self, hs_offset: usize) -> Option<usize> {
+        if hs_offset >= self.total_len || self.spans.is_empty() {
             return None;
         }
-        for span in &self.spans[..self.span_count] {
-            if hs_offset >= span.hs_start && hs_offset < span.hs_start + span.len {
-                return Some(self.payload[span.payload_start + (hs_offset - span.hs_start)]);
+        let mut idx = self.span_hint.get().min(self.spans.len() - 1);
+        if hs_offset < self.spans[idx].hs_start {
+            while idx > 0 {
+                idx -= 1;
+                let span = self.spans[idx];
+                if hs_offset >= span.hs_start && hs_offset < span.hs_start + span.len {
+                    self.span_hint.set(idx);
+                    return Some(idx);
+                }
             }
+            return None;
+        }
+        while idx < self.spans.len() {
+            let span = self.spans[idx];
+            if hs_offset < span.hs_start + span.len {
+                self.span_hint.set(idx);
+                return Some(idx);
+            }
+            idx += 1;
         }
         None
+    }
+
+    fn byte_at(&self, hs_offset: usize) -> Option<u8> {
+        let idx = self.span_index_for(hs_offset)?;
+        let span = self.spans[idx];
+        Some(self.payload[span.payload_start + (hs_offset - span.hs_start)])
     }
 
     fn u16_at(&self, hs_offset: usize) -> Option<u16> {
@@ -129,30 +166,22 @@ impl<'a> HandshakeView<'a> {
         Some(u16::from_be_bytes([hi, lo]))
     }
 
-    fn contiguous_slice(&self, hs_offset: usize, len: usize) -> Option<&'a [u8]> {
-        let end = hs_offset.checked_add(len)?;
-        if end > self.total_len {
-            return None;
-        }
-        for span in &self.spans[..self.span_count] {
-            let span_end = span.hs_start + span.len;
-            if hs_offset >= span.hs_start && end <= span_end {
-                let start = span.payload_start + (hs_offset - span.hs_start);
-                return Some(&self.payload[start..start + len]);
-            }
-        }
-        None
-    }
-
     fn copy_range(&self, hs_offset: usize, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
+        }
         let Some(end) = hs_offset.checked_add(dst.len()) else {
             return false;
         };
         if end > self.total_len {
             return false;
         }
+        let Some(mut idx) = self.span_index_for(hs_offset) else {
+            return false;
+        };
         let mut written = 0usize;
-        for span in &self.spans[..self.span_count] {
+        while written < dst.len() && idx < self.spans.len() {
+            let span = self.spans[idx];
             let span_end = span.hs_start + span.len;
             let cur = hs_offset + written;
             if cur >= span.hs_start && cur < span_end {
@@ -161,10 +190,12 @@ impl<'a> HandshakeView<'a> {
                 dst[written..written + take]
                     .copy_from_slice(&self.payload[src_start..src_start + take]);
                 written += take;
+                self.span_hint.set(idx);
                 if written == dst.len() {
                     return true;
                 }
             }
+            idx += 1;
         }
         written == dst.len()
     }
@@ -232,8 +263,14 @@ impl Ja4Collector {
         }
     }
 
-    fn write_ja4(&mut self, tls_version: u16, has_domain_sni: bool, out: &mut [u8; 36]) {
-        out[0] = b't';
+    fn write_ja4(
+        &mut self,
+        transport_prefix: u8,
+        tls_version: u16,
+        has_domain_sni: bool,
+        out: &mut [u8; 36],
+    ) {
+        out[0] = transport_prefix;
         let ver_bytes = match tls_version {
             0x0304 => b"13",
             0x0303 => b"12",
@@ -297,15 +334,57 @@ impl TlsErrorStatus {
     }
 }
 
-/// Parses a single- or multi-record TLS 1.0–1.3 `ClientHello` and computes its `FoxIO` `JA4`.
+struct ParsedClientHelloMeta {
+    tls_version: u16,
+    has_sni: bool,
+    has_ech: bool,
+}
+
+struct CollectedRecords {
+    spans: [RecordSpan; MAX_RECORDS],
+    span_count: usize,
+    total_len: usize,
+    hs_end: usize,
+}
+
+/// Parses a raw TLS `ClientHello` handshake message (starting with `0x01` + 3-byte length) and
+/// stamps `ja4_out[0] = transport_prefix` (e.g. `b't'` for TLS over TCP, `b'q'` for QUIC).
 ///
-/// Writes the 36-byte ASCII `JA4` fingerprint into `ja4_out` on [`TlsParseStatus::Complete`]
-/// without performing any heap allocation.
-pub fn parse_tls_client_hello<'a>(payload: &'a [u8], ja4_out: &mut [u8; 36]) -> TlsParseStatus<'a> {
-    match parse_tls_core(payload, ja4_out, None) {
-        Ok(facts) => TlsParseStatus::Complete(facts),
-        Err(err) => err.into_status(),
+/// Returned `sni`, `etld1`, and `alpn` slices borrow from `scratch`. Values exceeding 255 bytes
+/// or containing invalid UTF-8 are left as `None` (never truncated or lossily decoded), while
+/// `has_sni` and `ja4_out` remain populated on [`TlsParseStatus::Complete`]. On error, `scratch`
+/// is cleared and `ja4_out` is left untouched.
+pub fn parse_client_hello_body<'s>(
+    hs: &[u8],
+    transport_prefix: u8,
+    ja4_out: &mut [u8; 36],
+    scratch: &'s mut TlsScratch,
+) -> TlsParseStatus<'s> {
+    scratch.clear();
+    if hs.is_empty() {
+        return TlsParseStatus::NeedMore;
     }
+    if hs[0] != TLS_HANDSHAKE_CLIENT_HELLO {
+        return TlsParseStatus::NotTls;
+    }
+    if hs.len() < TLS_HANDSHAKE_HEADER_LEN {
+        return TlsParseStatus::NeedMore;
+    }
+    let body_len = read_u24(&hs[1..4]);
+    if body_len > MAX_TLS_HANDSHAKE_BYTES {
+        return TlsParseStatus::Truncated;
+    }
+    let hs_end = TLS_HANDSHAKE_HEADER_LEN + body_len;
+    if hs.len() < hs_end {
+        return TlsParseStatus::NeedMore;
+    }
+    let spans = [RecordSpan {
+        hs_start: 0,
+        payload_start: 0,
+        len: hs_end,
+    }];
+    let view = HandshakeView::new(&hs[..hs_end], &spans, hs_end);
+    finish_client_hello_parse(&view, hs_end, transport_prefix, ja4_out, scratch)
 }
 
 /// Parses a single- or multi-record TLS 1.0–1.3 `ClientHello`, reassembling `SNI` and `ALPN`
@@ -320,20 +399,38 @@ pub fn parse_tls_client_hello_buffered<'s>(
     scratch: &'s mut TlsScratch,
 ) -> TlsParseStatus<'s> {
     scratch.clear();
-    let result = parse_tls_core(payload, ja4_out, Some(&mut *scratch));
-    match result {
-        Ok(facts) => {
+    let collected = match collect_client_hello_records(payload) {
+        Ok(collected) => collected,
+        Err(err) => return err.into_status(),
+    };
+    let view = HandshakeView::new(
+        payload,
+        &collected.spans[..collected.span_count],
+        collected.total_len,
+    );
+    finish_client_hello_parse(&view, collected.hs_end, b't', ja4_out, scratch)
+}
+
+fn finish_client_hello_parse<'s>(
+    view: &HandshakeView<'_, '_>,
+    hs_end: usize,
+    transport_prefix: u8,
+    ja4_out: &mut [u8; 36],
+    scratch: &'s mut TlsScratch,
+) -> TlsParseStatus<'s> {
+    match parse_client_hello_view(view, hs_end, transport_prefix, ja4_out, scratch) {
+        Ok(meta) => {
             let sni = scratch.sni();
             let etld1 = sni.map(extract_etld1);
             let alpn = scratch.alpn();
             TlsParseStatus::Complete(TlsFacts {
-                tls_version: facts.tls_version,
+                tls_version: meta.tls_version,
                 sni,
                 etld1,
-                has_sni: facts.has_sni,
-                has_ech: facts.has_ech,
+                has_sni: meta.has_sni,
+                has_ech: meta.has_ech,
                 alpn,
-                ja4: facts.ja4,
+                ja4: *ja4_out,
             })
         }
         Err(err) => {
@@ -343,13 +440,13 @@ pub fn parse_tls_client_hello_buffered<'s>(
     }
 }
 
-fn parse_tls_core<'a>(
-    payload: &'a [u8],
+fn parse_client_hello_view(
+    view: &HandshakeView<'_, '_>,
+    hs_end: usize,
+    transport_prefix: u8,
     ja4_out: &mut [u8; 36],
-    mut scratch: Option<&mut TlsScratch>,
-) -> Result<TlsFacts<'a>, TlsErrorStatus> {
-    let (view, hs_end) = collect_client_hello_records(payload)?;
-
+    scratch: &mut TlsScratch,
+) -> Result<ParsedClientHelloMeta, TlsErrorStatus> {
     let mut pos = TLS_HANDSHAKE_HEADER_LEN;
     let legacy_version = view.u16_at(pos).ok_or(TlsErrorStatus::NotTls)?;
     pos += 2 + 32; // legacy_version + 32-byte random
@@ -391,37 +488,23 @@ fn parse_tls_core<'a>(
         if exts_end != hs_end {
             return Err(TlsErrorStatus::NotTls);
         }
-        if !parse_extensions(
-            &view,
-            pos,
-            exts_end,
-            &mut ja4,
-            &mut ext,
-            scratch.as_deref_mut(),
-        ) {
+        if !parse_extensions(view, pos, exts_end, &mut ja4, &mut ext, scratch) {
             return Err(TlsErrorStatus::NotTls);
         }
     }
 
     let tls_version = ext.max_supported_ver.unwrap_or(legacy_version);
-    let effective_sni = scratch.as_deref().map_or(ext.sni, TlsScratch::sni);
-    let has_domain_sni = ext.has_sni && !effective_sni.is_some_and(is_ip_literal);
-    ja4.write_ja4(tls_version, has_domain_sni, ja4_out);
+    let has_domain_sni = ext.has_sni && !scratch.sni().is_some_and(is_ip_literal);
+    ja4.write_ja4(transport_prefix, tls_version, has_domain_sni, ja4_out);
 
-    Ok(TlsFacts {
+    Ok(ParsedClientHelloMeta {
         tls_version,
-        sni: ext.sni,
-        etld1: ext.etld1,
         has_sni: ext.has_sni,
         has_ech: ext.has_ech,
-        alpn: ext.alpn,
-        ja4: *ja4_out,
     })
 }
 
-fn collect_client_hello_records(
-    payload: &[u8],
-) -> Result<(HandshakeView<'_>, usize), TlsErrorStatus> {
+fn collect_client_hello_records(payload: &[u8]) -> Result<CollectedRecords, TlsErrorStatus> {
     if payload.is_empty() {
         return Err(TlsErrorStatus::NeedMore);
     }
@@ -438,20 +521,22 @@ fn collect_client_hello_records(
         return Err(TlsErrorStatus::NeedMore);
     }
 
-    let mut view = HandshakeView {
-        payload,
-        spans: [RecordSpan::default(); MAX_RECORDS],
-        span_count: 0,
-        total_len: 0,
-    };
+    let mut spans = [RecordSpan::default(); MAX_RECORDS];
+    let mut span_count = 0usize;
+    let mut total_len = 0usize;
     let mut offset = 0usize;
     let mut required_hs_len: Option<usize> = None;
 
     loop {
         if let Some(req) = required_hs_len
-            && view.total_len >= req
+            && total_len >= req
         {
-            return Ok((view, req));
+            return Ok(CollectedRecords {
+                spans,
+                span_count,
+                total_len,
+                hs_end: req,
+            });
         }
         if offset == payload.len() || payload.len() - offset < TLS_RECORD_HEADER_LEN {
             return Err(TlsErrorStatus::NeedMore);
@@ -476,13 +561,11 @@ fn collect_client_hello_records(
 
         // Fail fast on non-ClientHello or oversized handshake headers even in a partial first record.
         let avail_len = rec_len.min(payload.len() - rec_data_start);
-        if view.total_len == 0
-            && avail_len >= 1
-            && payload[rec_data_start] != TLS_HANDSHAKE_CLIENT_HELLO
+        if total_len == 0 && avail_len >= 1 && payload[rec_data_start] != TLS_HANDSHAKE_CLIENT_HELLO
         {
             return Err(TlsErrorStatus::NotTls);
         }
-        if view.total_len == 0 && avail_len >= TLS_HANDSHAKE_HEADER_LEN {
+        if total_len == 0 && avail_len >= TLS_HANDSHAKE_HEADER_LEN {
             let body_len = read_u24(&payload[rec_data_start + 1..rec_data_start + 4]);
             if body_len > MAX_TLS_HANDSHAKE_BYTES {
                 return Err(TlsErrorStatus::Truncated);
@@ -495,26 +578,29 @@ fn collect_client_hello_records(
         if rec_end > payload.len() {
             return Err(TlsErrorStatus::NeedMore);
         }
-        if view.span_count >= MAX_RECORDS {
+        if span_count >= MAX_RECORDS {
             return Err(TlsErrorStatus::Truncated);
         }
 
-        view.spans[view.span_count] = RecordSpan {
-            hs_start: view.total_len,
+        spans[span_count] = RecordSpan {
+            hs_start: total_len,
             payload_start: rec_data_start,
             len: rec_len,
         };
-        view.span_count += 1;
-        view.total_len += rec_len;
+        span_count += 1;
+        total_len += rec_len;
         offset = rec_end;
 
-        if required_hs_len.is_none() && view.total_len >= TLS_HANDSHAKE_HEADER_LEN {
-            if view.byte_at(0) != Some(TLS_HANDSHAKE_CLIENT_HELLO) {
+        if required_hs_len.is_none() && total_len >= TLS_HANDSHAKE_HEADER_LEN {
+            let hdr_view = HandshakeView::new(payload, &spans[..span_count], total_len);
+            if hdr_view.byte_at(0) != Some(TLS_HANDSHAKE_CLIENT_HELLO) {
                 return Err(TlsErrorStatus::NotTls);
             }
-            let (Some(b1), Some(b2), Some(b3)) =
-                (view.byte_at(1), view.byte_at(2), view.byte_at(3))
-            else {
+            let (Some(b1), Some(b2), Some(b3)) = (
+                hdr_view.byte_at(1),
+                hdr_view.byte_at(2),
+                hdr_view.byte_at(3),
+            ) else {
                 return Err(TlsErrorStatus::NeedMore);
             };
             let body_len = read_u24(&[b1, b2, b3]);
@@ -522,29 +608,26 @@ fn collect_client_hello_records(
                 return Err(TlsErrorStatus::Truncated);
             }
             required_hs_len = Some(TLS_HANDSHAKE_HEADER_LEN + body_len);
-        } else if required_hs_len.is_none() && view.total_len > MAX_TLS_HANDSHAKE_BYTES {
+        } else if required_hs_len.is_none() && total_len > MAX_TLS_HANDSHAKE_BYTES {
             return Err(TlsErrorStatus::Truncated);
         }
     }
 }
 
 #[derive(Default)]
-struct ParsedExtensions<'a> {
-    sni: Option<&'a str>,
-    etld1: Option<&'a str>,
-    alpn: Option<&'a str>,
+struct ParsedExtensions {
     has_sni: bool,
     has_ech: bool,
     max_supported_ver: Option<u16>,
 }
 
-fn parse_extensions<'a>(
-    view: &HandshakeView<'a>,
+fn parse_extensions(
+    view: &HandshakeView<'_, '_>,
     mut pos: usize,
     exts_end: usize,
     ja4: &mut Ja4Collector,
-    out: &mut ParsedExtensions<'a>,
-    mut scratch: Option<&mut TlsScratch>,
+    out: &mut ParsedExtensions,
+    scratch: &mut TlsScratch,
 ) -> bool {
     while pos < exts_end {
         let (Some(ext_type), Some(ext_len_u16)) = (view.u16_at(pos), view.u16_at(pos + 2)) else {
@@ -562,27 +645,12 @@ fn parse_extensions<'a>(
 
         match ext_type {
             EXT_SERVER_NAME => {
-                if !parse_sni_ext(
-                    view,
-                    ext_data,
-                    ext_len,
-                    &mut out.sni,
-                    &mut out.etld1,
-                    &mut out.has_sni,
-                    scratch.as_deref_mut(),
-                ) {
+                if !parse_sni_ext(view, ext_data, ext_len, &mut out.has_sni, scratch) {
                     return false;
                 }
             }
             EXT_ALPN => {
-                if !parse_alpn_ext(
-                    view,
-                    ext_data,
-                    ext_len,
-                    ja4,
-                    &mut out.alpn,
-                    scratch.as_deref_mut(),
-                ) {
+                if !parse_alpn_ext(view, ext_data, ext_len, ja4, scratch) {
                     return false;
                 }
             }
@@ -610,14 +678,12 @@ fn parse_extensions<'a>(
     true
 }
 
-fn parse_sni_ext<'a>(
-    view: &HandshakeView<'a>,
+fn parse_sni_ext(
+    view: &HandshakeView<'_, '_>,
     ext_data: usize,
     ext_len: usize,
-    sni: &mut Option<&'a str>,
-    etld1: &mut Option<&'a str>,
     has_sni: &mut bool,
-    mut scratch: Option<&mut TlsScratch>,
+    scratch: &mut TlsScratch,
 ) -> bool {
     if ext_len < 2 {
         return false;
@@ -646,19 +712,12 @@ fn parse_sni_ext<'a>(
         }
         if name_type == 0 && name_len > 0 && !*has_sni {
             *has_sni = true;
-            if let Some(buf) = scratch.as_deref_mut() {
-                buf.sni_len = 0;
-                if name_len <= buf.sni.len()
-                    && view.copy_range(name_start, &mut buf.sni[..name_len])
-                    && core::str::from_utf8(&buf.sni[..name_len]).is_ok()
-                {
-                    buf.sni_len = name_len;
-                }
-            } else if let Some(bytes) = view.contiguous_slice(name_start, name_len)
-                && let Ok(host) = core::str::from_utf8(bytes)
+            scratch.sni_len = 0;
+            if name_len <= scratch.sni.len()
+                && view.copy_range(name_start, &mut scratch.sni[..name_len])
+                && core::str::from_utf8(&scratch.sni[..name_len]).is_ok()
             {
-                *sni = Some(host);
-                *etld1 = Some(extract_etld1(host));
+                scratch.sni_len = name_len;
             }
         }
         cursor = name_end;
@@ -666,13 +725,12 @@ fn parse_sni_ext<'a>(
     true
 }
 
-fn parse_alpn_ext<'a>(
-    view: &HandshakeView<'a>,
+fn parse_alpn_ext(
+    view: &HandshakeView<'_, '_>,
     ext_data: usize,
     ext_len: usize,
     ja4: &mut Ja4Collector,
-    alpn: &mut Option<&'a str>,
-    scratch: Option<&mut TlsScratch>,
+    scratch: &mut TlsScratch,
 ) -> bool {
     if ext_len < 2 {
         return false;
@@ -695,32 +753,20 @@ fn parse_alpn_ext<'a>(
     if proto_len == 0 || 1 + proto_len > list_len {
         return false;
     }
-    if let (Some(first), Some(last)) = (
-        view.byte_at(proto_start),
-        view.byte_at(proto_start + proto_len - 1),
-    ) {
+    scratch.alpn_len = 0;
+    if view.copy_range(proto_start, &mut scratch.alpn[..proto_len]) {
         ja4.has_alpn = true;
-        ja4.alpn_first = first;
-        ja4.alpn_last = last;
-    }
-    if let Some(buf) = scratch {
-        buf.alpn_len = 0;
-        if proto_len <= buf.alpn.len()
-            && view.copy_range(proto_start, &mut buf.alpn[..proto_len])
-            && core::str::from_utf8(&buf.alpn[..proto_len]).is_ok()
-        {
-            buf.alpn_len = proto_len;
+        ja4.alpn_first = scratch.alpn[0];
+        ja4.alpn_last = scratch.alpn[proto_len - 1];
+        if core::str::from_utf8(&scratch.alpn[..proto_len]).is_ok() {
+            scratch.alpn_len = proto_len;
         }
-    } else if let Some(bytes) = view.contiguous_slice(proto_start, proto_len)
-        && let Ok(proto) = core::str::from_utf8(bytes)
-    {
-        *alpn = Some(proto);
     }
     true
 }
 
 fn parse_supported_versions_ext(
-    view: &HandshakeView<'_>,
+    view: &HandshakeView<'_, '_>,
     ext_data: usize,
     ext_len: usize,
     max_ver: &mut Option<u16>,
@@ -750,7 +796,7 @@ fn parse_supported_versions_ext(
 }
 
 fn parse_sigalgs_ext(
-    view: &HandshakeView<'_>,
+    view: &HandshakeView<'_, '_>,
     ext_data: usize,
     ext_len: usize,
     ja4: &mut Ja4Collector,
@@ -947,10 +993,16 @@ mod tests {
 
         let mut ja4_a = [0u8; 36];
         let mut ja4_b = [0u8; 36];
-        let TlsParseStatus::Complete(fa) = parse_tls_client_hello(&base_rec, &mut ja4_a) else {
+        let mut scratch_a = TlsScratch::default();
+        let mut scratch_b = TlsScratch::default();
+        let TlsParseStatus::Complete(fa) =
+            parse_tls_client_hello_buffered(&base_rec, &mut ja4_a, &mut scratch_a)
+        else {
             panic!("expected Complete");
         };
-        let TlsParseStatus::Complete(fb) = parse_tls_client_hello(&grease_rec, &mut ja4_b) else {
+        let TlsParseStatus::Complete(fb) =
+            parse_tls_client_hello_buffered(&grease_rec, &mut ja4_b, &mut scratch_b)
+        else {
             panic!("expected Complete");
         };
         assert_eq!(fa.tls_version, 0x0304);
@@ -986,12 +1038,17 @@ mod tests {
 
         let mut ja4_single = [0u8; 36];
         let mut ja4_multi = [0u8; 36];
+        let mut scratch_single = TlsScratch::default();
+        let mut scratch_multi = TlsScratch::default();
         let single_rec = wrap_records(&hs, 16_384);
-        let TlsParseStatus::Complete(fs) = parse_tls_client_hello(&single_rec, &mut ja4_single)
+        let TlsParseStatus::Complete(fs) =
+            parse_tls_client_hello_buffered(&single_rec, &mut ja4_single, &mut scratch_single)
         else {
             panic!("expected Complete");
         };
-        let TlsParseStatus::Complete(fm) = parse_tls_client_hello(&recs, &mut ja4_multi) else {
+        let TlsParseStatus::Complete(fm) =
+            parse_tls_client_hello_buffered(&recs, &mut ja4_multi, &mut scratch_multi)
+        else {
             panic!("expected Complete for multi-record PQ ClientHello");
         };
         assert_eq!(fm.sni, Some("pq.example.com"));
@@ -1006,7 +1063,7 @@ mod tests {
 
         // Truncating right after record 1 yields NeedMore.
         assert_eq!(
-            parse_tls_client_hello(&recs[..1029], &mut ja4_multi),
+            parse_tls_client_hello_buffered(&recs[..1029], &mut ja4_multi, &mut scratch_multi),
             TlsParseStatus::NeedMore
         );
     }
@@ -1014,12 +1071,13 @@ mod tests {
     #[test]
     fn rejects_non_tls_and_truncates_over_32kb_padding() {
         let mut ja4 = [0u8; 36];
+        let mut scratch = TlsScratch::default();
         assert_eq!(
-            parse_tls_client_hello(b"GET / HTTP/1.1\r\n\r\n", &mut ja4),
+            parse_tls_client_hello_buffered(b"GET / HTTP/1.1\r\n\r\n", &mut ja4, &mut scratch),
             TlsParseStatus::NotTls
         );
         assert_eq!(
-            parse_tls_client_hello(&[0x16, 0x03], &mut ja4),
+            parse_tls_client_hello_buffered(&[0x16, 0x03], &mut ja4, &mut scratch),
             TlsParseStatus::NeedMore
         );
 
@@ -1028,7 +1086,7 @@ mod tests {
         let hs = build_client_hello_body(&[0x1301], &exts);
         let recs = wrap_records(&hs, 16_384);
         assert_eq!(
-            parse_tls_client_hello(&recs, &mut ja4),
+            parse_tls_client_hello_buffered(&recs, &mut ja4, &mut scratch),
             TlsParseStatus::Truncated
         );
     }
@@ -1039,7 +1097,10 @@ mod tests {
         let hs = build_client_hello_body(&[0x002f, 0x0035], &exts);
         let rec = wrap_records(&hs, 16_384);
         let mut ja4 = [0u8; 36];
-        let TlsParseStatus::Complete(facts) = parse_tls_client_hello(&rec, &mut ja4) else {
+        let mut scratch = TlsScratch::default();
+        let TlsParseStatus::Complete(facts) =
+            parse_tls_client_hello_buffered(&rec, &mut ja4, &mut scratch)
+        else {
             panic!("expected Complete");
         };
         assert!(!facts.has_sni);
@@ -1115,21 +1176,13 @@ mod tests {
         let single_rec = wrap_records(&hs, 16_384);
         let split_recs = wrap_records_at(&hs, &[sni_mid, alpn_mid]);
 
+        let mut scratch_single = TlsScratch::default();
         let mut ja4_single = [0u8; 36];
-        let TlsParseStatus::Complete(single) = parse_tls_client_hello(&single_rec, &mut ja4_single)
+        let TlsParseStatus::Complete(single) =
+            parse_tls_client_hello_buffered(&single_rec, &mut ja4_single, &mut scratch_single)
         else {
             panic!("expected Complete");
         };
-
-        // Unbuffered parser misses split SNI/ALPN strings (Wave 1 evasion gap).
-        let mut ja4_unbuf = [0u8; 36];
-        let TlsParseStatus::Complete(unbuf) = parse_tls_client_hello(&split_recs, &mut ja4_unbuf)
-        else {
-            panic!("expected Complete");
-        };
-        assert!(unbuf.has_sni);
-        assert_eq!(unbuf.sni, None);
-        assert_eq!(unbuf.alpn, None);
 
         // Buffered parser reassembles exact contiguous SNI, eTLD+1, ALPN, and identical JA4.
         let mut scratch = TlsScratch::new();
@@ -1174,8 +1227,10 @@ mod tests {
         let single_rec = wrap_records(&hs, 16_384);
         let split_recs = wrap_records_at(&hs, &[sni_mid]);
 
+        let mut scratch_single = TlsScratch::default();
         let mut ja4_single = [0u8; 36];
-        let TlsParseStatus::Complete(single) = parse_tls_client_hello(&single_rec, &mut ja4_single)
+        let TlsParseStatus::Complete(single) =
+            parse_tls_client_hello_buffered(&single_rec, &mut ja4_single, &mut scratch_single)
         else {
             panic!("expected Complete");
         };
@@ -1262,5 +1317,119 @@ mod tests {
             TlsParseStatus::NeedMore
         );
         assert_eq!(ja4, sentinel);
+    }
+
+    #[test]
+    fn parse_client_hello_body_stamps_transport_prefix_and_handles_boundaries() {
+        let exts = vec![
+            sni_ext("quic.example.co.uk"),
+            alpn_ext(&["h3"]),
+            supported_versions_ext(&[0x0304]),
+            sigalgs_ext(&[0x0403, 0x0804]),
+        ];
+        let hs = build_client_hello_body(&[0x1301, 0x1302, 0x1303], &exts);
+        let rec = wrap_records(&hs, 16_384);
+
+        let mut scratch_t = TlsScratch::default();
+        let mut ja4_t = [0u8; 36];
+        let TlsParseStatus::Complete(tls) =
+            parse_tls_client_hello_buffered(&rec, &mut ja4_t, &mut scratch_t)
+        else {
+            panic!("expected Complete TLS");
+        };
+        assert_eq!(ja4_t[0], b't');
+
+        let mut scratch_q = TlsScratch::default();
+        let mut ja4_q = [0u8; 36];
+        let TlsParseStatus::Complete(quic) =
+            parse_client_hello_body(&hs, b'q', &mut ja4_q, &mut scratch_q)
+        else {
+            panic!("expected Complete body");
+        };
+        assert_eq!(ja4_q[0], b'q');
+        assert_eq!(quic.ja4, ja4_q);
+        assert_eq!(&ja4_q[1..], &ja4_t[1..]);
+        assert_eq!(quic.tls_version, tls.tls_version);
+        assert_eq!(quic.sni, Some("quic.example.co.uk"));
+        assert_eq!(quic.etld1, Some("example.co.uk"));
+        assert_eq!(quic.alpn, Some("h3"));
+
+        // Trailing bytes past handshake length are ignored.
+        let mut hs_trailing = hs.clone();
+        hs_trailing.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let mut ja4_trail = [0u8; 36];
+        let TlsParseStatus::Complete(trail) =
+            parse_client_hello_body(&hs_trailing, b'q', &mut ja4_trail, &mut scratch_q)
+        else {
+            panic!("expected Complete with trailing bytes");
+        };
+        assert_eq!(trail.ja4, ja4_q);
+
+        // Error and boundary paths clear scratch and leave ja4_out untouched.
+        let sentinel = [b'Z'; 36];
+        let mut ja4_err = sentinel;
+        assert_eq!(
+            parse_client_hello_body(&[], b'q', &mut ja4_err, &mut scratch_q),
+            TlsParseStatus::NeedMore
+        );
+        assert_eq!(
+            parse_client_hello_body(&[0x02, 0, 0, 0], b'q', &mut ja4_err, &mut scratch_q),
+            TlsParseStatus::NotTls
+        );
+        assert_eq!(
+            parse_client_hello_body(&[0x01, 0, 0], b'q', &mut ja4_err, &mut scratch_q),
+            TlsParseStatus::NeedMore
+        );
+        let over = (MAX_TLS_HANDSHAKE_BYTES + 1) as u32;
+        assert_eq!(
+            parse_client_hello_body(
+                &[0x01, (over >> 16) as u8, (over >> 8) as u8, over as u8],
+                b'q',
+                &mut ja4_err,
+                &mut scratch_q
+            ),
+            TlsParseStatus::Truncated
+        );
+        assert_eq!(
+            parse_client_hello_body(&hs[..hs.len() - 1], b'q', &mut ja4_err, &mut scratch_q),
+            TlsParseStatus::NeedMore
+        );
+        assert_eq!(
+            parse_client_hello_body(&[0x01, 0, 0, 0], b'q', &mut ja4_err, &mut scratch_q),
+            TlsParseStatus::NotTls
+        );
+        assert_eq!(ja4_err, sentinel);
+        assert_eq!(scratch_q.sni(), None);
+        assert_eq!(scratch_q.alpn(), None);
+    }
+
+    #[test]
+    fn handshake_view_cursor_handles_forward_and_backward_seeks() {
+        let data = b"abcdef";
+        let spans = [
+            RecordSpan {
+                hs_start: 0,
+                payload_start: 0,
+                len: 2,
+            },
+            RecordSpan {
+                hs_start: 2,
+                payload_start: 2,
+                len: 2,
+            },
+            RecordSpan {
+                hs_start: 4,
+                payload_start: 4,
+                len: 2,
+            },
+        ];
+        let view = HandshakeView::new(data, &spans, data.len());
+        assert_eq!(view.byte_at(5), Some(b'f'));
+        assert_eq!(view.byte_at(0), Some(b'a'));
+        assert_eq!(view.byte_at(3), Some(b'd'));
+        assert_eq!(view.byte_at(6), None);
+        let mut out = [0u8; 4];
+        assert!(view.copy_range(1, &mut out));
+        assert_eq!(&out, b"bcde");
     }
 }

@@ -246,7 +246,7 @@ impl UdpQuicCtx<'_> {
                 }
                 false
             }
-            EvalResult::Pending { quic_buffered } => {
+            EvalResult::Pending { quic_buffered, .. } => {
                 if *quic_buffered {
                     report.pending_segments += 1;
                 }

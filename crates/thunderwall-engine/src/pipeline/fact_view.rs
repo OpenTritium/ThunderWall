@@ -14,7 +14,7 @@ use thunderwall_policy::{FactView, FieldId, LiveDataSetStore};
 #[expect(clippy::struct_excessive_bools)]
 pub(super) struct LiveFactView<'a, 'd> {
     pub(super) datasets: Option<&'d LiveDataSetStore>,
-    pub(super) dns: Option<DnsFacts<'a>>,
+    pub(super) dns: Option<DnsFacts>,
     pub(super) http: Option<HttpFacts<'a>>,
     pub(super) tls_has_sni: bool,
     pub(super) tls_has_ech: bool,

@@ -16,7 +16,7 @@ use thunderwall_dpi::{
     Aes128, QUIC_V1_INITIAL_SALT, QUIC_V2_INITIAL_SALT, QUIC_VERSION_1, QUIC_VERSION_2,
     QuicCryptoReasm, QuicInitialKeys, QuicInitialOutcome, QuicPacketKind, TlsParseStatus,
     TlsScratch, classify_quic_packet, hkdf_expand_label, hkdf_extract, parse_quic_long_header,
-    parse_tls_client_hello,
+    parse_tls_client_hello_buffered,
 };
 
 const SRC_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x01, 0x01];
@@ -471,7 +471,8 @@ fn verify_initial_payload(
     tls_record.extend_from_slice(crypto);
 
     let mut tls_ja4 = [0u8; 36];
-    match parse_tls_client_hello(&tls_record, &mut tls_ja4) {
+    let mut tls_scratch = TlsScratch::default();
+    match parse_tls_client_hello_buffered(&tls_record, &mut tls_ja4, &mut tls_scratch) {
         TlsParseStatus::Complete(tls) => {
             if tls.sni != Some(expected_sni) {
                 return Err(format!(

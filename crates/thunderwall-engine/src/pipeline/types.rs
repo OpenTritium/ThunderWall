@@ -29,7 +29,7 @@ pub const DEFAULT_STAGE2_REASM_TIMEOUT_SEC: u32 = 2;
 pub struct PipelineConfig {
     /// Fixed capacity of `FlowSlab` (128B `FlowEntry` records).
     pub flow_capacity: usize,
-    /// Fixed capacity of `Stage2Slab` (192B `Stage2State` records) and paired `ReasmStream` slots.
+    /// Fixed capacity of `Stage2Slab` index pool and paired `ReasmStream` slots.
     pub stage2_capacity: usize,
     /// Total 1 KiB pages allocated in `ReasmSlab`.
     pub reasm_pages: usize,
@@ -162,7 +162,8 @@ pub struct FlowOffload {
     pub decision: FlowDecision,
 }
 
-/// Result of [`InspectionPipeline::inspect_frame`].
+/// Result of [`InspectionPipeline::inspect_frame`], [`InspectionPipeline::inspect_ip_packet`],
+/// or [`InspectionPipeline::inspect_parsed`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketOutcome {
     pub verdict: PacketVerdict,
@@ -171,6 +172,8 @@ pub struct PacketOutcome {
     /// non-HTTP TCP and QUIC Initial `Allow`, and never on `Shadow` or HTTP/1.x keep-alive `Allow`
     /// flows.
     pub offload: Option<FlowOffload>,
+    /// Newly emitted [`FlowDecision`] committed for this packet, if any.
+    pub decision: Option<FlowDecision>,
 }
 
 impl PacketOutcome {
@@ -178,6 +181,7 @@ impl PacketOutcome {
         Self {
             verdict: PacketVerdict::Forward,
             offload: None,
+            decision: None,
         }
     }
 
@@ -185,6 +189,7 @@ impl PacketOutcome {
         Self {
             verdict: PacketVerdict::Drop,
             offload: None,
+            decision: None,
         }
     }
 }
@@ -250,16 +255,20 @@ pub(super) struct PendingQuicAllow {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct UdpOutcome {
+pub(super) struct TrackOutcome {
     pub(super) confirmed_allow: Option<FlowOffload>,
+    pub(super) decision: Option<FlowDecision>,
     pub(super) stateless_drop: bool,
+    pub(super) held_0rtt: bool,
 }
 
-impl UdpOutcome {
+impl TrackOutcome {
     pub(super) const fn none() -> Self {
         Self {
             confirmed_allow: None,
+            decision: None,
             stateless_drop: false,
+            held_0rtt: false,
         }
     }
 }
@@ -278,5 +287,6 @@ pub(super) enum EvalResult {
     },
     Pending {
         quic_buffered: bool,
+        held_0rtt: bool,
     },
 }

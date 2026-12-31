@@ -3,29 +3,27 @@
 //! Includes:
 //! - [`FlowSlab`]: open-addressing hash index (`fnv1a_64` + backward-shift deletion, zero
 //!   tombstones) paired with an intrusive doubly-linked LRU list in [`FlowEntryMeta`]
-//! - [`Stage2Slab`]: O(1) free-list pool for 192-byte [`Stage2State`] blocks
-//! - [`FlowMetaSlab`]: O(1) free-list pool for 256-byte [`FlowMeta`] blocks
+//! - [`Stage2Slab`]: O(1) zero-payload index free-list pool for lazily allocated Stage 2 slots
 
 use core::fmt;
 
 use thunderwall_common::{CanonicalFlowKey, MonotonicSec};
 
-use crate::flow::{FlowEntry, FlowMeta, Stage2State};
+use crate::flow::FlowEntry;
 use crate::lru_map::FixedHashKey;
-use crate::types::{FlowIdx, MetaIdx, Stage2Idx};
+use crate::types::{FlowIdx, Stage2Idx};
 
 const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
 
 /// Metadata returned when [`FlowSlab::insert_or_evict`] evicts the least-recently-used flow
 /// or [`FlowSlab::pop_expired_tail`] reaps an idle flow.
 ///
-/// Callers MUST release any valid `stage2_idx` or `meta_idx` back to [`Stage2Slab`] /
-/// [`FlowMetaSlab`] and enforce fail-closed eviction handling.
+/// Callers MUST release any valid `stage2_idx` back to [`Stage2Slab`] and enforce fail-closed
+/// eviction handling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EvictedFlow {
     pub key: CanonicalFlowKey,
     pub stage2_idx: Stage2Idx,
-    pub meta_idx: MetaIdx,
 }
 
 /// Fixed-capacity slab managing 128-byte [`FlowEntry`] records with O(1) LRU eviction.
@@ -169,7 +167,7 @@ impl FlowSlab {
     /// Looks up `key`, promoting it to MRU if present, or inserts a new entry.
     ///
     /// When the slab is full, the least-recently-used entry is evicted and returned in
-    /// [`EvictedFlow`] so the caller can release its `stage2_idx`/`meta_idx` pools.
+    /// [`EvictedFlow`] so the caller can release its `stage2_idx` slot.
     ///
     /// # Panics
     /// Panics if the internal index invariant was violated (for example, if a caller mutated
@@ -195,7 +193,6 @@ impl FlowSlab {
             let evicted = EvictedFlow {
                 key: victim.hot.key,
                 stage2_idx: victim.hot.stage2_idx,
-                meta_idx: victim.meta.meta_idx,
             };
             let victim_pos = self
                 .find_index_pos(&evicted.key)
@@ -263,7 +260,6 @@ impl FlowSlab {
         let evicted = EvictedFlow {
             key: victim.hot.key,
             stage2_idx: victim.hot.stage2_idx,
-            meta_idx: victim.meta.meta_idx,
         };
         let victim_pos = self
             .find_index_pos(&evicted.key)
@@ -368,211 +364,90 @@ impl FlowSlab {
     }
 }
 
-struct FixedPool<T> {
-    slots: Box<[T]>,
+/// Fixed-capacity O(1) zero-payload index free-list pool for lazily allocated Stage 2 slots.
+pub struct Stage2Slab {
     free_list: Box<[u32]>,
     free_top: usize,
-    in_use: Box<[u64]>,
-}
-
-impl<T: Default> FixedPool<T> {
-    fn new(capacity: usize) -> Self {
-        assert!(
-            capacity <= MAX_CAPACITY,
-            "slab pool capacity exceeds u32 index space"
-        );
-        let slots: Box<[T]> = (0..capacity).map(|_| T::default()).collect();
-        let free_list: Box<[u32]> = (0..capacity).rev().map(|idx| idx as u32).collect();
-        let in_use = vec![0u64; capacity.div_ceil(64)].into_boxed_slice();
-        Self {
-            slots,
-            free_list,
-            free_top: capacity,
-            in_use,
-        }
-    }
-
-    #[inline]
-    fn capacity(&self) -> usize {
-        self.slots.len()
-    }
-
-    #[inline]
-    const fn free_count(&self) -> usize {
-        self.free_top
-    }
-
-    #[inline]
-    fn is_in_use(&self, idx: u32) -> bool {
-        let index = idx as usize;
-        if index >= self.slots.len() {
-            return false;
-        }
-        (self.in_use[index / 64] & (1u64 << (index % 64))) != 0
-    }
-
-    fn alloc(&mut self) -> Option<u32> {
-        if self.free_top == 0 {
-            return None;
-        }
-        self.free_top -= 1;
-        let idx = self.free_list[self.free_top];
-        let index = idx as usize;
-        self.in_use[index / 64] |= 1u64 << (index % 64);
-        self.slots[index] = T::default();
-        Some(idx)
-    }
-
-    #[inline]
-    fn get(&self, idx: u32) -> Option<&T> {
-        if !self.is_in_use(idx) {
-            return None;
-        }
-        Some(&self.slots[idx as usize])
-    }
-
-    #[inline]
-    fn get_mut(&mut self, idx: u32) -> Option<&mut T> {
-        if !self.is_in_use(idx) {
-            return None;
-        }
-        Some(&mut self.slots[idx as usize])
-    }
-
-    fn release(&mut self, idx: u32) -> bool {
-        if !self.is_in_use(idx) {
-            return false;
-        }
-        let index = idx as usize;
-        self.in_use[index / 64] &= !(1u64 << (index % 64));
-        self.slots[index] = T::default();
-        self.free_list[self.free_top] = idx;
-        self.free_top += 1;
-        true
-    }
-}
-
-/// Fixed-capacity O(1) free-list pool for lazily allocated 192-byte [`Stage2State`] slots.
-pub struct Stage2Slab {
-    pool: FixedPool<Stage2State>,
+    allocated: Box<[u64]>,
 }
 
 impl fmt::Debug for Stage2Slab {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Stage2Slab")
-            .field("capacity", &self.pool.capacity())
-            .field("free_count", &self.pool.free_count())
+            .field("capacity", &self.capacity())
+            .field("free_count", &self.free_count())
             .finish_non_exhaustive()
     }
 }
 
 impl Stage2Slab {
-    /// Creates a pre-allocated pool holding `capacity` [`Stage2State`] records.
+    /// Creates a pre-allocated index pool tracking `capacity` Stage 2 slots.
     ///
     /// # Panics
     /// Panics if `capacity >= u32::MAX as usize`.
     pub fn new(capacity: usize) -> Self {
+        assert!(
+            capacity <= MAX_CAPACITY,
+            "slab pool capacity exceeds u32 index space"
+        );
+        let free_list: Box<[u32]> = (0..capacity).rev().map(|idx| idx as u32).collect();
+        let allocated = vec![0u64; capacity.div_ceil(64)].into_boxed_slice();
         Self {
-            pool: FixedPool::new(capacity),
+            free_list,
+            free_top: capacity,
+            allocated,
         }
     }
 
     /// Returns the total number of slots in this pool.
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.pool.capacity()
+        self.free_list.len()
     }
 
     /// Returns the number of currently unallocated slots.
     #[inline]
     pub const fn free_count(&self) -> usize {
-        self.pool.free_count()
+        self.free_top
     }
 
-    /// Allocates a zeroed [`Stage2State`] slot, returning `None` when exhausted.
+    #[inline]
+    fn is_allocated(&self, idx: Stage2Idx) -> bool {
+        if idx.is_none() {
+            return false;
+        }
+        let index = idx.as_usize();
+        if index >= self.free_list.len() {
+            return false;
+        }
+        (self.allocated[index / 64] & (1u64 << (index % 64))) != 0
+    }
+
+    /// Allocates a Stage 2 slot index, returning `None` when exhausted.
     pub fn alloc(&mut self) -> Option<Stage2Idx> {
-        self.pool.alloc().map(Stage2Idx::new)
+        if self.free_top == 0 {
+            return None;
+        }
+        self.free_top -= 1;
+        let raw = self.free_list[self.free_top];
+        let index = raw as usize;
+        self.allocated[index / 64] |= 1u64 << (index % 64);
+        Some(Stage2Idx::new(raw))
     }
 
-    /// Returns a reference to an allocated slot, or `None` if free or out of range.
-    #[inline]
-    pub fn get(&self, idx: Stage2Idx) -> Option<&Stage2State> {
-        self.pool.get(idx.raw())
-    }
-
-    /// Returns a mutable reference to an allocated slot, or `None` if free or out of range.
-    #[inline]
-    pub fn get_mut(&mut self, idx: Stage2Idx) -> Option<&mut Stage2State> {
-        self.pool.get_mut(idx.raw())
-    }
-
-    /// Releases an allocated slot back to the free list.
+    /// Releases an allocated slot index back to the free list.
     ///
     /// Returns `false` if `idx` is out of range or already free (double-free guard).
     pub fn release(&mut self, idx: Stage2Idx) -> bool {
-        self.pool.release(idx.raw())
-    }
-}
-
-/// Fixed-capacity O(1) free-list pool for lazily allocated 256-byte [`FlowMeta`] slots.
-pub struct FlowMetaSlab {
-    pool: FixedPool<FlowMeta>,
-}
-
-impl fmt::Debug for FlowMetaSlab {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FlowMetaSlab")
-            .field("capacity", &self.pool.capacity())
-            .field("free_count", &self.pool.free_count())
-            .finish_non_exhaustive()
-    }
-}
-
-impl FlowMetaSlab {
-    /// Creates a pre-allocated pool holding `capacity` [`FlowMeta`] records.
-    ///
-    /// # Panics
-    /// Panics if `capacity >= u32::MAX as usize`.
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            pool: FixedPool::new(capacity),
+        if !self.is_allocated(idx) {
+            return false;
         }
-    }
-
-    /// Returns the total number of slots in this pool.
-    #[inline]
-    pub fn capacity(&self) -> usize {
-        self.pool.capacity()
-    }
-
-    /// Returns the number of currently unallocated slots.
-    #[inline]
-    pub const fn free_count(&self) -> usize {
-        self.pool.free_count()
-    }
-
-    /// Allocates a zeroed [`FlowMeta`] slot, returning `None` when exhausted.
-    pub fn alloc(&mut self) -> Option<MetaIdx> {
-        self.pool.alloc().map(MetaIdx::new)
-    }
-
-    /// Returns a reference to an allocated slot, or `None` if free or out of range.
-    #[inline]
-    pub fn get(&self, idx: MetaIdx) -> Option<&FlowMeta> {
-        self.pool.get(idx.raw())
-    }
-
-    /// Returns a mutable reference to an allocated slot, or `None` if free or out of range.
-    #[inline]
-    pub fn get_mut(&mut self, idx: MetaIdx) -> Option<&mut FlowMeta> {
-        self.pool.get_mut(idx.raw())
-    }
-
-    /// Releases an allocated slot back to the free list.
-    ///
-    /// Returns `false` if `idx` is out of range or already free (double-free guard).
-    pub fn release(&mut self, idx: MetaIdx) -> bool {
-        self.pool.release(idx.raw())
+        let raw = idx.raw();
+        let index = idx.as_usize();
+        self.allocated[index / 64] &= !(1u64 << (index % 64));
+        self.free_list[self.free_top] = raw;
+        self.free_top += 1;
+        true
     }
 }
 
@@ -657,14 +532,11 @@ mod tests {
         // Fresh entries initialize auxiliary slab pointers to the NONE sentinel.
         let entry1 = slab.get(&k1).unwrap();
         assert_eq!(entry1.hot.stage2_idx, Stage2Idx::NONE);
-        assert_eq!(entry1.meta.meta_idx, MetaIdx::NONE);
         assert_eq!(entry1.hot.last_seen_tick, MonotonicSec::new(10));
 
         // Attach auxiliary indices to verify they are returned verbatim on eviction.
         slab.get_mut(&k1).unwrap().hot.stage2_idx = Stage2Idx::new(11);
-        slab.get_mut(&k1).unwrap().meta.meta_idx = MetaIdx::new(21);
         slab.get_mut(&k2).unwrap().hot.stage2_idx = Stage2Idx::new(12);
-        slab.get_mut(&k2).unwrap().meta.meta_idx = MetaIdx::new(22);
 
         // Touch k1 so LRU order becomes [MRU: k1, k3, LRU: k2].
         slab.touch(i1, MonotonicSec::new(20));
@@ -690,14 +562,11 @@ mod tests {
             Some(EvictedFlow {
                 key: k2,
                 stage2_idx: Stage2Idx::new(12),
-                meta_idx: MetaIdx::new(22),
             })
         );
         assert!(slab.get(&k2).is_none());
         assert_eq!(slab.get(&k4).unwrap().hot.stage2_idx, Stage2Idx::NONE);
-        assert_eq!(slab.get(&k4).unwrap().meta.meta_idx, MetaIdx::NONE);
         assert_eq!(slab.get(&k1).unwrap().hot.stage2_idx, Stage2Idx::new(11));
-        assert_eq!(slab.get(&k1).unwrap().meta.meta_idx, MetaIdx::new(21));
 
         // Touching a removed or out-of-range index must be a safe no-op.
         assert!(slab.remove(&k1).is_some());
@@ -719,7 +588,6 @@ mod tests {
         assert_eq!(s1, FlowIdx::new(0));
         assert!(ev1.is_none());
         single.get_mut(&k1).unwrap().hot.stage2_idx = Stage2Idx::new(7);
-        single.get_mut(&k1).unwrap().meta.meta_idx = MetaIdx::new(9);
         let (s2, ev2) = single.insert_or_evict(k2, MonotonicSec::new(2));
         assert_eq!(s2, FlowIdx::new(0));
         assert_eq!(
@@ -727,7 +595,6 @@ mod tests {
             Some(EvictedFlow {
                 key: k1,
                 stage2_idx: Stage2Idx::new(7),
-                meta_idx: MetaIdx::new(9),
             })
         );
         assert!(single.remove(&k2).is_some());
@@ -763,8 +630,7 @@ mod tests {
         const KEY_SPACE: u32 = 160;
 
         let mut slab = FlowSlab::new(CAPACITY);
-        let mut model: HashMap<CanonicalFlowKey, (MonotonicSec, Stage2Idx, MetaIdx)> =
-            HashMap::new();
+        let mut model: HashMap<CanonicalFlowKey, (MonotonicSec, Stage2Idx)> = HashMap::new();
         let mut order: Vec<CanonicalFlowKey> = Vec::new(); // front = LRU, back = MRU
         let mut rng: u64 = 0x517c_c1b7_2722_0a95;
         let mut next_rand = || {
@@ -788,34 +654,30 @@ mod tests {
                     } else {
                         if order.len() == CAPACITY {
                             let expected_key = order.remove(0);
-                            let (_, exp_s2, exp_meta) = model.remove(&expected_key).unwrap();
+                            let (_, exp_s2) = model.remove(&expected_key).unwrap();
                             assert_eq!(
                                 evicted,
                                 Some(EvictedFlow {
                                     key: expected_key,
                                     stage2_idx: exp_s2,
-                                    meta_idx: exp_meta,
                                 })
                             );
                         } else {
                             assert!(evicted.is_none());
                         }
                         let s2 = Stage2Idx::new(tick.wrapping_mul(3));
-                        let meta = MetaIdx::new(tick.wrapping_mul(5));
                         let entry = slab.get_by_idx_mut(idx).unwrap();
                         entry.hot.stage2_idx = s2;
-                        entry.meta.meta_idx = meta;
                         order.push(k);
-                        model.insert(k, (now, s2, meta));
+                        model.insert(k, (now, s2));
                     }
                 }
                 5..=6 => {
                     let got = slab.get(&k);
-                    if let Some(&(exp_tick, exp_s2, exp_meta)) = model.get(&k) {
+                    if let Some(&(exp_tick, exp_s2)) = model.get(&k) {
                         let entry = got.expect("key present in model must exist in slab");
                         assert_eq!(entry.hot.last_seen_tick, exp_tick);
                         assert_eq!(entry.hot.stage2_idx, exp_s2);
-                        assert_eq!(entry.meta.meta_idx, exp_meta);
                         let pos = slab.find_index_pos(&k).unwrap();
                         let idx = slab.index_slots[pos];
                         slab.touch(idx, now);
@@ -829,11 +691,10 @@ mod tests {
                 }
                 _ => {
                     let removed = slab.remove(&k);
-                    if let Some((exp_tick, exp_s2, exp_meta)) = model.remove(&k) {
+                    if let Some((exp_tick, exp_s2)) = model.remove(&k) {
                         let entry = removed.expect("key present in model must remove cleanly");
                         assert_eq!(entry.hot.last_seen_tick, exp_tick);
                         assert_eq!(entry.hot.stage2_idx, exp_s2);
-                        assert_eq!(entry.meta.meta_idx, exp_meta);
                         let ord_pos = order.iter().position(|item| *item == k).unwrap();
                         order.remove(ord_pos);
                         assert!(slab.remove(&k).is_none());
@@ -850,68 +711,64 @@ mod tests {
         }
 
         assert_slab_invariants(&slab);
-        for (&k, &(exp_tick, exp_s2, exp_meta)) in &model {
+        for (&k, &(exp_tick, exp_s2)) in &model {
             let entry = slab.get(&k).unwrap();
             assert_eq!(entry.hot.last_seen_tick, exp_tick);
             assert_eq!(entry.hot.stage2_idx, exp_s2);
-            assert_eq!(entry.meta.meta_idx, exp_meta);
         }
     }
 
     #[test]
-    fn stage2_and_flow_meta_slabs_exhaust_reuse_and_guard_double_free() {
+    fn stage2_slab_exhaust_reuse_bounds_and_double_free_guard() {
         let mut s2_empty = Stage2Slab::new(0);
         assert_eq!(s2_empty.alloc(), None);
         assert_eq!(s2_empty.free_count(), 0);
         assert!(!s2_empty.release(Stage2Idx::new(0)));
+        assert!(!s2_empty.release(Stage2Idx::NONE));
 
         let mut s2 = Stage2Slab::new(66);
         assert_eq!(s2.capacity(), 66);
         assert_eq!(s2.free_count(), 66);
+        // Releasing an unallocated slot while the pool is partially or completely free must fail.
+        assert!(!s2.release(Stage2Idx::new(0)));
+        assert!(!s2.release(Stage2Idx::new(65)));
+
+        let mut seen = [false; 66];
         let mut s2_ids = Vec::with_capacity(66);
-        for i in 0..66u8 {
+        for _ in 0..66 {
             let idx = s2.alloc().expect("stage2 slot available");
-            s2.get_mut(idx).unwrap().payload[0] = i.wrapping_add(1);
+            assert!(idx.as_usize() < 66);
+            assert!(!seen[idx.as_usize()], "duplicate Stage2Idx allocated");
+            seen[idx.as_usize()] = true;
             s2_ids.push(idx);
         }
         assert_eq!(s2.free_count(), 0);
         assert_eq!(s2.alloc(), None);
-        assert_eq!(s2.get(Stage2Idx::new(66)), None);
-        assert_eq!(s2.get_mut(Stage2Idx::NONE), None);
         assert!(!s2.release(Stage2Idx::new(66)));
+        assert!(!s2.release(Stage2Idx::new(100)));
         assert!(!s2.release(Stage2Idx::NONE));
 
-        // Release, reject double-release, verify zeroized reuse across >64-bit bitmap boundary.
-        let recycled = s2_ids[65];
-        assert!(s2.release(recycled));
+        // Release and reject double-free across both 64-bit bitmap words (slots 0 and 65).
+        let low = s2_ids[0];
+        let high = s2_ids[65];
+        assert!(s2.release(low));
         assert_eq!(s2.free_count(), 1);
-        assert_eq!(s2.get(recycled), None);
-        assert!(!s2.release(recycled));
+        assert!(!s2.release(low));
         assert_eq!(s2.free_count(), 1);
-        let reallocated = s2.alloc().unwrap();
-        assert_eq!(reallocated, recycled);
-        assert_eq!(s2.get(reallocated).unwrap().payload[0], 0);
-        assert_eq!(s2.free_count(), 0);
+        assert!(s2.release(high));
+        assert_eq!(s2.free_count(), 2);
+        assert!(!s2.release(high));
+        assert_eq!(s2.free_count(), 2);
 
-        let mut meta = FlowMetaSlab::new(2);
-        assert_eq!(meta.capacity(), 2);
-        let m0 = meta.alloc().unwrap();
-        let m1 = meta.alloc().unwrap();
-        assert_eq!(meta.alloc(), None);
-        meta.get_mut(m0).unwrap().sni_len = 12;
-        meta.get_mut(m0).unwrap().buf[0] = b'a';
-        assert_eq!(meta.get(m0).unwrap().sni_len, 12);
-        assert!(meta.release(m0));
-        assert!(!meta.release(m0));
-        assert_eq!(meta.free_count(), 1);
-        assert_eq!(meta.get(m0), None);
-        let m0_again = meta.alloc().unwrap();
-        assert_eq!(m0_again, m0);
-        assert_eq!(meta.get(m0_again).unwrap().sni_len, 0);
-        assert_eq!(meta.get(m0_again).unwrap().buf[0], 0);
-        assert!(meta.release(m1));
-        assert!(meta.release(m0_again));
-        assert_eq!(meta.free_count(), 2);
+        // Reallocating returns only the freed slots and rejects a second release afterwards.
+        let r1 = s2.alloc().unwrap();
+        let r2 = s2.alloc().unwrap();
+        assert_eq!(s2.alloc(), None);
+        assert_ne!(r1, r2);
+        assert!((r1 == low && r2 == high) || (r1 == high && r2 == low));
+        assert!(s2.release(r1));
+        assert!(!s2.release(r1));
+        assert_eq!(s2.free_count(), 1);
     }
 
     #[test]
@@ -926,7 +783,6 @@ mod tests {
         let (i2, _) = slab.insert_or_evict(k2, MonotonicSec::new(110));
         let (_i3, _) = slab.insert_or_evict(k3, MonotonicSec::new(150));
         slab.get_by_idx_mut(i1).unwrap().hot.stage2_idx = Stage2Idx::new(7);
-        slab.get_by_idx_mut(i2).unwrap().meta.meta_idx = MetaIdx::new(9);
 
         // Touch k1 at t=155 so LRU order becomes [MRU: k1(155), k3(150), LRU: k2(110)].
         slab.touch(i1, MonotonicSec::new(155));
@@ -946,7 +802,6 @@ mod tests {
             EvictedFlow {
                 key: k2,
                 stage2_idx: Stage2Idx::NONE,
-                meta_idx: MetaIdx::new(9),
             }
         );
         assert_eq!(slab.pop_expired_tail(MonotonicSec::new(160), 30), None);
@@ -966,7 +821,6 @@ mod tests {
                 EvictedFlow {
                     key: k1,
                     stage2_idx: Stage2Idx::new(7),
-                    meta_idx: MetaIdx::NONE,
                 }
             ))
         );

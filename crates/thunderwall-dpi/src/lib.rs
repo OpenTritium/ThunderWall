@@ -1,7 +1,7 @@
 //! L1 DPI data structures, zero-copy protocol parsers, and zero-state behavioral classifiers.
 //!
 //! Includes:
-//! - Hot/cold split slab layouts (`FlowEntry` 128B, `Stage2State` 192B, `FlowMeta` 256B)
+//! - Hot/cold split slab layouts (`FlowEntry` 128B, zero-payload `Stage2Slab` index pool)
 //! - UB-free 4-way set-associative all-atomic `DnsCache`
 //! - `OpenGFW` / USENIX Security 2023 `FET` 5-rule lightweight exemption classifier
 //! - Pure-Rust hashing & `eTLD+1` helpers (`fnv1a_64`, `sha256`, `sha256_trunc12_hex`)
@@ -12,7 +12,6 @@
 
 pub mod crypto;
 pub mod dns_cache;
-pub mod facts;
 pub mod fet;
 pub mod flow;
 pub mod flow_slab;
@@ -31,14 +30,9 @@ pub use crypto::{
     Aes128, aes128_gcm_decrypt_in_place, hkdf_expand_label, hkdf_extract, hmac_sha256,
 };
 pub use dns_cache::{DnsCache, DnsEntry};
-pub use facts::{
-    FACT_DNS, FACT_DNS_CACHE_HIT, FACT_DNS_MISMATCH, FACT_DPI_TRUNCATED, FACT_FET, FACT_HTTP,
-    FACT_IP_FRAG, FACT_JA4T, FACT_L3_L4, FACT_NDP, FACT_PLUGIN, FACT_TCP_OVERLAP, FACT_TLS,
-    FACT_TUNNEL, FlowFacts,
-};
 pub use fet::{FetResult, classify_fet};
-pub use flow::{FlowEntry, FlowEntryHot, FlowEntryMeta, FlowMeta, Stage2State};
-pub use flow_slab::{EvictedFlow, FlowMetaSlab, FlowSlab, Stage2Slab};
+pub use flow::{FlowEntry, FlowEntryHot, FlowEntryMeta};
+pub use flow_slab::{EvictedFlow, FlowSlab, Stage2Slab};
 pub use frag::{
     DEFAULT_FRAG_TIMEOUT_MS, DEFAULT_MAX_DATAGRAM_BYTES, DEFAULT_MAX_DATAGRAMS, FragError,
     FragInput, FragKey, FragStatus, IpFragReasm,
@@ -61,7 +55,7 @@ pub use parsers::quic::{
     classify_quic_packet, decode_varint, is_quic_short_header, parse_quic_long_header,
 };
 pub use parsers::tls::{
-    MAX_TLS_HANDSHAKE_BYTES, TlsFacts, TlsParseStatus, TlsScratch, parse_tls_client_hello,
+    MAX_TLS_HANDSHAKE_BYTES, TlsFacts, TlsParseStatus, TlsScratch, parse_client_hello_body,
     parse_tls_client_hello_buffered,
 };
 pub use parsers::tunnels::{
@@ -79,4 +73,4 @@ pub use quic_cid::{
 pub use reasm::{
     DEFAULT_MAX_FLOW_BYTES, MAX_PAGES_PER_FLOW, PAGE_SIZE, ReasmError, ReasmSlab, ReasmStream,
 };
-pub use types::{FlowIdx, MetaIdx, Stage2Idx};
+pub use types::{FlowIdx, Stage2Idx};

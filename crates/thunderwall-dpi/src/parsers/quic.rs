@@ -1,13 +1,13 @@
 //! Passive QUIC v1 (RFC 9000/9001) and QUIC v2 (RFC 9369) Initial packet classifier,
 //! decryptor, and bounded `CRYPTO` stream reassembler.
 //!
-//! Reuses [`parse_tls_client_hello_buffered`] by wrapping reassembled handshake bytes in a
-//! synthetic 5-byte TLS record header and rewriting the `JA4` transport prefix `'t'` -> `'q'`.
+//! Passes reassembled handshake bytes directly to [`parse_client_hello_body`] with `b'q'` so
+//! `JA4` is stamped without copying into a synthetic TLS record header.
 
 use core::fmt;
 
 use crate::crypto::{Aes128, aes128_gcm_decrypt_in_place, hkdf_expand_label, hkdf_extract};
-use crate::parsers::tls::{TlsParseStatus, TlsScratch, parse_tls_client_hello_buffered};
+use crate::parsers::tls::{TlsParseStatus, TlsScratch, parse_client_hello_body};
 
 /// QUIC version 1 wire identifier (RFC 9000 §15).
 pub const QUIC_VERSION_1: u32 = 0x0000_0001;
@@ -38,7 +38,6 @@ const HP_SAMPLE_LEN: usize = 16;
 const HP_SAMPLE_OFFSET: usize = 4;
 const BITMAP_WORDS: usize = MAX_QUIC_CRYPTO_BYTES / 64;
 const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
-const TLS_RECORD_HEADER_LEN: usize = 5;
 
 const LABEL_CLIENT_IN: &[u8] = b"client in";
 const LABEL_V1_KEY: &[u8] = b"quic key";
@@ -654,36 +653,17 @@ impl QuicCryptoReasm {
             return QuicInitialOutcome::NeedMore;
         }
 
-        let mut tls_buf = [0u8; TLS_RECORD_HEADER_LEN + MAX_QUIC_CRYPTO_BYTES];
-        tls_buf[0] = 0x16;
-        tls_buf[1] = 0x03;
-        tls_buf[2] = 0x01;
-        let rec_len_bytes = (total_hs_len as u16).to_be_bytes();
-        tls_buf[3] = rec_len_bytes[0];
-        tls_buf[4] = rec_len_bytes[1];
-        tls_buf[TLS_RECORD_HEADER_LEN..TLS_RECORD_HEADER_LEN + total_hs_len]
-            .copy_from_slice(&self.buf[..total_hs_len]);
-
-        match parse_tls_client_hello_buffered(
-            &tls_buf[..TLS_RECORD_HEADER_LEN + total_hs_len],
-            ja4_out,
-            scratch,
-        ) {
-            TlsParseStatus::Complete(facts) => {
-                ja4_out[0] = b'q';
-                let mut ja4 = facts.ja4;
-                ja4[0] = b'q';
-                QuicInitialOutcome::Complete(QuicFacts {
-                    version: self.last_version,
-                    tls_version: facts.tls_version,
-                    sni: facts.sni,
-                    etld1: facts.etld1,
-                    has_sni: facts.has_sni,
-                    has_ech: facts.has_ech,
-                    alpn: facts.alpn,
-                    ja4,
-                })
-            }
+        match parse_client_hello_body(&self.buf[..total_hs_len], b'q', ja4_out, scratch) {
+            TlsParseStatus::Complete(facts) => QuicInitialOutcome::Complete(QuicFacts {
+                version: self.last_version,
+                tls_version: facts.tls_version,
+                sni: facts.sni,
+                etld1: facts.etld1,
+                has_sni: facts.has_sni,
+                has_ech: facts.has_ech,
+                alpn: facts.alpn,
+                ja4: facts.ja4,
+            }),
             TlsParseStatus::NeedMore => QuicInitialOutcome::NeedMore,
             TlsParseStatus::Truncated => QuicInitialOutcome::Truncated,
             TlsParseStatus::NotTls => QuicInitialOutcome::NotQuic,
@@ -895,7 +875,7 @@ fn validate_initial_frames<'a>(payload: &[u8]) -> Result<(), QuicInitialOutcome<
 mod tests {
     use super::*;
     use crate::crypto::aes128_gcm_encrypt_in_place;
-    use crate::parsers::tls::parse_tls_client_hello;
+    use crate::parsers::tls::parse_tls_client_hello_buffered;
 
     fn hex_encode(bytes: &[u8]) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -1201,11 +1181,24 @@ mod tests {
         tls_rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
         tls_rec.extend_from_slice(&hs);
         let mut expected_ja4 = [0u8; 36];
-        let TlsParseStatus::Complete(_) = parse_tls_client_hello(&tls_rec, &mut expected_ja4)
+        let mut tls_scratch = TlsScratch::default();
+        let TlsParseStatus::Complete(_) =
+            parse_tls_client_hello_buffered(&tls_rec, &mut expected_ja4, &mut tls_scratch)
         else {
             panic!("expected Complete TLS");
         };
         expected_ja4[0] = b'q';
+
+        // Direct handshake-body parse with 'q' prefix matches without a record wrapper.
+        let mut direct_ja4 = [0u8; 36];
+        let TlsParseStatus::Complete(direct_facts) =
+            parse_client_hello_body(&hs, b'q', &mut direct_ja4, &mut tls_scratch)
+        else {
+            panic!("expected Complete direct body parse");
+        };
+        assert_eq!(direct_ja4, expected_ja4);
+        assert_eq!(direct_facts.sni, Some("www.example.co.uk"));
+        assert_eq!(direct_facts.alpn, Some("h3"));
 
         // Include PADDING, PING, ACK (0x02), ECN-ACK (0x03), and CRYPTO (0x06).
         let mut frames = vec![0x00, 0x01, 0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00];

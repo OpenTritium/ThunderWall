@@ -41,7 +41,7 @@ use super::quic::{QuicEvalMeta, UdpQuicCtx, capture_client_initial_meta, read_qu
 use super::types::{
     EvalResult, FLOW_ACTION_ALLOW, FLOW_ACTION_DROP, FLOW_ALLOW_PENDING, FLOW_DECIDED,
     FLOW_MODE_SHADOW, FlowDecision, FlowOffload, NO_MATCHED_RULE, PacketOutcome, PacketVerdict,
-    PendingTcpAllow, PipelineReport,
+    PendingTcpAllow, PipelineReport, TrackOutcome,
 };
 
 pub(super) fn release_stage2_slot_parts(
@@ -96,36 +96,34 @@ pub(super) const fn peer_confirms_allow(pkt: &ParsedIp<'_>, pending: &PendingTcp
     ack_covers || !pkt.l4_payload.is_empty()
 }
 
-pub(super) fn tracked_outcome(
+pub(super) const fn tracked_outcome(
     before: u32,
     after: u32,
-    confirmed_allow: Option<FlowOffload>,
-    stateless_drop: bool,
-    decisions_before: usize,
-    zero_rtt_before: u64,
-    report: &PipelineReport,
+    outcome: &TrackOutcome,
 ) -> PacketOutcome {
-    if stateless_drop {
-        return PacketOutcome::drop();
+    if outcome.stateless_drop {
+        return PacketOutcome {
+            verdict: PacketVerdict::Drop,
+            offload: None,
+            decision: outcome.decision,
+        };
     }
     if after & FLOW_DECIDED == 0 {
-        if let Some(decision) = report
-            .decisions
-            .get(decisions_before..)
-            .and_then(<[FlowDecision]>::last)
-            && decision.mode == RuleMode::Enforce
-            && decision.action == RuleAction::Drop
+        if let Some(decision) = outcome.decision
+            && matches!(decision.mode, RuleMode::Enforce)
+            && matches!(decision.action, RuleAction::Drop)
         {
             return PacketOutcome {
                 verdict: PacketVerdict::Drop,
                 offload: Some(FlowOffload {
                     flow_key: decision.flow_key,
                     action: RuleAction::Drop,
-                    decision: *decision,
+                    decision,
                 }),
+                decision: Some(decision),
             };
         }
-        let verdict = if report.quic_0rtt_held > zero_rtt_before {
+        let verdict = if outcome.held_0rtt {
             PacketVerdict::Hold
         } else {
             PacketVerdict::Forward
@@ -133,28 +131,28 @@ pub(super) fn tracked_outcome(
         return PacketOutcome {
             verdict,
             offload: None,
+            decision: outcome.decision,
         };
     }
     let enforce = after & FLOW_MODE_SHADOW == 0;
     let drop = enforce && after & FLOW_ACTION_DROP != 0;
     // TCP and QUIC Initial ALLOW decisions set FLOW_ALLOW_PENDING until confirmed by the peer;
     // migrated QUIC short headers (whose CID was previously confirmed) offload immediately.
-    let offload = if let Some(off) = confirmed_allow {
+    let offload = if let Some(off) = outcome.confirmed_allow {
         Some(off)
     } else if enforce && before & FLOW_DECIDED == 0 && after & FLOW_ALLOW_PENDING == 0 {
-        report
-            .decisions
-            .get(decisions_before..)
-            .and_then(<[FlowDecision]>::last)
-            .map(|decision| FlowOffload {
+        match outcome.decision {
+            Some(decision) => Some(FlowOffload {
                 flow_key: decision.flow_key,
                 action: if drop {
                     RuleAction::Drop
                 } else {
                     RuleAction::Allow
                 },
-                decision: *decision,
-            })
+                decision,
+            }),
+            None => None,
+        }
     } else {
         None
     };
@@ -165,6 +163,7 @@ pub(super) fn tracked_outcome(
             PacketVerdict::Forward
         },
         offload,
+        decision: outcome.decision,
     }
 }
 
@@ -180,7 +179,7 @@ pub(super) fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecisio
     }
     entry.hot.stage2_idx = Stage2Idx::NONE;
     entry.hot.flags = flags;
-    entry.hot.eval_cursor = decision
+    entry.hot.matched_rule_id = decision
         .matched_rule_id
         .and_then(|id| u32::try_from(id).ok())
         .unwrap_or(NO_MATCHED_RULE);
@@ -235,7 +234,7 @@ pub(super) enum EvalInput<'a, 'q> {
     },
     UdpDns {
         payload: &'a [u8],
-        dns: &'a DnsFacts<'a>,
+        dns: &'a DnsFacts,
     },
     UdpQuic {
         payload: &'a [u8],
@@ -280,7 +279,7 @@ struct EvalSpec<'a> {
     flow_slot: Option<usize>,
     overlap: bool,
     truncated: bool,
-    pre_dns: Option<&'a DnsFacts<'a>>,
+    pre_dns: Option<&'a DnsFacts>,
     pre_ja4t: Option<Ja4tFacts>,
     is_short_hint: bool,
     migrated_entry: Option<&'a QuicCidEntry>,
@@ -1099,6 +1098,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         if self.spec.transport.is_syn_no_payload() && need_more {
             return EvalResult::Pending {
                 quic_buffered: false,
+                held_0rtt: false,
             };
         }
         let mut explicit_zero_rtt_drop = false;
@@ -1110,6 +1110,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             if !is_explicit_drop {
                 return EvalResult::Pending {
                     quic_buffered: false,
+                    held_0rtt: true,
                 };
             }
             explicit_zero_rtt_drop = true;
@@ -1127,6 +1128,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             if should_hold {
                 return EvalResult::Pending {
                     quic_buffered: matches!(self.state.quic_slot, Some((_, Some(_)))),
+                    held_0rtt: false,
                 };
             }
         }
@@ -1143,7 +1145,6 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             && outcome.mode == RuleMode::Enforce
             && outcome.action == RuleAction::Drop
             && (self.state.total_facts_requested & FACT_QUIC) != 0;
-        self.report.decisions.push(decision);
         EvalResult::Decided {
             decision,
             quic_slot: self.state.quic_slot,
@@ -1406,7 +1407,7 @@ mod tests {
         let entry = pipeline.flows.get(&key).expect("flow remains in slab");
         assert_eq!(entry.hot.stage2_idx, Stage2Idx::NONE);
         assert_eq!(entry.hot.flags, FLOW_DECIDED | FLOW_ACTION_DROP);
-        assert_eq!(entry.hot.eval_cursor, 0);
+        assert_eq!(entry.hot.matched_rule_id, 0);
         assert_eq!(entry.meta.sni_hash, DomainHash::new(0x11));
         assert_eq!(entry.meta.etld1_hash, Etld1Hash::new(0x22));
         assert_eq!(entry.meta.ja4_hash, Ja4Hash::new(0x33));
@@ -1420,6 +1421,401 @@ mod tests {
         record_flow_decision(pipeline.flows.get_by_idx_mut(idx).unwrap(), &allow_decision);
         let entry = pipeline.flows.get(&key).expect("flow remains in slab");
         assert_eq!(entry.hot.flags, FLOW_DECIDED | FLOW_ACTION_ALLOW);
-        assert_eq!(entry.hot.eval_cursor, NO_MATCHED_RULE);
+        assert_eq!(entry.hot.matched_rule_id, NO_MATCHED_RULE);
+    }
+
+    fn internet_checksum(bytes: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            sum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+            i += 2;
+        }
+        if i < bytes.len() {
+            sum += u32::from(bytes[i]) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn build_ipv4_tcp_frame(
+        reverse: bool,
+        sp: u16,
+        dp: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let (src, dst) = if reverse {
+            ([1, 1, 1, 1], [10, 0, 0, 1])
+        } else {
+            ([10, 0, 0, 1], [1, 1, 1, 1])
+        };
+        let ip_len = 20 + 20 + payload.len();
+        let mut f = Vec::with_capacity(14 + ip_len);
+        f.extend_from_slice(&[0xaa; 6]);
+        f.extend_from_slice(&[0xbb; 6]);
+        f.extend_from_slice(&0x0800u16.to_be_bytes());
+        let mut ip = [0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 6;
+        ip[12..16].copy_from_slice(&src);
+        ip[16..20].copy_from_slice(&dst);
+        let ip_csum = internet_checksum(&ip);
+        ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        f.extend_from_slice(&ip);
+
+        let tcp_len = 20 + payload.len();
+        let mut tcp = vec![0u8; tcp_len];
+        tcp[0..2].copy_from_slice(&sp.to_be_bytes());
+        tcp[2..4].copy_from_slice(&dp.to_be_bytes());
+        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+        tcp[12] = 0x50;
+        tcp[13] = flags;
+        tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+        tcp[20..].copy_from_slice(payload);
+
+        let mut pseudo = Vec::with_capacity(12 + tcp_len);
+        pseudo.extend_from_slice(&src);
+        pseudo.extend_from_slice(&dst);
+        pseudo.push(0);
+        pseudo.push(6);
+        pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
+        pseudo.extend_from_slice(&tcp);
+        let csum = internet_checksum(&pseudo);
+        tcp[16..18].copy_from_slice(&csum.to_be_bytes());
+        f.extend_from_slice(&tcp);
+        f
+    }
+
+    fn build_ipv4_udp_frame(
+        src: [u8; 4],
+        dst: [u8; 4],
+        sp: u16,
+        dp: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let udp_len = 8 + payload.len();
+        let ip_len = 20 + udp_len;
+        let mut f = Vec::with_capacity(14 + ip_len);
+        f.extend_from_slice(&[0xaa; 6]);
+        f.extend_from_slice(&[0xbb; 6]);
+        f.extend_from_slice(&0x0800u16.to_be_bytes());
+        let mut ip = [0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 17;
+        ip[12..16].copy_from_slice(&src);
+        ip[16..20].copy_from_slice(&dst);
+        let ip_csum = internet_checksum(&ip);
+        ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        f.extend_from_slice(&ip);
+
+        let mut udp = vec![0u8; udp_len];
+        udp[0..2].copy_from_slice(&sp.to_be_bytes());
+        udp[2..4].copy_from_slice(&dp.to_be_bytes());
+        udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        udp[8..].copy_from_slice(payload);
+        let mut pseudo = Vec::with_capacity(12 + udp_len);
+        pseudo.extend_from_slice(&src);
+        pseudo.extend_from_slice(&dst);
+        pseudo.push(0);
+        pseudo.push(17);
+        pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
+        pseudo.extend_from_slice(&udp);
+        let csum = internet_checksum(&pseudo);
+        udp[6..8].copy_from_slice(&if csum == 0 { 0xffff } else { csum }.to_be_bytes());
+        f.extend_from_slice(&udp);
+        f
+    }
+
+    fn build_dns_query(txid: u16, name: &str) -> Vec<u8> {
+        let mut msg = vec![
+            (txid >> 8) as u8,
+            txid as u8,
+            0x01,
+            0x00,
+            0x00,
+            0x01,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        for label in name.split('.') {
+            msg.push(label.len() as u8);
+            msg.extend_from_slice(label.as_bytes());
+        }
+        msg.extend_from_slice(&[0, 0, 1, 0, 1]);
+        msg
+    }
+
+    fn build_tls_client_hello_record(sni: &str) -> Vec<u8> {
+        let mut sni_body = Vec::new();
+        sni_body.extend_from_slice(&((1 + 2 + sni.len()) as u16).to_be_bytes());
+        sni_body.push(0);
+        sni_body.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        sni_body.extend_from_slice(sni.as_bytes());
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0u16.to_be_bytes());
+        exts.extend_from_slice(&(sni_body.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sni_body);
+        exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+        let mut ch = Vec::new();
+        ch.extend_from_slice(&0x0303u16.to_be_bytes());
+        ch.extend_from_slice(&[0x33; 32]);
+        ch.push(0);
+        ch.extend_from_slice(&2u16.to_be_bytes());
+        ch.extend_from_slice(&0x1301u16.to_be_bytes());
+        ch.extend_from_slice(&[1, 0]);
+        ch.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        ch.extend_from_slice(&exts);
+        let mut hs = vec![0x01];
+        let len = ch.len();
+        hs.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        hs.extend_from_slice(&ch);
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    fn sentinel_decision(action: RuleAction) -> FlowDecision {
+        FlowDecision {
+            flow_key: CanonicalFlowKey::from_ipv4([192, 0, 2, 1], [192, 0, 2, 2], 1, 2, 6, 0).0,
+            action,
+            mode: RuleMode::Enforce,
+            matched_rule_id: Some(999),
+            facts_requested: 0,
+            tls_has_ech: false,
+            dns_valid_proto: false,
+            fet_yes: false,
+            tcp_overlap: false,
+            dpi_truncated: false,
+            sni_hash: 0,
+            etld1_hash: 0,
+            dns_qname_hash: 0,
+            dns_etld1_hash: 0,
+            ja4_hash: 0,
+            ja4t_hash: 0,
+            app_proto_id: 0,
+            dns_qtype: 0,
+            dns_label_max_len: 0,
+            dns_rcode: 0,
+            src_is_ep0: true,
+            evasion_signals: 0,
+        }
+    }
+
+    fn tcp_and_dns_policy() -> PolicySnapshot {
+        PolicyCompiler::compile(
+            &[
+                RuleSpec {
+                    priority: 10,
+                    id: "drop-sni".to_string(),
+                    src_cidrs: Vec::new(),
+                    dst_cidrs: Vec::new(),
+                    ip_protos: vec![6],
+                    dst_ports: vec![(443, 443)],
+                    cel_expr: "tls.sni == 'blocked.example'".to_string(),
+                    action: RuleAction::Drop,
+                    mode: RuleMode::Enforce,
+                    max_packets: 16,
+                    max_bytes: 16_384,
+                },
+                RuleSpec {
+                    priority: 20,
+                    id: "drop-dns".to_string(),
+                    src_cidrs: Vec::new(),
+                    dst_cidrs: Vec::new(),
+                    ip_protos: vec![17],
+                    dst_ports: vec![(53, 53)],
+                    cel_expr: "dns.qname == 'bad.example'".to_string(),
+                    action: RuleAction::Drop,
+                    mode: RuleMode::Enforce,
+                    max_packets: 4,
+                    max_bytes: 4_096,
+                },
+            ],
+            RuleAction::Allow,
+        )
+        .expect("policy compiles")
+    }
+
+    #[test]
+    fn outcome_decision_matches_emitted_tcp_and_dns_decisions() {
+        let mut pipeline =
+            InspectionPipeline::new(tcp_and_dns_policy(), &PipelineConfig::default());
+        let mut report = PipelineReport::default();
+
+        // Pre-seed report.decisions with a bogus Drop sentinel; undecided TCP packet must NOT see it.
+        report.decisions.push(sentinel_decision(RuleAction::Drop));
+        let hello_blocked = build_tls_client_hello_record("blocked.example");
+        let partial = build_ipv4_tcp_frame(false, 51001, 443, 1, 0, 0x18, &hello_blocked[..16]);
+        let partial_out = pipeline.inspect_frame(&partial, 10, &mut report);
+        assert_eq!(partial_out.verdict, PacketVerdict::Forward);
+        assert_eq!(partial_out.offload, None);
+        assert_eq!(partial_out.decision, None);
+
+        // Clearing report.decisions before completing the ClientHello still returns exact decision + offload.
+        report.decisions.clear();
+        let rest = build_ipv4_tcp_frame(false, 51001, 443, 17, 0, 0x18, &hello_blocked[16..]);
+        let drop_out = pipeline.inspect_frame(&rest, 10, &mut report);
+        assert_eq!(drop_out.verdict, PacketVerdict::Drop);
+        let emitted = drop_out.decision.expect("enforced drop decision returned");
+        assert_eq!(emitted.action, RuleAction::Drop);
+        assert_eq!(emitted.matched_rule_id, Some(0));
+        assert_eq!(report.decisions.as_slice(), &[emitted]);
+        assert_eq!(drop_out.offload.map(|o| o.decision), Some(emitted));
+
+        // Untracked UDP/53 DNS drop ignores a stale Allow sentinel and returns its own Drop decision.
+        report.decisions.clear();
+        report.decisions.push(sentinel_decision(RuleAction::Allow));
+        let dns_bad = build_ipv4_udp_frame(
+            [10, 0, 0, 1],
+            [8, 8, 8, 8],
+            53000,
+            53,
+            &build_dns_query(0x1234, "bad.example"),
+        );
+        let dns_out = pipeline.inspect_frame(&dns_bad, 11, &mut report);
+        assert_eq!(dns_out.verdict, PacketVerdict::Drop);
+        assert_eq!(dns_out.offload, None);
+        let dns_dec = dns_out.decision.expect("DNS drop decision returned");
+        assert_eq!(dns_dec.action, RuleAction::Drop);
+        assert_eq!(dns_dec.matched_rule_id, Some(1));
+        assert_eq!(report.decisions.last().copied(), Some(dns_dec));
+    }
+
+    #[test]
+    fn default_deny_syn_and_stage2_exhaustion_return_committed_decisions_only() {
+        let deny_with_allow = PolicyCompiler::compile(
+            &[RuleSpec {
+                priority: 10,
+                id: "allow-443".to_string(),
+                src_cidrs: Vec::new(),
+                dst_cidrs: Vec::new(),
+                ip_protos: vec![6],
+                dst_ports: vec![(443, 443)],
+                cel_expr: "true".to_string(),
+                action: RuleAction::Allow,
+                mode: RuleMode::Enforce,
+                max_packets: 16,
+                max_bytes: 16_384,
+            }],
+            RuleAction::Drop,
+        )
+        .expect("default-deny policy compiles");
+        let mut deny_pipe = InspectionPipeline::new(deny_with_allow, &PipelineConfig::default());
+        let mut deny_rep = PipelineReport::default();
+
+        // Speculative SYN that can pass must NOT push to report.decisions.
+        let syn_443 = build_ipv4_tcp_frame(false, 52000, 443, 1, 0, TCP_SYN, b"");
+        let syn_pass_out = deny_pipe.inspect_frame(&syn_443, 1, &mut deny_rep);
+        assert_eq!(syn_pass_out.verdict, PacketVerdict::Forward);
+        assert_eq!(syn_pass_out.decision, None);
+        assert_eq!(deny_rep.decisions, []);
+
+        // SYN matching no passing rule emits Drop in both outcome and report.
+        let syn_80 = build_ipv4_tcp_frame(false, 52001, 80, 1, 0, TCP_SYN, b"");
+        let syn_drop_out = deny_pipe.inspect_frame(&syn_80, 2, &mut deny_rep);
+        assert_eq!(syn_drop_out.verdict, PacketVerdict::Drop);
+        assert_eq!(syn_drop_out.offload, None);
+        let syn_dec = syn_drop_out.decision.expect("default-deny SYN decision");
+        assert_eq!(syn_dec.action, RuleAction::Drop);
+        assert_eq!(deny_rep.decisions.as_slice(), &[syn_dec]);
+
+        // Stage2Slab exhaustion returns fail-closed decision directly.
+        let exhaust_policy = PolicyCompiler::compile(
+            &[RuleSpec {
+                priority: 10,
+                id: "drop-trunc".to_string(),
+                src_cidrs: Vec::new(),
+                dst_cidrs: Vec::new(),
+                ip_protos: vec![6],
+                dst_ports: vec![(443, 443)],
+                cel_expr: "dpi.truncated".to_string(),
+                action: RuleAction::Drop,
+                mode: RuleMode::Enforce,
+                max_packets: 16,
+                max_bytes: 16_384,
+            }],
+            RuleAction::Allow,
+        )
+        .expect("truncation policy compiles");
+        let exhaust_cfg = PipelineConfig {
+            stage2_capacity: 0,
+            ..PipelineConfig::default()
+        };
+        let mut exhaust_pipe = InspectionPipeline::new(exhaust_policy, &exhaust_cfg);
+        let mut exhaust_rep = PipelineReport::default();
+        let hello = build_tls_client_hello_record("blocked.example");
+        let seg = build_ipv4_tcp_frame(false, 52002, 443, 1, 0, 0x18, &hello[..16]);
+        let ex_out = exhaust_pipe.inspect_frame(&seg, 5, &mut exhaust_rep);
+        assert_eq!(ex_out.verdict, PacketVerdict::Drop);
+        let ex_dec = ex_out
+            .decision
+            .expect("stage2 exhaustion decision returned");
+        assert!(ex_dec.dpi_truncated);
+        assert_eq!(ex_out.offload.map(|o| o.decision), Some(ex_dec));
+        assert_eq!(exhaust_rep.decisions.as_slice(), &[ex_dec]);
+    }
+
+    #[test]
+    fn inspect_parsed_matches_inspect_frame_parity() {
+        use thunderwall_io::parse::{ParsedFrame, parse_frame};
+
+        let hello_blocked = build_tls_client_hello_record("blocked.example");
+        let hello_ok = build_tls_client_hello_record("ok.example");
+        let ack_ok = 1u32.wrapping_add(hello_ok.len() as u32);
+        let frames = [
+            (
+                10,
+                build_ipv4_tcp_frame(false, 53001, 443, 1, 0, 0x18, &hello_blocked),
+            ),
+            (
+                11,
+                build_ipv4_tcp_frame(false, 53002, 443, 1, 0, 0x18, &hello_ok),
+            ),
+            (
+                12,
+                build_ipv4_tcp_frame(true, 443, 53002, 100, ack_ok, TCP_ACK, b""),
+            ),
+            (
+                13,
+                build_ipv4_udp_frame(
+                    [10, 0, 0, 1],
+                    [8, 8, 8, 8],
+                    53003,
+                    53,
+                    &build_dns_query(0xabcd, "bad.example"),
+                ),
+            ),
+        ];
+
+        let cfg = PipelineConfig::default();
+        let mut pipe_frame = InspectionPipeline::new(tcp_and_dns_policy(), &cfg);
+        let mut pipe_parsed = InspectionPipeline::new(tcp_and_dns_policy(), &cfg);
+        let mut rep_frame = PipelineReport::default();
+        let mut rep_parsed = PipelineReport::default();
+
+        for (ts, frame) in &frames {
+            let out_frame = pipe_frame.inspect_frame(frame, *ts, &mut rep_frame);
+            let ParsedFrame::Ip(parsed) = parse_frame(frame).expect("valid frame") else {
+                panic!("expected IP frame");
+            };
+            let out_parsed = pipe_parsed.inspect_parsed(parsed, *ts, &mut rep_parsed);
+            assert_eq!(out_parsed, out_frame);
+        }
+        assert_eq!(rep_parsed, rep_frame);
     }
 }

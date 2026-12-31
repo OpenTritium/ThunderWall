@@ -209,7 +209,7 @@ fn replace_policy_invalidates_stale_pending_allows_and_enforces_new_snapshot() {
 
     let post_swap = *pipeline.flow_entry(&flow1_key).expect("flow 1 remains");
     assert_eq!(post_swap.hot.flags, 0);
-    assert_eq!(post_swap.hot.eval_cursor, 0);
+    assert_eq!(post_swap.hot.matched_rule_id, 0);
     assert!(post_swap.meta.sni_hash.is_zero());
     assert!(post_swap.meta.etld1_hash.is_zero());
     assert!(post_swap.meta.ja4_hash.is_zero());
