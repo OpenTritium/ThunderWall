@@ -333,8 +333,6 @@ fn prepare_live_maps(
     ifindex_a: u32,
     ifindex_b: u32,
 ) -> Result<(LiveMaps, OverrideTracker), Box<dyn std::error::Error>> {
-    let mut ws_map: Array<_, PodWorkerState> =
-        Array::try_from(take_required_map(bpf, "WORKER_STATE_MAP")?)?;
     let allow_map = HashMap::try_from(take_required_map(bpf, "ALLOW_FLOW_MAP")?)?;
     let block_map = HashMap::try_from(take_required_map(bpf, "BLOCK_FLOW_MAP")?)?;
     let arp_rb = RingBuf::try_from(take_required_map(bpf, "ARP_RINGBUF")?)?;
@@ -360,6 +358,8 @@ fn prepare_live_maps(
     );
     control_maps.write_merged_global_cfg(&merged_cfg)?;
 
+    let mut ws_map: Array<_, PodWorkerState> =
+        Array::try_from(required_map_mut(bpf, "WORKER_STATE_MAP")?)?;
     let total_workers = cfg.queues + u32::from(cfg.frag_worker);
     for w in 0..total_workers {
         ws_map.set(
@@ -383,7 +383,21 @@ fn prepare_live_maps(
     ))
 }
 
-fn load_and_attach_xdp(
+/// Loads `thunderwall_xdp` into the kernel while `Ebpf` still owns all 23 relocated map FDs.
+///
+/// `aya` bakes raw integer map FDs into program bytecode during `EbpfLoader::load`, so calling
+/// `prog.load()` before any map handle is taken and dropped prevents FD closure and reuse before
+/// `BPF_PROG_LOAD`.
+fn load_xdp_program(bpf: &mut Ebpf) -> Result<(), Box<dyn std::error::Error>> {
+    let prog: &mut Xdp = bpf
+        .program_mut("thunderwall_xdp")
+        .ok_or("missing required eBPF program 'thunderwall_xdp'")?
+        .try_into()?;
+    prog.load()?;
+    Ok(())
+}
+
+fn attach_xdp_program(
     bpf: &mut Ebpf,
     cfg: &Config,
     promisc_a: &mut Option<PromiscGuard>,
@@ -393,7 +407,6 @@ fn load_and_attach_xdp(
         .program_mut("thunderwall_xdp")
         .ok_or("missing required eBPF program 'thunderwall_xdp'")?
         .try_into()?;
-    prog.load()?;
     let pin_a = attach_and_pin(prog, &cfg.iface_a, cfg.xdp_mode, &cfg.pin_dir)?;
     let pin_b = attach_and_pin(prog, &cfg.iface_b, cfg.xdp_mode, &cfg.pin_dir)?;
     if !cfg.unpin_on_exit {
@@ -680,6 +693,7 @@ pub(crate) fn run_xdp_daemon(
     let mtu = check_iface_mtu_parity(&cfg.iface_a, &cfg.iface_b)?;
     let maps_dir = map_pin::maps_pin_dir(&cfg.pin_dir);
     let mut loaded = load_pinned_bpf(&cfg, &maps_dir)?;
+    load_xdp_program(&mut loaded.bpf)?;
 
     prepopulate_stage0_maps(&mut loaded.bpf, &cfg, ifindex_a, ifindex_b)?;
     let mut promisc_a = enable_promisc_guard(&cfg.iface_a, cfg.no_promisc)?;
@@ -695,8 +709,7 @@ pub(crate) fn run_xdp_daemon(
     )?;
 
     let syscall_evict = load_syscall_evict(&maps_dir);
-    let (pin_a, pin_b) =
-        load_and_attach_xdp(&mut loaded.bpf, &cfg, &mut promisc_a, &mut promisc_b)?;
+    let (pin_a, pin_b) = attach_xdp_program(&mut loaded.bpf, &cfg, &mut promisc_a, &mut promisc_b)?;
     let mut bpf_unpin_guard = BpfUnpinGuard {
         pin_dir: &cfg.pin_dir,
         pin_a: &pin_a,

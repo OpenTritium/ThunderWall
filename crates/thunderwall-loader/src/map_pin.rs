@@ -88,6 +88,9 @@ pub fn required_map_mut<'a>(
 
 /// Takes ownership of a required eBPF map by ELF name or returns an actionable error.
 ///
+/// `aya` bakes raw map FDs during `EbpfLoader::load`, so callers must run `prog.load()` before
+/// taking and dropping any map handle from `Ebpf`.
+///
 /// # Errors
 /// Returns an error if `name` is absent from the loaded eBPF object.
 pub fn take_required_map(bpf: &mut Ebpf, name: &str) -> Result<aya::maps::Map, String> {
