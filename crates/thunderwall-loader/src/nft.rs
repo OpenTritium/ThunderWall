@@ -277,18 +277,38 @@ pub fn render_nft_ruleset(cfg: &NftRenderConfig) -> Result<String, String> {
     Ok(out)
 }
 
+const NFT_BIN_CANDIDATES: &[&str] = &["nft", "/usr/sbin/nft", "/sbin/nft"];
+
+fn spawn_nft_cmd(args: &[&str], pipe_stdin: bool) -> Result<std::process::Child, String> {
+    let mut last_err = None;
+    for bin in NFT_BIN_CANDIDATES {
+        let mut cmd = Command::new(bin);
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if pipe_stdin {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => last_err = Some(err),
+            Err(err) => return Err(format!("spawn {bin} {}: {err}", args.join(" "))),
+        }
+    }
+    Err(format!(
+        "nft binary not found in PATH or /usr/sbin/nft or /sbin/nft ({})",
+        last_err.map_or_else(|| "not found".to_owned(), |e| e.to_string())
+    ))
+}
+
 /// Applies an `nftables` script atomically via `nft -f -` (no shell).
+///
+/// Falls back to `/usr/sbin/nft` and `/sbin/nft` when `nft` is missing from `PATH`.
 ///
 /// # Errors
 /// Returns an error if `nft` cannot be spawned or exits non-zero.
 pub fn apply_nft_ruleset(script: &str) -> Result<(), String> {
-    let mut child = Command::new("nft")
-        .args(["-f", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawn nft -f -: {e}"))?;
+    let mut child = spawn_nft_cmd(&["-f", "-"], true)?;
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
@@ -311,14 +331,16 @@ pub fn apply_nft_ruleset(script: &str) -> Result<(), String> {
 
 /// Deletes `table inet <table_name>` via `nft delete table inet <table_name>`.
 ///
+/// Falls back to `/usr/sbin/nft` and `/sbin/nft` when `nft` is missing from `PATH`.
+///
 /// # Errors
 /// Returns an error if `table_name` is invalid, `nft` fails to spawn, or deletion fails.
 pub fn delete_nft_table(table_name: &str) -> Result<(), String> {
     validate_nft_table_name(table_name)?;
-    let output = Command::new("nft")
-        .args(["delete", "table", "inet", table_name])
-        .output()
-        .map_err(|e| format!("spawn nft delete table: {e}"))?;
+    let child = spawn_nft_cmd(&["delete", "table", "inet", table_name], false)?;
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("wait for nft delete table: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
