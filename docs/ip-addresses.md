@@ -19,7 +19,8 @@
 以太网和 IP 报头的源地址、目的地址用 `src`、`dst`。本机接口的接收、发送方向用 `rx`、`tx`，例如 `rx_queue`。
 
 - ARP 按 [RFC 826](https://www.rfc-editor.org/rfc/rfc826.html) 使用 `sender_*` 和 `target_*`。
-  `sender_mac` 取自 ARP 载荷，`src_mac` 取自以太网头。
+  `sender_mac` 和 `target_mac` 分别读取 ARP 载荷的 `ar$sha` 和 `ar$tha`。`src_mac` 取自以太网头。
+  请求中的 `target_mac` 即使全零也按原值保留，不能用以太网广播地址替代。
   [ARP Probe](https://www.rfc-editor.org/rfc/rfc5227.html#section-2.1.1) 通过广播发送，
   `sender_ip` 为 `0.0.0.0`，`target_ip` 为待探测地址。
 - NDP 的 `target_ip` 对应 Target Address。

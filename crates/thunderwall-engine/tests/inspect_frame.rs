@@ -4,7 +4,7 @@ pub mod support;
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use support::{CLIENT, SERVER, client_hello_record, internet_checksum};
-use thunderwall_common::{CanonicalFlowKey, MacAddr, PortRange};
+use thunderwall_common::{ArpOp, CanonicalFlowKey, EtherType, MacAddr, PortRange};
 use thunderwall_engine::{
     FlowInvalidation, InspectionPipeline, NormalizationConfig, PacketVerdict, PipelineConfig, PipelineReport,
 };
@@ -54,11 +54,11 @@ fn tcp_frame(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, seq: u32, payload: 
 fn arp_frame() -> Vec<u8> {
     let mut f = vec![0xff; 6];
     f.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
-    f.extend_from_slice(&0x0806u16.to_be_bytes());
+    f.extend_from_slice(&EtherType::ARP.to_be_bytes());
     f.extend_from_slice(&1u16.to_be_bytes());
-    f.extend_from_slice(&0x0800u16.to_be_bytes());
+    f.extend_from_slice(&EtherType::IPV4.to_be_bytes());
     f.extend_from_slice(&[6, 4]);
-    f.extend_from_slice(&1u16.to_be_bytes());
+    f.extend_from_slice(&ArpOp::REQUEST.to_be_bytes());
     f.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
     f.extend_from_slice(&[10, 0, 0, 9]);
     f.extend_from_slice(&[0; 6]);

@@ -1,7 +1,8 @@
 use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use thunderwall_common::checksum::{
-    ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_checksum, ones_complement_valid, sum_bytes,
+use thunderwall_common::{
+    ArpOp,
+    checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_checksum, ones_complement_valid, sum_bytes},
 };
 
 fn build_eth_header(vlans: &[(u16, u16)], ethertype: u16) -> Vec<u8> {
@@ -520,8 +521,9 @@ fn arp_parsing_with_padding_and_malformed() {
     let ParsedFrame::Arp(arp) = parse_frame(&f).unwrap() else {
         panic!("expected ARP");
     };
-    assert_eq!(arp.op, 1);
+    assert_eq!(arp.op, ArpOp::REQUEST);
     assert_eq!(arp.sender_mac, MacAddr::new(0xde, 0xad, 0xbe, 0xef, 0x00, 0x01));
+    assert_eq!(arp.target_mac, MacAddr::ZERO);
     assert_eq!(arp.sender_ip.octets(), [192, 168, 1, 5]);
     assert_eq!(arp.target_ip.octets(), [192, 168, 1, 1]);
 
@@ -1458,6 +1460,17 @@ fn sum_bytes_and_ones_complement_handle_140kib_all_ff_without_overflow() {
 #[cfg(all(target_os = "linux", any(feature = "afxdp", feature = "nfqueue")))]
 #[test]
 fn portable_protocol_numbers_match_linux_bindings() {
+    for (value, linux) in [
+        (ArpOp::REQUEST, libc::ARPOP_REQUEST),
+        (ArpOp::REPLY, libc::ARPOP_REPLY),
+        (ArpOp::RREQUEST, libc::ARPOP_RREQUEST),
+        (ArpOp::RREPLY, libc::ARPOP_RREPLY),
+        (ArpOp::INREQUEST, libc::ARPOP_InREQUEST),
+        (ArpOp::INREPLY, libc::ARPOP_InREPLY),
+        (ArpOp::NAK, libc::ARPOP_NAK),
+    ] {
+        assert_eq!(value.raw(), linux);
+    }
     for (value, linux) in [
         (EtherType::IPV4, libc::ETH_P_IP),
         (EtherType::ARP, libc::ETH_P_ARP),
