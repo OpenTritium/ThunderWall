@@ -5,37 +5,37 @@ use thunderwall_dpi::FixedLruMap;
 
 /// Scoped lookup key for matching a DNS response back to its originating query.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(super) struct PendingDnsKey {
-    pub(super) client_ip: [u8; 16],
-    pub(super) src_port: u16,
-    pub(super) txid: u16,
+pub struct PendingDnsKey {
+    pub client_ip: [u8; 16],
+    pub src_port: u16,
+    pub txid: u16,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct PendingDnsQuery {
-    pub(super) qname_hash: DomainHash,
-    pub(super) expire_sec: MonotonicSec,
+pub struct PendingDnsQuery {
+    pub qname_hash: DomainHash,
+    pub expire_sec: MonotonicSec,
 }
 
 /// Fixed-capacity, zero-allocation-after-init pending DNS query table backed by [`FixedLruMap`].
-pub(super) struct PendingDnsTable {
+pub struct PendingDnsTable {
     map: FixedLruMap<PendingDnsKey, PendingDnsQuery>,
 }
 
 impl PendingDnsTable {
-    pub(super) fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize) -> Self {
         Self {
             map: FixedLruMap::new(capacity),
         }
     }
 
     #[inline]
-    pub(super) const fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.map.len()
     }
 
     /// Inserts or refreshes `key`. Returns `true` if a live (unexpired) entry was evicted.
-    pub(super) fn insert(
+    pub fn insert(
         &mut self,
         key: PendingDnsKey,
         qname_hash: DomainHash,
@@ -53,12 +53,12 @@ impl PendingDnsTable {
     }
 
     #[inline]
-    pub(super) fn remove(&mut self, key: &PendingDnsKey) -> Option<PendingDnsQuery> {
+    pub fn remove(&mut self, key: &PendingDnsKey) -> Option<PendingDnsQuery> {
         self.map.remove(key)
     }
 
     /// Reaps up to `max_steps` expired entries from the LRU tail.
-    pub(super) fn reap_expired(&mut self, now_sec: MonotonicSec, max_steps: usize) -> usize {
+    pub fn reap_expired(&mut self, now_sec: MonotonicSec, max_steps: usize) -> usize {
         self.map
             .reap_lru_while(max_steps, |_key, query| query.expire_sec < now_sec)
     }

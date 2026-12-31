@@ -7,10 +7,10 @@
 ///
 /// Parser caps combined paren and unary `!` nesting at `MAX_EXPR_DEPTH = 32`,
 /// bounding maximum active frames to `<= 2 * (32 + 1) = 66`.
-pub(crate) const EVAL_STACK_CAP: usize = 128;
+const EVAL_STACK_CAP: usize = 128;
 
 /// Classification of an expression arena node for [`eval_bool_tree`].
-pub(crate) enum BoolStep<'a, N> {
+pub enum BoolStep<'a, N> {
     Not(u32),
     And(u32, u32),
     Or(u32, u32),
@@ -18,7 +18,7 @@ pub(crate) enum BoolStep<'a, N> {
 }
 
 /// Boolean (or Kleene 3-valued) algebra driving [`eval_bool_tree`].
-pub(crate) trait BoolLogic: Copy {
+pub trait BoolLogic: Copy {
     /// Value returned defensively if the fixed evaluation stack overflows.
     const OVERFLOW: Self;
 
@@ -33,19 +33,19 @@ pub(crate) trait BoolLogic: Copy {
 
 /// Kleene strong 3-valued truth value for partial-information evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TriBool {
+pub enum TriBool {
     False,
     True,
     Unknown,
 }
 
 #[inline]
-pub(crate) const fn from_bool(b: bool) -> TriBool {
+pub const fn from_bool(b: bool) -> TriBool {
     if b { TriBool::True } else { TriBool::False }
 }
 
 #[inline]
-pub(crate) const fn tri_not(v: TriBool) -> TriBool {
+const fn tri_not(v: TriBool) -> TriBool {
     match v {
         TriBool::False => TriBool::True,
         TriBool::True => TriBool::False,
@@ -54,7 +54,7 @@ pub(crate) const fn tri_not(v: TriBool) -> TriBool {
 }
 
 #[inline]
-pub(crate) const fn tri_and(lhs: TriBool, rhs: TriBool) -> TriBool {
+const fn tri_and(lhs: TriBool, rhs: TriBool) -> TriBool {
     match (lhs, rhs) {
         (TriBool::False, _) | (_, TriBool::False) => TriBool::False,
         (TriBool::True, TriBool::True) => TriBool::True,
@@ -63,7 +63,7 @@ pub(crate) const fn tri_and(lhs: TriBool, rhs: TriBool) -> TriBool {
 }
 
 #[inline]
-pub(crate) const fn tri_or(lhs: TriBool, rhs: TriBool) -> TriBool {
+const fn tri_or(lhs: TriBool, rhs: TriBool) -> TriBool {
     match (lhs, rhs) {
         (TriBool::True, _) | (_, TriBool::True) => TriBool::True,
         (TriBool::False, TriBool::False) => TriBool::False,
@@ -164,7 +164,7 @@ enum EvalFrame<V> {
 /// (`true && rhs`, `false || rhs`) to keep stack depth `O(1)` along right-nested identity
 /// chains. Returns [`BoolLogic::OVERFLOW`] if the fixed frame stack fills.
 #[inline]
-pub(crate) fn eval_bool_tree<N, V: BoolLogic>(
+pub fn eval_bool_tree<N, V: BoolLogic>(
     nodes: &[N],
     root: u32,
     classify: impl Fn(&N) -> BoolStep<'_, N>,

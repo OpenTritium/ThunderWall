@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::mem::{size_of, zeroed};
 
-pub(super) fn cpu_set_capacity() -> Result<usize, String> {
+pub fn cpu_set_capacity() -> Result<usize, String> {
     usize::try_from(libc::CPU_SETSIZE)
         .map_err(|_| format!("invalid libc::CPU_SETSIZE ({})", libc::CPU_SETSIZE))
 }

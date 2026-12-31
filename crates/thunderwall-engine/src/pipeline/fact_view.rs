@@ -12,35 +12,35 @@ use thunderwall_policy::{FactView, FieldId, LiveDataSetStore};
 
 /// Zero-allocation, 100% safe fact view bridging `thunderwall-dpi` into `thunderwall-policy`.
 #[expect(clippy::struct_excessive_bools)]
-pub(super) struct LiveFactView<'a, 'd> {
-    pub(super) datasets: Option<&'d LiveDataSetStore>,
-    pub(super) dns: Option<DnsFacts>,
-    pub(super) http: Option<HttpFacts<'a>>,
-    pub(super) tls_has_sni: bool,
-    pub(super) tls_has_ech: bool,
-    pub(super) tls_sni_buf: [u8; 255],
-    pub(super) tls_sni_len: usize,
-    pub(super) tls_alpn_buf: [u8; 255],
-    pub(super) tls_alpn_len: usize,
-    pub(super) tls_ja4_buf: [u8; 36],
-    pub(super) has_ja4: bool,
-    pub(super) fet_yes: bool,
-    pub(super) tcp_overlap: bool,
-    pub(super) dpi_truncated: bool,
-    pub(super) dns_cache_hit: bool,
-    pub(super) dns_mismatch: bool,
-    pub(super) quic_is_quic: bool,
-    pub(super) quic_version: u32,
-    pub(super) quic_is_0rtt: bool,
-    pub(super) quic_is_short_header: bool,
-    pub(super) quic_migrated: bool,
-    pub(super) ssh: Option<SshFacts<'a>>,
-    pub(super) wg_kind: Option<WireGuardKind>,
-    pub(super) ovpn: Option<OpenVpnFacts>,
-    pub(super) plugin: Option<AppPluginFacts>,
-    pub(super) ja4t: Option<Ja4tFacts>,
-    pub(super) ndp: NdpFacts,
-    pub(super) tunnel: TunnelMeta,
+pub struct LiveFactView<'a, 'd> {
+    pub datasets: Option<&'d LiveDataSetStore>,
+    pub dns: Option<DnsFacts>,
+    pub http: Option<HttpFacts<'a>>,
+    pub tls_has_sni: bool,
+    pub tls_has_ech: bool,
+    pub tls_sni_buf: [u8; 255],
+    pub tls_sni_len: usize,
+    pub tls_alpn_buf: [u8; 255],
+    pub tls_alpn_len: usize,
+    pub tls_ja4_buf: [u8; 36],
+    pub has_ja4: bool,
+    pub fet_yes: bool,
+    pub tcp_overlap: bool,
+    pub dpi_truncated: bool,
+    pub dns_cache_hit: bool,
+    pub dns_mismatch: bool,
+    pub quic_is_quic: bool,
+    pub quic_version: u32,
+    pub quic_is_0rtt: bool,
+    pub quic_is_short_header: bool,
+    pub quic_migrated: bool,
+    pub ssh: Option<SshFacts<'a>>,
+    pub wg_kind: Option<WireGuardKind>,
+    pub ovpn: Option<OpenVpnFacts>,
+    pub plugin: Option<AppPluginFacts>,
+    pub ja4t: Option<Ja4tFacts>,
+    pub ndp: NdpFacts,
+    pub tunnel: TunnelMeta,
 }
 
 impl Default for LiveFactView<'_, '_> {
@@ -79,7 +79,7 @@ impl Default for LiveFactView<'_, '_> {
 }
 
 impl LiveFactView<'_, '_> {
-    pub(super) fn tls_sni(&self) -> Option<&str> {
+    pub fn tls_sni(&self) -> Option<&str> {
         if self.tls_sni_len == 0 {
             None
         } else {
@@ -87,7 +87,7 @@ impl LiveFactView<'_, '_> {
         }
     }
 
-    pub(super) fn tls_alpn(&self) -> Option<&str> {
+    fn tls_alpn(&self) -> Option<&str> {
         if self.tls_alpn_len == 0 {
             None
         } else {
@@ -220,7 +220,7 @@ impl FactView for LiveFactView<'_, '_> {
     }
 }
 
-pub(super) fn copy_tls_fields_to_view(
+pub fn copy_tls_fields_to_view(
     view: &mut LiveFactView<'_, '_>,
     has_sni: bool,
     has_ech: bool,

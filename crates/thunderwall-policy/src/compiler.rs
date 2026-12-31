@@ -4,9 +4,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::cidr::Cidr;
-use crate::evict::EvictionIndex;
+use crate::evict::{EvictionIndex, build_eviction_index};
 use crate::index::BitVectorIndex;
-use crate::ir::{CompiledRule, ExprArena};
+use crate::ir::{CompiledRule, ExprArena, new_compiled_rule};
 use crate::parser::{ParseErrorKind, parse_into_arena};
 use crate::{CandidateMask2048, RuleAction, RuleMode};
 
@@ -81,13 +81,13 @@ pub const WILDCARD_RULE_WARN_THRESHOLD: usize = 64;
 /// Immutable compiled policy snapshot shared read-only across L1 workers.
 #[derive(Clone, Debug)]
 pub struct PolicySnapshot {
-    pub(crate) rules: Vec<CompiledRule>,
-    pub(crate) source_rules: Arc<[RuleSpec]>,
-    pub(crate) index: BitVectorIndex,
-    pub(crate) arena: ExprArena,
-    pub(crate) eviction: EvictionIndex,
-    pub(crate) default_action: RuleAction,
-    pub(crate) all_needed_facts: u32,
+    rules: Vec<CompiledRule>,
+    source_rules: Arc<[RuleSpec]>,
+    index: BitVectorIndex,
+    arena: ExprArena,
+    eviction: EvictionIndex,
+    default_action: RuleAction,
+    all_needed_facts: u32,
 }
 
 impl PolicySnapshot {
@@ -119,6 +119,11 @@ impl PolicySnapshot {
     /// Returns the union of all `FACT_*` bits referenced by any rule in this snapshot.
     pub const fn all_needed_facts(&self) -> u32 {
         self.all_needed_facts
+    }
+
+    /// Returns the pre-compiled [`EvictionIndex`] used to scan established L0 flows.
+    pub const fn eviction_index(&self) -> &EvictionIndex {
+        &self.eviction
     }
 
     /// Returns the number of compiled rules in this snapshot.
@@ -208,25 +213,18 @@ impl PolicyCompiler {
                 &spec.dst_ports,
             );
 
-            compiled_rules.push(CompiledRule {
-                index: bit_idx,
-                priority: spec.priority,
-                id: spec.id.clone(),
-                action: spec.action,
-                mode: spec.mode,
+            compiled_rules.push(new_compiled_rule(
+                bit_idx,
+                spec,
                 needed_facts,
                 root_expr,
-                max_packets: spec.max_packets,
-                max_bytes: spec.max_bytes,
                 src_cidrs,
                 dst_cidrs,
-                ip_protos: spec.ip_protos.clone(),
-                dst_ports: spec.dst_ports.clone(),
-            });
+            ));
         }
 
         index.finalize();
-        let eviction = EvictionIndex::build(&compiled_rules, &arena);
+        let eviction = build_eviction_index(&compiled_rules, &arena);
 
         Ok(PolicySnapshot {
             rules: compiled_rules,

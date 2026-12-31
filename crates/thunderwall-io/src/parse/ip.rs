@@ -25,7 +25,7 @@ struct IpLayer<'a> {
 }
 
 #[expect(clippy::too_many_lines)]
-pub(super) fn parse_ip_bounded(
+pub fn parse_ip_bounded(
     mut src_mac: [u8; 6],
     mut vlan_id: u16,
     mut ethertype: u16,
@@ -225,13 +225,13 @@ fn parse_gre(payload: &[u8]) -> Result<GreInfo<'_>, ParseError> {
     })
 }
 
-pub(super) enum IpAddrPair {
+pub enum IpAddrPair {
     V4([u8; 4], [u8; 4]),
     V6([u8; 16], [u8; 16]),
 }
 
 impl IpAddrPair {
-    pub(super) fn is_ipv4(&self) -> bool {
+    pub fn is_ipv4(&self) -> bool {
         matches!(self, Self::V4(_, _))
     }
 
@@ -248,7 +248,7 @@ impl IpAddrPair {
         }
     }
 
-    pub(super) fn pseudo_sum(&self, proto: u8, len: u32) -> u64 {
+    pub fn pseudo_sum(&self, proto: u8, len: u32) -> u64 {
         match *self {
             Self::V4(src, dst) => ipv4_pseudo_sum(src, dst, proto, len),
             Self::V6(src, dst) => ipv6_pseudo_sum(src, dst, proto, len),

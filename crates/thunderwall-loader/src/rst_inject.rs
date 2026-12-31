@@ -7,9 +7,11 @@ use thunderwall_common::CanonicalFlowKey;
 use thunderwall_common::checksum::{ipv4_pseudo_sum, ipv6_pseudo_sum, ones_complement_checksum};
 use thunderwall_dpi::FixedLruMap;
 use thunderwall_io::parse::{
-    ETH_TYPE_IPV4, ETH_TYPE_IPV6, ETH_TYPE_VLAN, IP_PROTO_TCP, ParsedFrame, ParsedIp, TCP_ACK,
-    TCP_FIN, TCP_RST, TCP_SYN, parse_frame,
+    ETH_TYPE_IPV4, ETH_TYPE_IPV6, ETH_TYPE_VLAN, IP_PROTO_TCP, ParsedIp, TCP_ACK, TCP_FIN, TCP_RST,
+    TCP_SYN,
 };
+#[cfg(test)]
+use thunderwall_io::parse::{ParsedFrame, parse_frame};
 
 use crate::control_bridge::OverrideTargetSpec;
 
@@ -51,6 +53,7 @@ impl RstMetaCache {
     /// Parses `frame` and records/updates its bidirectional TCP metadata normalized to `A -> B`.
     ///
     /// Ignores non-TCP, malformed, fragmented, or bad-checksum frames.
+    #[cfg(test)]
     pub fn observe_frame(&mut self, frame: &[u8], ingress_is_a: bool) -> Option<CanonicalFlowKey> {
         let eth_addrs = frame.first_chunk::<12>()?;
         let ParsedFrame::Ip(pkt) = parse_frame(frame).ok()? else {
@@ -192,11 +195,6 @@ impl RstMetaCache {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.as_ref().map_or(0, FixedLruMap::len)
-    }
-
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 

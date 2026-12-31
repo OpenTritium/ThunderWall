@@ -198,7 +198,7 @@ impl Drop for MmapGuard {
     }
 }
 
-pub(super) fn validate_ring_offsets(
+pub fn validate_ring_offsets(
     size: u32,
     map_len: usize,
     offsets: XdpRingOffset,
@@ -244,11 +244,11 @@ pub(super) fn validate_ring_offsets(
     Ok((prod_off, cons_off, flags_off, desc_off))
 }
 
-pub(super) struct MmapRing<T: Copy> {
+pub struct MmapRing<T: Copy> {
     map_ptr: NonNull<u8>,
     map_len: usize,
     mask: u32,
-    pub(super) size: u32,
+    pub size: u32,
     producer: *mut AtomicU32,
     consumer: *mut AtomicU32,
     flags: *const AtomicU32,
@@ -270,7 +270,7 @@ impl<T: Copy> std::fmt::Debug for MmapRing<T> {
 unsafe impl<T: Copy> Send for MmapRing<T> {}
 
 impl<T: Copy> MmapRing<T> {
-    pub(super) fn mmap_socket_ring(
+    pub fn mmap_socket_ring(
         fd: RawFd,
         pgoff: u64,
         size: u32,
@@ -333,14 +333,14 @@ impl<T: Copy> MmapRing<T> {
     }
 
     #[inline]
-    pub(super) fn needs_wakeup(&self) -> bool {
+    pub fn needs_wakeup(&self) -> bool {
         fence(Ordering::SeqCst);
         // SAFETY: `self.flags` points to the kernel-mapped ring flags word for the lifetime of `self`.
         (unsafe { (*self.flags).load(Ordering::Relaxed) } & XDP_RING_NEED_WAKEUP) != 0
     }
 
     #[inline]
-    pub(super) fn prod_reserve(&mut self, n: u32) -> Option<u32> {
+    pub fn prod_reserve(&mut self, n: u32) -> Option<u32> {
         let mut free = self
             .size
             .wrapping_sub(self.cached_prod.wrapping_sub(self.cached_cons));
@@ -360,7 +360,7 @@ impl<T: Copy> MmapRing<T> {
     }
 
     #[inline]
-    pub(super) fn prod_write(&mut self, idx: u32, val: T) {
+    pub fn prod_write(&mut self, idx: u32, val: T) {
         let slot = (idx & self.mask) as usize;
         // SAFETY: Caller obtained `idx` from `prod_reserve` prior to `prod_submit`, so kernel does
         // not read this slot until the Release store in `prod_submit`.
@@ -370,7 +370,7 @@ impl<T: Copy> MmapRing<T> {
     }
 
     #[inline]
-    pub(super) fn prod_submit(&mut self, _n: u32) {
+    pub fn prod_submit(&mut self, _n: u32) {
         // SAFETY: `self.producer` points to the kernel-mapped producer cursor.
         unsafe {
             (*self.producer).store(self.cached_prod, Ordering::Release);
@@ -378,14 +378,14 @@ impl<T: Copy> MmapRing<T> {
     }
 
     #[inline]
-    pub(super) fn prod_pending(&self) -> u32 {
+    pub fn prod_pending(&self) -> u32 {
         // SAFETY: `self.consumer` points to the kernel-mapped consumer cursor.
         let cons = unsafe { (*self.consumer).load(Ordering::Acquire) };
         self.cached_prod.wrapping_sub(cons)
     }
 
     #[inline]
-    pub(super) fn cons_peek(&mut self, max: u32) -> (u32, u32) {
+    pub fn cons_peek(&mut self, max: u32) -> (u32, u32) {
         let mut avail = self.cached_prod.wrapping_sub(self.cached_cons);
         if avail < max {
             // SAFETY: `self.producer` points to the kernel-updated producer cursor in the ring mmap.
@@ -398,14 +398,14 @@ impl<T: Copy> MmapRing<T> {
     }
 
     #[inline]
-    pub(super) fn cons_read(&self, idx: u32) -> T {
+    pub fn cons_read(&self, idx: u32) -> T {
         let slot = (idx & self.mask) as usize;
         // SAFETY: Caller obtained `idx` from `cons_peek` prior to `cons_release`.
         unsafe { self.desc.add(slot).read() }
     }
 
     #[inline]
-    pub(super) fn cons_release(&mut self, n: u32) {
+    pub fn cons_release(&mut self, n: u32) {
         self.cached_cons = self.cached_cons.wrapping_add(n);
         // SAFETY: `self.consumer` points to the kernel-mapped consumer cursor.
         unsafe {

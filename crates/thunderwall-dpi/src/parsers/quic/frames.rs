@@ -1,7 +1,7 @@
 use super::QuicInitialOutcome;
 use super::header::decode_varint;
 
-pub(super) fn skip_ack_frame<'a>(
+pub fn skip_ack_frame<'a>(
     payload: &[u8],
     mut pos: usize,
     has_ecn: bool,
@@ -48,7 +48,7 @@ pub(super) fn skip_ack_frame<'a>(
     Ok(pos)
 }
 
-pub(super) fn parse_crypto_frame_bounds<'a>(
+pub fn parse_crypto_frame_bounds<'a>(
     payload: &[u8],
     mut pos: usize,
 ) -> Result<(u64, usize, usize), QuicInitialOutcome<'a>> {
@@ -72,7 +72,7 @@ pub(super) fn parse_crypto_frame_bounds<'a>(
     Ok((crypto_off_u64, pos, frame_end))
 }
 
-pub(super) fn skip_connection_close_frame<'a>(
+pub fn skip_connection_close_frame<'a>(
     payload: &[u8],
     mut pos: usize,
 ) -> Result<usize, QuicInitialOutcome<'a>> {
@@ -101,7 +101,7 @@ pub(super) fn skip_connection_close_frame<'a>(
     Ok(frame_end)
 }
 
-pub(super) fn validate_initial_frames<'a>(payload: &[u8]) -> Result<(), QuicInitialOutcome<'a>> {
+pub fn validate_initial_frames<'a>(payload: &[u8]) -> Result<(), QuicInitialOutcome<'a>> {
     let mut pos = 0usize;
     while pos < payload.len() {
         let Some((frame_type, ft_len)) = decode_varint(&payload[pos..]) else {

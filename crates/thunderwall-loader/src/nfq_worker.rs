@@ -21,10 +21,10 @@ use thunderwall_io::nfqueue_linux::NfqueueSocket;
 use thunderwall_io::parse::IP_PROTO_TCP;
 
 use crate::nft::{NFQ_MARK_BLOCK, NFQ_MARK_BLOCK_RST, allow_mark};
-use crate::worker::{
-    CommonWorkerConfig, WorkerControlMsg, WorkerCounters, WorkerHandle, drain_worker_control,
-    emit_allow_verdict_if_enabled, emit_verdict_if_enabled, init_worker_pipeline,
-    reap_worker_pipeline,
+use crate::worker::{CommonWorkerConfig, WorkerControlMsg, WorkerCounters, WorkerHandle};
+use crate::worker_common::{
+    drain_worker_control, emit_allow_verdict_if_enabled, emit_verdict_if_enabled,
+    init_worker_pipeline, reap_worker_pipeline,
 };
 
 const NFQ_RECV_BUF_LEN: usize = 65_536;

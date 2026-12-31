@@ -157,14 +157,14 @@ pub fn decode_varint(bytes: &[u8]) -> Option<(u64, usize)> {
     Some((val, len))
 }
 
-pub(super) struct InitialHeader<'a> {
-    pub(super) version: u32,
-    pub(super) dcid: &'a [u8],
-    pub(super) pn_offset: usize,
-    pub(super) packet_end: usize,
+pub struct InitialHeader<'a> {
+    pub version: u32,
+    pub dcid: &'a [u8],
+    pn_offset: usize,
+    pub packet_end: usize,
 }
 
-pub(super) fn parse_initial_header<'s>(
+pub fn parse_initial_header<'s>(
     packet: &[u8],
 ) -> Result<InitialHeader<'_>, QuicInitialOutcome<'s>> {
     if packet.len() < 7 {
@@ -234,7 +234,7 @@ pub(super) fn parse_initial_header<'s>(
     })
 }
 
-pub(super) fn decrypt_initial_packet<'a, 'p>(
+pub fn decrypt_initial_packet<'a, 'p>(
     packet: &[u8],
     header: &InitialHeader<'_>,
     keys: &QuicInitialKeys,

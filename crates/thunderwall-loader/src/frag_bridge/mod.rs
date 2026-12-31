@@ -27,6 +27,7 @@ const IPV6_FRAG_HDR_LEN: usize = 8;
 const MAX_L2_L3_HDR_LEN: usize = ETH_HDR_LEN + (MAX_VLAN_TAGS * VLAN_HDR_LEN) + IPV6_HDR_LEN;
 
 /// Default L3 egress MTU used when re-fragmenting oversized reassembled datagrams.
+#[cfg(test)]
 pub const DEFAULT_EGRESS_L3_MTU: usize = 1500;
 
 /// Maximum number of egress fragments permitted for a single reassembled datagram.

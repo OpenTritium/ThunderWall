@@ -36,20 +36,20 @@ use thunderwall_policy::{
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::{BindMode, EngineState, WorkerStatus};
 
-pub(crate) const RING_DEPTH: u32 = 256;
-pub(crate) const UMEM_FRAMES: u32 = 2048; // 4 * 2 * 256
-pub(crate) const CONTROL_TICK_INTERVAL: Duration = Duration::from_millis(250);
-pub(crate) const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(500);
-pub(crate) const COORDINATOR_SLEEP: Duration = Duration::from_millis(10);
-pub(crate) const FRAG_JOB_CAPACITY: usize = 512;
-pub(crate) const TX_INJECT_CAPACITY: usize = 256;
+pub const RING_DEPTH: u32 = 256;
+pub const UMEM_FRAMES: u32 = 2048; // 4 * 2 * 256
+pub const CONTROL_TICK_INTERVAL: Duration = Duration::from_millis(250);
+pub const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+pub const COORDINATOR_SLEEP: Duration = Duration::from_millis(10);
+pub const FRAG_JOB_CAPACITY: usize = 512;
+pub const TX_INJECT_CAPACITY: usize = 256;
 #[cfg(feature = "rpc")]
 const TELEMETRY_RING_CAPACITY: usize = 1024;
 #[cfg(feature = "rpc")]
 const STATS_TRACKER_CAPACITY: usize = 16_384;
-pub(crate) const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
+pub const FLOW_IDLE_TIMEOUT_SEC: u32 = 300;
 
-pub(crate) fn init_tracing() {
+pub fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
@@ -69,7 +69,7 @@ fn register_shutdown_signals(
     Ok(ids)
 }
 
-pub(crate) fn install_shutdown_handlers(shutdown: &Arc<AtomicBool>) -> std::io::Result<()> {
+pub fn install_shutdown_handlers(shutdown: &Arc<AtomicBool>) -> std::io::Result<()> {
     let _ = register_shutdown_signals(
         shutdown,
         &[signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT],
@@ -187,12 +187,12 @@ fn compile_policy(
 }
 
 #[cfg(feature = "rpc")]
-pub(crate) struct RpcSession {
-    pub(crate) handle: RpcRuntimeHandle,
-    pub(crate) state: Arc<EngineState>,
-    pub(crate) ring: Arc<DualTelemetryRing>,
-    pub(crate) cmd_rx: mpsc::Receiver<ControlCmd>,
-    pub(crate) stats_tracker: StatsDeltaTracker,
+pub struct RpcSession {
+    pub handle: RpcRuntimeHandle,
+    pub state: Arc<EngineState>,
+    pub ring: Arc<DualTelemetryRing>,
+    pub cmd_rx: mpsc::Receiver<ControlCmd>,
+    stats_tracker: StatsDeltaTracker,
 }
 
 #[cfg(feature = "rpc")]
@@ -249,7 +249,7 @@ fn start_rpc_session(
 }
 
 #[cfg(feature = "rpc")]
-pub(crate) fn maybe_start_rpc_session(
+pub fn maybe_start_rpc_session(
     rpc_cfg: Option<RpcRuntimeConfig>,
     default_action: RuleAction,
     lkg_version: Option<&str>,
@@ -265,7 +265,7 @@ pub(crate) fn maybe_start_rpc_session(
 }
 
 #[cfg(feature = "wasm-aot")]
-pub(crate) fn load_wasm_bundle(
+pub fn load_wasm_bundle(
     cfg: &Config,
 ) -> Result<Option<Arc<WasmPluginBundle>>, Box<dyn std::error::Error>> {
     if cfg.wasm_plugins.is_empty() {
@@ -278,7 +278,7 @@ pub(crate) fn load_wasm_bundle(
 }
 
 #[cfg(feature = "rpc")]
-pub(crate) fn build_worker_statuses(
+pub fn build_worker_statuses(
     session: &RpcSession,
     workers: &[WorkerHandle],
     tick_ns: u64,
@@ -305,7 +305,7 @@ pub(crate) fn build_worker_statuses(
 }
 
 #[cfg(feature = "rpc")]
-pub(crate) fn update_rpc_metrics(
+pub fn update_rpc_metrics(
     rpc_session: &mut RpcSession,
     control_maps: &mut LiveControlMaps,
     override_tracker: &OverrideTracker,
@@ -324,7 +324,7 @@ pub(crate) fn update_rpc_metrics(
     rpc_session.state.set_workers(statuses);
 }
 
-pub(crate) fn init_dir_reloader(
+pub fn init_dir_reloader(
     watch_dir: Option<PathBuf>,
     ctrl: &mut Core0ControlCtx<'_>,
     datasets: &LiveDataSetStore,
@@ -340,16 +340,14 @@ pub(crate) fn init_dir_reloader(
     Ok(Some(reloader))
 }
 
-pub(crate) struct InitialState {
+pub struct InitialState {
     #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
-    pub(crate) lkg_version: Option<String>,
-    pub(crate) policy: PolicySnapshot,
-    pub(crate) datasets: LiveDataSetStore,
+    pub lkg_version: Option<String>,
+    pub policy: PolicySnapshot,
+    pub datasets: LiveDataSetStore,
 }
 
-pub(crate) fn load_cold_start_lkg(
-    cfg: &Config,
-) -> Result<InitialState, Box<dyn std::error::Error>> {
+pub fn load_cold_start_lkg(cfg: &Config) -> Result<InitialState, Box<dyn std::error::Error>> {
     let mut lkg_version = None;
     let mut lkg_policy = None;
     let mut loaded_datasets = LiveDataSetStore::new();
@@ -426,17 +424,17 @@ pub(crate) fn load_cold_start_lkg(
     })
 }
 
-pub(crate) struct NftTableGuard {
+pub struct NftTableGuard {
     table: String,
     armed: bool,
 }
 
 impl NftTableGuard {
-    pub(crate) fn new(table: String, armed: bool) -> Self {
+    pub fn new(table: String, armed: bool) -> Self {
         Self { table, armed }
     }
 
-    pub(crate) fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -449,8 +447,8 @@ impl Drop for NftTableGuard {
     }
 }
 
-pub(crate) struct WorkerShutdownGuard {
-    pub(crate) shutdown: Arc<AtomicBool>,
+pub struct WorkerShutdownGuard {
+    pub shutdown: Arc<AtomicBool>,
 }
 
 impl Drop for WorkerShutdownGuard {
@@ -459,15 +457,15 @@ impl Drop for WorkerShutdownGuard {
     }
 }
 
-pub(crate) struct BpfUnpinGuard<'a> {
-    pub(crate) pin_dir: &'a Path,
-    pub(crate) pin_a: &'a Path,
-    pub(crate) pin_b: &'a Path,
-    pub(crate) armed: bool,
+pub struct BpfUnpinGuard<'a> {
+    pub pin_dir: &'a Path,
+    pub pin_a: &'a Path,
+    pub pin_b: &'a Path,
+    pub armed: bool,
 }
 
 impl BpfUnpinGuard<'_> {
-    pub(crate) fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.armed = false;
     }
 }

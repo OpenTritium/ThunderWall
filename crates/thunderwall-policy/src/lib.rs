@@ -4,17 +4,17 @@
 //! fixed-word bit-vector intersections and flat, zero-boxing typed predicate nodes with
 //! lazy DPI fact extraction.
 
-pub mod cidr;
-pub mod compiler;
-pub mod dataset;
-pub mod eval;
-pub mod evict;
-pub mod index;
-pub mod ir;
-pub mod lkg;
+mod cidr;
+mod compiler;
+mod dataset;
+mod eval;
+mod evict;
+mod index;
+mod ir;
+mod lkg;
 mod logic;
 pub mod parser;
-pub mod verify;
+mod verify;
 
 pub use cidr::{Cidr, CidrParseError};
 pub use compiler::{

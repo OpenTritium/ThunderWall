@@ -5,7 +5,8 @@
 
 use core::fmt;
 
-use crate::hash::{Sha256, sha256};
+use crate::hash::sha256;
+use crate::sha256::Sha256;
 
 const SHA256_BLOCK_LEN: usize = 64;
 const SHA256_DIGEST_LEN: usize = 32;
@@ -69,7 +70,7 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; SHA256_DIGEST_LEN] {
     hmac_sha256_parts(key, &[data])
 }
 
-pub(crate) fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; SHA256_DIGEST_LEN] {
+fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; SHA256_DIGEST_LEN] {
     let mut key_block = [0u8; SHA256_BLOCK_LEN];
     if key.len() > SHA256_BLOCK_LEN {
         let hashed = sha256(key);
@@ -112,7 +113,7 @@ pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; SHA256_DIGEST_LEN] {
 /// # Panics
 ///
 /// Panics if `out.len() > 255 * 32`.
-pub(crate) fn hkdf_expand(prk: &[u8; SHA256_DIGEST_LEN], info: &[u8], out: &mut [u8]) {
+fn hkdf_expand(prk: &[u8; SHA256_DIGEST_LEN], info: &[u8], out: &mut [u8]) {
     assert!(
         out.len() <= 255 * SHA256_DIGEST_LEN,
         "HKDF-Expand output exceeds 255 hash blocks"
@@ -414,7 +415,7 @@ pub fn aes128_gcm_decrypt_in_place(
 }
 
 #[cfg(test)]
-pub(crate) fn aes128_gcm_encrypt_in_place(
+pub fn aes128_gcm_encrypt_in_place(
     key: &[u8; 16],
     nonce: &[u8; 12],
     aad: &[u8],

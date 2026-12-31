@@ -11,7 +11,7 @@ pub mod nfqueue_abi;
 #[cfg(all(target_os = "linux", feature = "nfqueue"))]
 pub mod nfqueue_linux;
 pub mod parse;
-pub mod pcap;
+mod pcap;
 pub mod poller;
 pub mod umem;
 
@@ -25,7 +25,7 @@ pub use parse::{
     NORM_TCP_INVALID_FLAGS, NORM_TCP_MALFORMED_OPTS, NORM_TCP_RESERVED_BITS, ParseError,
     ParsedFrame, ParsedIp, TunnelMeta, parse_frame, parse_ip_packet, parse_ip_packet_with_l4_csum,
 };
-pub use pcap::{PcapByteOrder, PcapIo, PcapTimestampUnit, PcapWriter, write_pcap};
+pub use pcap::{MAX_PACKET_LEN, PcapByteOrder, PcapIo, PcapTimestampUnit, PcapWriter, write_pcap};
 pub use poller::{AdaptivePoller, PollAction};
 pub use umem::{FramePool, FramePoolError};
 
@@ -56,7 +56,7 @@ pub enum IoError {
     UnsupportedVersion { major: u16, minor: u16 },
     /// Unsupported libpcap link-layer header type (only Ethernet `1` is supported).
     UnsupportedLinkType(u32),
-    /// Record `incl_len` exceeds [`pcap::MAX_PACKET_LEN`].
+    /// Record `incl_len` exceeds [`MAX_PACKET_LEN`].
     InvalidPacketLen(u32),
 }
 

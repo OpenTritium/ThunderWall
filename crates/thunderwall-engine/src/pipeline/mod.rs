@@ -51,11 +51,11 @@ mod track;
 mod types;
 
 use pending_dns::PendingDnsTable;
-use types::{EvalResult, FlowFlags, PendingAllow};
+use track::{track_other, track_tcp, track_udp};
+use types::{EvalResult, FlowFlags, PendingAllow, drop_outcome, forward_outcome};
 
 pub use types::{
-    DEFAULT_STAGE2_REASM_TIMEOUT_SEC, FlowDecision, FlowOffload, PacketOutcome, PacketVerdict,
-    PipelineConfig, PipelineReport,
+    FlowDecision, FlowOffload, PacketOutcome, PacketVerdict, PipelineConfig, PipelineReport,
 };
 
 /// Single-worker L1 packet inspection pipeline.
@@ -429,7 +429,7 @@ impl InspectionPipeline {
         report.total_packets += 1;
         let Ok(pkt) = parse_ip_packet_with_l4_csum(ip_packet, trust_l4_csum) else {
             report.dropped_malformed += 1;
-            return PacketOutcome::drop();
+            return drop_outcome();
         };
         self.process_parsed_ip(pkt, now_sec, report)
     }
@@ -449,13 +449,13 @@ impl InspectionPipeline {
     ) -> PacketOutcome {
         let Ok(parsed) = parse_frame(frame) else {
             report.dropped_malformed += 1;
-            return PacketOutcome::drop();
+            return drop_outcome();
         };
 
         let pkt = match parsed {
             ParsedFrame::Arp(_) => {
                 report.arp_frames += 1;
-                return PacketOutcome::forward();
+                return forward_outcome();
             }
             ParsedFrame::Ip(ip) => ip,
         };
@@ -482,15 +482,15 @@ impl InspectionPipeline {
         // Drop desync / bad-checksum decoys before any DPI or AllowFlowMap insertion.
         if !pkt.csum_valid {
             report.dropped_bad_csum += 1;
-            return PacketOutcome::drop();
+            return drop_outcome();
         }
         if self.strict_normalization && self.should_drop_normalized(&pkt) {
             report.dropped_normalized += 1;
-            return PacketOutcome::drop();
+            return drop_outcome();
         }
         if pkt.is_fragment {
             report.ip_fragments += 1;
-            return PacketOutcome::drop();
+            return drop_outcome();
         }
 
         let meta = packet_meta_from_parsed(&pkt);
@@ -564,11 +564,11 @@ impl InspectionPipeline {
         };
 
         let track = if pkt.ip_proto == IP_PROTO_UDP {
-            self.track_udp(&pkt, &meta, cur_tunnel_hash, now, report)
+            track_udp(self, &pkt, &meta, cur_tunnel_hash, now, report)
         } else if pkt.ip_proto == IP_PROTO_TCP {
-            self.track_tcp(&pkt, &meta, cur_tunnel_hash, now, report)
+            track_tcp(self, &pkt, &meta, cur_tunnel_hash, now, report)
         } else {
-            self.track_other(&pkt, &meta, now, report)
+            track_other(self, &pkt, &meta, now, report)
         };
 
         if tracked {

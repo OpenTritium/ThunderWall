@@ -6,13 +6,13 @@ use super::{
 };
 
 #[derive(Default)]
-pub(super) struct ParsedExtensions {
-    pub(super) has_sni: bool,
-    pub(super) has_ech: bool,
-    pub(super) max_supported_ver: Option<u16>,
+pub struct ParsedExtensions {
+    pub has_sni: bool,
+    pub has_ech: bool,
+    pub max_supported_ver: Option<u16>,
 }
 
-pub(super) fn parse_extensions(
+pub fn parse_extensions(
     view: &HandshakeView<'_, '_>,
     mut pos: usize,
     exts_end: usize,

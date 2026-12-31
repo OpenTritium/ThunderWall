@@ -1,9 +1,9 @@
 //! `ThunderWall` L1 inspection pipeline wiring together `thunderwall-io`, `thunderwall-dpi`,
 //! `thunderwall-policy`, and `thunderwall-common`.
 
-pub mod evict_batch;
-pub mod pipeline;
-pub mod watermarks;
+mod evict_batch;
+mod pipeline;
+mod watermarks;
 
 pub use evict_batch::{
     AllowEntry, EvictMapOps, EvictionReport, fingerprint_from_allow, run_eviction_scan,

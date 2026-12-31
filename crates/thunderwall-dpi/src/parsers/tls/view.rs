@@ -3,13 +3,13 @@ use core::cell::Cell;
 use super::{MAX_RECORDS, TlsParseStatus};
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct RecordSpan {
-    pub(super) hs_start: usize,
-    pub(super) payload_start: usize,
-    pub(super) len: usize,
+pub struct RecordSpan {
+    pub hs_start: usize,
+    pub payload_start: usize,
+    pub len: usize,
 }
 
-pub(super) struct HandshakeView<'a, 'r> {
+pub struct HandshakeView<'a, 'r> {
     payload: &'a [u8],
     spans: &'r [RecordSpan],
     total_len: usize,
@@ -17,7 +17,7 @@ pub(super) struct HandshakeView<'a, 'r> {
 }
 
 impl HandshakeView<'_, '_> {
-    pub(super) fn new<'a, 'r>(
+    pub fn new<'a, 'r>(
         payload: &'a [u8],
         spans: &'r [RecordSpan],
         total_len: usize,
@@ -57,19 +57,19 @@ impl HandshakeView<'_, '_> {
         None
     }
 
-    pub(super) fn byte_at(&self, hs_offset: usize) -> Option<u8> {
+    pub fn byte_at(&self, hs_offset: usize) -> Option<u8> {
         let idx = self.span_index_for(hs_offset)?;
         let span = self.spans[idx];
         Some(self.payload[span.payload_start + (hs_offset - span.hs_start)])
     }
 
-    pub(super) fn u16_at(&self, hs_offset: usize) -> Option<u16> {
+    pub fn u16_at(&self, hs_offset: usize) -> Option<u16> {
         let hi = self.byte_at(hs_offset)?;
         let lo = self.byte_at(hs_offset + 1)?;
         Some(u16::from_be_bytes([hi, lo]))
     }
 
-    pub(super) fn copy_range(&self, hs_offset: usize, dst: &mut [u8]) -> bool {
+    pub fn copy_range(&self, hs_offset: usize, dst: &mut [u8]) -> bool {
         if dst.is_empty() {
             return true;
         }
@@ -104,14 +104,14 @@ impl HandshakeView<'_, '_> {
     }
 }
 
-pub(super) enum TlsErrorStatus {
+pub enum TlsErrorStatus {
     NeedMore,
     NotTls,
     Truncated,
 }
 
 impl TlsErrorStatus {
-    pub(super) fn into_status<'a>(self) -> TlsParseStatus<'a> {
+    pub fn into_status<'a>(self) -> TlsParseStatus<'a> {
         match self {
             Self::NeedMore => TlsParseStatus::NeedMore,
             Self::NotTls => TlsParseStatus::NotTls,
@@ -120,15 +120,15 @@ impl TlsErrorStatus {
     }
 }
 
-pub(super) struct ParsedClientHelloMeta {
-    pub(super) tls_version: u16,
-    pub(super) has_sni: bool,
-    pub(super) has_ech: bool,
+pub struct ParsedClientHelloMeta {
+    pub tls_version: u16,
+    pub has_sni: bool,
+    pub has_ech: bool,
 }
 
-pub(super) struct CollectedRecords {
-    pub(super) spans: [RecordSpan; MAX_RECORDS],
-    pub(super) span_count: usize,
-    pub(super) total_len: usize,
-    pub(super) hs_end: usize,
+pub struct CollectedRecords {
+    pub spans: [RecordSpan; MAX_RECORDS],
+    pub span_count: usize,
+    pub total_len: usize,
+    pub hs_end: usize,
 }

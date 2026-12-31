@@ -6,10 +6,7 @@ use crate::evict::is_registrable_etld1;
 
 use super::{DataSetHashSet, LiveDataSetKind, LiveDataSetStore, LiveSet, MAX_DOMAIN_LEN};
 
-pub(super) fn normalize_domain_into(
-    raw: &str,
-    out: &mut [u8; MAX_DOMAIN_LEN + 1],
-) -> Option<usize> {
+pub fn normalize_domain_into(raw: &str, out: &mut [u8; MAX_DOMAIN_LEN + 1]) -> Option<usize> {
     let trimmed = raw.strip_suffix('.').unwrap_or(raw);
     let bytes = trimmed.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_DOMAIN_LEN {

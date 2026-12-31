@@ -23,7 +23,7 @@ use crate::pipeline::fact_view::{LiveFactView, copy_tls_fields_to_view};
 use crate::pipeline::quic::{capture_client_initial_meta, read_quic_version};
 
 impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
-    pub(super) fn provide_missing(
+    pub fn provide_missing(
         &mut self,
         missing: u32,
         initial_bits: u32,

@@ -18,35 +18,35 @@ use super::types::{
     EvalResult, FlowDecision, FlowFlags, PendingAllow, PendingQuicAllow, PipelineReport,
 };
 
-pub(super) struct UdpQuicCtx<'a> {
-    pub(super) flows: &'a mut FlowSlab,
-    pub(super) pending_allows: &'a mut [Option<PendingAllow>],
-    pub(super) flow_ja4t: &'a mut [Option<Ja4tFacts>],
-    pub(super) flow_tunnel_hash: &'a mut [u64],
-    pub(super) quic_cids: &'a mut QuicCidTable,
-    pub(super) meta: PacketMeta,
-    pub(super) tunnel_depth: u8,
-    pub(super) initiator_is_forward: bool,
-    pub(super) cur_tunnel_hash: u64,
-    pub(super) stage2: &'a mut Stage2Slab,
-    pub(super) stage2_owner: &'a mut [FlowIdx],
-    pub(super) stage2_alloc_sec: &'a mut [MonotonicSec],
-    pub(super) reasm: &'a mut ReasmSlab,
-    pub(super) reasm_streams: &'a mut [ReasmStream],
-    pub(super) quic_reasms: &'a mut [QuicCryptoReasm],
-    pub(super) quic_active: &'a mut [bool],
-    pub(super) evicted_slots: [Option<FlowIdx>; 2],
-    pub(super) evicted_len: usize,
+pub struct UdpQuicCtx<'a> {
+    pub flows: &'a mut FlowSlab,
+    pub pending_allows: &'a mut [Option<PendingAllow>],
+    pub flow_ja4t: &'a mut [Option<Ja4tFacts>],
+    pub flow_tunnel_hash: &'a mut [u64],
+    pub quic_cids: &'a mut QuicCidTable,
+    pub meta: PacketMeta,
+    pub tunnel_depth: u8,
+    pub initiator_is_forward: bool,
+    pub cur_tunnel_hash: u64,
+    pub stage2: &'a mut Stage2Slab,
+    pub stage2_owner: &'a mut [FlowIdx],
+    pub stage2_alloc_sec: &'a mut [MonotonicSec],
+    pub reasm: &'a mut ReasmSlab,
+    pub reasm_streams: &'a mut [ReasmStream],
+    pub quic_reasms: &'a mut [QuicCryptoReasm],
+    pub quic_active: &'a mut [bool],
+    pub evicted_slots: [Option<FlowIdx>; 2],
+    pub evicted_len: usize,
 }
 
 impl UdpQuicCtx<'_> {
-    pub(super) fn record_evicted(&mut self, flow_idx: FlowIdx) {
+    fn record_evicted(&mut self, flow_idx: FlowIdx) {
         if self.evicted_len < self.evicted_slots.len() {
             self.evicted_slots[self.evicted_len] = Some(flow_idx);
             self.evicted_len += 1;
         }
     }
-    pub(super) fn release_stage2_slot(&mut self, stage2_idx: Stage2Idx) {
+    pub fn release_stage2_slot(&mut self, stage2_idx: Stage2Idx) {
         release_stage2_slot_parts(
             stage2_idx,
             self.stage2,
@@ -58,7 +58,7 @@ impl UdpQuicCtx<'_> {
         );
     }
 
-    pub(super) fn ensure_quic_slot(
+    pub fn ensure_quic_slot(
         &mut self,
         flow_key: CanonicalFlowKey,
         now_sec: MonotonicSec,
@@ -112,7 +112,7 @@ impl UdpQuicCtx<'_> {
         Ok((flow_idx, new_idx))
     }
 
-    pub(super) fn finish_quic_flow_decision(
+    fn finish_quic_flow_decision(
         &mut self,
         flow_idx: FlowIdx,
         now_sec: MonotonicSec,
@@ -172,7 +172,7 @@ impl UdpQuicCtx<'_> {
         }
     }
 
-    pub(super) fn apply_eval(
+    pub fn apply_eval(
         &mut self,
         flow_key: CanonicalFlowKey,
         now_sec: MonotonicSec,
@@ -260,18 +260,18 @@ impl UdpQuicCtx<'_> {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct QuicEvalMeta {
-    pub(super) version: u32,
-    pub(super) odcid: [u8; QUIC_MAX_CID_LEN],
-    pub(super) odcid_len: u8,
-    pub(super) client_scid: [u8; QUIC_MAX_CID_LEN],
-    pub(super) client_scid_len: u8,
-    pub(super) saved: QuicCidEntry,
-    pub(super) is_client_initial: bool,
-    pub(super) is_migrated: bool,
+pub struct QuicEvalMeta {
+    pub version: u32,
+    pub odcid: [u8; QUIC_MAX_CID_LEN],
+    pub odcid_len: u8,
+    pub client_scid: [u8; QUIC_MAX_CID_LEN],
+    pub client_scid_len: u8,
+    pub saved: QuicCidEntry,
+    pub is_client_initial: bool,
+    pub is_migrated: bool,
 }
 
-pub(super) fn capture_client_initial_meta(
+pub fn capture_client_initial_meta(
     hdr: QuicLongHeader<'_>,
     view: &LiveFactView<'_, '_>,
 ) -> QuicEvalMeta {
@@ -316,7 +316,7 @@ pub(super) fn capture_client_initial_meta(
 }
 
 #[inline]
-pub(super) fn read_quic_version(payload: &[u8]) -> u32 {
+pub fn read_quic_version(payload: &[u8]) -> u32 {
     if let Some(bytes) = payload.get(1..5) {
         u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     } else {
@@ -325,7 +325,7 @@ pub(super) fn read_quic_version(payload: &[u8]) -> u32 {
 }
 
 #[inline]
-pub(super) fn peer_confirms_quic_allow(pkt: &ParsedIp<'_>, pending: &PendingQuicAllow) -> bool {
+pub fn peer_confirms_quic_allow(pkt: &ParsedIp<'_>, pending: &PendingQuicAllow) -> bool {
     if !pkt.csum_valid || pkt.is_forward == pending.initiator_is_forward {
         return false;
     }

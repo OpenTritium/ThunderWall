@@ -159,47 +159,47 @@ pub struct EvictionIndex {
 
 const ALWAYS_TRUE_ROOT: u32 = u32::MAX - 1;
 
-impl EvictionIndex {
-    /// Builds an [`EvictionIndex`] from priority-sorted compiled rules and their source arena.
-    pub(crate) fn build(rules: &[CompiledRule], arena: &ExprArena) -> Self {
-        let mut idx = Self {
-            roots: vec![NO_ROOT; rules.len()],
-            ..Self::default()
-        };
+/// Builds an [`EvictionIndex`] from priority-sorted compiled rules and their source arena.
+pub fn build_eviction_index(rules: &[CompiledRule], arena: &ExprArena) -> EvictionIndex {
+    let mut idx = EvictionIndex {
+        roots: vec![NO_ROOT; rules.len()],
+        ..EvictionIndex::default()
+    };
 
-        for rule in rules {
-            if rule.mode != RuleMode::Enforce
-                || !matches!(rule.action, RuleAction::Drop | RuleAction::Allow)
-            {
-                continue;
-            }
-
-            let Some(src_root) = rule.root_expr else {
-                idx.register_rule(rule, ALWAYS_TRUE_ROOT, None);
-                continue;
-            };
-
-            let checkpoint = idx.nodes.len();
-            let u64_cp = idx.u64_pool.len();
-            let hash_cp = idx.hash_pool.len();
-            let cidr_cp = idx.cidr_pool.len();
-            let str_cp = idx.str_pool.len();
-
-            let evict_root = idx.lower_expr(src_root, arena);
-            if idx.can_be_true(evict_root) {
-                idx.register_rule(rule, evict_root, Some(evict_root));
-            } else {
-                idx.nodes.truncate(checkpoint);
-                idx.u64_pool.truncate(u64_cp);
-                idx.hash_pool.truncate(hash_cp);
-                idx.cidr_pool.truncate(cidr_cp);
-                idx.str_pool.truncate(str_cp);
-            }
+    for rule in rules {
+        if rule.mode != RuleMode::Enforce
+            || !matches!(rule.action, RuleAction::Drop | RuleAction::Allow)
+        {
+            continue;
         }
 
-        idx
+        let Some(src_root) = rule.root_expr else {
+            idx.register_rule(rule, ALWAYS_TRUE_ROOT, None);
+            continue;
+        };
+
+        let checkpoint = idx.nodes.len();
+        let u64_cp = idx.u64_pool.len();
+        let hash_cp = idx.hash_pool.len();
+        let cidr_cp = idx.cidr_pool.len();
+        let str_cp = idx.str_pool.len();
+
+        let evict_root = idx.lower_expr(src_root, arena);
+        if idx.can_be_true(evict_root) {
+            idx.register_rule(rule, evict_root, Some(evict_root));
+        } else {
+            idx.nodes.truncate(checkpoint);
+            idx.u64_pool.truncate(u64_cp);
+            idx.hash_pool.truncate(hash_cp);
+            idx.cidr_pool.truncate(cidr_cp);
+            idx.str_pool.truncate(str_cp);
+        }
     }
 
+    idx
+}
+
+impl EvictionIndex {
     /// Returns the number of `Enforce` `Drop` rules indexed for established-flow eviction.
     pub const fn eligible_drop_count(&self) -> usize {
         self.eligible_drop_count
@@ -228,7 +228,7 @@ impl EvictionIndex {
                 self.eligible_allow_count += 1;
             }
             RuleAction::ShadowLog => {
-                unreachable!("EvictionIndex::build filters out ShadowLog rules")
+                unreachable!("build_eviction_index filters out ShadowLog rules")
             }
         }
 
@@ -731,11 +731,6 @@ impl EvictionIndex {
 }
 
 impl PolicySnapshot {
-    /// Returns the pre-compiled [`EvictionIndex`] used to scan established L0 flows.
-    pub const fn eviction_index(&self) -> &EvictionIndex {
-        &self.eviction
-    }
-
     /// Re-evaluates an established L0 flow fingerprint against eviction-eligible rules in strict
     /// priority order with zero heap allocation.
     ///
@@ -744,7 +739,7 @@ impl PolicySnapshot {
     /// rule matches or a higher-priority eligible `Allow` rule provably matches `fp`.
     ///
     /// Pure arbitrary substring/regex rules and non-fingerprint protocol fields are NOT matched
-    /// against established ciphertext hashes; see the [`crate::evict`] module documentation.
+    /// against established ciphertext hashes; see [`EvictionIndex`].
     #[inline]
     pub fn should_evict_established(&self, fp: &EstablishedFingerprint) -> Option<usize> {
         self.should_evict_established_with_datasets(fp, None)
@@ -759,34 +754,35 @@ impl PolicySnapshot {
         fp: &EstablishedFingerprint,
         datasets: Option<&LiveDataSetStore>,
     ) -> Option<usize> {
-        if self.eviction.is_empty() {
+        let eviction = self.eviction_index();
+        if eviction.is_empty() {
             return None;
         }
         let meta = fp.to_packet_meta();
-        let mut candidates = self.index.candidates(&meta);
-        candidates.and_with(&self.eviction.active_mask);
+        let mut candidates = self.index().candidates(&meta);
+        candidates.and_with(&eviction.active_mask);
         if candidates.is_empty() {
             return None;
         }
-        self.eviction.narrow_by_hash_masks(&mut candidates, fp);
+        eviction.narrow_by_hash_masks(&mut candidates, fp);
         if candidates.is_empty() {
             return None;
         }
 
         let mut drop_check = candidates;
-        drop_check.and_with(&self.eviction.drop_mask);
+        drop_check.and_with(&eviction.drop_mask);
         if drop_check.is_empty() {
             return None;
         }
 
         while let Some(rule_idx) = candidates.pop_next() {
-            let root = self.eviction.roots[rule_idx];
-            if self.eviction.eval_root(root, fp, datasets) == TriBool::True {
-                return match self.rules[rule_idx].action {
+            let root = eviction.roots[rule_idx];
+            if eviction.eval_root(root, fp, datasets) == TriBool::True {
+                return match self.rules()[rule_idx].action {
                     RuleAction::Drop => Some(rule_idx),
                     RuleAction::Allow => None,
                     RuleAction::ShadowLog => {
-                        unreachable!("EvictionIndex::build filters out ShadowLog rules")
+                        unreachable!("build_eviction_index filters out ShadowLog rules")
                     }
                 };
             }
@@ -849,7 +845,7 @@ const fn read_ip(field: FieldId, fp: &EstablishedFingerprint) -> &[u8; 16] {
     }
 }
 
-pub(crate) fn is_registrable_etld1(domain: &str) -> bool {
+pub fn is_registrable_etld1(domain: &str) -> bool {
     !domain.is_empty()
         && domain.contains('.')
         && !is_two_part_suffix(domain)

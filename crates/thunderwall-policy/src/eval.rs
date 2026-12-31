@@ -4,7 +4,7 @@ use crate::RuleAction;
 use crate::RuleMode;
 use crate::compiler::PolicySnapshot;
 use crate::index::PacketMeta;
-use crate::ir::{ExprNode, FactView, FieldId, StrOp};
+use crate::ir::{ExprNode, FactView, FieldId, StrOp, rule_matches_l3_l4};
 use crate::logic::{self, BoolStep};
 
 /// Result of evaluating a packet/flow against a [`PolicySnapshot`].
@@ -74,19 +74,19 @@ impl PolicySnapshot {
         V: FactView,
         F: FnMut(u32, &mut V) -> FactEnsureOutcome,
     {
-        let mut candidates = self.index.candidates(meta);
+        let mut candidates = self.index().candidates(meta);
         let mut attempted_facts = current_facts;
         let mut pending_facts = 0u32;
         let mut facts_requested = 0u32;
         let mut candidates_checked = 0usize;
-        let default_mode = if self.default_action == RuleAction::ShadowLog {
+        let default_mode = if self.default_action() == RuleAction::ShadowLog {
             RuleMode::Shadow
         } else {
             RuleMode::Enforce
         };
 
         while let Some(rule_idx) = candidates.pop_next() {
-            let rule = &self.rules[rule_idx];
+            let rule = &self.rules()[rule_idx];
             candidates_checked += 1;
 
             let missing = rule.needed_facts & !attempted_facts;
@@ -99,7 +99,7 @@ impl PolicySnapshot {
 
             if (rule.needed_facts & pending_facts) != 0 {
                 return EvalOutcome {
-                    action: self.default_action,
+                    action: self.default_action(),
                     mode: default_mode,
                     matched_rule_id: None,
                     matched_rule_priority: None,
@@ -126,7 +126,7 @@ impl PolicySnapshot {
         }
 
         EvalOutcome {
-            action: self.default_action,
+            action: self.default_action(),
             mode: default_mode,
             matched_rule_id: None,
             matched_rule_priority: None,
@@ -138,8 +138,8 @@ impl PolicySnapshot {
 
     /// Naive unindexed linear First-Match reference evaluator for differential testing.
     pub fn eval_linear_reference<V: FactView>(&self, meta: &PacketMeta, view: &V) -> Option<usize> {
-        for rule in &self.rules {
-            if !rule.matches_l3_l4(meta) {
+        for rule in self.rules() {
+            if !rule_matches_l3_l4(rule, meta) {
                 continue;
             }
             let matched = rule
@@ -155,7 +155,7 @@ impl PolicySnapshot {
     #[inline]
     fn eval_expr<V: FactView>(&self, root: u32, meta: &PacketMeta, view: &V) -> bool {
         logic::eval_bool_tree(
-            &self.arena.nodes,
+            &self.arena().nodes,
             root,
             |node| match node {
                 ExprNode::Not(child) => BoolStep::Not(*child),
@@ -177,7 +177,7 @@ impl PolicySnapshot {
             }
             ExprNode::InU64List { field, range } => {
                 let actual = read_u64(*field, meta, view);
-                self.arena.u64_pool[range.clone()].contains(&actual)
+                self.arena().u64_pool[range.clone()].contains(&actual)
             }
             ExprNode::CmpStr {
                 field,
@@ -186,7 +186,7 @@ impl PolicySnapshot {
                 ignore_case,
             } => {
                 let actual = view.get_str(*field);
-                let needle = &self.arena.str_pool[range.clone()];
+                let needle = &self.arena().str_pool[range.clone()];
                 cmp_str(actual, needle, *op, *ignore_case)
             }
             ExprNode::InStrList {
@@ -195,10 +195,10 @@ impl PolicySnapshot {
                 ignore_case,
             } => {
                 let actual = view.get_str(*field);
-                self.arena.str_items[range.clone()]
+                self.arena().str_items[range.clone()]
                     .iter()
                     .any(|item_range| {
-                        let needle = &self.arena.str_pool[item_range.clone()];
+                        let needle = &self.arena().str_pool[item_range.clone()];
                         if *ignore_case {
                             actual.eq_ignore_ascii_case(needle)
                         } else {
@@ -207,7 +207,7 @@ impl PolicySnapshot {
                     })
             }
             ExprNode::InDataSet { field, set_range } => {
-                let set_id = &self.arena.str_pool[set_range.clone()];
+                let set_id = &self.arena().str_pool[set_range.clone()];
                 view.in_dataset(set_id, *field, view.get_str(*field))
             }
             ExprNode::CmpIp {
@@ -227,7 +227,7 @@ impl PolicySnapshot {
             }
             ExprNode::InCidrList { field, range } => {
                 let (ip, actual_ver) = read_ip(*field, meta, view);
-                self.arena.cidr_pool[range.clone()]
+                self.arena().cidr_pool[range.clone()]
                     .iter()
                     .any(|cidr| cidr.matches(&ip, actual_ver))
             }

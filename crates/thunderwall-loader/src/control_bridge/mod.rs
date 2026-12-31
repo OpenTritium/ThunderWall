@@ -85,7 +85,7 @@ impl CanonicalOverrideKey {
         }
     }
 
-    pub(super) const fn category_slot(self) -> usize {
+    const fn category_slot(self) -> usize {
         match self {
             Self::Flow(_) => 0,
             Self::Ipv4(_) => 1,

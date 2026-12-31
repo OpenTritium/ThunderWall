@@ -1,11 +1,14 @@
 //! `ConnectRPC` router builders and Unix domain socket listener transport.
 
 use std::future::Future;
+use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use connectrpc::http::Uri;
 use connectrpc::{Router, Server};
+use hyper_util::rt::TokioIo;
 use tokio::net::UnixListener;
 use tokio::sync::{Semaphore, watch};
 
@@ -111,4 +114,29 @@ where
     shutdown_task.abort();
     let _ = std::fs::remove_file(socket_path);
     result
+}
+
+/// Wraps an already-established async stream as a one-shot `tower::Service<Uri>` connector.
+pub fn one_shot_connector<S>(
+    stream: S,
+) -> impl tower::Service<
+    Uri,
+    Response = TokioIo<S>,
+    Error = io::Error,
+    Future = std::future::Ready<Result<TokioIo<S>, io::Error>>,
+> + Send
++ 'static
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let slot = Arc::new(Mutex::new(Some(stream)));
+    tower::service_fn(move |_uri: Uri| {
+        let taken = slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .map(TokioIo::new)
+            .ok_or_else(|| io::Error::other("one-shot stream already consumed"));
+        std::future::ready(taken)
+    })
 }

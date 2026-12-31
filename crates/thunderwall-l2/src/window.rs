@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Parses a raw 4-byte IPv4 or 16-byte IPv6 slice into an [`IpAddr`].
-pub(crate) fn parse_ip_bytes(bytes: &[u8]) -> Option<IpAddr> {
+pub fn parse_ip_bytes(bytes: &[u8]) -> Option<IpAddr> {
     match bytes.len() {
         4 => {
             let mut octets = [0u8; 4];
@@ -21,16 +21,16 @@ pub(crate) fn parse_ip_bytes(bytes: &[u8]) -> Option<IpAddr> {
 
 /// Fixed-size two-bucket sliding window retaining the current and immediately preceding bucket.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DualBucket<B: Default + Copy> {
-    pub(crate) cur: B,
-    pub(crate) prev: B,
+pub struct DualBucket<B: Default + Copy> {
+    pub cur: B,
+    pub prev: B,
     cur_bucket: u64,
     last_sec: u64,
 }
 
 impl<B: Default + Copy> DualBucket<B> {
     /// Creates an empty sliding window anchored at `(bucket, now_sec)`.
-    pub(crate) fn new(bucket: u64, now_sec: u64) -> Self {
+    pub fn new(bucket: u64, now_sec: u64) -> Self {
         Self {
             cur: B::default(),
             prev: B::default(),
@@ -40,7 +40,7 @@ impl<B: Default + Copy> DualBucket<B> {
     }
 
     /// Advances the window to `(bucket, now_sec)`, returning `false` if `now_sec` regressed.
-    pub(crate) fn advance(&mut self, bucket: u64, now_sec: u64) -> bool {
+    pub fn advance(&mut self, bucket: u64, now_sec: u64) -> bool {
         if now_sec < self.last_sec {
             return false;
         }
@@ -58,7 +58,7 @@ impl<B: Default + Copy> DualBucket<B> {
     }
 
     /// Clears both the current and previous buckets.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.cur = B::default();
         self.prev = B::default();
     }

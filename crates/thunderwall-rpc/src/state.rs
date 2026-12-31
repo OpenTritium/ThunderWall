@@ -30,13 +30,13 @@ struct DataSetState {
 }
 
 #[derive(Debug)]
-pub(crate) struct StoredOverride {
-    pub(crate) priority: u32,
-    pub(crate) expire_unix_sec: u64,
+pub struct StoredOverride {
+    pub priority: u32,
+    pub expire_unix_sec: u64,
 }
 
 #[derive(Debug)]
-pub(crate) struct InnerState {
+pub struct InnerState {
     engine_version: String,
     active_policy_version: String,
     policy_generation: u32,
@@ -47,7 +47,7 @@ pub(crate) struct InnerState {
     datasets: HashMap<String, DataSetState>,
     dataset_revision: u64,
     next_override_id: u64,
-    pub(crate) overrides: HashMap<String, StoredOverride>,
+    pub overrides: HashMap<String, StoredOverride>,
     active_overrides_synced: Option<u32>,
 }
 
@@ -132,7 +132,7 @@ impl EngineState {
         self
     }
 
-    pub(crate) fn lock(&self) -> MutexGuard<'_, InnerState> {
+    fn lock(&self) -> MutexGuard<'_, InnerState> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -140,10 +140,6 @@ impl EngineState {
         self.control_op_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<FlowEventBatch> {
-        self.event_tx.subscribe()
     }
 
     /// Publishes a flow event batch to all active telemetry subscribers without blocking.
@@ -272,7 +268,7 @@ impl EngineState {
 
     /// Returns a read-only snapshot matching `GetEngineStatus`.
     pub fn status_snapshot(&self) -> EngineStatus {
-        self.engine_status()
+        engine_status(self)
     }
 
     fn apply_rule_set_nack(&self, error_code: &str, error_detail: String) -> ApplyReceipt {
@@ -284,113 +280,6 @@ impl EngineState {
             error_code: error_code.to_owned(),
             error_detail,
             evicted_flows: 0,
-            ..ApplyReceipt::default()
-        }
-    }
-
-    pub(crate) fn apply_rule_set(&self, req: RuleSetSnapshot) -> ApplyReceipt {
-        if req.version.trim().is_empty() {
-            return self
-                .apply_rule_set_nack("INVALID_ARGUMENT", "version must not be empty".to_owned());
-        }
-
-        let specs = match convert_rules(&req.rules) {
-            Ok(specs) => specs,
-            Err(detail) => return self.apply_rule_set_nack("INVALID_ARGUMENT", detail),
-        };
-
-        let compiled = match PolicyCompiler::compile(&specs, self.default_action) {
-            Ok(snapshot) => Arc::new(snapshot),
-            Err(err) => return self.apply_rule_set_nack("INVALID_CEL", err.to_string()),
-        };
-
-        if req.dry_run {
-            let analysis = compiled.analyze();
-            let mut warnings = Vec::new();
-            if !analysis.shadowed.is_empty() {
-                let ids: Vec<&str> = analysis
-                    .shadowed
-                    .iter()
-                    .take(8)
-                    .map(|item| item.rule_id.as_str())
-                    .collect();
-                warnings.push(format!(
-                    "WARN shadowed_rules={}: {}",
-                    analysis.shadowed.len(),
-                    ids.join(",")
-                ));
-            }
-            if analysis.wildcard_l3_l4_rules > WILDCARD_RULE_WARN_THRESHOLD {
-                warnings.push(format!(
-                    "WARN wildcard_rules={}",
-                    analysis.wildcard_l3_l4_rules
-                ));
-            }
-            let state = self.lock();
-            return ApplyReceipt {
-                accepted: true,
-                active_version: state.active_policy_version.clone(),
-                generation: state.policy_generation,
-                error_code: String::new(),
-                error_detail: warnings.join("; "),
-                evicted_flows: 0,
-                ..ApplyReceipt::default()
-            };
-        }
-
-        let _op_guard = self.lock_control_op();
-        let (active_version, active_generation, next_generation) = {
-            let state = self.lock();
-            let Some(next_generation) = state.policy_generation.checked_add(1) else {
-                return ApplyReceipt {
-                    accepted: false,
-                    active_version: state.active_policy_version.clone(),
-                    generation: state.policy_generation,
-                    error_code: "RESOURCE_EXHAUSTED".to_owned(),
-                    error_detail: "policy generation exhausted".to_owned(),
-                    evicted_flows: 0,
-                    ..ApplyReceipt::default()
-                };
-            };
-            (
-                state.active_policy_version.clone(),
-                state.policy_generation,
-                next_generation,
-            )
-        };
-
-        let evicted_flows = if let Some(hook) = &self.hook {
-            match hook.on_apply_policy(&req.version, next_generation, &compiled, req.evict_existing)
-            {
-                Ok(evicted) => u32::try_from(evicted).unwrap_or(u32::MAX),
-                Err(err) => {
-                    return ApplyReceipt {
-                        accepted: false,
-                        active_version,
-                        generation: active_generation,
-                        error_code: err.code,
-                        error_detail: err.detail,
-                        evicted_flows: 0,
-                        ..ApplyReceipt::default()
-                    };
-                }
-            }
-        } else {
-            0
-        };
-
-        let mut state = self.lock();
-        state.policy_generation = next_generation;
-        state.active_policy_version = req.version;
-        state.active_policy = Some(compiled);
-
-        ApplyReceipt {
-            accepted: true,
-            active_version: state.active_policy_version.clone(),
-            generation: state.policy_generation,
-            error_code: String::new(),
-            error_detail: String::new(),
-            evicted_flows,
             ..ApplyReceipt::default()
         }
     }
@@ -432,177 +321,6 @@ impl EngineState {
         }
     }
 
-    pub(crate) fn patch_data_set(&self, req: DataSetDelta) -> PatchReceipt {
-        if req.set_id.trim().is_empty() {
-            return Self::patch_data_set_nack(
-                self.lock().dataset_revision,
-                "set_id must not be empty".to_owned(),
-            );
-        }
-        let kind = match self.validate_dataset_kind(&req) {
-            Ok(k) => k,
-            Err(nack) => return nack,
-        };
-
-        let _op_guard = self.lock_control_op();
-        let (current_revision, next_revision) = {
-            let state = self.lock();
-            if !req.replace_all
-                && req.expected_base_revision != 0
-                && state.dataset_revision != req.expected_base_revision
-            {
-                return Self::patch_data_set_nack(
-                    state.dataset_revision,
-                    format!(
-                        "NEED_FULL_SYNC: expected base revision {}, current revision is {}",
-                        req.expected_base_revision, state.dataset_revision
-                    ),
-                );
-            }
-            if let Some(existing) = state.datasets.get(&req.set_id)
-                && existing.kind != kind
-            {
-                return Self::patch_data_set_nack(
-                    state.dataset_revision,
-                    format!(
-                        "dataset {:?} already exists with kind {:?}, cannot patch as {:?}",
-                        req.set_id, existing.kind, kind
-                    ),
-                );
-            }
-
-            let Some(next_revision) = state.dataset_revision.checked_add(1) else {
-                return Self::patch_data_set_nack(
-                    state.dataset_revision,
-                    "dataset revision exhausted".to_owned(),
-                );
-            };
-            (state.dataset_revision, next_revision)
-        };
-
-        let hook_result = if let Some(hook) = &self.hook {
-            match hook.on_patch_dataset_ex(&req, next_revision) {
-                Ok(res) => Some(res),
-                Err(err) => return Self::patch_data_set_nack(current_revision, err.to_string()),
-            }
-        } else {
-            None
-        };
-
-        let mut state = self.lock();
-        let dataset = state
-            .datasets
-            .entry(req.set_id)
-            .or_insert_with(|| DataSetState {
-                kind,
-                entries: HashMap::new(),
-            });
-
-        if req.replace_all {
-            dataset.entries.clear();
-        }
-
-        let mut in_memory_upserts: u32 = 0;
-        for entry in req.upserts {
-            dataset.entries.insert(entry.key.clone(), entry);
-            in_memory_upserts = in_memory_upserts.saturating_add(1);
-        }
-
-        let mut in_memory_deletes: u32 = 0;
-        for key in req.deletes {
-            if dataset.entries.remove(&key).is_some() {
-                in_memory_deletes = in_memory_deletes.saturating_add(1);
-            }
-        }
-
-        state.dataset_revision = next_revision;
-        let (applied_upserts, applied_deletes, evicted_flows) =
-            hook_result.map_or((in_memory_upserts, in_memory_deletes, 0), |res| {
-                (
-                    res.applied_upserts,
-                    res.applied_deletes,
-                    u32::try_from(res.evicted_flows).unwrap_or(u32::MAX),
-                )
-            });
-
-        PatchReceipt {
-            accepted: true,
-            revision: next_revision,
-            applied_upserts,
-            applied_deletes,
-            error_detail: String::new(),
-            evicted_flows,
-            ..PatchReceipt::default()
-        }
-    }
-
-    pub(crate) fn upsert_flow_override(&self, req: &FlowOverrideRequest) -> OverrideReceipt {
-        if req.ttl_sec > MAX_OVERRIDE_TTL_SEC {
-            return Self::override_nack(format!("ttl_sec must be in 0..={MAX_OVERRIDE_TTL_SEC}"));
-        }
-        if req.ttl_sec == 0 && req.send_rst {
-            return Self::override_nack(
-                "send_rst cannot be set when revoking an override (ttl_sec == 0)".to_owned(),
-            );
-        }
-        if req.ttl_sec > 0
-            && !matches!(
-                req.action,
-                EnumValue::Known(Action::ACTION_ALLOW | Action::ACTION_DROP)
-            )
-        {
-            return Self::override_nack(
-                "action must be ACTION_ALLOW or ACTION_DROP when ttl_sec > 0".to_owned(),
-            );
-        }
-        if let Err(detail) = validate_override_target(req.target.as_ref()) {
-            return Self::override_nack(detail);
-        }
-
-        let target_key = canonical_override_target_key(req.target.as_ref());
-        let _op_guard = self.lock_control_op();
-        let now = now_unix_sec();
-        let (override_id, next_id) = match self.prepare_override_slot(&target_key, req, now) {
-            Ok(pair) => pair,
-            Err(nack) => return nack,
-        };
-
-        if let Some(hook) = &self.hook
-            && let Err(err) = hook.on_upsert_override(override_id, req)
-        {
-            return Self::override_nack(err.to_string());
-        }
-
-        let mut state = self.lock();
-        if req.ttl_sec == 0 {
-            state.overrides.remove(&target_key);
-            return OverrideReceipt {
-                accepted: true,
-                override_id: 0,
-                expire_unix_sec: 0,
-                error_detail: String::new(),
-                ..OverrideReceipt::default()
-            };
-        }
-
-        let expire_unix_sec = now.saturating_add(u64::from(req.ttl_sec));
-        state.next_override_id = next_id;
-        state.overrides.insert(
-            target_key,
-            StoredOverride {
-                priority: req.priority,
-                expire_unix_sec,
-            },
-        );
-        OverrideReceipt {
-            accepted: true,
-            override_id,
-            expire_unix_sec,
-            error_detail: String::new(),
-            ..OverrideReceipt::default()
-        }
-    }
-
     fn prepare_override_slot(
         &self,
         target_key: &str,
@@ -639,33 +357,323 @@ impl EngineState {
             .ok_or_else(|| Self::override_nack("override id exhausted".to_owned()))?;
         Ok((override_id, next_id))
     }
+}
 
-    pub(crate) fn engine_status(&self) -> EngineStatus {
-        let now = now_unix_sec();
-        let state = self.lock();
-        let active_overrides = state.active_overrides_synced.unwrap_or_else(|| {
-            let count = state
-                .overrides
-                .values()
-                .filter(|ov| ov.expire_unix_sec > now)
-                .count();
-            u32::try_from(count).unwrap_or(u32::MAX)
-        });
-        EngineStatus {
-            engine_version: state.engine_version.clone(),
-            active_policy_version: state.active_policy_version.clone(),
-            policy_generation: state.policy_generation,
-            degraded: state.degraded,
-            rss_bytes: state.rss_bytes,
-            workers: state.workers.clone(),
-            active_overrides,
-            dataset_revision: state.dataset_revision,
-            ..EngineStatus::default()
+#[cfg(test)]
+pub fn lock_inner(state: &EngineState) -> MutexGuard<'_, InnerState> {
+    state.lock()
+}
+
+pub fn subscribe_events(state: &EngineState) -> broadcast::Receiver<FlowEventBatch> {
+    state.event_tx.subscribe()
+}
+
+pub fn apply_rule_set(state: &EngineState, req: RuleSetSnapshot) -> ApplyReceipt {
+    if req.version.trim().is_empty() {
+        return state
+            .apply_rule_set_nack("INVALID_ARGUMENT", "version must not be empty".to_owned());
+    }
+
+    let specs = match convert_rules(&req.rules) {
+        Ok(specs) => specs,
+        Err(detail) => return state.apply_rule_set_nack("INVALID_ARGUMENT", detail),
+    };
+
+    let compiled = match PolicyCompiler::compile(&specs, state.default_action) {
+        Ok(snapshot) => Arc::new(snapshot),
+        Err(err) => return state.apply_rule_set_nack("INVALID_CEL", err.to_string()),
+    };
+
+    if req.dry_run {
+        let analysis = compiled.analyze();
+        let mut warnings = Vec::new();
+        if !analysis.shadowed.is_empty() {
+            let ids: Vec<&str> = analysis
+                .shadowed
+                .iter()
+                .take(8)
+                .map(|item| item.rule_id.as_str())
+                .collect();
+            warnings.push(format!(
+                "WARN shadowed_rules={}: {}",
+                analysis.shadowed.len(),
+                ids.join(",")
+            ));
         }
+        if analysis.wildcard_l3_l4_rules > WILDCARD_RULE_WARN_THRESHOLD {
+            warnings.push(format!(
+                "WARN wildcard_rules={}",
+                analysis.wildcard_l3_l4_rules
+            ));
+        }
+        let inner = state.lock();
+        return ApplyReceipt {
+            accepted: true,
+            active_version: inner.active_policy_version.clone(),
+            generation: inner.policy_generation,
+            error_code: String::new(),
+            error_detail: warnings.join("; "),
+            evicted_flows: 0,
+            ..ApplyReceipt::default()
+        };
+    }
+
+    let _op_guard = state.lock_control_op();
+    let (active_version, active_generation, next_generation) = {
+        let inner = state.lock();
+        let Some(next_generation) = inner.policy_generation.checked_add(1) else {
+            return ApplyReceipt {
+                accepted: false,
+                active_version: inner.active_policy_version.clone(),
+                generation: inner.policy_generation,
+                error_code: "RESOURCE_EXHAUSTED".to_owned(),
+                error_detail: "policy generation exhausted".to_owned(),
+                evicted_flows: 0,
+                ..ApplyReceipt::default()
+            };
+        };
+        (
+            inner.active_policy_version.clone(),
+            inner.policy_generation,
+            next_generation,
+        )
+    };
+
+    let evicted_flows = if let Some(hook) = &state.hook {
+        match hook.on_apply_policy(&req.version, next_generation, &compiled, req.evict_existing) {
+            Ok(evicted) => u32::try_from(evicted).unwrap_or(u32::MAX),
+            Err(err) => {
+                return ApplyReceipt {
+                    accepted: false,
+                    active_version,
+                    generation: active_generation,
+                    error_code: err.code,
+                    error_detail: err.detail,
+                    evicted_flows: 0,
+                    ..ApplyReceipt::default()
+                };
+            }
+        }
+    } else {
+        0
+    };
+
+    let mut inner = state.lock();
+    inner.policy_generation = next_generation;
+    inner.active_policy_version = req.version;
+    inner.active_policy = Some(compiled);
+
+    ApplyReceipt {
+        accepted: true,
+        active_version: inner.active_policy_version.clone(),
+        generation: inner.policy_generation,
+        error_code: String::new(),
+        error_detail: String::new(),
+        evicted_flows,
+        ..ApplyReceipt::default()
     }
 }
 
-pub(crate) fn now_unix_sec() -> u64 {
+pub fn patch_data_set(state: &EngineState, req: DataSetDelta) -> PatchReceipt {
+    if req.set_id.trim().is_empty() {
+        return EngineState::patch_data_set_nack(
+            state.lock().dataset_revision,
+            "set_id must not be empty".to_owned(),
+        );
+    }
+    let kind = match state.validate_dataset_kind(&req) {
+        Ok(k) => k,
+        Err(nack) => return nack,
+    };
+
+    let _op_guard = state.lock_control_op();
+    let (current_revision, next_revision) = {
+        let inner = state.lock();
+        if !req.replace_all
+            && req.expected_base_revision != 0
+            && inner.dataset_revision != req.expected_base_revision
+        {
+            return EngineState::patch_data_set_nack(
+                inner.dataset_revision,
+                format!(
+                    "NEED_FULL_SYNC: expected base revision {}, current revision is {}",
+                    req.expected_base_revision, inner.dataset_revision
+                ),
+            );
+        }
+        if let Some(existing) = inner.datasets.get(&req.set_id)
+            && existing.kind != kind
+        {
+            return EngineState::patch_data_set_nack(
+                inner.dataset_revision,
+                format!(
+                    "dataset {:?} already exists with kind {:?}, cannot patch as {:?}",
+                    req.set_id, existing.kind, kind
+                ),
+            );
+        }
+
+        let Some(next_revision) = inner.dataset_revision.checked_add(1) else {
+            return EngineState::patch_data_set_nack(
+                inner.dataset_revision,
+                "dataset revision exhausted".to_owned(),
+            );
+        };
+        (inner.dataset_revision, next_revision)
+    };
+
+    let hook_result = if let Some(hook) = &state.hook {
+        match hook.on_patch_dataset_ex(&req, next_revision) {
+            Ok(res) => Some(res),
+            Err(err) => {
+                return EngineState::patch_data_set_nack(current_revision, err.to_string());
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut inner = state.lock();
+    let dataset = inner
+        .datasets
+        .entry(req.set_id)
+        .or_insert_with(|| DataSetState {
+            kind,
+            entries: HashMap::new(),
+        });
+
+    if req.replace_all {
+        dataset.entries.clear();
+    }
+
+    let mut in_memory_upserts: u32 = 0;
+    for entry in req.upserts {
+        dataset.entries.insert(entry.key.clone(), entry);
+        in_memory_upserts = in_memory_upserts.saturating_add(1);
+    }
+
+    let mut in_memory_deletes: u32 = 0;
+    for key in req.deletes {
+        if dataset.entries.remove(&key).is_some() {
+            in_memory_deletes = in_memory_deletes.saturating_add(1);
+        }
+    }
+
+    inner.dataset_revision = next_revision;
+    let (applied_upserts, applied_deletes, evicted_flows) =
+        hook_result.map_or((in_memory_upserts, in_memory_deletes, 0), |res| {
+            (
+                res.applied_upserts,
+                res.applied_deletes,
+                u32::try_from(res.evicted_flows).unwrap_or(u32::MAX),
+            )
+        });
+
+    PatchReceipt {
+        accepted: true,
+        revision: next_revision,
+        applied_upserts,
+        applied_deletes,
+        error_detail: String::new(),
+        evicted_flows,
+        ..PatchReceipt::default()
+    }
+}
+
+pub fn upsert_flow_override(state: &EngineState, req: &FlowOverrideRequest) -> OverrideReceipt {
+    if req.ttl_sec > MAX_OVERRIDE_TTL_SEC {
+        return EngineState::override_nack(format!(
+            "ttl_sec must be in 0..={MAX_OVERRIDE_TTL_SEC}"
+        ));
+    }
+    if req.ttl_sec == 0 && req.send_rst {
+        return EngineState::override_nack(
+            "send_rst cannot be set when revoking an override (ttl_sec == 0)".to_owned(),
+        );
+    }
+    if req.ttl_sec > 0
+        && !matches!(
+            req.action,
+            EnumValue::Known(Action::ACTION_ALLOW | Action::ACTION_DROP)
+        )
+    {
+        return EngineState::override_nack(
+            "action must be ACTION_ALLOW or ACTION_DROP when ttl_sec > 0".to_owned(),
+        );
+    }
+    if let Err(detail) = validate_override_target(req.target.as_ref()) {
+        return EngineState::override_nack(detail);
+    }
+
+    let target_key = canonical_override_target_key(req.target.as_ref());
+    let _op_guard = state.lock_control_op();
+    let now = now_unix_sec();
+    let (override_id, next_id) = match state.prepare_override_slot(&target_key, req, now) {
+        Ok(pair) => pair,
+        Err(nack) => return nack,
+    };
+
+    if let Some(hook) = &state.hook
+        && let Err(err) = hook.on_upsert_override(override_id, req)
+    {
+        return EngineState::override_nack(err.to_string());
+    }
+
+    let mut inner = state.lock();
+    if req.ttl_sec == 0 {
+        inner.overrides.remove(&target_key);
+        return OverrideReceipt {
+            accepted: true,
+            override_id: 0,
+            expire_unix_sec: 0,
+            error_detail: String::new(),
+            ..OverrideReceipt::default()
+        };
+    }
+
+    let expire_unix_sec = now.saturating_add(u64::from(req.ttl_sec));
+    inner.next_override_id = next_id;
+    inner.overrides.insert(
+        target_key,
+        StoredOverride {
+            priority: req.priority,
+            expire_unix_sec,
+        },
+    );
+    OverrideReceipt {
+        accepted: true,
+        override_id,
+        expire_unix_sec,
+        error_detail: String::new(),
+        ..OverrideReceipt::default()
+    }
+}
+
+pub fn engine_status(state: &EngineState) -> EngineStatus {
+    let now = now_unix_sec();
+    let inner = state.lock();
+    let active_overrides = inner.active_overrides_synced.unwrap_or_else(|| {
+        let count = inner
+            .overrides
+            .values()
+            .filter(|ov| ov.expire_unix_sec > now)
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    });
+    EngineStatus {
+        engine_version: inner.engine_version.clone(),
+        active_policy_version: inner.active_policy_version.clone(),
+        policy_generation: inner.policy_generation,
+        degraded: inner.degraded,
+        rss_bytes: inner.rss_bytes,
+        workers: inner.workers.clone(),
+        active_overrides,
+        dataset_revision: inner.dataset_revision,
+        ..EngineStatus::default()
+    }
+}
+
+pub fn now_unix_sec() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

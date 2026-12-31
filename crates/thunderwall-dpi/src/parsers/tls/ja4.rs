@@ -9,7 +9,7 @@ const MAX_EXTS: usize = 128;
 const MAX_SIGALGS: usize = 64;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
-pub(super) struct Ja4Collector {
+pub struct Ja4Collector {
     ciphers: [u16; MAX_CIPHERS],
     cipher_stored: usize,
     cipher_total: usize,
@@ -18,9 +18,9 @@ pub(super) struct Ja4Collector {
     ext_total: usize,
     sigalgs: [u16; MAX_SIGALGS],
     sigalg_stored: usize,
-    pub(super) alpn_first: u8,
-    pub(super) alpn_last: u8,
-    pub(super) has_alpn: bool,
+    pub alpn_first: u8,
+    pub alpn_last: u8,
+    pub has_alpn: bool,
 }
 
 impl Default for Ja4Collector {
@@ -42,7 +42,7 @@ impl Default for Ja4Collector {
 }
 
 impl Ja4Collector {
-    pub(super) fn push_cipher(&mut self, cipher: u16) {
+    pub fn push_cipher(&mut self, cipher: u16) {
         if is_grease(cipher) {
             return;
         }
@@ -53,7 +53,7 @@ impl Ja4Collector {
         }
     }
 
-    pub(super) fn push_ext(&mut self, ext_type: u16) {
+    pub fn push_ext(&mut self, ext_type: u16) {
         if is_grease(ext_type) {
             return;
         }
@@ -64,14 +64,14 @@ impl Ja4Collector {
         }
     }
 
-    pub(super) fn push_sigalg(&mut self, sigalg: u16) {
+    pub fn push_sigalg(&mut self, sigalg: u16) {
         if self.sigalg_stored < MAX_SIGALGS {
             self.sigalgs[self.sigalg_stored] = sigalg;
             self.sigalg_stored += 1;
         }
     }
 
-    pub(super) fn write_ja4(
+    pub fn write_ja4(
         &mut self,
         transport_prefix: u8,
         tls_version: u16,
@@ -159,7 +159,7 @@ fn format_hex_csv(values: &[u16], out: &mut [u8]) -> usize {
     pos
 }
 
-pub(super) fn is_ip_literal(host: &str) -> bool {
+pub fn is_ip_literal(host: &str) -> bool {
     let stripped = host
         .strip_prefix('[')
         .and_then(|inner| inner.strip_suffix(']'))

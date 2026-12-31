@@ -11,7 +11,7 @@ use thunderwall_policy::{RuleAction, RuleMode};
 
 use super::quic::QuicEvalMeta;
 
-pub(super) const NO_MATCHED_RULE: u32 = u32::MAX;
+pub const NO_MATCHED_RULE: u32 = u32::MAX;
 const FLOW_DECIDED: u32 = 1 << 0;
 const FLOW_ACTION_ALLOW: u32 = 1 << 1;
 const FLOW_ACTION_DROP: u32 = 1 << 2;
@@ -22,67 +22,67 @@ const FLOW_HTTP_INIT_FWD: u32 = 1 << 6;
 
 /// Typed wrapper over `FlowEntryHot::flags`, preserving the exact `u32` ABI bit positions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct FlowFlags(u32);
+pub struct FlowFlags(u32);
 
 impl FlowFlags {
-    pub(super) const EMPTY: Self = Self(0);
+    pub const EMPTY: Self = Self(0);
 
     const DECISION_MASK: u32 =
         FLOW_DECIDED | FLOW_ACTION_ALLOW | FLOW_ACTION_DROP | FLOW_MODE_SHADOW | FLOW_ALLOW_PENDING;
 
     #[inline]
-    pub(super) const fn raw(self) -> u32 {
+    pub const fn raw(self) -> u32 {
         self.0
     }
 
     #[inline]
-    pub(super) const fn from_raw(raw: u32) -> Self {
+    pub const fn from_raw(raw: u32) -> Self {
         Self(raw)
     }
 
     #[inline]
-    pub(super) const fn is_empty(self) -> bool {
+    pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
     #[inline]
-    pub(super) const fn is_decided(self) -> bool {
+    pub const fn is_decided(self) -> bool {
         (self.0 & FLOW_DECIDED) != 0
     }
 
     #[inline]
-    pub(super) const fn is_shadow(self) -> bool {
+    const fn is_shadow(self) -> bool {
         (self.0 & FLOW_MODE_SHADOW) != 0
     }
 
     #[inline]
-    pub(super) const fn is_enforce(self) -> bool {
+    pub const fn is_enforce(self) -> bool {
         !self.is_shadow()
     }
 
     #[inline]
-    pub(super) const fn is_drop(self) -> bool {
+    pub const fn is_drop(self) -> bool {
         (self.0 & FLOW_ACTION_DROP) != 0
     }
 
     #[cfg(test)]
     #[inline]
-    pub(super) const fn is_allow(self) -> bool {
+    pub const fn is_allow(self) -> bool {
         (self.0 & FLOW_ACTION_ALLOW) != 0
     }
 
     #[inline]
-    pub(super) const fn is_allow_pending(self) -> bool {
+    pub const fn is_allow_pending(self) -> bool {
         (self.0 & FLOW_ALLOW_PENDING) != 0
     }
 
     #[inline]
-    pub(super) const fn keepalive_http(init_forward: bool) -> Self {
+    pub const fn keepalive_http(init_forward: bool) -> Self {
         Self(FLOW_KEEPALIVE_HTTP | if init_forward { FLOW_HTTP_INIT_FWD } else { 0 })
     }
 
     #[inline]
-    pub(super) const fn keepalive_http_init_forward(self) -> Option<bool> {
+    pub const fn keepalive_http_init_forward(self) -> Option<bool> {
         if (self.0 & FLOW_KEEPALIVE_HTTP) != 0 {
             Some((self.0 & FLOW_HTTP_INIT_FWD) != 0)
         } else {
@@ -91,12 +91,12 @@ impl FlowFlags {
     }
 
     #[inline]
-    pub(super) const fn fail_closed_drop() -> Self {
+    pub const fn fail_closed_drop() -> Self {
         Self(FLOW_DECIDED | FLOW_ACTION_DROP)
     }
 
     #[inline]
-    pub(super) const fn from_decision(decision: &FlowDecision) -> Self {
+    pub const fn from_decision(decision: &FlowDecision) -> Self {
         let mut bits = FLOW_DECIDED;
         if matches!(decision.mode, RuleMode::Shadow)
             || matches!(decision.action, RuleAction::ShadowLog)
@@ -112,17 +112,17 @@ impl FlowFlags {
     }
 
     #[inline]
-    pub(super) const fn with_allow_pending(self) -> Self {
+    pub const fn with_allow_pending(self) -> Self {
         Self(self.0 | FLOW_ALLOW_PENDING)
     }
 
     #[inline]
-    pub(super) const fn without_allow_pending(self) -> Self {
+    pub const fn without_allow_pending(self) -> Self {
         Self(self.0 & !FLOW_ALLOW_PENDING)
     }
 
     #[inline]
-    pub(super) const fn clear_decision(self) -> Self {
+    pub const fn clear_decision(self) -> Self {
         Self(self.0 & !Self::DECISION_MASK)
     }
 }
@@ -130,7 +130,7 @@ impl FlowFlags {
 /// Default independent idle timeout (seconds) for pending `Stage2` reassembly slots.
 pub const DEFAULT_STAGE2_REASM_TIMEOUT_SEC: u32 = 2;
 
-/// Configuration for [`super::InspectionPipeline`].
+/// Configuration for [`crate::InspectionPipeline`].
 #[derive(Clone, Debug)]
 #[expect(clippy::struct_excessive_bools)]
 pub struct PipelineConfig {
@@ -269,9 +269,9 @@ pub struct FlowOffload {
     pub decision: FlowDecision,
 }
 
-/// Result of [`super::InspectionPipeline::inspect_frame`],
-/// [`super::InspectionPipeline::inspect_ip_packet`], or
-/// [`super::InspectionPipeline::inspect_parsed`].
+/// Result of [`crate::InspectionPipeline::inspect_frame`],
+/// [`crate::InspectionPipeline::inspect_ip_packet`], or
+/// [`crate::InspectionPipeline::inspect_parsed`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketOutcome {
     pub verdict: PacketVerdict,
@@ -284,25 +284,23 @@ pub struct PacketOutcome {
     pub decision: Option<FlowDecision>,
 }
 
-impl PacketOutcome {
-    pub(super) const fn forward() -> Self {
-        Self {
-            verdict: PacketVerdict::Forward,
-            offload: None,
-            decision: None,
-        }
-    }
-
-    pub(super) const fn drop() -> Self {
-        Self {
-            verdict: PacketVerdict::Drop,
-            offload: None,
-            decision: None,
-        }
+pub const fn forward_outcome() -> PacketOutcome {
+    PacketOutcome {
+        verdict: PacketVerdict::Forward,
+        offload: None,
+        decision: None,
     }
 }
 
-/// Summary counters produced by [`super::InspectionPipeline::run_io`].
+pub const fn drop_outcome() -> PacketOutcome {
+    PacketOutcome {
+        verdict: PacketVerdict::Drop,
+        offload: None,
+        decision: None,
+    }
+}
+
+/// Summary counters produced by [`crate::InspectionPipeline::run_io`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PipelineReport {
     pub total_packets: u64,
@@ -328,13 +326,13 @@ pub struct PipelineReport {
     clippy::large_enum_variant,
     reason = "kept inline in pre-allocated slab slice to guarantee zero heap allocation on the hot path"
 )]
-pub(super) enum PendingAllow {
+pub enum PendingAllow {
     Tcp(PendingTcpAllow),
     Quic(PendingQuicAllow),
 }
 
 impl PendingAllow {
-    pub(super) const fn decision(&self) -> &FlowDecision {
+    pub const fn decision(&self) -> &FlowDecision {
         match self {
             Self::Tcp(pending) => &pending.decision,
             Self::Quic(pending) => &pending.decision,
@@ -343,35 +341,35 @@ impl PendingAllow {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct PendingTcpAllow {
-    pub(super) decision: FlowDecision,
-    pub(super) expected_ack: u32,
-    pub(super) initiator_is_forward: bool,
+pub struct PendingTcpAllow {
+    pub decision: FlowDecision,
+    pub expected_ack: u32,
+    pub initiator_is_forward: bool,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct PendingQuicAllow {
-    pub(super) decision: FlowDecision,
-    pub(super) initiator_is_forward: bool,
-    pub(super) version: u32,
-    pub(super) server_ip: [u8; 16],
-    pub(super) server_port: u16,
-    pub(super) ip_version: u8,
-    pub(super) client_scid: [u8; QUIC_MAX_CID_LEN],
-    pub(super) client_scid_len: u8,
-    pub(super) saved: QuicCidEntry,
+pub struct PendingQuicAllow {
+    pub decision: FlowDecision,
+    pub initiator_is_forward: bool,
+    pub version: u32,
+    pub server_ip: [u8; 16],
+    pub server_port: u16,
+    pub ip_version: u8,
+    pub client_scid: [u8; QUIC_MAX_CID_LEN],
+    pub client_scid_len: u8,
+    pub saved: QuicCidEntry,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct TrackOutcome {
-    pub(super) confirmed_allow: Option<FlowOffload>,
-    pub(super) decision: Option<FlowDecision>,
-    pub(super) stateless_drop: bool,
-    pub(super) held_0rtt: bool,
+pub struct TrackOutcome {
+    pub confirmed_allow: Option<FlowOffload>,
+    pub decision: Option<FlowDecision>,
+    pub stateless_drop: bool,
+    pub held_0rtt: bool,
 }
 
 impl TrackOutcome {
-    pub(super) const fn none() -> Self {
+    pub const fn none() -> Self {
         Self {
             confirmed_allow: None,
             decision: None,
@@ -385,7 +383,7 @@ impl TrackOutcome {
     clippy::large_enum_variant,
     reason = "stack-only return value avoids per-packet heap allocation on QUIC Initial completion"
 )]
-pub(super) enum EvalResult {
+pub enum EvalResult {
     Decided {
         decision: FlowDecision,
         quic_slot: Option<(FlowIdx, Option<Stage2Idx>)>,

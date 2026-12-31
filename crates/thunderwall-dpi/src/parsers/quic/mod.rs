@@ -14,8 +14,8 @@ mod header;
 #[cfg(test)]
 mod tests;
 
-pub use self::crypto_reasm::QuicCryptoReasm;
-pub use self::header::{
+pub use crypto_reasm::QuicCryptoReasm;
+pub use header::{
     classify_quic_packet, decode_varint, is_quic_short_header, parse_quic_long_header,
 };
 
@@ -41,13 +41,13 @@ pub const MAX_QUIC_CRYPTO_BYTES: usize = 8_192;
 /// Maximum number of decrypted Initial packets accepted per flow.
 pub const MAX_QUIC_INITIAL_PACKETS: u8 = 4;
 
-pub(super) const MAX_INITIAL_PACKET_BYTES: usize = 4_096;
-pub(super) const MAX_CID_LEN: usize = 20;
-pub(super) const AEAD_TAG_LEN: usize = 16;
-pub(super) const HP_SAMPLE_LEN: usize = 16;
-pub(super) const HP_SAMPLE_OFFSET: usize = 4;
-pub(super) const BITMAP_WORDS: usize = MAX_QUIC_CRYPTO_BYTES / 64;
-pub(super) const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
+const MAX_INITIAL_PACKET_BYTES: usize = 4_096;
+const MAX_CID_LEN: usize = 20;
+const AEAD_TAG_LEN: usize = 16;
+const HP_SAMPLE_LEN: usize = 16;
+const HP_SAMPLE_OFFSET: usize = 4;
+const BITMAP_WORDS: usize = MAX_QUIC_CRYPTO_BYTES / 64;
+const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 
 /// Minimum length of a QUIC 1-RTT short-header packet carrying a full header-protection sample
 /// (`1` header byte + `0`-byte DCID + `4`-byte offset + `16`-byte sample).

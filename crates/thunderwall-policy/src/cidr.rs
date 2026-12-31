@@ -160,7 +160,7 @@ impl Cidr {
 
 /// Computes the network mask bytes for an IPv4 prefix length in `0..=32`.
 #[inline]
-pub(crate) const fn ipv4_mask(prefix_len: u8) -> [u8; 4] {
+const fn ipv4_mask(prefix_len: u8) -> [u8; 4] {
     if prefix_len == 0 {
         [0; 4]
     } else {
@@ -170,7 +170,7 @@ pub(crate) const fn ipv4_mask(prefix_len: u8) -> [u8; 4] {
 
 /// Computes the network mask bytes for an IPv6 prefix length in `0..=128`.
 #[inline]
-pub(crate) const fn ipv6_mask(prefix_len: u8) -> [u8; 16] {
+const fn ipv6_mask(prefix_len: u8) -> [u8; 16] {
     if prefix_len == 0 {
         [0; 16]
     } else {
@@ -180,7 +180,7 @@ pub(crate) const fn ipv6_mask(prefix_len: u8) -> [u8; 16] {
 
 /// Masks an IPv4 address according to `prefix_len` in `0..=32`.
 #[inline]
-pub(crate) const fn mask_ipv4(ip: [u8; 4], prefix_len: u8) -> [u8; 4] {
+pub const fn mask_ipv4(ip: [u8; 4], prefix_len: u8) -> [u8; 4] {
     if prefix_len == 0 {
         [0; 4]
     } else {
@@ -190,7 +190,7 @@ pub(crate) const fn mask_ipv4(ip: [u8; 4], prefix_len: u8) -> [u8; 4] {
 
 /// Masks an IPv6 address according to `prefix_len` in `0..=128`.
 #[inline]
-pub(crate) const fn mask_ipv6(ip: [u8; 16], prefix_len: u8) -> [u8; 16] {
+pub const fn mask_ipv6(ip: [u8; 16], prefix_len: u8) -> [u8; 16] {
     if prefix_len == 0 {
         [0; 16]
     } else {

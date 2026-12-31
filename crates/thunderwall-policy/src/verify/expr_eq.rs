@@ -5,17 +5,17 @@ use std::ops::Range;
 use crate::ir::{CompiledRule, ExprArena, ExprNode};
 use crate::parser::MAX_EXPR_DEPTH;
 
-pub(super) fn is_unconditional(rule: &CompiledRule, arena: &ExprArena) -> bool {
+pub fn is_unconditional(rule: &CompiledRule, arena: &ExprArena) -> bool {
     rule.root_expr
         .is_none_or(|root| arena.nodes[root as usize] == ExprNode::BoolLit(true))
 }
 
-pub(super) fn is_const_false(rule: &CompiledRule, arena: &ExprArena) -> bool {
+pub fn is_const_false(rule: &CompiledRule, arena: &ExprArena) -> bool {
     rule.root_expr
         .is_some_and(|root| arena.nodes[root as usize] == ExprNode::BoolLit(false))
 }
 
-pub(super) fn expr_covers(arena: &ExprArena, earlier: &CompiledRule, later: &CompiledRule) -> bool {
+pub fn expr_covers(arena: &ExprArena, earlier: &CompiledRule, later: &CompiledRule) -> bool {
     if is_unconditional(earlier, arena) {
         return true;
     }

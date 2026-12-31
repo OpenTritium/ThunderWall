@@ -10,19 +10,20 @@
 //! - Zero-copy parsers for `DNS`, `HTTP/1.1`, multi-record TLS `ClientHello` + `JA4`, QUIC v1/v2
 //!   Initial decryption, and outer `SSH` / `WireGuard` / `OpenVPN` headers
 
-pub mod crypto;
-pub mod dns_cache;
-pub mod fet;
+mod crypto;
+mod dns_cache;
+mod fet;
 pub mod flow;
 pub mod flow_slab;
 pub mod frag;
 pub mod hash;
-pub mod lru_map;
+mod lru_map;
 pub mod parsers;
-pub mod plugin;
+mod plugin;
 pub mod quic_cid;
 pub mod reasm;
-pub mod types;
+mod sha256;
+mod types;
 
 pub use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash, MonotonicNs, MonotonicSec};
 

@@ -11,6 +11,7 @@ use thunderwall_common::{
 use crate::RuleAction;
 use crate::RuleMode;
 use crate::cidr::Cidr;
+use crate::compiler::RuleSpec;
 use crate::index::PacketMeta;
 
 /// Static type of a policy field used for compile-time CEL type checking.
@@ -279,62 +280,60 @@ pub struct ExprArena {
     pub cidr_pool: Vec<Cidr>,
 }
 
-impl ExprArena {
-    pub(crate) fn push_node(&mut self, node: ExprNode) -> u32 {
-        let idx = u32::try_from(self.nodes.len()).expect("arena node count exceeds u32::MAX");
-        self.nodes.push(node);
-        idx
-    }
+pub fn push_node(arena: &mut ExprArena, node: ExprNode) -> u32 {
+    let idx = u32::try_from(arena.nodes.len()).expect("arena node count exceeds u32::MAX");
+    arena.nodes.push(node);
+    idx
+}
 
-    pub(crate) fn push_str(&mut self, value: &str) -> Range<usize> {
-        let start = self.str_pool.len();
-        self.str_pool.push_str(value);
-        let end = self.str_pool.len();
-        start..end
-    }
+pub fn push_str(arena: &mut ExprArena, value: &str) -> Range<usize> {
+    let start = arena.str_pool.len();
+    arena.str_pool.push_str(value);
+    let end = arena.str_pool.len();
+    start..end
+}
 
-    pub(crate) fn push_str_list(&mut self, values: &[String]) -> Range<usize> {
-        let start = self.str_items.len();
-        for value in values {
-            let slice = self.push_str(value);
-            self.str_items.push(slice);
-        }
-        start..self.str_items.len()
+pub fn push_str_list(arena: &mut ExprArena, values: &[String]) -> Range<usize> {
+    let start = arena.str_items.len();
+    for value in values {
+        let slice = push_str(arena, value);
+        arena.str_items.push(slice);
     }
+    start..arena.str_items.len()
+}
 
-    pub(crate) fn push_u64_list(&mut self, values: &[u64]) -> Range<usize> {
-        let start = self.u64_pool.len();
-        self.u64_pool.extend_from_slice(values);
-        start..self.u64_pool.len()
-    }
+pub fn push_u64_list(arena: &mut ExprArena, values: &[u64]) -> Range<usize> {
+    let start = arena.u64_pool.len();
+    arena.u64_pool.extend_from_slice(values);
+    start..arena.u64_pool.len()
+}
 
-    pub(crate) fn push_cidr_list(&mut self, values: &[Cidr]) -> Range<usize> {
-        let start = self.cidr_pool.len();
-        self.cidr_pool.extend_from_slice(values);
-        start..self.cidr_pool.len()
-    }
+pub fn push_cidr_list(arena: &mut ExprArena, values: &[Cidr]) -> Range<usize> {
+    let start = arena.cidr_pool.len();
+    arena.cidr_pool.extend_from_slice(values);
+    start..arena.cidr_pool.len()
+}
 
-    pub(crate) fn checkpoint(&self) -> ArenaCheckpoint {
-        ArenaCheckpoint {
-            nodes: self.nodes.len(),
-            u64_pool: self.u64_pool.len(),
-            str_pool: self.str_pool.len(),
-            str_items: self.str_items.len(),
-            cidr_pool: self.cidr_pool.len(),
-        }
-    }
-
-    pub(crate) fn restore(&mut self, cp: ArenaCheckpoint) {
-        self.nodes.truncate(cp.nodes);
-        self.u64_pool.truncate(cp.u64_pool);
-        self.str_pool.truncate(cp.str_pool);
-        self.str_items.truncate(cp.str_items);
-        self.cidr_pool.truncate(cp.cidr_pool);
+pub fn checkpoint(arena: &ExprArena) -> ArenaCheckpoint {
+    ArenaCheckpoint {
+        nodes: arena.nodes.len(),
+        u64_pool: arena.u64_pool.len(),
+        str_pool: arena.str_pool.len(),
+        str_items: arena.str_items.len(),
+        cidr_pool: arena.cidr_pool.len(),
     }
 }
 
+pub fn restore(arena: &mut ExprArena, cp: ArenaCheckpoint) {
+    arena.nodes.truncate(cp.nodes);
+    arena.u64_pool.truncate(cp.u64_pool);
+    arena.str_pool.truncate(cp.str_pool);
+    arena.str_items.truncate(cp.str_items);
+    arena.cidr_pool.truncate(cp.cidr_pool);
+}
+
 #[derive(Clone, Copy)]
-pub(crate) struct ArenaCheckpoint {
+pub struct ArenaCheckpoint {
     nodes: usize,
     u64_pool: usize,
     str_pool: usize,
@@ -354,39 +353,78 @@ pub struct CompiledRule {
     pub root_expr: Option<u32>,
     pub max_packets: u32,
     pub max_bytes: u32,
-    pub(crate) src_cidrs: Vec<Cidr>,
-    pub(crate) dst_cidrs: Vec<Cidr>,
-    pub(crate) ip_protos: Vec<u8>,
-    pub(crate) dst_ports: Vec<(u16, u16)>,
+    src_cidrs: Vec<Cidr>,
+    dst_cidrs: Vec<Cidr>,
+    ip_protos: Vec<u8>,
+    dst_ports: Vec<(u16, u16)>,
 }
 
-impl CompiledRule {
-    /// Naive linear L3/L4 predicate matching used exclusively by `eval_linear_reference`.
-    pub(crate) fn matches_l3_l4(&self, meta: &PacketMeta) -> bool {
-        let proto_ok = self.ip_protos.is_empty() || self.ip_protos.contains(&meta.ip_proto);
-        if !proto_ok {
-            return false;
-        }
-        let port_ok = self.dst_ports.is_empty()
-            || self
-                .dst_ports
-                .iter()
-                .any(|&(start, end)| meta.dst_port >= start && meta.dst_port <= end);
-        if !port_ok {
-            return false;
-        }
-        let src_ok = self.src_cidrs.is_empty()
-            || self
-                .src_cidrs
-                .iter()
-                .any(|cidr| cidr.matches(&meta.src_ip, meta.ip_version));
-        if !src_ok {
-            return false;
-        }
-        self.dst_cidrs.is_empty()
-            || self
-                .dst_cidrs
-                .iter()
-                .any(|cidr| cidr.matches(&meta.dst_ip, meta.ip_version))
+pub fn new_compiled_rule(
+    index: usize,
+    spec: &RuleSpec,
+    needed_facts: u32,
+    root_expr: Option<u32>,
+    src_cidrs: Vec<Cidr>,
+    dst_cidrs: Vec<Cidr>,
+) -> CompiledRule {
+    CompiledRule {
+        index,
+        priority: spec.priority,
+        id: spec.id.clone(),
+        action: spec.action,
+        mode: spec.mode,
+        needed_facts,
+        root_expr,
+        max_packets: spec.max_packets,
+        max_bytes: spec.max_bytes,
+        src_cidrs,
+        dst_cidrs,
+        ip_protos: spec.ip_protos.clone(),
+        dst_ports: spec.dst_ports.clone(),
     }
+}
+
+pub fn rule_src_cidrs(rule: &CompiledRule) -> &[Cidr] {
+    &rule.src_cidrs
+}
+
+pub fn rule_dst_cidrs(rule: &CompiledRule) -> &[Cidr] {
+    &rule.dst_cidrs
+}
+
+pub fn rule_ip_protos(rule: &CompiledRule) -> &[u8] {
+    &rule.ip_protos
+}
+
+pub fn rule_dst_ports(rule: &CompiledRule) -> &[(u16, u16)] {
+    &rule.dst_ports
+}
+
+/// Naive linear L3/L4 predicate matching used exclusively by `eval_linear_reference`.
+pub fn rule_matches_l3_l4(rule: &CompiledRule, meta: &PacketMeta) -> bool {
+    let proto_ok = rule.ip_protos.is_empty() || rule.ip_protos.contains(&meta.ip_proto);
+    if !proto_ok {
+        return false;
+    }
+    let port_ok = rule.dst_ports.is_empty()
+        || rule
+            .dst_ports
+            .iter()
+            .any(|&(start, end)| meta.dst_port >= start && meta.dst_port <= end);
+    if !port_ok {
+        return false;
+    }
+    let src_ok = rule.src_cidrs.is_empty()
+        || rule
+            .src_cidrs
+            .iter()
+            .any(|cidr| cidr.matches(&meta.src_ip, meta.ip_version));
+    if !src_ok {
+        return false;
+    }
+    rule.dst_cidrs.is_empty()
+        || rule
+            .dst_cidrs
+            .iter()
+            .any(|cidr| cidr.matches(&meta.dst_ip, meta.ip_version))
 }

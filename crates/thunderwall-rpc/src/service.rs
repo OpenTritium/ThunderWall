@@ -22,14 +22,17 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
 use crate::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use crate::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
-use crate::state::EngineState;
+use crate::state::{
+    EngineState, apply_rule_set, engine_status, patch_data_set, subscribe_events,
+    upsert_flow_override,
+};
 use crate::{
     Action, ApplyReceipt, DataSetDelta, EngineStatus, FirewallControl, FirewallTelemetry,
     FlowEvent, FlowEventBatch, FlowKey, FlowOverrideRequest, OverrideReceipt, PatchReceipt, Rule,
     RuleMode, RuleSetSnapshot, StatusRequest, TelemetrySubscribe,
 };
 
-pub(crate) fn canonical_override_target_key(target: Option<&OverrideTarget>) -> String {
+pub fn canonical_override_target_key(target: Option<&OverrideTarget>) -> String {
     match target {
         None => String::new(),
         Some(OverrideTarget::Ip(raw)) => match raw.parse::<IpAddr>() {
@@ -77,7 +80,7 @@ pub(crate) fn canonical_override_target_key(target: Option<&OverrideTarget>) -> 
     }
 }
 
-pub(crate) fn convert_rules(rules: &[Rule]) -> Result<Vec<RuleSpec>, String> {
+pub fn convert_rules(rules: &[Rule]) -> Result<Vec<RuleSpec>, String> {
     let mut specs = Vec::with_capacity(rules.len());
     for (rule_idx, rule) in rules.iter().enumerate() {
         if rule.id.trim().is_empty() {
@@ -174,7 +177,7 @@ pub(crate) fn convert_rules(rules: &[Rule]) -> Result<Vec<RuleSpec>, String> {
     Ok(specs)
 }
 
-pub(crate) fn validate_override_target(target: Option<&OverrideTarget>) -> Result<(), String> {
+pub fn validate_override_target(target: Option<&OverrideTarget>) -> Result<(), String> {
     match target {
         None => Err("target must be specified".to_owned()),
         Some(OverrideTarget::Ip(ip)) => ip
@@ -188,7 +191,7 @@ pub(crate) fn validate_override_target(target: Option<&OverrideTarget>) -> Resul
     }
 }
 
-pub(crate) fn validate_flow_key(flow: &FlowKey) -> Result<(), String> {
+pub fn validate_flow_key(flow: &FlowKey) -> Result<(), String> {
     if flow.src_ip.len() != 4 && flow.src_ip.len() != 16 {
         return Err(format!(
             "flow.src_ip must be 4 or 16 bytes, got {}",
@@ -438,7 +441,7 @@ impl FirewallControl for ThunderwallRpcService {
             .map(|()| (Arc::clone(&self.state), request.to_owned_message()));
         async move {
             let (state, req) = prepared?;
-            run_control_op(move || state.apply_rule_set(req)).await
+            run_control_op(move || apply_rule_set(&state, req)).await
         }
     }
 
@@ -452,7 +455,7 @@ impl FirewallControl for ThunderwallRpcService {
             .map(|()| (Arc::clone(&self.state), request.to_owned_message()));
         async move {
             let (state, req) = prepared?;
-            run_control_op(move || state.patch_data_set(req)).await
+            run_control_op(move || patch_data_set(&state, req)).await
         }
     }
 
@@ -466,7 +469,7 @@ impl FirewallControl for ThunderwallRpcService {
             .map(|()| (Arc::clone(&self.state), request.to_owned_message()));
         async move {
             let (state, req) = prepared?;
-            run_control_op(move || state.upsert_flow_override(&req)).await
+            run_control_op(move || upsert_flow_override(&state, &req)).await
         }
     }
 
@@ -477,7 +480,7 @@ impl FirewallControl for ThunderwallRpcService {
     ) -> impl Future<Output = ServiceResult<EngineStatus>> + Send {
         let result = self
             .check_auth(&ctx, ControlMethod::GetEngineStatus)
-            .map(|()| Response::new(self.state.engine_status()));
+            .map(|()| Response::new(engine_status(&self.state)));
         std::future::ready(result)
     }
 }
@@ -494,7 +497,7 @@ impl FirewallTelemetry for ThunderwallRpcService {
             .map(|()| {
                 let sub = request.to_owned_message();
                 let filter = SubscriptionFilter::from_request(&sub);
-                let rx = self.state.subscribe_events();
+                let rx = subscribe_events(&self.state);
                 let stream: ServiceStream<FlowEventBatch> =
                     Box::pin(EventBatchStream::new(rx, filter, sub.max_batch_size));
                 Response::new(stream)

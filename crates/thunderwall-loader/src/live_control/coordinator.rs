@@ -79,7 +79,7 @@ impl Core0ControlCtx<'_> {
         if evict_existing {
             let mut evict_ops =
                 EbpfEvictOps::new(self.allow_map, self.block_map, self.syscall_prog)
-                    .with_flow_stats(&mut self.maps.flow_stats);
+                    .with_flow_stats(super::maps::flow_stats_mut(self.maps));
             run_eviction_scan_with_datasets(
                 self.evict_policy,
                 datasets,
@@ -386,7 +386,7 @@ impl Core0ControlCtx<'_> {
         now_sec: u32,
     ) -> u64 {
         let mut evict_ops = EbpfEvictOps::new(self.allow_map, self.block_map, self.syscall_prog)
-            .with_flow_stats(&mut self.maps.flow_stats);
+            .with_flow_stats(super::maps::flow_stats_mut(self.maps));
         match kind {
             DataSetPatchKind::Domain { .. } | DataSetPatchKind::Ja4 { .. } => {
                 run_eviction_scan_with_datasets(

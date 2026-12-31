@@ -5,7 +5,7 @@ use thunderwall_io::parse::IP_PROTO_TCP;
 
 use crate::rst_inject::RstMetaCache;
 
-use super::core::{observe_rst_if_enabled, parse_trace_packets_flag};
+use super::shared::{observe_rst_if_enabled, parse_trace_packets_flag};
 
 fn build_valid_tcp_v4_frame() -> Vec<u8> {
     let src_ip = [10, 0, 0, 1];

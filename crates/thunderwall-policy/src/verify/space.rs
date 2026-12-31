@@ -5,19 +5,19 @@ use std::collections::BTreeSet;
 
 use crate::cidr::Cidr;
 use crate::compiler::PolicySnapshot;
-use crate::ir::CompiledRule;
+use crate::ir::{CompiledRule, rule_dst_cidrs, rule_dst_ports, rule_ip_protos, rule_src_cidrs};
 use crate::{RuleAction, RuleMode};
 
 use super::expr_eq::is_unconditional;
 use super::{InvariantExpectation, InvariantResult, MAX_VERIFICATION_CELLS, PolicyCounterexample};
 
-pub(super) enum CoverOutcome {
+pub enum CoverOutcome {
     Covered(BTreeSet<usize>),
     Uncovered,
     BudgetExceeded,
 }
 
-pub(super) trait IpSpaceAddr: Ord + Copy {
+pub trait IpSpaceAddr: Ord + Copy {
     const IP_VERSION: u8;
     const ZERO: Self;
     const MAX: Self;
@@ -84,18 +84,18 @@ impl IpSpaceAddr for u128 {
 }
 
 #[derive(Clone)]
-pub(super) struct RuleSpace<A: IpSpaceAddr> {
-    pub(super) rule_idx: usize,
-    pub(super) src: Vec<(A, A)>,
-    pub(super) dst: Vec<(A, A)>,
-    pub(super) protos: [u64; 4],
-    pub(super) ports: Vec<(u16, u16)>,
+pub struct RuleSpace<A: IpSpaceAddr> {
+    pub rule_idx: usize,
+    pub src: Vec<(A, A)>,
+    pub dst: Vec<(A, A)>,
+    pub protos: [u64; 4],
+    pub ports: Vec<(u16, u16)>,
 }
 
 impl<A: IpSpaceAddr> RuleSpace<A> {
-    pub(super) fn from_rule(rule: &CompiledRule) -> Option<Self> {
-        let src = cidrs_to_ranges(&rule.src_cidrs);
-        let dst = cidrs_to_ranges(&rule.dst_cidrs);
+    pub fn from_rule(rule: &CompiledRule) -> Option<Self> {
+        let src = cidrs_to_ranges(rule_src_cidrs(rule));
+        let dst = cidrs_to_ranges(rule_dst_cidrs(rule));
         if src.is_empty() || dst.is_empty() {
             return None;
         }
@@ -103,12 +103,12 @@ impl<A: IpSpaceAddr> RuleSpace<A> {
             rule_idx: rule.index,
             src,
             dst,
-            protos: protos_to_mask(&rule.ip_protos),
-            ports: ports_to_ranges(&rule.dst_ports),
+            protos: protos_to_mask(rule_ip_protos(rule)),
+            ports: ports_to_ranges(rule_dst_ports(rule)),
         })
     }
 
-    pub(super) fn intersects(&self, other: &Self) -> bool {
+    pub fn intersects(&self, other: &Self) -> bool {
         mask_intersects(self.protos, other.protos)
             && ranges_intersect(&self.ports, &other.ports)
             && ranges_intersect(&self.src, &other.src)
@@ -123,7 +123,7 @@ impl<A: IpSpaceAddr> RuleSpace<A> {
     }
 }
 
-pub(super) fn check_covered<A: IpSpaceAddr>(
+pub fn check_covered<A: IpSpaceAddr>(
     target: &RuleSpace<A>,
     earlier: &[&RuleSpace<A>],
     cells_checked: &mut usize,
@@ -168,8 +168,8 @@ fn check_cell_invariant(
     expectation: InvariantExpectation,
 ) -> Option<(Option<String>, bool)> {
     for rule_idx in matching_indices {
-        let rule = &snapshot.rules[rule_idx];
-        let uncond = is_unconditional(rule, &snapshot.arena);
+        let rule = &snapshot.rules()[rule_idx];
+        let uncond = is_unconditional(rule, snapshot.arena());
         let drops = rule.mode == RuleMode::Enforce && rule.action == RuleAction::Drop;
         match expectation {
             InvariantExpectation::MustDrop => {
@@ -191,8 +191,8 @@ fn check_cell_invariant(
         }
     }
     let default_safe = match expectation {
-        InvariantExpectation::MustDrop => snapshot.default_action == RuleAction::Drop,
-        InvariantExpectation::MustAllow => snapshot.default_action != RuleAction::Drop,
+        InvariantExpectation::MustDrop => snapshot.default_action() == RuleAction::Drop,
+        InvariantExpectation::MustAllow => snapshot.default_action() != RuleAction::Drop,
     };
     if default_safe {
         None
@@ -201,7 +201,7 @@ fn check_cell_invariant(
     }
 }
 
-pub(super) fn verify_invariant_space<A: IpSpaceAddr>(
+pub fn verify_invariant_space<A: IpSpaceAddr>(
     snapshot: &PolicySnapshot,
     target: &RuleSpace<A>,
     matching: &[RuleSpace<A>],
@@ -252,7 +252,7 @@ pub(super) fn verify_invariant_space<A: IpSpaceAddr>(
     InvariantResult::Proven
 }
 
-pub(super) fn cidrs_to_ranges<A: IpSpaceAddr>(cidrs: &[Cidr]) -> Vec<(A, A)> {
+pub fn cidrs_to_ranges<A: IpSpaceAddr>(cidrs: &[Cidr]) -> Vec<(A, A)> {
     if cidrs.is_empty() {
         return vec![(A::ZERO, A::MAX)];
     }
@@ -260,7 +260,7 @@ pub(super) fn cidrs_to_ranges<A: IpSpaceAddr>(cidrs: &[Cidr]) -> Vec<(A, A)> {
     merge_ranges(raw, A::checked_next)
 }
 
-pub(super) fn ports_to_ranges(ports: &[(u16, u16)]) -> Vec<(u16, u16)> {
+pub fn ports_to_ranges(ports: &[(u16, u16)]) -> Vec<(u16, u16)> {
     if ports.is_empty() {
         return vec![(0, u16::MAX)];
     }
@@ -330,7 +330,7 @@ fn atomic_reps<T: Ord + Copy>(
     reps
 }
 
-pub(super) fn protos_to_mask(protos: &[u8]) -> [u64; 4] {
+pub fn protos_to_mask(protos: &[u8]) -> [u64; 4] {
     if protos.is_empty() {
         return [u64::MAX; 4];
     }

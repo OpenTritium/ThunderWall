@@ -37,10 +37,7 @@ use crate::daemon_common::{
     COORDINATOR_SLEEP, NftTableGuard, WATCH_POLL_INTERVAL, WorkerShutdownGuard, load_cold_start_lkg,
 };
 
-pub(crate) fn build_nft_render_config(
-    cfg: &Config,
-    allow_gen: u32,
-) -> Result<NftRenderConfig, String> {
+pub fn build_nft_render_config(cfg: &Config, allow_gen: u32) -> Result<NftRenderConfig, String> {
     let mode = match cfg.mode {
         DeployMode::Host => NftMode::Host {
             iface: cfg.iface.clone(),
@@ -347,7 +344,7 @@ fn init_nfq_reloader(
     }
 }
 
-pub(crate) fn run_nfqueue_daemon(
+pub fn run_nfqueue_daemon(
     #[cfg(feature = "rpc")] cfg: &mut Config,
     #[cfg(not(feature = "rpc"))] cfg: &Config,
     shutdown: &Arc<AtomicBool>,

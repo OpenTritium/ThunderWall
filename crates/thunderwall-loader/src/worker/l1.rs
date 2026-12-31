@@ -15,7 +15,7 @@ use crate::frag_bridge::{
 };
 use crate::rst_inject::{RstFlowMeta, build_tcp_rst_pair};
 
-use super::core::{DirectSocketRstEmitter, WorkerCore};
+use super::shared::{DirectSocketRstEmitter, WorkerCore};
 use super::{FragJob, L1WorkerParams, WorkerControlMsg, WorkerCounters};
 
 const FILL_TARGET: usize = 128;
@@ -107,7 +107,7 @@ fn inject_single_frame(sock_tx: &mut AfXdpSocket, pool: &mut FramePool, frame: &
     }
 }
 
-pub(super) fn emit_rst_pair_direct(
+pub fn emit_rst_pair_direct(
     meta: &RstFlowMeta,
     sock_a: &mut AfXdpSocket,
     sock_b: &mut AfXdpSocket,
@@ -381,7 +381,7 @@ fn drain_tx_inject_jobs(core: &mut WorkerCore, params: &mut L1WorkerParams) -> u
     work
 }
 
-pub(super) fn run_l1_worker(
+pub fn run_l1_worker(
     mut params: L1WorkerParams,
     ctrl_rx: &mpsc::Receiver<WorkerControlMsg>,
     counters: &WorkerCounters,

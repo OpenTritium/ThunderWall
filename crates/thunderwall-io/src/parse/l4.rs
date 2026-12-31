@@ -8,21 +8,21 @@ use super::{
     NORM_TCP_RESERVED_BITS, ParseError, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, TCP_URG,
 };
 
-pub(super) struct L4Info<'a> {
-    pub(super) src_port: u16,
-    pub(super) dst_port: u16,
-    pub(super) tcp_flags: u8,
-    pub(super) tcp_window: u16,
-    pub(super) tcp_options: &'a [u8],
-    pub(super) seq: u32,
-    pub(super) ack: u32,
-    pub(super) syn_with_payload: bool,
-    pub(super) csum_valid: bool,
-    pub(super) norm_flags: u16,
-    pub(super) l4_payload: &'a [u8],
+pub struct L4Info<'a> {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub tcp_flags: u8,
+    pub tcp_window: u16,
+    pub tcp_options: &'a [u8],
+    pub seq: u32,
+    pub ack: u32,
+    pub syn_with_payload: bool,
+    pub csum_valid: bool,
+    pub norm_flags: u16,
+    pub l4_payload: &'a [u8],
 }
 
-pub(super) fn parse_l4<'a>(
+pub fn parse_l4<'a>(
     proto: u8,
     payload: &'a [u8],
     addrs: &IpAddrPair,

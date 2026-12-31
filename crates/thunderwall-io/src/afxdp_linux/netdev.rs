@@ -26,7 +26,7 @@ const _: () = assert!(
     "IFF_PROMISC must fit in libc::c_short"
 );
 
-pub(super) fn promisc_transition(orig_flags: libc::c_short, enable: bool) -> (libc::c_short, bool) {
+pub fn promisc_transition(orig_flags: libc::c_short, enable: bool) -> (libc::c_short, bool) {
     let promisc_bit = libc::IFF_PROMISC as libc::c_short;
     let is_set = (orig_flags & promisc_bit) != 0;
     if enable {
@@ -42,7 +42,7 @@ pub(super) fn promisc_transition(orig_flags: libc::c_short, enable: bool) -> (li
     }
 }
 
-pub(super) fn validate_iface_name(iface: &str) -> io::Result<CString> {
+pub fn validate_iface_name(iface: &str) -> io::Result<CString> {
     if iface.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

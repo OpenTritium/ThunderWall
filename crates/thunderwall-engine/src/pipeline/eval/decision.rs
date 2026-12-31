@@ -22,7 +22,7 @@ use crate::pipeline::fact_view::{LiveFactView, copy_tls_fields_to_view};
 use crate::pipeline::quic::{QuicEvalMeta, capture_client_initial_meta};
 use crate::pipeline::types::{EvalResult, FlowDecision};
 
-pub(super) fn init_eval_view<'a, 'd>(
+pub fn init_eval_view<'a, 'd>(
     datasets: &'d LiveDataSetStore,
     pkt: &ParsedIp<'_>,
     spec: EvalSpec<'a>,
@@ -176,7 +176,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         }
     }
 
-    pub(super) fn apply_datasets_and_eager_tls(
+    pub fn apply_datasets_and_eager_tls(
         &mut self,
         eager_tls_fingerprints: bool,
         view: &mut LiveFactView<'a, '_>,
@@ -323,7 +323,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         }
     }
 
-    pub(super) fn finish(
+    pub fn finish(
         self,
         policy: &PolicySnapshot,
         eager_fet_telemetry: bool,

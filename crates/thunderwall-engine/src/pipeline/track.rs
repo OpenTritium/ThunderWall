@@ -28,141 +28,340 @@ enum Stage2Slot {
     Exhausted(FlowDecision),
 }
 
-impl InspectionPipeline {
-    pub(super) fn track_other(
-        &mut self,
-        pkt: &ParsedIp<'_>,
-        meta: &PacketMeta,
-        now_sec: MonotonicSec,
-        report: &mut PipelineReport,
-    ) -> TrackOutcome {
-        let mut ctx = eval_ctx!(self, now_sec);
-        let decision = match evaluate_packet(
-            &mut ctx,
-            pkt,
-            meta,
-            EvalInput::OtherL3 {
-                payload: pkt.l4_payload,
-            },
-            report,
-        ) {
-            EvalResult::Decided { decision, .. } => {
-                report.decisions.push(decision);
-                Some(decision)
-            }
-            EvalResult::Pending { .. } => None,
-        };
-        TrackOutcome {
+pub fn track_other(
+    pipeline: &mut InspectionPipeline,
+    pkt: &ParsedIp<'_>,
+    meta: &PacketMeta,
+    now_sec: MonotonicSec,
+    report: &mut PipelineReport,
+) -> TrackOutcome {
+    let mut ctx = eval_ctx!(pipeline, now_sec);
+    let decision = match evaluate_packet(
+        &mut ctx,
+        pkt,
+        meta,
+        EvalInput::OtherL3 {
+            payload: pkt.l4_payload,
+        },
+        report,
+    ) {
+        EvalResult::Decided { decision, .. } => {
+            report.decisions.push(decision);
+            Some(decision)
+        }
+        EvalResult::Pending { .. } => None,
+    };
+    TrackOutcome {
+        decision,
+        ..TrackOutcome::none()
+    }
+}
+
+pub fn track_udp(
+    pipeline: &mut InspectionPipeline,
+    pkt: &ParsedIp<'_>,
+    meta: &PacketMeta,
+    cur_tunnel_hash: u64,
+    now_sec: MonotonicSec,
+    report: &mut PipelineReport,
+) -> TrackOutcome {
+    if pkt.dst_port == 53 || pkt.src_port == 53 {
+        let decision = pipeline.process_udp_dns(pkt, meta, now_sec, report);
+        return TrackOutcome {
             decision,
             ..TrackOutcome::none()
-        }
+        };
     }
 
-    pub(super) fn track_udp(
-        &mut self,
-        pkt: &ParsedIp<'_>,
-        meta: &PacketMeta,
-        cur_tunnel_hash: u64,
-        now_sec: MonotonicSec,
-        report: &mut PipelineReport,
-    ) -> TrackOutcome {
-        if pkt.dst_port == 53 || pkt.src_port == 53 {
-            let decision = self.process_udp_dns(pkt, meta, now_sec, report);
+    if let Some(flow_idx) = pipeline.flows.index_of(&pkt.flow_key) {
+        pipeline.flows.touch(flow_idx, now_sec);
+        let flags = FlowFlags::from_raw(
+            pipeline
+                .flows
+                .get_by_idx(flow_idx)
+                .expect("indexed flow slot must remain live")
+                .hot
+                .flags,
+        );
+        if flags.is_allow_pending() {
             return TrackOutcome {
-                decision,
+                confirmed_allow: pipeline.try_confirm_pending_quic_allow(flow_idx, pkt, now_sec),
                 ..TrackOutcome::none()
             };
         }
-
-        if let Some(flow_idx) = self.flows.index_of(&pkt.flow_key) {
-            self.flows.touch(flow_idx, now_sec);
-            let flags = FlowFlags::from_raw(
-                self.flows
-                    .get_by_idx(flow_idx)
-                    .expect("indexed flow slot must remain live")
-                    .hot
-                    .flags,
-            );
-            if flags.is_allow_pending() {
-                return TrackOutcome {
-                    confirmed_allow: self.try_confirm_pending_quic_allow(flow_idx, pkt, now_sec),
-                    ..TrackOutcome::none()
-                };
-            }
-            if flags.is_decided() {
-                return TrackOutcome::none();
-            }
-        }
-
-        let short_hdr = is_quic_short_header(pkt.l4_payload);
-        let migrated_entry = if short_hdr && pkt.tunnel.depth == 0 {
-            self.quic_cids.lookup_short_header(
-                meta.dst_ip,
-                meta.dst_port,
-                meta.ip_version,
-                pkt.l4_payload,
-                now_sec,
-            )
-        } else {
-            None
-        };
-
-        let mut quic_ctx = UdpQuicCtx {
-            flows: &mut self.flows,
-            pending_allows: &mut self.pending_allows,
-            flow_ja4t: &mut self.flow_ja4t,
-            flow_tunnel_hash: &mut self.flow_tunnel_hash,
-            quic_cids: &mut self.quic_cids,
-            meta: *meta,
-            tunnel_depth: pkt.tunnel.depth,
-            initiator_is_forward: pkt.is_forward,
-            cur_tunnel_hash,
-            stage2: &mut self.stage2,
-            stage2_owner: &mut self.stage2_owner,
-            stage2_alloc_sec: &mut self.stage2_alloc_sec,
-            reasm: &mut self.reasm,
-            reasm_streams: &mut self.reasm_streams,
-            quic_reasms: &mut self.quic_reasms,
-            quic_active: &mut self.quic_active,
-            evicted_slots: [None; 2],
-            evicted_len: 0,
-        };
-        let mut ctx = eval_ctx!(self, now_sec);
-        let eval = evaluate_packet(
-            &mut ctx,
-            pkt,
-            meta,
-            EvalInput::UdpQuic {
-                payload: pkt.l4_payload,
-                quic_ctx: &mut quic_ctx,
-                is_short_header: short_hdr,
-                migrated: migrated_entry.as_ref(),
-            },
-            report,
-        );
-        let stateless_drop = quic_ctx.apply_eval(pkt.flow_key, now_sec, &eval, report);
-        let evicted_slots = quic_ctx.evicted_slots;
-        let evicted_len = quic_ctx.evicted_len;
-        if let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() {
-            for slot in evicted_slots.into_iter().take(evicted_len).flatten() {
-                dispatcher.reset_flow(slot.as_usize());
-            }
-        }
-        let (decision, held_0rtt) = match eval {
-            EvalResult::Decided { decision, .. } => {
-                report.decisions.push(decision);
-                (Some(decision), false)
-            }
-            EvalResult::Pending { held_0rtt, .. } => (None, held_0rtt),
-        };
-        TrackOutcome {
-            confirmed_allow: None,
-            decision,
-            stateless_drop,
-            held_0rtt,
+        if flags.is_decided() {
+            return TrackOutcome::none();
         }
     }
 
+    let short_hdr = is_quic_short_header(pkt.l4_payload);
+    let migrated_entry = if short_hdr && pkt.tunnel.depth == 0 {
+        pipeline.quic_cids.lookup_short_header(
+            meta.dst_ip,
+            meta.dst_port,
+            meta.ip_version,
+            pkt.l4_payload,
+            now_sec,
+        )
+    } else {
+        None
+    };
+
+    let mut quic_ctx = UdpQuicCtx {
+        flows: &mut pipeline.flows,
+        pending_allows: &mut pipeline.pending_allows,
+        flow_ja4t: &mut pipeline.flow_ja4t,
+        flow_tunnel_hash: &mut pipeline.flow_tunnel_hash,
+        quic_cids: &mut pipeline.quic_cids,
+        meta: *meta,
+        tunnel_depth: pkt.tunnel.depth,
+        initiator_is_forward: pkt.is_forward,
+        cur_tunnel_hash,
+        stage2: &mut pipeline.stage2,
+        stage2_owner: &mut pipeline.stage2_owner,
+        stage2_alloc_sec: &mut pipeline.stage2_alloc_sec,
+        reasm: &mut pipeline.reasm,
+        reasm_streams: &mut pipeline.reasm_streams,
+        quic_reasms: &mut pipeline.quic_reasms,
+        quic_active: &mut pipeline.quic_active,
+        evicted_slots: [None; 2],
+        evicted_len: 0,
+    };
+    let mut ctx = eval_ctx!(pipeline, now_sec);
+    let eval = evaluate_packet(
+        &mut ctx,
+        pkt,
+        meta,
+        EvalInput::UdpQuic {
+            payload: pkt.l4_payload,
+            quic_ctx: &mut quic_ctx,
+            is_short_header: short_hdr,
+            migrated: migrated_entry.as_ref(),
+        },
+        report,
+    );
+    let stateless_drop = quic_ctx.apply_eval(pkt.flow_key, now_sec, &eval, report);
+    let evicted_slots = quic_ctx.evicted_slots;
+    let evicted_len = quic_ctx.evicted_len;
+    if let Some(dispatcher) = pipeline.plugin_dispatcher.as_deref_mut() {
+        for slot in evicted_slots.into_iter().take(evicted_len).flatten() {
+            dispatcher.reset_flow(slot.as_usize());
+        }
+    }
+    let (decision, held_0rtt) = match eval {
+        EvalResult::Decided { decision, .. } => {
+            report.decisions.push(decision);
+            (Some(decision), false)
+        }
+        EvalResult::Pending { held_0rtt, .. } => (None, held_0rtt),
+    };
+    TrackOutcome {
+        confirmed_allow: None,
+        decision,
+        stateless_drop,
+        held_0rtt,
+    }
+}
+
+#[expect(clippy::too_many_lines)]
+pub fn track_tcp(
+    pipeline: &mut InspectionPipeline,
+    pkt: &ParsedIp<'_>,
+    meta: &PacketMeta,
+    cur_tunnel_hash: u64,
+    now_sec: MonotonicSec,
+    report: &mut PipelineReport,
+) -> TrackOutcome {
+    let is_pure_syn = (pkt.tcp_flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN;
+    let wants_ja4t = (pipeline.policy.all_needed_facts() & FACT_JA4T) != 0;
+
+    if pkt.l4_payload.is_empty() {
+        // Empty ACKs may confirm an already-tracked pending ALLOW flow, but unknown empty
+        // segments (e.g., bare SYNs) must not allocate or evict FlowSlab entries unless the
+        // active policy references FACT_JA4T.
+        let is_pending_allow = pipeline
+            .flows
+            .get(&pkt.flow_key)
+            .is_some_and(|e| FlowFlags::from_raw(e.hot.flags).is_allow_pending());
+        if !is_pending_allow {
+            if !is_pure_syn || !wants_ja4t {
+                if is_pure_syn
+                    && !wants_ja4t
+                    && pipeline.policy.default_action() == RuleAction::Drop
+                {
+                    return pipeline.eval_syn_default_deny(pkt, meta, now_sec, report);
+                }
+                return TrackOutcome::none();
+            }
+            let ja4t = parse_ja4t(pkt.tcp_flags, pkt.tcp_window, pkt.tcp_options);
+            let (flow_idx, evicted) = pipeline.flows.insert_or_evict(pkt.flow_key, now_sec);
+            if let Some(evicted) = evicted {
+                report.flow_evictions += 1;
+                pipeline.cleanup_evicted_flow(flow_idx, evicted);
+            }
+            let existing_flags = FlowFlags::from_raw(
+                pipeline
+                    .flows
+                    .get_by_idx(flow_idx)
+                    .expect("inserted flow slot must be live")
+                    .hot
+                    .flags,
+            );
+            if existing_flags.is_empty() && pipeline.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
+                pipeline.flow_tunnel_hash[flow_idx.as_usize()] = cur_tunnel_hash;
+            }
+            if existing_flags.is_allow_pending() {
+                return TrackOutcome {
+                    confirmed_allow: pipeline.try_confirm_pending_allow(flow_idx, pkt),
+                    ..TrackOutcome::none()
+                };
+            }
+            if existing_flags.is_decided() {
+                return TrackOutcome::none();
+            }
+            pipeline.flow_ja4t[flow_idx.as_usize()] = ja4t;
+            if let Some(entry) = pipeline.flows.get_by_idx_mut(flow_idx) {
+                entry.meta.ja4t_hash = ja4t.map_or(0, |j| j.hash);
+            }
+            let mut ctx = eval_ctx!(pipeline, now_sec);
+            let outcome = evaluate_packet(
+                &mut ctx,
+                pkt,
+                meta,
+                EvalInput::TcpNoPayload {
+                    flow_slot: Some(flow_idx.as_usize()),
+                    ja4t,
+                },
+                report,
+            );
+            if let EvalResult::Decided { decision, .. } = outcome {
+                report.decisions.push(decision);
+                pipeline.apply_tcp_decision(flow_idx, pkt, &decision);
+                return TrackOutcome {
+                    decision: Some(decision),
+                    ..TrackOutcome::none()
+                };
+            }
+            return TrackOutcome::none();
+        }
+    }
+
+    let (flow_idx, evicted) = pipeline.flows.insert_or_evict(pkt.flow_key, now_sec);
+    if let Some(evicted) = evicted {
+        report.flow_evictions += 1;
+        pipeline.cleanup_evicted_flow(flow_idx, evicted);
+    }
+
+    let (existing_flags, existing_stage2_idx) = {
+        let existing = pipeline
+            .flows
+            .get_by_idx(flow_idx)
+            .expect("inserted flow slot must be live");
+        (
+            FlowFlags::from_raw(existing.hot.flags),
+            existing.hot.stage2_idx,
+        )
+    };
+    if existing_flags.is_empty() && pipeline.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
+        pipeline.flow_tunnel_hash[flow_idx.as_usize()] = cur_tunnel_hash;
+    }
+    if existing_flags.is_allow_pending() {
+        return TrackOutcome {
+            confirmed_allow: pipeline.try_confirm_pending_allow(flow_idx, pkt),
+            ..TrackOutcome::none()
+        };
+    }
+    if existing_flags.is_decided() {
+        return TrackOutcome::none();
+    }
+    if let Some(init_fwd) = existing_flags.keepalive_http_init_forward()
+        && pkt.is_forward != init_fwd
+    {
+        // Skip reverse-direction server responses on HTTP keep-alive flows so they do
+        // not corrupt the client reassembly stream or trigger a non-HTTP ALLOW offload.
+        return TrackOutcome::none();
+    }
+    if is_pure_syn && wants_ja4t && pipeline.flow_ja4t[flow_idx.as_usize()].is_none() {
+        let ja4t = parse_ja4t(pkt.tcp_flags, pkt.tcp_window, pkt.tcp_options);
+        pipeline.flow_ja4t[flow_idx.as_usize()] = ja4t;
+        if let Some(entry) = pipeline.flows.get_by_idx_mut(flow_idx) {
+            entry.meta.ja4t_hash = ja4t.map_or(0, |j| j.hash);
+        }
+    }
+
+    let stage2_idx = match pipeline.ensure_tcp_stage2_slot(
+        flow_idx,
+        existing_stage2_idx,
+        pkt,
+        meta,
+        now_sec,
+        report,
+    ) {
+        Stage2Slot::Ready(idx) => idx,
+        Stage2Slot::Exhausted(decision) => {
+            return TrackOutcome {
+                decision: Some(decision),
+                ..TrackOutcome::none()
+            };
+        }
+    };
+
+    let mut overlap = false;
+    let mut truncated = false;
+    let mut pool_failed = false;
+    let copied = {
+        let stream = &mut pipeline.reasm_streams[stage2_idx.as_usize()];
+        match pipeline.reasm.push(stream, pkt.seq, pkt.l4_payload) {
+            Ok(_) => {}
+            Err(ReasmError::OverlapDetected) => overlap = true,
+            Err(ReasmError::Truncated) => truncated = true,
+            Err(ReasmError::PoolExhausted | ReasmError::SourceQuotaExceeded) => {
+                report.reasm_pool_exhausted += 1;
+                truncated = true;
+                pool_failed = true;
+            }
+        }
+        pipeline
+            .reasm
+            .copy_contiguous(stream, &mut pipeline.scratch)
+    };
+
+    let eval_payload = if pool_failed && copied == 0 {
+        pkt.l4_payload
+    } else {
+        &pipeline.scratch[..copied]
+    };
+
+    let mut ctx = eval_ctx!(pipeline, now_sec);
+    let outcome = evaluate_packet(
+        &mut ctx,
+        pkt,
+        meta,
+        EvalInput::TcpStream {
+            payload: eval_payload,
+            flow_slot: Some(flow_idx.as_usize()),
+            overlap,
+            truncated,
+            ja4t: pipeline.flow_ja4t[flow_idx.as_usize()],
+        },
+        report,
+    );
+
+    if let EvalResult::Decided { decision, .. } = outcome {
+        report.decisions.push(decision);
+        pipeline.release_stage2_slot(stage2_idx);
+        pipeline.apply_tcp_decision(flow_idx, pkt, &decision);
+        TrackOutcome {
+            decision: Some(decision),
+            ..TrackOutcome::none()
+        }
+    } else {
+        report.pending_segments += 1;
+        TrackOutcome::none()
+    }
+}
+
+impl InspectionPipeline {
     fn process_udp_dns(
         &mut self,
         pkt: &ParsedIp<'_>,
@@ -441,201 +640,6 @@ impl InspectionPipeline {
             .expect("flow slot must remain live");
         entry.hot.stage2_idx = new_idx;
         Stage2Slot::Ready(new_idx)
-    }
-
-    #[expect(clippy::too_many_lines)]
-    pub(super) fn track_tcp(
-        &mut self,
-        pkt: &ParsedIp<'_>,
-        meta: &PacketMeta,
-        cur_tunnel_hash: u64,
-        now_sec: MonotonicSec,
-        report: &mut PipelineReport,
-    ) -> TrackOutcome {
-        let is_pure_syn = (pkt.tcp_flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN;
-        let wants_ja4t = (self.policy.all_needed_facts() & FACT_JA4T) != 0;
-
-        if pkt.l4_payload.is_empty() {
-            // Empty ACKs may confirm an already-tracked pending ALLOW flow, but unknown empty
-            // segments (e.g., bare SYNs) must not allocate or evict FlowSlab entries unless the
-            // active policy references FACT_JA4T.
-            let is_pending_allow = self
-                .flows
-                .get(&pkt.flow_key)
-                .is_some_and(|e| FlowFlags::from_raw(e.hot.flags).is_allow_pending());
-            if !is_pending_allow {
-                if !is_pure_syn || !wants_ja4t {
-                    if is_pure_syn
-                        && !wants_ja4t
-                        && self.policy.default_action() == RuleAction::Drop
-                    {
-                        return self.eval_syn_default_deny(pkt, meta, now_sec, report);
-                    }
-                    return TrackOutcome::none();
-                }
-                let ja4t = parse_ja4t(pkt.tcp_flags, pkt.tcp_window, pkt.tcp_options);
-                let (flow_idx, evicted) = self.flows.insert_or_evict(pkt.flow_key, now_sec);
-                if let Some(evicted) = evicted {
-                    report.flow_evictions += 1;
-                    self.cleanup_evicted_flow(flow_idx, evicted);
-                }
-                let existing_flags = FlowFlags::from_raw(
-                    self.flows
-                        .get_by_idx(flow_idx)
-                        .expect("inserted flow slot must be live")
-                        .hot
-                        .flags,
-                );
-                if existing_flags.is_empty() && self.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
-                    self.flow_tunnel_hash[flow_idx.as_usize()] = cur_tunnel_hash;
-                }
-                if existing_flags.is_allow_pending() {
-                    return TrackOutcome {
-                        confirmed_allow: self.try_confirm_pending_allow(flow_idx, pkt),
-                        ..TrackOutcome::none()
-                    };
-                }
-                if existing_flags.is_decided() {
-                    return TrackOutcome::none();
-                }
-                self.flow_ja4t[flow_idx.as_usize()] = ja4t;
-                if let Some(entry) = self.flows.get_by_idx_mut(flow_idx) {
-                    entry.meta.ja4t_hash = ja4t.map_or(0, |j| j.hash);
-                }
-                let mut ctx = eval_ctx!(self, now_sec);
-                let outcome = evaluate_packet(
-                    &mut ctx,
-                    pkt,
-                    meta,
-                    EvalInput::TcpNoPayload {
-                        flow_slot: Some(flow_idx.as_usize()),
-                        ja4t,
-                    },
-                    report,
-                );
-                if let EvalResult::Decided { decision, .. } = outcome {
-                    report.decisions.push(decision);
-                    self.apply_tcp_decision(flow_idx, pkt, &decision);
-                    return TrackOutcome {
-                        decision: Some(decision),
-                        ..TrackOutcome::none()
-                    };
-                }
-                return TrackOutcome::none();
-            }
-        }
-
-        let (flow_idx, evicted) = self.flows.insert_or_evict(pkt.flow_key, now_sec);
-        if let Some(evicted) = evicted {
-            report.flow_evictions += 1;
-            self.cleanup_evicted_flow(flow_idx, evicted);
-        }
-
-        let (existing_flags, existing_stage2_idx) = {
-            let existing = self
-                .flows
-                .get_by_idx(flow_idx)
-                .expect("inserted flow slot must be live");
-            (
-                FlowFlags::from_raw(existing.hot.flags),
-                existing.hot.stage2_idx,
-            )
-        };
-        if existing_flags.is_empty() && self.flow_tunnel_hash[flow_idx.as_usize()] == 0 {
-            self.flow_tunnel_hash[flow_idx.as_usize()] = cur_tunnel_hash;
-        }
-        if existing_flags.is_allow_pending() {
-            return TrackOutcome {
-                confirmed_allow: self.try_confirm_pending_allow(flow_idx, pkt),
-                ..TrackOutcome::none()
-            };
-        }
-        if existing_flags.is_decided() {
-            return TrackOutcome::none();
-        }
-        if let Some(init_fwd) = existing_flags.keepalive_http_init_forward()
-            && pkt.is_forward != init_fwd
-        {
-            // Skip reverse-direction server responses on HTTP keep-alive flows so they do
-            // not corrupt the client reassembly stream or trigger a non-HTTP ALLOW offload.
-            return TrackOutcome::none();
-        }
-        if is_pure_syn && wants_ja4t && self.flow_ja4t[flow_idx.as_usize()].is_none() {
-            let ja4t = parse_ja4t(pkt.tcp_flags, pkt.tcp_window, pkt.tcp_options);
-            self.flow_ja4t[flow_idx.as_usize()] = ja4t;
-            if let Some(entry) = self.flows.get_by_idx_mut(flow_idx) {
-                entry.meta.ja4t_hash = ja4t.map_or(0, |j| j.hash);
-            }
-        }
-
-        let stage2_idx = match self.ensure_tcp_stage2_slot(
-            flow_idx,
-            existing_stage2_idx,
-            pkt,
-            meta,
-            now_sec,
-            report,
-        ) {
-            Stage2Slot::Ready(idx) => idx,
-            Stage2Slot::Exhausted(decision) => {
-                return TrackOutcome {
-                    decision: Some(decision),
-                    ..TrackOutcome::none()
-                };
-            }
-        };
-
-        let mut overlap = false;
-        let mut truncated = false;
-        let mut pool_failed = false;
-        let copied = {
-            let stream = &mut self.reasm_streams[stage2_idx.as_usize()];
-            match self.reasm.push(stream, pkt.seq, pkt.l4_payload) {
-                Ok(_) => {}
-                Err(ReasmError::OverlapDetected) => overlap = true,
-                Err(ReasmError::Truncated) => truncated = true,
-                Err(ReasmError::PoolExhausted | ReasmError::SourceQuotaExceeded) => {
-                    report.reasm_pool_exhausted += 1;
-                    truncated = true;
-                    pool_failed = true;
-                }
-            }
-            self.reasm.copy_contiguous(stream, &mut self.scratch)
-        };
-
-        let eval_payload = if pool_failed && copied == 0 {
-            pkt.l4_payload
-        } else {
-            &self.scratch[..copied]
-        };
-
-        let mut ctx = eval_ctx!(self, now_sec);
-        let outcome = evaluate_packet(
-            &mut ctx,
-            pkt,
-            meta,
-            EvalInput::TcpStream {
-                payload: eval_payload,
-                flow_slot: Some(flow_idx.as_usize()),
-                overlap,
-                truncated,
-                ja4t: self.flow_ja4t[flow_idx.as_usize()],
-            },
-            report,
-        );
-
-        if let EvalResult::Decided { decision, .. } = outcome {
-            report.decisions.push(decision);
-            self.release_stage2_slot(stage2_idx);
-            self.apply_tcp_decision(flow_idx, pkt, &decision);
-            TrackOutcome {
-                decision: Some(decision),
-                ..TrackOutcome::none()
-            }
-        } else {
-            report.pending_segments += 1;
-            TrackOutcome::none()
-        }
     }
 
     fn eval_syn_default_deny(

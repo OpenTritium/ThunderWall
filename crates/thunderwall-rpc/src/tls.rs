@@ -8,13 +8,12 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use connectrpc::client::{Http2Connection, SharedHttp2Connection};
 use connectrpc::http::Uri;
 use connectrpc::{ConnectionInfo, Server};
-use hyper_util::rt::TokioIo;
 use rustls::RootCertStore;
 use rustls::server::WebPkiClientVerifier;
 use rustls_pki_types::pem::PemObject;
@@ -24,6 +23,7 @@ use tokio::sync::{Notify, Semaphore, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::EngineState;
+use crate::transport::one_shot_connector;
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
@@ -554,31 +554,6 @@ where
 {
     let listener = TcpListener::bind(addr).await?;
     serve_tls_listener(listener, router, tls, reload_notify, state, shutdown).await
-}
-
-/// Wraps an already-established async stream as a one-shot `tower::Service<Uri>` connector.
-pub(crate) fn one_shot_connector<S>(
-    stream: S,
-) -> impl tower::Service<
-    Uri,
-    Response = TokioIo<S>,
-    Error = io::Error,
-    Future = std::future::Ready<Result<TokioIo<S>, io::Error>>,
-> + Send
-+ 'static
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let slot = Arc::new(Mutex::new(Some(stream)));
-    tower::service_fn(move |_uri: Uri| {
-        let taken = slot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .map(TokioIo::new)
-            .ok_or_else(|| io::Error::other("one-shot stream already consumed"));
-        std::future::ready(taken)
-    })
 }
 
 /// Establishes an HTTP/2 `ConnectRPC` client connection over TLS / mTLS using `ring`.

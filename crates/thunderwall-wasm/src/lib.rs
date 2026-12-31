@@ -8,9 +8,9 @@
 //! - strict linear-memory caps via `wasmtime::StoreLimits`, and
 //! - a flat fixed-buffer ABI (no JSON/Protobuf across the Wasm boundary).
 
-pub mod abi;
-pub mod filter;
-pub mod runtime;
+mod abi;
+mod filter;
+mod runtime;
 
 pub use abi::{
     ABI_VERSION, INPUT_HEADER_LEN, MAX_DETAIL_LEN, MAX_PAYLOAD_BYTES, MAX_PROTO_NAME_LEN,

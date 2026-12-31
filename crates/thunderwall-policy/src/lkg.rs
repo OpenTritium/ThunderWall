@@ -408,7 +408,7 @@ where
     })))
 }
 
-/// Reads an LKG snapshot from `path` (bounded by [`MAX_LKG_FILE_BYTES`]) and validates it via
+/// Reads an LKG snapshot from `path` (bounded by `MAX_LKG_FILE_BYTES`) and validates it via
 /// [`decode_lkg`].
 ///
 /// # Errors

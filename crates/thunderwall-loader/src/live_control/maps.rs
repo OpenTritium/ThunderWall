@@ -43,12 +43,19 @@ pub struct LiveControlMaps {
     deny_v6: LpmTrie<MapData, [u8; 16], u32>,
     bypass_v4: LpmTrie<MapData, [u8; 4], u32>,
     bypass_v6: LpmTrie<MapData, [u8; 16], u32>,
-    pub(super) flow_stats: PerCpuHashMap<MapData, PodKey, PodFlowStats>,
+    flow_stats: PerCpuHashMap<MapData, PodKey, PodFlowStats>,
     ip_tag_v4_keys: HashSet<[u8; 4]>,
     deny_v4_keys: HashSet<(u8, [u8; 4])>,
     deny_v6_keys: HashSet<(u8, [u8; 16])>,
     bypass_v4_keys: HashSet<(u8, [u8; 4])>,
     bypass_v6_keys: HashSet<(u8, [u8; 16])>,
+}
+
+/// Returns a mutable reference to the owned per-CPU flow stats map.
+pub fn flow_stats_mut(
+    maps: &mut LiveControlMaps,
+) -> &mut PerCpuHashMap<MapData, PodKey, PodFlowStats> {
+    &mut maps.flow_stats
 }
 
 impl std::fmt::Debug for LiveControlMaps {

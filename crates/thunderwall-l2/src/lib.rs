@@ -4,9 +4,9 @@
 //! to L0 TTL `UpsertFlowOverride` bans, and optionally exposes a bounded HTTP/1.1 JSON webhook
 //! bridge for external WAF/reverse proxies (`SafeLine`, `Nginx`, `Caddy`, `Envoy`).
 
-pub mod allowlist;
-pub mod client;
-pub mod escalator;
+mod allowlist;
+mod client;
+mod escalator;
 pub mod heuristics;
 pub mod webhook;
 mod window;

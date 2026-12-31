@@ -9,27 +9,25 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-use self::extensions::{ParsedExtensions, parse_extensions};
-use self::ja4::{Ja4Collector, is_ip_literal};
-use self::view::{
-    CollectedRecords, HandshakeView, ParsedClientHelloMeta, RecordSpan, TlsErrorStatus,
-};
+use extensions::{ParsedExtensions, parse_extensions};
+use ja4::{Ja4Collector, is_ip_literal};
+use view::{CollectedRecords, HandshakeView, ParsedClientHelloMeta, RecordSpan, TlsErrorStatus};
 
 /// Maximum TLS `ClientHello` handshake body size accepted before reporting [`TlsParseStatus::Truncated`].
 pub const MAX_TLS_HANDSHAKE_BYTES: usize = 32_768;
 
-pub(super) const TLS_CONTENT_HANDSHAKE: u8 = 0x16;
-pub(super) const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
+const TLS_CONTENT_HANDSHAKE: u8 = 0x16;
+const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 const TLS_RECORD_HEADER_LEN: usize = 5;
 const TLS_HANDSHAKE_HEADER_LEN: usize = 4;
 
-pub(super) const EXT_SERVER_NAME: u16 = 0x0000;
-pub(super) const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
-pub(super) const EXT_ALPN: u16 = 0x0010;
-pub(super) const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
-pub(super) const EXT_ECH: u16 = 0xfe0d;
+const EXT_SERVER_NAME: u16 = 0x0000;
+const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
+const EXT_ALPN: u16 = 0x0010;
+const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
+const EXT_ECH: u16 = 0xfe0d;
 
-pub(super) const MAX_RECORDS: usize = 128;
+const MAX_RECORDS: usize = 128;
 const MAX_TLS_STR_BYTES: usize = 255;
 
 /// Caller-provided scratch storage used by [`parse_tls_client_hello_buffered`] and
@@ -37,10 +35,10 @@ const MAX_TLS_STR_BYTES: usize = 255;
 /// boundaries without heap allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TlsScratch {
-    pub(super) sni: [u8; MAX_TLS_STR_BYTES],
-    pub(super) sni_len: usize,
-    pub(super) alpn: [u8; MAX_TLS_STR_BYTES],
-    pub(super) alpn_len: usize,
+    sni: [u8; MAX_TLS_STR_BYTES],
+    sni_len: usize,
+    alpn: [u8; MAX_TLS_STR_BYTES],
+    alpn_len: usize,
 }
 
 impl Default for TlsScratch {
@@ -373,7 +371,7 @@ fn collect_client_hello_records(payload: &[u8]) -> Result<CollectedRecords, TlsE
 }
 
 #[inline]
-pub(super) const fn is_grease(val: u16) -> bool {
+const fn is_grease(val: u16) -> bool {
     (val & 0x0f0f) == 0x0a0a && (val >> 8) == (val & 0x00ff)
 }
 

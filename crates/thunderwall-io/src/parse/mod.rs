@@ -293,14 +293,14 @@ mod ip;
 mod l4;
 
 use ip::parse_ip_bounded;
-pub(super) struct EthHeader<'a> {
-    pub(super) src_mac: [u8; 6],
-    pub(super) vlan_id: u16,
-    pub(super) ethertype: u16,
-    pub(super) payload: &'a [u8],
+struct EthHeader<'a> {
+    src_mac: [u8; 6],
+    vlan_id: u16,
+    ethertype: u16,
+    payload: &'a [u8],
 }
 
-pub(super) fn parse_eth_header(frame: &[u8]) -> Result<EthHeader<'_>, ParseError> {
+fn parse_eth_header(frame: &[u8]) -> Result<EthHeader<'_>, ParseError> {
     if frame.len() < 14 {
         return Err(ParseError::TruncatedEthernet);
     }

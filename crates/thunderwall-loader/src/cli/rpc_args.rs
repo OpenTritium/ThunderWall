@@ -14,7 +14,7 @@ use thunderwall_rpc::tls::{TlsClientConfig, TlsServerConfig};
 use crate::rpc_runtime::RpcRuntimeConfig;
 
 #[derive(Args, Debug)]
-pub(super) struct RawRpcArgs {
+pub struct RawRpcArgs {
     #[arg(long = "rpc-bind")]
     bind: Option<SocketAddr>,
     #[arg(long = "rpc-uds")]
@@ -60,7 +60,7 @@ pub(super) struct RawRpcArgs {
 }
 
 impl RawRpcArgs {
-    pub(super) fn build(self) -> Result<Option<RpcRuntimeConfig>, String> {
+    pub fn build(self) -> Result<Option<RpcRuntimeConfig>, String> {
         let mut tokens = Vec::with_capacity(
             self.token_admin.len() + self.token_intel.len() + self.token_readonly.len(),
         );

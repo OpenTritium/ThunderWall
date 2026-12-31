@@ -683,7 +683,7 @@ fn check_iface_mtu_parity(iface_a: &str, iface_b: &str) -> Result<u16, String> {
     Ok(mtu_a as u16)
 }
 
-pub(crate) fn run_xdp_daemon(
+pub fn run_xdp_daemon(
     #[cfg(feature = "rpc")] mut cfg: Config,
     #[cfg(not(feature = "rpc"))] cfg: Config,
     shutdown: &Arc<AtomicBool>,

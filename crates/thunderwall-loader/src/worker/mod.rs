@@ -23,16 +23,11 @@ use thunderwall_policy::{LiveDataSetStore, PolicySnapshot};
 
 use crate::control_bridge::OverrideTargetSpec;
 
-mod core;
 mod frag;
 mod l1;
+mod shared;
 #[cfg(test)]
 mod tests;
-
-pub(crate) use self::core::{
-    drain_worker_control, emit_allow_verdict_if_enabled, emit_verdict_if_enabled,
-    init_worker_pipeline, reap_worker_pipeline,
-};
 
 /// Bounded control message broadcast from Core 0 to each L1 / fragment worker.
 #[derive(Debug)]

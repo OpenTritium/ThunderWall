@@ -2,10 +2,10 @@
 //!
 //! `ConnectRPC` + `buffa` server wiring lives in `thunderwall-rpc`.
 
-pub mod auth;
-pub mod control;
-pub mod file_watch;
-pub mod telemetry;
+mod auth;
+mod control;
+mod file_watch;
+mod telemetry;
 
 pub use auth::{AuthError, ControlMethod, Scope, TokenAuthorizer, TokenEntry, constant_time_eq};
 pub use control::{Action, ControlError, MAX_OVERRIDE_TTL_SEC, parse_cidr};

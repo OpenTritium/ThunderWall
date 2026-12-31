@@ -4,7 +4,7 @@ use std::fmt;
 use std::net::IpAddr;
 
 use crate::cidr::Cidr;
-use crate::ir::{CmpOp, ExprArena, ExprNode, FieldId, FieldType, StrOp};
+use crate::ir::{self, CmpOp, ExprArena, ExprNode, FieldId, FieldType, StrOp};
 
 /// Maximum permitted nesting depth for parentheses and unary `!`.
 pub const MAX_EXPR_DEPTH: usize = 32;
@@ -86,7 +86,7 @@ pub fn parse_into_arena(input: &str, arena: &mut ExprArena) -> Result<(u32, u32)
         ));
     }
     let tokens = tokenize(input)?;
-    let checkpoint = arena.checkpoint();
+    let checkpoint = ir::checkpoint(arena);
     let mut parser = Parser {
         tokens: &tokens,
         pos: 0,
@@ -106,7 +106,7 @@ pub fn parse_into_arena(input: &str, arena: &mut ExprArena) -> Result<(u32, u32)
         Ok((root, parser.needed_facts))
     })();
     if result.is_err() {
-        arena.restore(checkpoint);
+        ir::restore(arena, checkpoint);
     }
     result
 }
@@ -324,7 +324,7 @@ impl Parser<'_> {
                 format!("expression exceeds {MAX_EXPR_NODES} nodes"),
             ));
         }
-        Ok(self.arena.push_node(node))
+        Ok(ir::push_node(self.arena, node))
     }
 
     fn enter_depth(&mut self) -> Result<(), ParseError> {
@@ -495,11 +495,11 @@ impl Parser<'_> {
                 ));
             }
             self.needed_facts |= field.required_fact_bit();
-            let set_range = self.arena.push_str(&arg);
+            let set_range = ir::push_str(self.arena, &arg);
             return self.push_node(ExprNode::InDataSet { field, set_range });
         }
         self.needed_facts |= field.required_fact_bit();
-        let range = self.arena.push_str(&arg);
+        let range = ir::push_str(self.arena, &arg);
         self.push_node(ExprNode::CmpStr {
             field,
             op: op.expect("non-dataset method has StrOp"),
@@ -575,7 +575,7 @@ impl Parser<'_> {
             None => unreachable!("checked before calling elem"),
         })?;
         self.needed_facts |= field.required_fact_bit();
-        let range = self.arena.push_u64_list(&values);
+        let range = ir::push_u64_list(self.arena, &values);
         self.push_node(ExprNode::InU64List { field, range })
     }
 
@@ -592,7 +592,7 @@ impl Parser<'_> {
             None => unreachable!("checked before calling elem"),
         })?;
         self.needed_facts |= field.required_fact_bit();
-        let range = self.arena.push_str_list(&values);
+        let range = ir::push_str_list(self.arena, &values);
         self.push_node(ExprNode::InStrList {
             field,
             range,
@@ -627,7 +627,7 @@ impl Parser<'_> {
             None => unreachable!("checked before calling elem"),
         })?;
         self.needed_facts |= field.required_fact_bit();
-        let range = self.arena.push_cidr_list(&values);
+        let range = ir::push_cidr_list(self.arena, &values);
         self.push_node(ExprNode::InCidrList { field, range })
     }
 
@@ -704,7 +704,7 @@ impl Parser<'_> {
                         ));
                     }
                 };
-                let range = self.arena.push_str(&value);
+                let range = ir::push_str(self.arena, &value);
                 ExprNode::CmpStr {
                     field,
                     op: str_op,

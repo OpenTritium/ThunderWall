@@ -29,7 +29,7 @@ use super::types::{
 };
 use decision::init_eval_view;
 
-pub(super) fn release_stage2_slot_parts(
+pub fn release_stage2_slot_parts(
     stage2_idx: Stage2Idx,
     stage2: &mut Stage2Slab,
     stage2_owner: &mut [FlowIdx],
@@ -59,7 +59,7 @@ pub(super) fn release_stage2_slot_parts(
 }
 
 #[inline]
-pub(super) fn expected_ack_for(pkt: &ParsedIp<'_>) -> u32 {
+pub fn expected_ack_for(pkt: &ParsedIp<'_>) -> u32 {
     if pkt.l4_payload.is_empty() {
         pkt.seq
             .wrapping_add(u32::from((pkt.tcp_flags & (TCP_SYN | TCP_FIN)) != 0))
@@ -69,7 +69,7 @@ pub(super) fn expected_ack_for(pkt: &ParsedIp<'_>) -> u32 {
 }
 
 #[inline]
-pub(super) const fn peer_confirms_allow(pkt: &ParsedIp<'_>, pending: &PendingTcpAllow) -> bool {
+pub const fn peer_confirms_allow(pkt: &ParsedIp<'_>, pending: &PendingTcpAllow) -> bool {
     if !pkt.csum_valid || pkt.is_forward == pending.initiator_is_forward {
         return false;
     }
@@ -81,7 +81,7 @@ pub(super) const fn peer_confirms_allow(pkt: &ParsedIp<'_>, pending: &PendingTcp
     ack_covers || !pkt.l4_payload.is_empty()
 }
 
-pub(super) const fn tracked_outcome(
+pub const fn tracked_outcome(
     before: FlowFlags,
     after: FlowFlags,
     outcome: &TrackOutcome,
@@ -152,7 +152,7 @@ pub(super) const fn tracked_outcome(
     }
 }
 
-pub(super) fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecision) {
+pub fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecision) {
     entry.hot.stage2_idx = Stage2Idx::NONE;
     entry.hot.flags = FlowFlags::from_decision(decision).raw();
     entry.hot.matched_rule_id = decision
@@ -165,7 +165,7 @@ pub(super) fn record_flow_decision(entry: &mut FlowEntry, decision: &FlowDecisio
     entry.meta.ja4t_hash = decision.ja4t_hash;
 }
 
-pub(super) fn classify_clear_proto_prefix(data: &[u8]) -> u16 {
+fn classify_clear_proto_prefix(data: &[u8]) -> u16 {
     if data.len() >= 3 && (0x14..=0x17).contains(&data[0]) && data[1] == 0x03 && data[2] <= 0x04 {
         return 1; // TLS record
     }
@@ -184,19 +184,19 @@ pub(super) fn classify_clear_proto_prefix(data: &[u8]) -> u16 {
     0
 }
 
-pub(super) struct EvalCtx<'a> {
-    pub(super) policy: &'a PolicySnapshot,
-    pub(super) datasets: &'a LiveDataSetStore,
-    pub(super) eager_tls_fingerprints: bool,
-    pub(super) eager_fet_telemetry: bool,
-    pub(super) eager_quic: &'a mut QuicCryptoReasm,
-    pub(super) dns_cache: &'a DnsCache,
-    pub(super) tls_scratch: &'a mut TlsScratch,
-    pub(super) plugin_dispatcher: Option<&'a mut (dyn AppPluginDispatcher + 'static)>,
-    pub(super) now_sec: MonotonicSec,
+pub struct EvalCtx<'a> {
+    pub policy: &'a PolicySnapshot,
+    pub datasets: &'a LiveDataSetStore,
+    pub eager_tls_fingerprints: bool,
+    pub eager_fet_telemetry: bool,
+    pub eager_quic: &'a mut QuicCryptoReasm,
+    pub dns_cache: &'a DnsCache,
+    pub tls_scratch: &'a mut TlsScratch,
+    pub plugin_dispatcher: Option<&'a mut (dyn AppPluginDispatcher + 'static)>,
+    pub now_sec: MonotonicSec,
 }
 
-pub(super) enum EvalInput<'a, 'q> {
+pub enum EvalInput<'a, 'q> {
     TcpNoPayload {
         flow_slot: Option<usize>,
         ja4t: Option<Ja4tFacts>,
@@ -398,7 +398,7 @@ impl EvalRunner<'_, '_, '_, '_, '_> {
     }
 }
 
-pub(super) fn evaluate_packet(
+pub fn evaluate_packet(
     ctx: &mut EvalCtx<'_>,
     pkt: &ParsedIp<'_>,
     meta: &PacketMeta,
@@ -475,7 +475,7 @@ pub(super) fn evaluate_packet(
     )
 }
 
-pub(super) fn tunnel_identity_hash(tunnel: &TunnelMeta) -> u64 {
+pub fn tunnel_identity_hash(tunnel: &TunnelMeta) -> u64 {
     if tunnel.depth == 0 {
         return 0;
     }
@@ -495,7 +495,7 @@ pub(super) fn tunnel_identity_hash(tunnel: &TunnelMeta) -> u64 {
     fnv1a_64(&buf) | 1
 }
 
-pub(super) fn packet_meta_from_parsed(pkt: &ParsedIp<'_>) -> PacketMeta {
+pub fn packet_meta_from_parsed(pkt: &ParsedIp<'_>) -> PacketMeta {
     let (src_ip, dst_ip, src_port, dst_port) = if pkt.is_forward {
         (
             pkt.flow_key.ep0_ip,

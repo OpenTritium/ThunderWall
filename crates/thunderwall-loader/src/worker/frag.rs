@@ -9,7 +9,7 @@ use thunderwall_io::afxdp_linux::clock_monotonic_ns;
 
 use crate::frag_bridge::{FragBridgeResult, fragment_egress_frame};
 
-use super::core::{ChannelRstEmitter, WorkerCore};
+use super::shared::{ChannelRstEmitter, WorkerCore};
 use super::{FragJob, FragWorkerParams, TxInjectJob, WorkerControlMsg, WorkerCounters};
 
 const FRAG_WORKER_IDLE_SLEEP: Duration = Duration::from_millis(2);
@@ -104,7 +104,7 @@ fn process_frag_job(
     core.publish_counters(counters);
 }
 
-pub(super) fn run_frag_worker(
+pub fn run_frag_worker(
     params: &FragWorkerParams,
     ctrl_rx: &mpsc::Receiver<WorkerControlMsg>,
     counters: &WorkerCounters,

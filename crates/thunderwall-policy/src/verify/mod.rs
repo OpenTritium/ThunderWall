@@ -20,8 +20,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use crate::cidr::Cidr;
 use crate::compiler::PolicySnapshot;
 
-use self::expr_eq::{expr_covers, is_const_false};
-use self::space::{
+use expr_eq::{expr_covers, is_const_false};
+use space::{
     CoverOutcome, IpSpaceAddr, RuleSpace, check_covered, cidrs_to_ranges, ports_to_ranges,
     protos_to_mask, verify_invariant_space,
 };
@@ -148,15 +148,15 @@ impl PolicySnapshot {
     /// Runs full static analysis (unreachable/shadowed rules plus wildcard count) on this snapshot.
     pub fn analyze(&self) -> PolicyAnalysis {
         let spaces_v4: Vec<Option<RuleSpace<u32>>> =
-            self.rules.iter().map(RuleSpace::from_rule).collect();
+            self.rules().iter().map(RuleSpace::from_rule).collect();
         let spaces_v6: Vec<Option<RuleSpace<u128>>> =
-            self.rules.iter().map(RuleSpace::from_rule).collect();
+            self.rules().iter().map(RuleSpace::from_rule).collect();
 
         let mut shadowed = Vec::new();
         let mut truncated = false;
 
-        for (idx, rule) in self.rules.iter().enumerate() {
-            if is_const_false(rule, &self.arena) {
+        for (idx, rule) in self.rules().iter().enumerate() {
+            if is_const_false(rule, self.arena()) {
                 shadowed.push(ShadowedRule {
                     rule_index: rule.index,
                     rule_id: rule.id.clone(),
@@ -181,11 +181,11 @@ impl PolicySnapshot {
             let mut hit_budget = false;
 
             if let Some(target_v4) = &spaces_v4[idx] {
-                let earlier_v4: Vec<&RuleSpace<u32>> = self.rules[..idx]
+                let earlier_v4: Vec<&RuleSpace<u32>> = self.rules()[..idx]
                     .iter()
                     .enumerate()
                     .filter(|&(_, cand)| {
-                        expr_covers(&self.arena, cand, rule) && !is_const_false(cand, &self.arena)
+                        expr_covers(self.arena(), cand, rule) && !is_const_false(cand, self.arena())
                     })
                     .filter_map(|(j, _)| spaces_v4[j].as_ref())
                     .filter(|sp| sp.intersects(target_v4))
@@ -201,11 +201,11 @@ impl PolicySnapshot {
                 && !hit_budget
                 && let Some(target_v6) = &spaces_v6[idx]
             {
-                let earlier_v6: Vec<&RuleSpace<u128>> = self.rules[..idx]
+                let earlier_v6: Vec<&RuleSpace<u128>> = self.rules()[..idx]
                     .iter()
                     .enumerate()
                     .filter(|&(_, cand)| {
-                        expr_covers(&self.arena, cand, rule) && !is_const_false(cand, &self.arena)
+                        expr_covers(self.arena(), cand, rule) && !is_const_false(cand, self.arena())
                     })
                     .filter_map(|(j, _)| spaces_v6[j].as_ref())
                     .filter(|sp| sp.intersects(target_v6))
@@ -224,7 +224,7 @@ impl PolicySnapshot {
             if !reachable {
                 let ids = blockers
                     .into_iter()
-                    .map(|bi| self.rules[bi].id.clone())
+                    .map(|bi| self.rules()[bi].id.clone())
                     .collect();
                 shadowed.push(ShadowedRule {
                     rule_index: rule.index,
@@ -275,9 +275,9 @@ impl PolicySnapshot {
             ports: ports_to_ranges(&inv.dst_ports),
         };
         let matching: Vec<RuleSpace<A>> = self
-            .rules
+            .rules()
             .iter()
-            .filter(|r| !is_const_false(r, &self.arena))
+            .filter(|r| !is_const_false(r, self.arena()))
             .filter_map(RuleSpace::from_rule)
             .filter(|sp| sp.intersects(&target))
             .collect();

@@ -15,7 +15,7 @@ fn ipv4_hdr_checksum_slice(hdr: &[u8]) -> u16 {
     ones_complement_checksum(0, hdr)
 }
 
-pub(super) fn ipv4_header_checksum(hdr: &[u8; IPV4_MIN_HDR_LEN]) -> u16 {
+pub fn ipv4_header_checksum(hdr: &[u8; IPV4_MIN_HDR_LEN]) -> u16 {
     ipv4_hdr_checksum_slice(hdr)
 }
 

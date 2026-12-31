@@ -7,7 +7,7 @@ use core::mem::{align_of, size_of};
 
 pub mod checksum;
 pub mod hash;
-pub mod types;
+mod types;
 
 /// Shared L2/L3/L4 wire-protocol constants used by L0 eBPF and L1 parsers.
 pub mod proto {

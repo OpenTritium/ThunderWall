@@ -19,7 +19,8 @@ use tokio::sync::{Notify, watch};
 use tokio_rustls::TlsConnector;
 
 use crate::EngineState;
-use crate::tls::{HotReloadClientTls, HotReloadServerTls, TlsClientConfig, one_shot_connector};
+use crate::tls::{HotReloadClientTls, HotReloadServerTls, TlsClientConfig};
+use crate::transport::one_shot_connector;
 
 const PREAMBLE_PREFIX: &str = "TW-REV-1 ";
 const PREAMBLE_OK: &[u8] = b"TW-REV-OK\n";
