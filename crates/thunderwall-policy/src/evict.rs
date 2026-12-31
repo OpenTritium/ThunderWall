@@ -41,6 +41,7 @@ use thunderwall_common::hash::{extract_etld1, fnv1a_64_ascii_lower, is_two_part_
 
 use crate::cidr::Cidr;
 use crate::compiler::PolicySnapshot;
+use crate::dataset::LiveDataSetStore;
 use crate::index::PacketMeta;
 use crate::ir::{CmpOp, CompiledRule, ExprArena, ExprNode, FieldId, StrOp};
 use crate::{CandidateMask2048, RuleAction, RuleMode};
@@ -136,6 +137,10 @@ enum EvictNode {
     SniEndsWithEtld1 {
         hash: u64,
     },
+    InDataSet {
+        field: FieldId,
+        set_id_range: Range<usize>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -165,6 +170,7 @@ pub struct EvictionIndex {
     u64_pool: Vec<u64>,
     hash_pool: Vec<u64>,
     cidr_pool: Vec<Cidr>,
+    str_pool: String,
     eligible_drop_count: usize,
     eligible_allow_count: usize,
 }
@@ -195,6 +201,7 @@ impl EvictionIndex {
             let u64_cp = idx.u64_pool.len();
             let hash_cp = idx.hash_pool.len();
             let cidr_cp = idx.cidr_pool.len();
+            let str_cp = idx.str_pool.len();
 
             let evict_root = idx.lower_expr(src_root, arena);
             if idx.can_be_true(evict_root) {
@@ -204,6 +211,7 @@ impl EvictionIndex {
                 idx.u64_pool.truncate(u64_cp);
                 idx.hash_pool.truncate(hash_cp);
                 idx.cidr_pool.truncate(cidr_cp);
+                idx.str_pool.truncate(str_cp);
             }
         }
 
@@ -398,6 +406,16 @@ impl EvictionIndex {
                         kind,
                         range: start..self.hash_pool.len(),
                     }
+                }
+            }
+            ExprNode::InDataSet {
+                field, set_range, ..
+            } if matches!(field, FieldId::TlsSni | FieldId::TlsEtld1 | FieldId::TlsJa4) => {
+                let start = self.str_pool.len();
+                self.str_pool.push_str(&arena.str_pool[set_range.clone()]);
+                EvictNode::InDataSet {
+                    field: *field,
+                    set_id_range: start..self.str_pool.len(),
                 }
             }
             ExprNode::CmpIp { .. }
@@ -599,7 +617,12 @@ impl EvictionIndex {
     }
 
     #[inline]
-    fn eval_root(&self, root: u32, fp: &EstablishedFingerprint) -> TriBool {
+    fn eval_root(
+        &self,
+        root: u32,
+        fp: &EstablishedFingerprint,
+        datasets: Option<&LiveDataSetStore>,
+    ) -> TriBool {
         if root == ALWAYS_TRUE_ROOT {
             return TriBool::True;
         }
@@ -640,7 +663,7 @@ impl EvictionIndex {
                     curr = *lhs;
                     continue;
                 }
-                node => self.eval_leaf(node, fp),
+                node => self.eval_leaf(node, fp, datasets),
             };
 
             let next_expr = loop {
@@ -693,7 +716,12 @@ impl EvictionIndex {
     }
 
     #[inline]
-    fn eval_leaf(&self, node: &EvictNode, fp: &EstablishedFingerprint) -> TriBool {
+    fn eval_leaf(
+        &self,
+        node: &EvictNode,
+        fp: &EstablishedFingerprint,
+        datasets: Option<&LiveDataSetStore>,
+    ) -> TriBool {
         match node {
             EvictNode::Bool(b) => from_bool(*b),
             EvictNode::Unknown => TriBool::Unknown,
@@ -752,6 +780,39 @@ impl EvictionIndex {
                     TriBool::False
                 }
             }
+            EvictNode::InDataSet {
+                field,
+                set_id_range,
+            } => {
+                let Some(ds) = datasets else {
+                    return TriBool::Unknown;
+                };
+                let set_id = &self.str_pool[set_id_range.clone()];
+                match field {
+                    FieldId::TlsSni => {
+                        if fp.sni_hash == 0 {
+                            TriBool::Unknown
+                        } else {
+                            from_bool(ds.matches_domain_hash(set_id, fp.sni_hash, fp.etld1_hash))
+                        }
+                    }
+                    FieldId::TlsEtld1 => {
+                        if fp.etld1_hash == 0 {
+                            TriBool::Unknown
+                        } else {
+                            from_bool(ds.matches_etld1_hash(set_id, fp.etld1_hash))
+                        }
+                    }
+                    FieldId::TlsJa4 => {
+                        if fp.ja4_hash == 0 {
+                            TriBool::Unknown
+                        } else {
+                            from_bool(ds.matches_ja4_hash(set_id, fp.ja4_hash))
+                        }
+                    }
+                    _ => TriBool::Unknown,
+                }
+            }
             EvictNode::Not(_) | EvictNode::And(_, _) | EvictNode::Or(_, _) => unreachable!(),
         }
     }
@@ -774,6 +835,18 @@ impl PolicySnapshot {
     /// against established ciphertext hashes; see the [`crate::evict`] module documentation.
     #[inline]
     pub fn should_evict_established(&self, fp: &EstablishedFingerprint) -> Option<usize> {
+        self.should_evict_established_with_datasets(fp, None)
+    }
+
+    /// Re-evaluates an established L0 flow fingerprint against eviction-eligible rules, resolving
+    /// `tls.sni` / `tls.etld1` / `tls.ja4` `inDataSet(...)` predicates against `datasets` when
+    /// supplied.
+    #[inline]
+    pub fn should_evict_established_with_datasets(
+        &self,
+        fp: &EstablishedFingerprint,
+        datasets: Option<&LiveDataSetStore>,
+    ) -> Option<usize> {
         if self.eviction.is_empty() {
             return None;
         }
@@ -796,7 +869,7 @@ impl PolicySnapshot {
 
         while let Some(rule_idx) = candidates.pop_next() {
             let root = self.eviction.roots[rule_idx];
-            if self.eviction.eval_root(root, fp) == TriBool::True {
+            if self.eviction.eval_root(root, fp, datasets) == TriBool::True {
                 return match self.rules[rule_idx].action {
                     RuleAction::Drop => Some(rule_idx),
                     RuleAction::Allow => None,

@@ -315,11 +315,17 @@ const fn is_override_expired(expire_sec: u32, now_mono_sec: u32) -> bool {
     expire_sec != 0 && now_mono_sec >= expire_sec
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedOverride {
+    expire_sec: u32,
+    priority: u32,
+}
+
 /// Tracks active L0 emergency overrides and their monotonic expiry timestamps so expired entries
 /// can be deleted and `GLOBAL_CFG.override_active_mask` bits cleared once a map empties.
 #[derive(Debug, Default)]
 pub struct OverrideTracker {
-    entries: StdHashMap<CanonicalOverrideKey, u32>,
+    entries: StdHashMap<CanonicalOverrideKey, TrackedOverride>,
     category_counts: [usize; 4],
 }
 
@@ -329,8 +335,18 @@ impl OverrideTracker {
         Self::default()
     }
 
-    fn track(&mut self, key: CanonicalOverrideKey, expire_sec: u32) {
-        if self.entries.insert(key, expire_sec).is_none() {
+    fn track(&mut self, key: CanonicalOverrideKey, expire_sec: u32, priority: u32) {
+        if self
+            .entries
+            .insert(
+                key,
+                TrackedOverride {
+                    expire_sec,
+                    priority,
+                },
+            )
+            .is_none()
+        {
             self.category_counts[key.category_slot()] += 1;
         }
     }
@@ -339,6 +355,21 @@ impl OverrideTracker {
         if self.entries.remove(key).is_some() {
             self.category_counts[key.category_slot()] -= 1;
         }
+    }
+
+    fn check_priority(
+        &self,
+        key: &CanonicalOverrideKey,
+        priority: u32,
+        now_mono_sec: u32,
+    ) -> Result<(), String> {
+        if let Some(existing) = self.entries.get(key)
+            && !is_override_expired(existing.expire_sec, now_mono_sec)
+            && existing.priority > priority
+        {
+            return Err("cannot overwrite or revoke higher-priority override".to_owned());
+        }
+        Ok(())
     }
 
     /// Returns the total number of tracked override entries across all target maps.
@@ -365,16 +396,14 @@ impl OverrideTracker {
     /// writes, allowing hot-restart rehydration before calling [`Self::reap_expired`].
     pub fn seed_existing(&mut self, target: OverrideTargetSpec, expire_sec: u32) {
         if let Ok(key) = CanonicalOverrideKey::try_from_spec(target) {
-            self.track(key, expire_sec);
+            self.track(key, expire_sec, 0);
         }
     }
 
-    /// Applies an override via [`apply_override`] and records its canonical key and expiry only
-    /// when the underlying map and mask updates succeed.
+    /// Applies an override via [`apply_override`] at priority `0` and tracks it on success.
     ///
     /// # Errors
-    /// Returns any error produced by [`apply_override`] or CIDR prefix validation without
-    /// modifying the tracker.
+    /// Returns any error produced by priority validation, [`apply_override`], or CIDR validation.
     pub fn apply_and_track(
         &mut self,
         ops: &mut impl OverrideOps,
@@ -384,10 +413,54 @@ impl OverrideTracker {
         now_mono_sec: u32,
         rule_id: u32,
     ) -> Result<u32, String> {
-        let mask = apply_override(ops, target, bypass, ttl_sec, now_mono_sec, rule_id)?;
+        self.apply_and_track_with_priority(ops, target, bypass, ttl_sec, now_mono_sec, rule_id, 0)
+    }
+
+    /// Applies an override via [`apply_override`] honoring writer `priority` on unexpired entries.
+    ///
+    /// # Errors
+    /// Returns an error without mutating maps or tracker if an unexpired override on the same
+    /// canonical target has strictly higher priority, or if [`apply_override`] fails.
+    #[expect(clippy::too_many_arguments)]
+    pub fn apply_and_track_with_priority(
+        &mut self,
+        ops: &mut impl OverrideOps,
+        target: OverrideTargetSpec,
+        bypass: bool,
+        ttl_sec: u32,
+        now_mono_sec: u32,
+        rule_id: u32,
+        priority: u32,
+    ) -> Result<u32, String> {
         let key = CanonicalOverrideKey::try_from_spec(target)?;
-        self.track(key, now_mono_sec.saturating_add(ttl_sec));
+        self.check_priority(&key, priority, now_mono_sec)?;
+        let mask = apply_override(ops, target, bypass, ttl_sec, now_mono_sec, rule_id)?;
+        self.track(key, now_mono_sec.saturating_add(ttl_sec), priority);
         Ok(mask)
+    }
+
+    /// Explicitly revokes an existing override entry if `priority` is permitted, clearing its
+    /// `OVERRIDE_MASK_*` bit when that target map becomes empty.
+    ///
+    /// # Errors
+    /// Returns an error if target validation fails, an unexpired entry has higher priority, or
+    /// deleting/updating `GLOBAL_CFG.override_active_mask` fails.
+    pub fn revoke_and_untrack(
+        &mut self,
+        ops: &mut impl OverrideOps,
+        target: OverrideTargetSpec,
+        priority: u32,
+        now_mono_sec: u32,
+    ) -> Result<(bool, u32), String> {
+        let key = CanonicalOverrideKey::try_from_spec(target)?;
+        self.check_priority(&key, priority, now_mono_sec)?;
+        let removed = ops.delete_override(&key)?;
+        self.untrack(&key);
+        let next_mask = self.active_mask();
+        if ops.get_override_mask()? != next_mask {
+            ops.set_override_mask(next_mask)?;
+        }
+        Ok((removed, next_mask))
     }
 
     /// Deletes all tracked overrides with `expire_sec != 0 && now_mono_sec >= expire_sec`
@@ -409,7 +482,9 @@ impl OverrideTracker {
         let expired: Vec<CanonicalOverrideKey> = self
             .entries
             .iter()
-            .filter_map(|(&key, &exp)| is_override_expired(exp, now_mono_sec).then_some(key))
+            .filter_map(|(&key, &entry)| {
+                is_override_expired(entry.expire_sec, now_mono_sec).then_some(key)
+            })
             .collect();
 
         let mut reaped = 0usize;

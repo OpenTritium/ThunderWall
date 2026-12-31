@@ -100,7 +100,14 @@ pub fn render_prometheus_metrics(state: &EngineState) -> String {
         "# HELP thunderwall_active_overrides Active flow overrides stored in control state.\n\
          # TYPE thunderwall_active_overrides gauge\n\
          thunderwall_active_overrides {}",
-        state.override_count()
+        st.active_overrides
+    );
+    let _ = writeln!(
+        out,
+        "# HELP thunderwall_dataset_revision Monotonic dataset revision applied by control plane.\n\
+         # TYPE thunderwall_dataset_revision gauge\n\
+         thunderwall_dataset_revision {}",
+        st.dataset_revision
     );
     let _ = writeln!(
         out,

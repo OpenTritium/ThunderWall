@@ -292,40 +292,47 @@ async fn assert_upsert_flow_override(
 }
 
 async fn assert_upsert_flow_override_rejects(control: &SharedControlClient) {
-    for (ttl, target, label) in [
+    for (ttl, send_rst, target, label) in [
         (
             0,
+            true,
             Some(OverrideTarget::Ip("192.0.2.1".to_owned())),
-            "zero ttl",
+            "revoke with send_rst",
         ),
         (
             MAX_OVERRIDE_TTL_SEC + 1,
+            false,
             Some(OverrideTarget::Ip("192.0.2.1".to_owned())),
             "ttl too large",
         ),
-        (60, None, "missing target"),
+        (60, false, None, "missing target"),
         (
             60,
+            false,
             Some(OverrideTarget::Ip("not-an-ip".to_owned())),
             "invalid ip",
         ),
         (
             60,
+            false,
             Some(OverrideTarget::Cidr("192.0.2.0/33".to_owned())),
             "ipv4 prefix > 32",
         ),
         (
             60,
+            false,
             Some(OverrideTarget::Cidr("2001:db8::/129".to_owned())),
             "ipv6 prefix > 128",
         ),
         (
             60,
+            false,
             Some(OverrideTarget::Cidr("192.0.2.0/+24".to_owned())),
             "signed prefix",
         ),
         (
             60,
+            false,
             Some(OverrideTarget::Flow(Box::new(FlowKey {
                 src_ip: vec![1, 2, 3],
                 dst_ip: vec![192, 0, 2, 1],
@@ -339,6 +346,7 @@ async fn assert_upsert_flow_override_rejects(control: &SharedControlClient) {
                 target,
                 action: EnumValue::Known(Action::ACTION_DROP),
                 ttl_sec: ttl,
+                send_rst,
                 ..FlowOverrideRequest::default()
             })
             .await

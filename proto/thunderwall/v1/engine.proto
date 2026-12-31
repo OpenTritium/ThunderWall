@@ -71,6 +71,8 @@ message RuleSetSnapshot {
   // established flows without kicking non-matching flows back to L1.
   bool evict_existing = 3;
   FailMode default_fail_mode = 4;
+  // When true, validates and compiles rules without swapping active policy or invoking hooks.
+  bool dry_run = 5;
 }
 
 message ApplyReceipt {
@@ -103,6 +105,11 @@ message DataSetDelta {
   repeated DataSetEntry upserts = 3;
   repeated string deletes = 4;
   bool replace_all = 5;
+  // Optional optimistic-concurrency guard for incremental updates (0 disables check).
+  // Rejected with NEED_FULL_SYNC if replace_all == false and current revision differs.
+  uint64 expected_base_revision = 6;
+  // When true, scans L0 AllowFlowMap in background batches and evicts matching established flows.
+  bool evict_existing = 7;
 }
 
 message PatchReceipt {
@@ -111,6 +118,7 @@ message PatchReceipt {
   uint32 applied_upserts = 3;
   uint32 applied_deletes = 4;
   string error_detail = 5;
+  uint32 evicted_flows = 6;
 }
 
 message FlowKey {
@@ -129,9 +137,12 @@ message FlowOverrideRequest {
     string cidr = 3;
   }
   Action action = 4;
+  // 0 explicitly revokes/deletes an existing override; 1..=86400 upserts with TTL.
   uint32 ttl_sec = 5;
   bool send_rst = 6;
   string reason = 7;
+  // Writer priority (0 = automated/default, higher values prevent lower-priority overwrites/revokes).
+  uint32 priority = 8;
 }
 
 message OverrideReceipt {
@@ -161,6 +172,8 @@ message EngineStatus {
   bool degraded = 4;
   uint64 rss_bytes = 5;
   repeated WorkerStatus workers = 6;
+  uint32 active_overrides = 7;
+  uint64 dataset_revision = 8;
 }
 
 message TelemetrySubscribe {
@@ -187,6 +200,7 @@ message FlowVerdict {
   bool fet_yes = 14;
   float evasion_confidence = 15;
   uint32 evasion_signals = 16;
+  string policy_version = 17;
 }
 
 message FlowInterimUpdate {

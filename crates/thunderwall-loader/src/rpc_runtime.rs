@@ -22,8 +22,8 @@ use thunderwall_rpc::tls::{HotReloadClientTls, HotReloadServerTls, serve_tls_lis
 use thunderwall_rpc::{
     Action as RpcAction, BindMode, ControlPlaneHook, DataSetDelta, DataSetKind, EngineState,
     FlowEvent, FlowEventBatch as RpcFlowEventBatch, FlowInterimUpdate, FlowKey,
-    FlowOverrideRequest, FlowSummary, FlowVerdict, HookError, ThunderwallRpcService,
-    build_router_for_service, serve_uds,
+    FlowOverrideRequest, FlowSummary, FlowVerdict, HookError, PatchHookResult,
+    ThunderwallRpcService, build_router_for_service, serve_uds,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
@@ -69,6 +69,7 @@ pub enum ControlCmd {
         ttl_sec: u32,
         rule_id: u32,
         send_rst: bool,
+        priority: u32,
         reply: mpsc::SyncSender<Result<(), HookError>>,
     },
     PatchDataSet {
@@ -76,7 +77,8 @@ pub enum ControlCmd {
         upserts: Vec<(String, u32)>,
         deletes: Vec<String>,
         replace_all: bool,
-        reply: mpsc::SyncSender<Result<(u32, u32), HookError>>,
+        evict_existing: bool,
+        reply: mpsc::SyncSender<Result<PatchHookResult, HookError>>,
     },
 }
 
@@ -165,6 +167,7 @@ impl ControlPlaneHook for ChannelControlHook {
             ttl_sec: req.ttl_sec,
             rule_id,
             send_rst: req.send_rst,
+            priority: req.priority,
             reply: reply_tx,
         };
         self.send_and_wait(cmd, &reply_rx)
@@ -173,8 +176,17 @@ impl ControlPlaneHook for ChannelControlHook {
     fn on_patch_dataset(
         &self,
         req: &DataSetDelta,
-        _next_revision: u64,
+        next_revision: u64,
     ) -> Result<(u32, u32), HookError> {
+        self.on_patch_dataset_ex(req, next_revision)
+            .map(|r| (r.applied_upserts, r.applied_deletes))
+    }
+
+    fn on_patch_dataset_ex(
+        &self,
+        req: &DataSetDelta,
+        _next_revision: u64,
+    ) -> Result<PatchHookResult, HookError> {
         let (kind, upserts, deletes, replace_all) = convert_dataset_delta(req)?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let cmd = ControlCmd::PatchDataSet {
@@ -182,6 +194,7 @@ impl ControlPlaneHook for ChannelControlHook {
             upserts,
             deletes,
             replace_all,
+            evict_existing: req.evict_existing,
             reply: reply_tx,
         };
         self.send_and_wait(cmd, &reply_rx)
@@ -192,10 +205,14 @@ fn convert_override_request(
     req: &FlowOverrideRequest,
 ) -> Result<(OverrideTargetSpec, bool), HookError> {
     if req.ttl_sec == 0 {
-        return Err(HookError::new(
-            "INVALID_ARGUMENT",
-            "ttl_sec must be greater than zero",
-        ));
+        if req.send_rst {
+            return Err(HookError::new(
+                "INVALID_ARGUMENT",
+                "send_rst cannot be set when revoking an override (ttl_sec == 0)",
+            ));
+        }
+        let target = convert_override_target(req.target.as_ref())?;
+        return Ok((target, false));
     }
 
     let bypass = match req.action {
@@ -443,6 +460,15 @@ fn convert_telemetry_key(key: Option<TelemetryFlowKey>) -> Option<FlowKey> {
 /// `sni_hash`, `etld1_hash`, and `ja4_hash` values are encoded as `"hash:<16-hex>"`, and
 /// non-zero `app_proto_id` values are formatted as decimal strings.
 pub fn convert_event_batch(batch: thunderwall_api::FlowEventBatch) -> RpcFlowEventBatch {
+    convert_event_batch_with_policy_version(batch, "")
+}
+
+/// Converts a compact [`thunderwall_api::FlowEventBatch`] into the wire batch, stamping each
+/// [`FlowVerdict`] with `policy_version` for telemetry causal attribution.
+pub fn convert_event_batch_with_policy_version(
+    batch: thunderwall_api::FlowEventBatch,
+    policy_version: &str,
+) -> RpcFlowEventBatch {
     let events = batch
         .events
         .into_iter()
@@ -486,6 +512,7 @@ pub fn convert_event_batch(batch: thunderwall_api::FlowEventBatch) -> RpcFlowEve
                         fet_yes,
                         evasion_confidence,
                         evasion_signals,
+                        policy_version: policy_version.to_owned(),
                         ..FlowVerdict::default()
                     };
                     if let Some(fk) = convert_telemetry_key(key) {
@@ -581,6 +608,7 @@ impl Drop for RpcRuntimeHandle {
 }
 
 fn pump_telemetry_once(ring: &DualTelemetryRing, state: &EngineState) {
+    let policy_version = state.active_policy_version();
     for _ in 0..8 {
         let batch = ring.drain_batch(TELEMETRY_MAX_BATCH);
         let has_events = !batch.events.is_empty();
@@ -588,7 +616,10 @@ fn pump_telemetry_once(ring: &DualTelemetryRing, state: &EngineState) {
             || batch.dropped_low_prio_since_last > 0
             || batch.dropped_high_prio_since_last > 0
         {
-            state.publish_event_batch(convert_event_batch(batch));
+            state.publish_event_batch(convert_event_batch_with_policy_version(
+                batch,
+                &policy_version,
+            ));
         }
         if !has_events {
             break;

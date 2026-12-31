@@ -16,13 +16,13 @@ use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event:
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
     Action as RpcAction, BindMode, ControlPlaneHook, DataSetDelta, DataSetEntry, DataSetKind,
-    EngineState, FlowKey, FlowOverrideRequest, HookError,
+    EngineState, FlowKey, FlowOverrideRequest, HookError, PatchHookResult,
 };
 
 use thunderwall_loader::control_bridge::OverrideTargetSpec;
 use thunderwall_loader::rpc_runtime::{
     ChannelControlHook, ControlCmd, DEFAULT_CMD_QUEUE_CAPACITY, DataSetPatchKind, RpcRuntimeConfig,
-    convert_event_batch, spawn_rpc_runtime,
+    convert_event_batch, convert_event_batch_with_policy_version, spawn_rpc_runtime,
 };
 
 fn make_hook(timeout: Duration) -> (ChannelControlHook, mpsc::Receiver<ControlCmd>) {
@@ -89,6 +89,7 @@ fn spawn_override_consumer(
                 ttl_sec,
                 rule_id,
                 send_rst: _,
+                priority: _,
                 reply,
             } = cmd
             else {
@@ -112,15 +113,17 @@ fn spawn_dataset_consumer(
                 upserts,
                 deletes,
                 replace_all,
+                evict_existing: _,
                 reply,
             } = cmd
             else {
                 panic!("unexpected cmd: {cmd:?}");
             };
-            let counts = (
-                u32::try_from(upserts.len()).unwrap(),
-                u32::try_from(deletes.len()).unwrap(),
-            );
+            let counts = PatchHookResult {
+                applied_upserts: u32::try_from(upserts.len()).unwrap(),
+                applied_deletes: u32::try_from(deletes.len()).unwrap(),
+                evicted_flows: 0,
+            };
             let _ = reply.send(Ok(counts));
             cmds.push((kind, upserts, deletes, replace_all));
         }
@@ -239,7 +242,10 @@ fn override_conversions_reject_invalid_requests_before_enqueue() {
         override_req(ip_ok(), EnumValue::Known(RpcAction::ACTION_SHADOW_LOG), 30),
         override_req(ip_ok(), EnumValue::Known(RpcAction::ACTION_UNSPECIFIED), 30),
         override_req(ip_ok(), EnumValue::Unknown(99), 30),
-        override_req(ip_ok(), drop_action, 0),
+        FlowOverrideRequest {
+            send_rst: true,
+            ..override_req(ip_ok(), drop_action, 0)
+        },
         FlowOverrideRequest {
             send_rst: true,
             ..override_req(ip_ok(), EnumValue::Known(RpcAction::ACTION_ALLOW), 30)
@@ -929,4 +935,113 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
     )
     .expect("spawn loopback TCP runtime");
     tcp_handle.shutdown();
+}
+
+#[test]
+fn convert_event_batch_stamps_policy_version_and_forwards_revoke_priority_evict() {
+    let batch = ApiFlowEventBatch {
+        sequence: 1,
+        events: vec![FlowEventRecord {
+            flow_id: 42,
+            timestamp_unix_ms: 1000,
+            kind: FlowEventKind::Verdict {
+                key: Some(TelemetryFlowKey {
+                    src_ip: [10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    dst_ip: [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    src_port: 12345,
+                    dst_port: 443,
+                    vlan_id: 0,
+                    ip_proto: 6,
+                    ip_version: 4,
+                }),
+                action: ApiAction::Drop,
+                rule_id: 7,
+                app_proto_id: 1,
+                sni_hash: 0,
+                etld1_hash: 0,
+                dns_qname_hash: 0,
+                ja4_hash: 0,
+                tls_has_ech: false,
+                dns_valid_proto: false,
+                dns_qtype: 0,
+                dns_label_max_len: 0,
+                dns_rcode: 0,
+                fet_yes: false,
+                evasion_confidence: 0.0,
+                evasion_signals: 0,
+            },
+        }],
+        dropped_low_prio_since_last: 0,
+        dropped_high_prio_since_last: 0,
+    };
+    let wire = convert_event_batch_with_policy_version(batch, "v2026-12-31");
+    let Some(EventPayload::Verdict(v)) = &wire.events[0].payload else {
+        panic!("expected Verdict");
+    };
+    assert_eq!(v.policy_version, "v2026-12-31");
+
+    let (hook, rx) = make_hook(Duration::from_millis(200));
+    let worker = std::thread::spawn(move || {
+        let mut saw_revoke = false;
+        let mut saw_evict = false;
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                ControlCmd::UpsertOverride {
+                    ttl_sec,
+                    priority,
+                    reply,
+                    ..
+                } => {
+                    saw_revoke = ttl_sec == 0 && priority == 99;
+                    let _ = reply.send(Ok(()));
+                }
+                ControlCmd::PatchDataSet {
+                    evict_existing,
+                    reply,
+                    ..
+                } => {
+                    saw_evict = evict_existing;
+                    let _ = reply.send(Ok(PatchHookResult {
+                        applied_upserts: 1,
+                        applied_deletes: 0,
+                        evicted_flows: 4,
+                    }));
+                }
+                ControlCmd::ApplyPolicy { reply, .. } => {
+                    let _ = reply.send(Ok(0));
+                }
+            }
+        }
+        (saw_revoke, saw_evict)
+    });
+
+    let mut revoke = override_req(
+        Some(OverrideTarget::Ip("203.0.113.10".into())),
+        EnumValue::Known(RpcAction::ACTION_UNSPECIFIED),
+        0,
+    );
+    revoke.priority = 99;
+    hook.on_upsert_override(0, &revoke)
+        .expect("revoke forwarded");
+
+    let patch = DataSetDelta {
+        set_id: "domain_deny".to_owned(),
+        kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_DOMAIN),
+        upserts: vec![DataSetEntry {
+            key: "evil.example".to_owned(),
+            ..DataSetEntry::default()
+        }],
+        evict_existing: true,
+        ..DataSetDelta::default()
+    };
+    assert_eq!(
+        hook.on_patch_dataset_ex(&patch, 1).expect("patch ex"),
+        PatchHookResult {
+            applied_upserts: 1,
+            applied_deletes: 0,
+            evicted_flows: 4,
+        }
+    );
+    drop(hook);
+    assert_eq!(worker.join().unwrap(), (true, true));
 }

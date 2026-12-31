@@ -393,10 +393,12 @@ async fn assert_invalid_inputs_skip_hook(control: &SharedControlClient, hook: &R
         .into_owned();
     assert!(!bad_patch_kind.accepted);
 
+    let mut bad_override_req = sample_override("192.0.2.2", 0);
+    bad_override_req.send_rst = true;
     let bad_override = control
-        .upsert_flow_override(sample_override("192.0.2.2", 0))
+        .upsert_flow_override(bad_override_req)
         .await
-        .expect("zero ttl")
+        .expect("revoke with send_rst")
         .into_owned();
     assert!(!bad_override.accepted);
 
@@ -812,6 +814,145 @@ async fn apply_rule_set_honors_engine_state_default_action() {
     assert!(ack.accepted);
     let snap = state.active_policy().expect("active policy");
     assert_eq!(snap.default_action(), RuleAction::Drop);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn dry_run_dataset_optimistic_lock_override_revoke_priority_and_status_fields() {
+    let hook = Arc::new(RecordingHook::default());
+    let state = Arc::new(EngineState::default().with_hook(Arc::clone(&hook) as _));
+    let server = RunningServer::start(Arc::clone(&state)).await;
+    let control = server.client().await;
+
+    // 1) dry_run validates without mutating state or calling hook; invalid CEL still fails.
+    let dry_ok = control
+        .apply_rule_set(RuleSetSnapshot {
+            version: "dry-v1".to_owned(),
+            rules: vec![sample_rule("r-dry", 443)],
+            dry_run: true,
+            ..RuleSetSnapshot::default()
+        })
+        .await
+        .expect("dry_run apply")
+        .into_owned();
+    assert!(dry_ok.accepted);
+    assert_eq!(dry_ok.generation, 0);
+    assert_eq!(state.policy_generation(), 0);
+    assert!(state.active_policy_version().is_empty());
+    assert!(hook.policy_calls.lock().unwrap().is_empty());
+
+    let mut bad_rule = sample_rule("r-bad", 443);
+    bad_rule.cel_expr = "invalid ((( syntax".to_owned();
+    let dry_bad = control
+        .apply_rule_set(RuleSetSnapshot {
+            version: "dry-bad".to_owned(),
+            rules: vec![bad_rule],
+            dry_run: true,
+            ..RuleSetSnapshot::default()
+        })
+        .await
+        .expect("dry_run invalid cel")
+        .into_owned();
+    assert!(!dry_bad.accepted);
+    assert_eq!(dry_bad.error_code, "INVALID_CEL");
+
+    // 2) Dataset optimistic lock: NEED_FULL_SYNC on base mismatch, replace_all bypasses check.
+    let p1 = control
+        .patch_data_set(sample_delta("block-cidrs", &["198.51.100.0/24"], &[]))
+        .await
+        .expect("patch 1")
+        .into_owned();
+    assert!(p1.accepted);
+    assert_eq!(p1.revision, 1);
+
+    let mut stale = sample_delta("block-cidrs", &["203.0.113.0/24"], &[]);
+    stale.expected_base_revision = 99;
+    let p_stale = control
+        .patch_data_set(stale)
+        .await
+        .expect("stale patch")
+        .into_owned();
+    assert!(!p_stale.accepted);
+    assert!(p_stale.error_detail.contains("NEED_FULL_SYNC"));
+    assert_eq!(p_stale.revision, 1);
+
+    let mut matched = sample_delta("block-cidrs", &["203.0.113.0/24"], &[]);
+    matched.expected_base_revision = 1;
+    let p2 = control
+        .patch_data_set(matched)
+        .await
+        .expect("matched patch")
+        .into_owned();
+    assert!(p2.accepted);
+    assert_eq!(p2.revision, 2);
+
+    let mut full = sample_delta("block-cidrs", &["192.0.2.0/24"], &[]);
+    full.replace_all = true;
+    full.expected_base_revision = 999;
+    let p3 = control
+        .patch_data_set(full)
+        .await
+        .expect("replace_all bypasses base check")
+        .into_owned();
+    assert!(p3.accepted);
+    assert_eq!(p3.revision, 3);
+
+    // 3) Override priority guard & ttl_sec=0 revoke, plus EngineStatus counters.
+    let mut manual = sample_override("203.0.113.77", 120);
+    manual.priority = 100;
+    assert!(
+        control
+            .upsert_flow_override(manual)
+            .await
+            .expect("manual override")
+            .into_owned()
+            .accepted
+    );
+
+    let st_mid = control
+        .get_engine_status(StatusRequest::default())
+        .await
+        .expect("status mid")
+        .into_owned();
+    assert_eq!(st_mid.active_overrides, 1);
+    assert_eq!(st_mid.dataset_revision, 3);
+
+    // Lower-priority overwrite and revoke must be refused.
+    let low_overwrite = control
+        .upsert_flow_override(sample_override("203.0.113.77", 60))
+        .await
+        .expect("low overwrite")
+        .into_owned();
+    assert!(!low_overwrite.accepted);
+    assert!(low_overwrite.error_detail.contains("PERMISSION_DENIED"));
+
+    let low_revoke = control
+        .upsert_flow_override(sample_override("203.0.113.77", 0))
+        .await
+        .expect("low revoke")
+        .into_owned();
+    assert!(!low_revoke.accepted);
+    assert!(low_revoke.error_detail.contains("PERMISSION_DENIED"));
+
+    // Equal/higher-priority revoke succeeds and clears active_overrides.
+    let mut high_revoke = sample_override("203.0.113.77", 0);
+    high_revoke.priority = 100;
+    let revoked = control
+        .upsert_flow_override(high_revoke)
+        .await
+        .expect("high revoke")
+        .into_owned();
+    assert!(revoked.accepted);
+    assert_eq!(revoked.override_id, 0);
+
+    let st_end = control
+        .get_engine_status(StatusRequest::default())
+        .await
+        .expect("status end")
+        .into_owned();
+    assert_eq!(st_end.active_overrides, 0);
+    assert_eq!(st_end.dataset_revision, 3);
 
     server.shutdown().await;
 }

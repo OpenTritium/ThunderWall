@@ -463,6 +463,7 @@ fn spawn_all_workers(
 fn update_rpc_metrics(
     rpc_session: &mut RpcSession,
     control_maps: &mut LiveControlMaps,
+    override_tracker: &OverrideTracker,
     workers: &[WorkerHandle],
     tick_ns: u64,
     now_sec: u32,
@@ -471,6 +472,9 @@ fn update_rpc_metrics(
     rpc_session
         .state
         .set_rss_bytes(live_control::read_rss_bytes());
+    rpc_session
+        .state
+        .set_active_overrides(u32::try_from(override_tracker.len()).unwrap_or(u32::MAX));
     let drop_low = rpc_session.ring.dropped_low_total();
     let drop_high = rpc_session.ring.dropped_high_total();
     let statuses: Vec<WorkerStatus> = workers
@@ -702,6 +706,7 @@ fn run_coordinator_loop(
                 update_rpc_metrics(
                     session,
                     &mut ctx.live.control_maps,
+                    &ctx.override_tracker,
                     &ctx.workers,
                     tick_ns,
                     now_sec,
@@ -854,7 +859,7 @@ fn check_iface_mtu_parity(iface_a: &str, iface_b: &str) -> Result<u16, String> {
 
 fn load_cold_start_lkg(
     cfg: &Config,
-) -> Result<(Option<PolicySnapshot>, LiveDataSetStore), Box<dyn std::error::Error>> {
+) -> Result<(Option<(String, PolicySnapshot)>, LiveDataSetStore), Box<dyn std::error::Error>> {
     let Some(dir) = &cfg.lkg_dir else {
         return Ok((None, LiveDataSetStore::new()));
     };
@@ -871,7 +876,7 @@ fn load_cold_start_lkg(
                         snap.rule_count()
                     );
                     let _ = std::io::Write::flush(&mut std::io::stdout());
-                    loaded_policy = Some(snap);
+                    loaded_policy = Some((lkg.version, snap));
                 }
                 Err(err) => eprintln!("WARN LKG_LOAD kind=policy compile_err={err}"),
             },
@@ -907,10 +912,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = cli::parse_args()?;
     install_shutdown_handlers()?;
     let (lkg_policy, initial_datasets) = load_cold_start_lkg(&cfg)?;
-    let initial_policy = match lkg_policy {
-        Some(snap) => snap,
-        None => compile_policy(&cfg.deny_snis, cfg.deny_ssh, cfg.default_action)?,
+    let (lkg_version, initial_policy) = match lkg_policy {
+        Some((ver, snap)) => (Some(ver), snap),
+        None => (
+            None,
+            compile_policy(&cfg.deny_snis, cfg.deny_ssh, cfg.default_action)?,
+        ),
     };
+    #[cfg(not(feature = "rpc"))]
+    let _ = lkg_version;
     let initial_wildcards = initial_policy.wildcard_l3_l4_rule_count();
     if initial_wildcards > WILDCARD_RULE_WARN_THRESHOLD {
         eprintln!(
@@ -950,7 +960,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rpc_session = cfg
         .rpc
         .take()
-        .map(|rpc_cfg| start_rpc_session(rpc_cfg, cfg.default_action))
+        .map(|rpc_cfg| {
+            let session = start_rpc_session(rpc_cfg, cfg.default_action)?;
+            if let Some(ver) = lkg_version.as_deref() {
+                session.state.set_initial_policy_version(ver);
+            }
+            Ok::<_, Box<dyn std::error::Error>>(session)
+        })
         .transpose()?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let workers = spawn_all_workers(

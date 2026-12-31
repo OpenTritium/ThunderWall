@@ -7,6 +7,7 @@ pub mod watermarks;
 
 pub use evict_batch::{
     AllowEntry, EvictMapOps, EvictionReport, fingerprint_from_allow, run_eviction_scan,
+    run_eviction_scan_with_datasets, run_stage0_dataset_eviction_scan,
 };
 pub use pipeline::{
     FlowDecision, FlowOffload, InspectionPipeline, PacketOutcome, PacketVerdict, PipelineConfig,

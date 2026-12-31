@@ -158,6 +158,14 @@ impl fmt::Display for HookError {
 
 impl std::error::Error for HookError {}
 
+/// Result returned by [`ControlPlaneHook::on_patch_dataset_ex`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PatchHookResult {
+    pub applied_upserts: u32,
+    pub applied_deletes: u32,
+    pub evicted_flows: u64,
+}
+
 /// Synchronous hook invoked when [`EngineState`] applies control-plane mutations.
 ///
 /// The internal state mutex is never held while a hook method runs, so hooks may safely call
@@ -204,12 +212,37 @@ pub trait ControlPlaneHook: Send + Sync + fmt::Debug {
         req: &DataSetDelta,
         next_revision: u64,
     ) -> Result<(u32, u32), HookError>;
+
+    /// Extended dataset patch hook reporting evicted established flows as well as patch counts.
+    ///
+    /// Defaults to delegating to [`Self::on_patch_dataset`] with `evicted_flows = 0`.
+    ///
+    /// # Errors
+    /// Returns [`HookError`] to reject the patch without modifying stored datasets or revision.
+    fn on_patch_dataset_ex(
+        &self,
+        req: &DataSetDelta,
+        next_revision: u64,
+    ) -> Result<PatchHookResult, HookError> {
+        self.on_patch_dataset(req, next_revision)
+            .map(|(applied_upserts, applied_deletes)| PatchHookResult {
+                applied_upserts,
+                applied_deletes,
+                evicted_flows: 0,
+            })
+    }
 }
 
 #[derive(Debug)]
 struct DataSetState {
     kind: DataSetKind,
     entries: HashMap<String, DataSetEntry>,
+}
+
+#[derive(Debug)]
+struct StoredOverride {
+    priority: u32,
+    expire_unix_sec: u64,
 }
 
 #[derive(Debug)]
@@ -224,7 +257,8 @@ struct InnerState {
     datasets: HashMap<String, DataSetState>,
     dataset_revision: u64,
     next_override_id: u64,
-    overrides: HashMap<u64, FlowOverrideRequest>,
+    overrides: HashMap<String, StoredOverride>,
+    active_overrides_synced: Option<u32>,
 }
 
 /// Shared in-memory control-plane and telemetry state backing the RPC services.
@@ -281,6 +315,7 @@ impl EngineState {
                 dataset_revision: 0,
                 next_override_id: 1,
                 overrides: HashMap::new(),
+                active_overrides_synced: None,
             }),
             hook: None,
             default_action: RuleAction::Allow,
@@ -354,9 +389,25 @@ impl EngineState {
             .map(|dataset| dataset.entries.len())
     }
 
-    /// Returns the number of active flow overrides stored in memory.
+    /// Returns the number of active (unexpired) flow overrides stored in memory.
     pub fn override_count(&self) -> usize {
-        self.lock().overrides.len()
+        let now = now_unix_sec();
+        let state = self.lock();
+        state
+            .overrides
+            .values()
+            .filter(|ov| ov.expire_unix_sec > now)
+            .count()
+    }
+
+    /// Overrides `EngineStatus.active_overrides` with the count synced from Core 0.
+    pub fn set_active_overrides(&self, count: u32) {
+        self.lock().active_overrides_synced = Some(count);
+    }
+
+    /// Sets the initial active policy version string (for example when loaded from LKG).
+    pub fn set_initial_policy_version(&self, version: impl Into<String>) {
+        self.lock().active_policy_version = version.into();
     }
 
     /// Returns the currently active policy version string (empty before the first apply).
@@ -459,6 +510,19 @@ impl EngineState {
             Err(err) => return self.apply_rule_set_nack("INVALID_CEL", err.to_string()),
         };
 
+        if req.dry_run {
+            let state = self.lock();
+            return ApplyReceipt {
+                accepted: true,
+                active_version: state.active_policy_version.clone(),
+                generation: state.policy_generation,
+                error_code: String::new(),
+                error_detail: String::new(),
+                evicted_flows: 0,
+                ..ApplyReceipt::default()
+            };
+        }
+
         let _op_guard = self.lock_control_op();
         let (active_version, active_generation, next_generation) = {
             let state = self.lock();
@@ -554,6 +618,18 @@ impl EngineState {
         let _op_guard = self.lock_control_op();
         let (current_revision, next_revision) = {
             let state = self.lock();
+            if !req.replace_all
+                && req.expected_base_revision != 0
+                && state.dataset_revision != req.expected_base_revision
+            {
+                return Self::patch_data_set_nack(
+                    state.dataset_revision,
+                    format!(
+                        "NEED_FULL_SYNC: expected base revision {}, current revision is {}",
+                        req.expected_base_revision, state.dataset_revision
+                    ),
+                );
+            }
             if let Some(existing) = state.datasets.get(&req.set_id)
                 && existing.kind != kind
             {
@@ -575,9 +651,9 @@ impl EngineState {
             (state.dataset_revision, next_revision)
         };
 
-        let hook_counts = if let Some(hook) = &self.hook {
-            match hook.on_patch_dataset(&req, next_revision) {
-                Ok(counts) => Some(counts),
+        let hook_result = if let Some(hook) = &self.hook {
+            match hook.on_patch_dataset_ex(&req, next_revision) {
+                Ok(res) => Some(res),
                 Err(err) => return Self::patch_data_set_nack(current_revision, err.to_string()),
             }
         } else {
@@ -611,8 +687,14 @@ impl EngineState {
         }
 
         state.dataset_revision = next_revision;
-        let (applied_upserts, applied_deletes) =
-            hook_counts.unwrap_or((in_memory_upserts, in_memory_deletes));
+        let (applied_upserts, applied_deletes, evicted_flows) =
+            hook_result.map_or((in_memory_upserts, in_memory_deletes, 0), |res| {
+                (
+                    res.applied_upserts,
+                    res.applied_deletes,
+                    u32::try_from(res.evicted_flows).unwrap_or(u32::MAX),
+                )
+            });
 
         PatchReceipt {
             accepted: true,
@@ -620,17 +702,28 @@ impl EngineState {
             applied_upserts,
             applied_deletes,
             error_detail: String::new(),
+            evicted_flows,
             ..PatchReceipt::default()
         }
     }
 
     fn upsert_flow_override(&self, req: FlowOverrideRequest) -> OverrideReceipt {
-        if req.ttl_sec == 0 || req.ttl_sec > MAX_OVERRIDE_TTL_SEC {
+        if req.ttl_sec > MAX_OVERRIDE_TTL_SEC {
             return OverrideReceipt {
                 accepted: false,
                 override_id: 0,
                 expire_unix_sec: 0,
-                error_detail: format!("ttl_sec must be in 1..={MAX_OVERRIDE_TTL_SEC}"),
+                error_detail: format!("ttl_sec must be in 0..={MAX_OVERRIDE_TTL_SEC}"),
+                ..OverrideReceipt::default()
+            };
+        }
+        if req.ttl_sec == 0 && req.send_rst {
+            return OverrideReceipt {
+                accepted: false,
+                override_id: 0,
+                expire_unix_sec: 0,
+                error_detail: "send_rst cannot be set when revoking an override (ttl_sec == 0)"
+                    .to_owned(),
                 ..OverrideReceipt::default()
             };
         }
@@ -645,20 +738,41 @@ impl EngineState {
             };
         }
 
+        let target_key = canonical_override_target_key(req.target.as_ref());
         let _op_guard = self.lock_control_op();
+        let now = now_unix_sec();
         let (override_id, next_id) = {
-            let state = self.lock();
-            let override_id = state.next_override_id;
-            let Some(next_id) = override_id.checked_add(1) else {
-                return OverrideReceipt {
-                    accepted: false,
-                    override_id: 0,
-                    expire_unix_sec: 0,
-                    error_detail: "override id exhausted".to_owned(),
-                    ..OverrideReceipt::default()
+            let mut state = self.lock();
+            if let Some(existing) = state.overrides.get(&target_key) {
+                if existing.expire_unix_sec <= now {
+                    state.overrides.remove(&target_key);
+                } else if existing.priority > req.priority {
+                    return OverrideReceipt {
+                        accepted: false,
+                        override_id: 0,
+                        expire_unix_sec: 0,
+                        error_detail:
+                            "PERMISSION_DENIED: cannot overwrite or revoke higher-priority override"
+                                .to_owned(),
+                        ..OverrideReceipt::default()
+                    };
+                }
+            }
+            if req.ttl_sec == 0 {
+                (0, state.next_override_id)
+            } else {
+                let override_id = state.next_override_id;
+                let Some(next_id) = override_id.checked_add(1) else {
+                    return OverrideReceipt {
+                        accepted: false,
+                        override_id: 0,
+                        expire_unix_sec: 0,
+                        error_detail: "override id exhausted".to_owned(),
+                        ..OverrideReceipt::default()
+                    };
                 };
-            };
-            (override_id, next_id)
+                (override_id, next_id)
+            }
         };
 
         if let Some(hook) = &self.hook
@@ -673,15 +787,28 @@ impl EngineState {
             };
         }
 
-        let now_unix_sec = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let expire_unix_sec = now_unix_sec.saturating_add(u64::from(req.ttl_sec));
+        if req.ttl_sec == 0 {
+            let mut state = self.lock();
+            state.overrides.remove(&target_key);
+            return OverrideReceipt {
+                accepted: true,
+                override_id: 0,
+                expire_unix_sec: 0,
+                error_detail: String::new(),
+                ..OverrideReceipt::default()
+            };
+        }
 
+        let expire_unix_sec = now.saturating_add(u64::from(req.ttl_sec));
         let mut state = self.lock();
         state.next_override_id = next_id;
-        state.overrides.insert(override_id, req);
+        state.overrides.insert(
+            target_key,
+            StoredOverride {
+                priority: req.priority,
+                expire_unix_sec,
+            },
+        );
 
         OverrideReceipt {
             accepted: true,
@@ -693,7 +820,16 @@ impl EngineState {
     }
 
     fn engine_status(&self) -> EngineStatus {
+        let now = now_unix_sec();
         let state = self.lock();
+        let active_overrides = state.active_overrides_synced.unwrap_or_else(|| {
+            let count = state
+                .overrides
+                .values()
+                .filter(|ov| ov.expire_unix_sec > now)
+                .count();
+            u32::try_from(count).unwrap_or(u32::MAX)
+        });
         EngineStatus {
             engine_version: state.engine_version.clone(),
             active_policy_version: state.active_policy_version.clone(),
@@ -701,7 +837,64 @@ impl EngineState {
             degraded: state.degraded,
             rss_bytes: state.rss_bytes,
             workers: state.workers.clone(),
+            active_overrides,
+            dataset_revision: state.dataset_revision,
             ..EngineStatus::default()
+        }
+    }
+}
+
+fn now_unix_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn canonical_override_target_key(target: Option<&OverrideTarget>) -> String {
+    match target {
+        None => String::new(),
+        Some(OverrideTarget::Ip(raw)) => match raw.parse::<IpAddr>() {
+            Ok(ip) => format!("ip:{ip}"),
+            Err(_) => format!("ip:{raw}"),
+        },
+        Some(OverrideTarget::Cidr(raw)) => {
+            if let Some((addr_part, prefix_part)) = raw.split_once('/')
+                && let (Ok(ip), Ok(prefix)) =
+                    (addr_part.parse::<IpAddr>(), prefix_part.parse::<u8>())
+            {
+                let masked = match ip {
+                    IpAddr::V4(v4) if prefix <= 32 => {
+                        let mask = if prefix == 0 {
+                            0
+                        } else {
+                            u32::MAX << (32 - prefix)
+                        };
+                        IpAddr::V4(std::net::Ipv4Addr::from(u32::from(v4) & mask))
+                    }
+                    IpAddr::V6(v6) if prefix <= 128 => {
+                        let mask = if prefix == 0 {
+                            0
+                        } else {
+                            u128::MAX << (128 - prefix)
+                        };
+                        IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & mask))
+                    }
+                    _ => ip,
+                };
+                format!("cidr:{masked}/{prefix}")
+            } else {
+                format!("cidr:{raw}")
+            }
+        }
+        Some(OverrideTarget::Flow(flow)) => {
+            let a = (&flow.src_ip, flow.src_port);
+            let b = (&flow.dst_ip, flow.dst_port);
+            let (ep0, ep1) = if a <= b { (a, b) } else { (b, a) };
+            format!(
+                "flow:{:x?}:{}:{:x?}:{}:{}:{}",
+                ep0.0, ep0.1, ep1.0, ep1.1, flow.ip_proto, flow.vlan_id
+            )
         }
     }
 }

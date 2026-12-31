@@ -29,18 +29,18 @@ use thunderwall_api::{
 use thunderwall_common::BlockFlowVal;
 #[cfg(feature = "rpc")]
 use thunderwall_common::CanonicalFlowKey;
-use thunderwall_engine::run_eviction_scan;
+use thunderwall_engine::run_eviction_scan_with_datasets;
+#[cfg(feature = "rpc")]
+use thunderwall_engine::run_stage0_dataset_eviction_scan;
 #[cfg(feature = "rpc")]
 use thunderwall_engine::{FlowDecision, FlowOffload};
 #[cfg(feature = "rpc")]
+use thunderwall_policy::{LiveDataSetKind, RuleMode, save_datasets_lkg_atomic};
 use thunderwall_policy::{
-    LiveDataSetKind, LiveDataSetStore, RuleMode, save_datasets_lkg_atomic,
-};
-use thunderwall_policy::{
-    PolicySnapshot, RuleAction, WILDCARD_RULE_WARN_THRESHOLD, save_lkg_atomic,
+    LiveDataSetStore, PolicySnapshot, RuleAction, WILDCARD_RULE_WARN_THRESHOLD, save_lkg_atomic,
 };
 #[cfg(feature = "rpc")]
-use thunderwall_rpc::HookError;
+use thunderwall_rpc::{HookError, PatchHookResult};
 
 use crate::control_bridge::{
     CanonicalOverrideKey, DataSetMapOps, EbpfEvictOps, OverrideOps, OverrideTargetSpec,
@@ -50,7 +50,7 @@ use crate::control_bridge::{
 #[cfg(feature = "rpc")]
 use crate::control_bridge::{
     apply_ip_tag_v4_replace, apply_stage0_bypass_cidr_delta, apply_stage0_bypass_cidr_replace,
-    apply_stage0_deny_cidr_replace, poll_flow_stats_batch,
+    apply_stage0_deny_cidr_replace, parse_cidr, poll_flow_stats_batch,
 };
 use crate::file_reload::FileReloadEvent;
 #[cfg(feature = "rpc")]
@@ -643,6 +643,7 @@ impl Core0ControlCtx<'_> {
     fn swap_policy_and_evict(
         &mut self,
         snapshot: &Arc<PolicySnapshot>,
+        datasets: Option<&LiveDataSetStore>,
         evict_existing: bool,
         now_sec: u32,
     ) -> u64 {
@@ -658,8 +659,9 @@ impl Core0ControlCtx<'_> {
             let mut evict_ops =
                 EbpfEvictOps::new(self.allow_map, self.block_map, self.syscall_prog)
                     .with_flow_stats(&mut self.maps.flow_stats);
-            run_eviction_scan(
+            run_eviction_scan_with_datasets(
                 self.evict_policy,
+                datasets,
                 &mut evict_ops,
                 EVICT_BATCH_SIZE,
                 now_sec,
@@ -679,7 +681,8 @@ impl Core0ControlCtx<'_> {
         if let Some(parsed) = event.rules {
             let rule_count = parsed.snapshot.rule_count();
             let snap_arc = Arc::new(parsed.snapshot);
-            let evicted = self.swap_policy_and_evict(&snap_arc, parsed.evict_existing, now_sec);
+            let evicted =
+                self.swap_policy_and_evict(&snap_arc, None, parsed.evict_existing, now_sec);
             let default_label = match self.evict_policy.default_action() {
                 RuleAction::Allow => "allow",
                 RuleAction::Drop => "drop",
@@ -760,7 +763,12 @@ impl Core0ControlCtx<'_> {
                         )));
                         continue;
                     }
-                    let evicted = self.swap_policy_and_evict(&snapshot, evict_existing, now_sec);
+                    let evicted = self.swap_policy_and_evict(
+                        &snapshot,
+                        Some(datasets),
+                        evict_existing,
+                        now_sec,
+                    );
                     if let Some(dir) = self.lkg_dir
                         && let Err(err) = save_lkg_atomic(
                             &dir.join("policy.lkg"),
@@ -784,10 +792,36 @@ impl Core0ControlCtx<'_> {
                     ttl_sec,
                     rule_id,
                     send_rst,
+                    priority,
                     reply,
                 } => {
-                    let result = override_tracker
-                        .apply_and_track(self.maps, target, bypass, ttl_sec, now_sec, rule_id);
+                    if ttl_sec == 0 {
+                        let result = override_tracker
+                            .revoke_and_untrack(self.maps, target, priority, now_sec);
+                        match &result {
+                            Ok((removed, mask)) => {
+                                println!(
+                                    "RPC_OVERRIDE_REVOKE removed={removed} priority={priority} mask=0x{mask:x}"
+                                );
+                                let _ = std::io::Write::flush(&mut std::io::stdout());
+                            }
+                            Err(err) => {
+                                eprintln!("WARN RPC_OVERRIDE_REVOKE err={err}");
+                            }
+                        }
+                        let _ = reply.send(result.map(|_| ()).map_err(|err| {
+                            let code = if err.contains("higher-priority") {
+                                "PERMISSION_DENIED"
+                            } else {
+                                "DATA_PLANE_ERROR"
+                            };
+                            HookError::new(code, err)
+                        }));
+                        continue;
+                    }
+                    let result = override_tracker.apply_and_track_with_priority(
+                        self.maps, target, bypass, ttl_sec, now_sec, rule_id, priority,
+                    );
                     match &result {
                         Ok(mask) => {
                             if send_rst {
@@ -798,7 +832,7 @@ impl Core0ControlCtx<'_> {
                                 );
                             }
                             println!(
-                                "RPC_OVERRIDE id={override_id} bypass={bypass} send_rst={send_rst} ttl={ttl_sec} mask=0x{mask:x}"
+                                "RPC_OVERRIDE id={override_id} bypass={bypass} send_rst={send_rst} ttl={ttl_sec} priority={priority} mask=0x{mask:x}"
                             );
                             let _ = std::io::Write::flush(&mut std::io::stdout());
                         }
@@ -806,17 +840,21 @@ impl Core0ControlCtx<'_> {
                             eprintln!("WARN RPC_OVERRIDE id={override_id} err={err}");
                         }
                     }
-                    let _ = reply.send(
-                        result
-                            .map(|_| ())
-                            .map_err(|err| HookError::new("DATA_PLANE_ERROR", err)),
-                    );
+                    let _ = reply.send(result.map(|_| ()).map_err(|err| {
+                        let code = if err.contains("higher-priority") {
+                            "PERMISSION_DENIED"
+                        } else {
+                            "DATA_PLANE_ERROR"
+                        };
+                        HookError::new(code, err)
+                    }));
                 }
                 ControlCmd::PatchDataSet {
                     kind,
                     upserts,
                     deletes,
                     replace_all,
+                    evict_existing,
                     reply,
                 } => {
                     let res = handle_patch_dataset(
@@ -828,7 +866,19 @@ impl Core0ControlCtx<'_> {
                         &deletes,
                         replace_all,
                     );
-                    if res.is_ok()
+                    let final_res = res.map(|(applied_upserts, applied_deletes)| {
+                        let evicted_flows = if evict_existing {
+                            self.evict_for_dataset_patch(datasets, &kind, &upserts, now_sec)
+                        } else {
+                            0
+                        };
+                        PatchHookResult {
+                            applied_upserts,
+                            applied_deletes,
+                            evicted_flows,
+                        }
+                    });
+                    if final_res.is_ok()
                         && matches!(
                             kind,
                             DataSetPatchKind::Domain { .. } | DataSetPatchKind::Ja4 { .. }
@@ -839,11 +889,75 @@ impl Core0ControlCtx<'_> {
                     {
                         eprintln!("WARN LKG_SAVE kind=datasets err={err}");
                     }
-                    let _ = reply.send(res);
+                    let _ = reply.send(final_res);
                 }
             }
         }
         processed
+    }
+
+    #[cfg(feature = "rpc")]
+    fn evict_for_dataset_patch(
+        &mut self,
+        datasets: &LiveDataSetStore,
+        kind: &DataSetPatchKind,
+        upserts: &[(String, u32)],
+        now_sec: u32,
+    ) -> u64 {
+        let mut evict_ops = EbpfEvictOps::new(self.allow_map, self.block_map, self.syscall_prog)
+            .with_flow_stats(&mut self.maps.flow_stats);
+        match kind {
+            DataSetPatchKind::Domain { .. } | DataSetPatchKind::Ja4 { .. } => {
+                run_eviction_scan_with_datasets(
+                    self.evict_policy,
+                    Some(datasets),
+                    &mut evict_ops,
+                    EVICT_BATCH_SIZE,
+                    now_sec,
+                    self.block_ttl_sec,
+                )
+                .evicted
+            }
+            DataSetPatchKind::Stage0DenyCidr => {
+                let mut v4 = Vec::new();
+                let mut v6 = Vec::new();
+                for (raw, _) in upserts {
+                    if let Ok(parsed) = parse_cidr(raw) {
+                        match parsed {
+                            crate::control_bridge::ParsedCidr::V4(p, a) => v4.push((p, a)),
+                            crate::control_bridge::ParsedCidr::V6(p, a) => v6.push((p, a)),
+                        }
+                    }
+                }
+                run_stage0_dataset_eviction_scan(
+                    &v4,
+                    &v6,
+                    &[],
+                    &mut evict_ops,
+                    EVICT_BATCH_SIZE,
+                    now_sec,
+                    self.block_ttl_sec,
+                )
+                .evicted
+            }
+            DataSetPatchKind::IpTagV4 => {
+                let ips: Vec<[u8; 4]> = upserts
+                    .iter()
+                    .filter_map(|(s, _)| s.parse::<Ipv4Addr>().ok().map(|ip| ip.octets()))
+                    .collect();
+                run_stage0_dataset_eviction_scan(
+                    &[],
+                    &[],
+                    &ips,
+                    &mut evict_ops,
+                    EVICT_BATCH_SIZE,
+                    now_sec,
+                    self.block_ttl_sec,
+                )
+                .evicted
+            }
+            DataSetPatchKind::Stage0BypassCidr => 0,
+        }
     }
 }
 

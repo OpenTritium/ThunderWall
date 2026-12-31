@@ -1193,3 +1193,49 @@ fn override_tracker_seed_existing_rehydrates_and_reaps_expired_only() {
     assert!(tracker.is_empty());
     assert_eq!(ops.mask, 0);
 }
+
+#[test]
+fn override_tracker_revoke_clears_mask_and_priority_guards_unexpired_entries() {
+    let mut ops = FakeOverrideOps::default();
+    let mut tracker = OverrideTracker::new();
+    let ip = OverrideTargetSpec::Ipv4([203, 0, 113, 55]);
+
+    assert_eq!(
+        tracker
+            .apply_and_track_with_priority(&mut ops, ip, false, 60, 100, 1, 10)
+            .expect("manual priority override"),
+        OVERRIDE_MASK_IPV4
+    );
+    assert_eq!(tracker.len(), 1);
+
+    // Lower-priority overwrite and revoke fail while unexpired.
+    assert!(
+        tracker
+            .apply_and_track_with_priority(&mut ops, ip, true, 60, 120, 2, 5)
+            .is_err()
+    );
+    assert!(tracker.revoke_and_untrack(&mut ops, ip, 5, 120).is_err());
+    assert_eq!(tracker.len(), 1);
+    assert_eq!(ops.mask, OVERRIDE_MASK_IPV4);
+
+    // Equal priority revoke removes entry and clears mask bit.
+    assert_eq!(
+        tracker
+            .revoke_and_untrack(&mut ops, ip, 10, 120)
+            .expect("equal priority revoke"),
+        (true, 0)
+    );
+    assert!(tracker.is_empty());
+    assert_eq!(ops.mask, 0);
+
+    // Once expired, lower-priority writer can replace a formerly higher-priority slot.
+    tracker
+        .apply_and_track_with_priority(&mut ops, ip, false, 10, 200, 3, 50)
+        .expect("high priority short ttl");
+    assert_eq!(
+        tracker
+            .apply_and_track_with_priority(&mut ops, ip, true, 30, 210, 4, 0)
+            .expect("overwrite after expiry"),
+        OVERRIDE_MASK_IPV4
+    );
+}
