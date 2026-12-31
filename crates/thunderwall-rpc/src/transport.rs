@@ -1,4 +1,4 @@
-//! `ConnectRPC` router builders and Unix domain socket listener transport.
+//! Shared `ConnectRPC` transport helpers, router builders and Unix domain socket listener.
 
 use crate::{FirewallControlExt, FirewallTelemetryExt, service::ThunderwallRpcService, state::EngineState};
 use connectrpc::{Router, Server, http::Uri};
@@ -18,6 +18,7 @@ use tokio::{
 
 const MAX_CONCURRENT_CONNS: usize = 128;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Builds a `ConnectRPC` [`Router`] serving both `FirewallControl` and `FirewallTelemetry`
 /// from the supplied service handler.
@@ -67,13 +68,13 @@ where
 }
 
 /// A closed sender also stops the connection, including when the listener task is cancelled.
-pub(super) async fn until_shutdown(mut signal: watch::Receiver<bool>) {
+pub async fn until_shutdown(mut signal: watch::Receiver<bool>) {
     let _ = signal.wait_for(|&stop| stop).await;
 }
 
 /// Limits the whole connection lifetime (including a TLS handshake), and keeps shutdown
 /// responsive even when the OS repeatedly refuses to accept new connections.
-pub(super) async fn serve_connections<S, P, A, F>(
+pub async fn serve_connections<S, P, A, F>(
     transport: &'static str, shutdown: watch::Receiver<bool>, accept: impl Fn() -> A,
     serve: impl Fn(S, P, watch::Receiver<bool>) -> F,
 ) where

@@ -15,22 +15,22 @@ use thunderwall_dpi::{
     reasm::{ReasmSlab, ReasmStream},
 };
 
-pub(super) struct FlowStore {
-    pub(super) flows: FlowSlab,
-    pub(super) pending_allows: PendingAllows,
-    pub(super) flow_ja4t: Box<[Option<Ja4tFacts>]>,
-    pub(super) flow_tunnel_hash: Box<[u64]>,
-    pub(super) quic_cids: QuicCidTable,
-    pub(super) stage2: Stage2Slab,
-    pub(super) stage2_slots: Box<[Stage2Slot]>,
-    pub(super) reasm: ReasmSlab,
+pub struct FlowStore {
+    pub flows: FlowSlab,
+    pub pending_allows: PendingAllows,
+    pub flow_ja4t: Box<[Option<Ja4tFacts>]>,
+    pub flow_tunnel_hash: Box<[u64]>,
+    pub quic_cids: QuicCidTable,
+    pub stage2: Stage2Slab,
+    pub stage2_slots: Box<[Stage2Slot]>,
+    pub reasm: ReasmSlab,
     stage2_reasm_timeout_sec: u32,
     stage2_reap_cursor: usize,
 }
 
 /// Snapshot of a slot at acquisition. Plugins own their own per-slot state
 /// and are reset by the caller when a live slot was reused.
-pub(super) struct TrackedFlow {
+pub struct TrackedFlow {
     pub idx: FlowIdx,
     pub flags: FlowFlags,
     pub stage2_idx: Option<Stage2Idx>,
@@ -38,7 +38,7 @@ pub(super) struct TrackedFlow {
 }
 
 impl FlowStore {
-    pub(super) fn new(config: &PipelineConfig) -> Self {
+    pub fn new(config: &PipelineConfig) -> Self {
         Self {
             flows: FlowSlab::new(config.flow_capacity),
             pending_allows: PendingAllows::new(config.flow_capacity),
@@ -54,7 +54,7 @@ impl FlowStore {
     }
 
     #[inline]
-    pub(super) fn track(
+    pub fn track(
         &mut self, key: CanonicalFlowKey, now: MonotonicSec, tunnel_hash: u64, report: &mut PipelineReport,
     ) -> TrackedFlow {
         let (idx, evicted) = self.flows.insert_or_evict(key, now);
@@ -70,7 +70,7 @@ impl FlowStore {
         TrackedFlow { idx, flags, stage2_idx: entry.hot.stage2_idx, evicted: evicted.is_some() }
     }
 
-    pub(super) fn retire(&mut self, idx: FlowIdx, old: EvictedFlow) {
+    pub fn retire(&mut self, idx: FlowIdx, old: EvictedFlow) {
         if let Some(stage2_idx) = old.stage2_idx {
             self.release_stage2_slot(stage2_idx);
         }
@@ -88,21 +88,19 @@ impl FlowStore {
         Some(s2)
     }
 
-    pub(super) fn alloc_tcp(
-        &mut self, flow_idx: FlowIdx, alloc_sec: MonotonicSec, source: IpAddr,
-    ) -> Option<Stage2Idx> {
+    pub fn alloc_tcp(&mut self, flow_idx: FlowIdx, alloc_sec: MonotonicSec, source: IpAddr) -> Option<Stage2Idx> {
         let idx = self.attach(flow_idx, Stage2Owner::Tcp { flow_idx, alloc_sec })?;
         self.stage2_slots[idx.as_usize()].reasm_stream = ReasmStream::for_source(source);
         Some(idx)
     }
 
-    pub(super) fn alloc_quic(&mut self, flow_idx: FlowIdx, alloc_sec: MonotonicSec) -> Option<Stage2Idx> {
+    pub fn alloc_quic(&mut self, flow_idx: FlowIdx, alloc_sec: MonotonicSec) -> Option<Stage2Idx> {
         let idx = self.attach(flow_idx, Stage2Owner::Quic { flow_idx, alloc_sec })?;
         self.stage2_slots[idx.as_usize()].quic_reasm.reset();
         Some(idx)
     }
 
-    pub(super) fn finish_reassembly(&mut self, owner: FlowIdx) {
+    pub fn finish_reassembly(&mut self, owner: FlowIdx) {
         if let Some(idx) = self.flows.get_by_idx(owner).and_then(|entry| entry.hot.stage2_idx) {
             self.release_stage2_slot(idx);
         }
@@ -110,7 +108,7 @@ impl FlowStore {
 
     /// Detach both directions of the association, including stateless
     /// decisions. During eviction the owner may have already left the slab.
-    pub(super) fn release_stage2_slot(&mut self, idx: Stage2Idx) {
+    pub fn release_stage2_slot(&mut self, idx: Stage2Idx) {
         let slot = &mut self.stage2_slots[idx.as_usize()];
         let owner = match std::mem::take(&mut slot.state) {
             Stage2Owner::Free => return,
@@ -132,7 +130,7 @@ impl FlowStore {
         debug_assert!(released);
     }
 
-    pub(super) fn reap_stale_stage2(&mut self, now: MonotonicSec, max_steps: usize) -> usize {
+    pub fn reap_stale_stage2(&mut self, now: MonotonicSec, max_steps: usize) -> usize {
         let cap = self.stage2_slots.len();
         let timeout = self.stage2_reasm_timeout_sec;
         if timeout == 0 {

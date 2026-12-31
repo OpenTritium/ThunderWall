@@ -47,7 +47,7 @@ use crate::Occupancy;
 use flow_store::{FlowStore, TrackedFlow};
 pub use pending_allow::DeliveryReceipt;
 use pending_dns::PendingDnsTable;
-use track::{track_other, track_tcp, track_udp};
+use track::{reuse_decision, track_other, track_tcp, track_udp};
 pub use types::{
     DecisionFlags, FlowDecision, FlowOffload, NormalizationConfig, PacketOutcome, PacketVerdict, PipelineConfig,
     PipelineReport,
@@ -484,7 +484,7 @@ impl InspectionPipeline {
         }
 
         let outcome = self.inspect_flow(&pkt, now, report);
-        report.observe(&outcome);
+        types::record_outcome(report, &outcome);
         outcome
     }
 
@@ -505,7 +505,7 @@ impl InspectionPipeline {
             && !bypass
         {
             if flags_before.is_decided() {
-                return self.reuse_decision(idx, flags_before, pkt, now);
+                return reuse_decision(&mut self.store, idx, flags_before, pkt, now);
             }
             if pkt.ip_proto == IpProto::UDP {
                 self.store.flows.touch(idx, now);

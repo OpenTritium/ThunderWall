@@ -16,12 +16,12 @@ pub fn is_const_false(rule: &CompiledRule, arena: &ExprArena) -> bool {
 
 /// Temporary traversal stack local to a single analysis.
 #[derive(Default)]
-pub(super) struct ExprScratch {
+pub struct ExprScratch {
     stack: Vec<(u32, u32, usize)>,
 }
 
 impl ExprScratch {
-    pub(super) fn covers(&mut self, arena: &ExprArena, earlier: &CompiledRule, later: &CompiledRule) -> bool {
+    pub fn covers(&mut self, arena: &ExprArena, earlier: &CompiledRule, later: &CompiledRule) -> bool {
         if is_unconditional(earlier, arena) {
             return true;
         }

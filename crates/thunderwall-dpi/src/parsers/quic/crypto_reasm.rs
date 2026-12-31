@@ -5,9 +5,9 @@ use super::{
     header::{classify_quic_packet, decode_varint, decrypt_initial_packet, parse_initial_header},
 };
 use crate::{
-    parsers::tls::{
-        Ja4Transport, TLS_HANDSHAKE_HEADER_LEN, TlsErrorStatus, TlsParseStatus, TlsScratch, client_hello_len,
-        parse_client_hello_body,
+    parsers::{
+        handshake::{TLS_HANDSHAKE_HEADER_LEN, TlsErrorStatus, client_hello_len},
+        tls::{Ja4Transport, TlsParseStatus, TlsScratch, parse_client_hello_body},
     },
     presence,
 };

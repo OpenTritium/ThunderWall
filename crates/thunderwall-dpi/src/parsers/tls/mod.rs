@@ -1,5 +1,7 @@
 //! Zero-allocation multi-record TLS `ClientHello` parser with `FoxIO` `JA4` fingerprinting.
 
+pub use super::handshake::MAX_TLS_HANDSHAKE_BYTES;
+use super::handshake::{TLS_HANDSHAKE_CLIENT_HELLO, TLS_HANDSHAKE_HEADER_LEN, TlsErrorStatus, client_hello_len};
 use thunderwall_common::{InlineStr, hash::extract_etld1};
 
 mod extensions;
@@ -12,16 +14,10 @@ mod tests;
 use extensions::{ParsedExtensions, parse_extensions};
 pub use ja4::Ja4Fingerprint;
 use ja4::{Ja4Collector, is_ip_literal};
-pub(super) use view::TlsErrorStatus;
 use view::{CollectedRecords, HandshakeView, ParsedClientHelloMeta, RecordSpan};
 
-/// Maximum TLS `ClientHello` handshake body size accepted before reporting [`TlsParseStatus::Truncated`].
-pub const MAX_TLS_HANDSHAKE_BYTES: usize = 32_768;
-
 const TLS_CONTENT_HANDSHAKE: u8 = 0x16;
-const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 const TLS_RECORD_HEADER_LEN: usize = 5;
-pub(super) const TLS_HANDSHAKE_HEADER_LEN: usize = 4;
 
 const EXT_SERVER_NAME: u16 = 0x0000;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
@@ -281,20 +277,13 @@ pub fn starts_with_handshake_record(payload: &[u8]) -> bool {
     payload.first() == Some(&TLS_CONTENT_HANDSHAKE)
 }
 
-/// Decode a raw handshake prefix shared by TLS records and QUIC CRYPTO streams.
-/// The returned length includes the header. The body may still be incomplete.
-#[inline]
-pub(super) fn client_hello_len(hs: &[u8]) -> Result<usize, TlsErrorStatus> {
-    match hs {
-        [TLS_HANDSHAKE_CLIENT_HELLO, hi, mid, lo, ..] => {
-            let len = u32::from_be_bytes([0, *hi, *mid, *lo]) as usize;
-            if len > MAX_TLS_HANDSHAKE_BYTES {
-                return Err(TlsErrorStatus::Truncated);
-            }
-            Ok(TLS_HANDSHAKE_HEADER_LEN + len)
+impl TlsErrorStatus {
+    fn into_status<'a>(self) -> TlsParseStatus<'a> {
+        match self {
+            Self::NeedMore => TlsParseStatus::NeedMore,
+            Self::NotTls => TlsParseStatus::NotTls,
+            Self::Truncated => TlsParseStatus::Truncated,
         }
-        [] | [TLS_HANDSHAKE_CLIENT_HELLO, ..] => Err(TlsErrorStatus::NeedMore),
-        _ => Err(TlsErrorStatus::NotTls),
     }
 }
 

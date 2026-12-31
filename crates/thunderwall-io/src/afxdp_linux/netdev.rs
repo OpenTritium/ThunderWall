@@ -209,7 +209,7 @@ impl Drop for PromiscGuard {
 
 /// Always wait for RX. A writable peer must not wake a worker waiting for space
 /// on a different full TX ring. Build exactly one pollfd per socket, on the stack.
-pub(super) fn poll_rings<const N: usize>(rings: [(RawFd, bool); N], timeout_ms: i32) -> io::Result<usize> {
+pub fn poll_rings<const N: usize>(rings: [(RawFd, bool); N], timeout_ms: i32) -> io::Result<usize> {
     let mut pfds = rings.map(|(fd, tx_full)| libc::pollfd {
         fd,
         events: if tx_full { libc::POLLIN | libc::POLLOUT } else { libc::POLLIN },

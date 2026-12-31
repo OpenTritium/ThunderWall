@@ -1,4 +1,7 @@
-use super::shared::{observe_rst_if_enabled, parse_trace_packets_flag};
+use super::{
+    frag,
+    shared::{observe_rst_if_enabled, parse_trace_packets_flag},
+};
 use crate::rst_inject::RstMetaCache;
 use std::ffi::OsStr;
 use thunderwall_common::{IpProto, MonotonicNs, checksum};
@@ -115,8 +118,9 @@ fn local_and_cross_queue_reassembly_have_the_same_single_consumer_boundary() {
     let [first, last] = fragments();
     let mut local = FragmentPort::local();
     let local_counts = WorkerCounters::default();
-    assert!(matches!(local.ingest(&last, false, MonotonicNs::new(100), &local_counts), Ingress::Consumed));
-    let Ingress::Complete(expected) = local.ingest(&first, false, MonotonicNs::new(101), &local_counts) else {
+    assert!(matches!(frag::ingest(&mut local, &last, false, MonotonicNs::new(100), &local_counts), Ingress::Consumed));
+    let Ingress::Complete(expected) = frag::ingest(&mut local, &first, false, MonotonicNs::new(101), &local_counts)
+    else {
         panic!("missing reassembled datagram")
     };
     assert_eq!(local_counts.fragments_buffered.load(Ordering::Relaxed), 1);
@@ -125,12 +129,12 @@ fn local_and_cross_queue_reassembly_have_the_same_single_consumer_boundary() {
     let mut router = FragmentRouter::default();
     let mut owner = router.port();
     let mut peer = router.port();
-    assert!(matches!(peer.ingest(&last, false, MonotonicNs::new(100), &counters), Ingress::Consumed));
-    assert!(matches!(owner.ingest(&first, false, MonotonicNs::new(101), &counters), Ingress::Consumed));
+    assert!(matches!(frag::ingest(&mut peer, &last, false, MonotonicNs::new(100), &counters), Ingress::Consumed));
+    assert!(matches!(frag::ingest(&mut owner, &first, false, MonotonicNs::new(101), &counters), Ingress::Consumed));
     let service = router.spawn(2, None, Arc::clone(&counters)).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let datagram = loop {
-        if let Some(datagram) = owner.try_datagram() {
+        if let Some(datagram) = frag::try_datagram(&owner) {
             break datagram;
         }
         assert!(std::time::Instant::now() < deadline);
@@ -139,17 +143,17 @@ fn local_and_cross_queue_reassembly_have_the_same_single_consumer_boundary() {
     assert!(!datagram.ingress_is_a);
     assert_eq!(datagram.bytes, expected.bytes);
     assert_eq!(datagram.ipv6_frag_id, expected.ipv6_frag_id);
-    assert!(peer.try_datagram().is_none());
-    assert!(owner.try_datagram().is_none());
+    assert!(frag::try_datagram(&peer).is_none());
+    assert!(frag::try_datagram(&owner).is_none());
     assert_eq!(counters.fragments_buffered.load(Ordering::Relaxed), 1);
     assert_eq!(counters.fragment_drops.load(Ordering::Relaxed), 0);
     assert_eq!(counters.rx_packets.load(Ordering::Relaxed), 0);
     assert_eq!(counters.tx_packets.load(Ordering::Relaxed), 0);
     drop(service);
-    assert!(matches!(owner.ingest(&first, false, MonotonicNs::new(102), &counters), Ingress::Consumed));
+    assert!(matches!(frag::ingest(&mut owner, &first, false, MonotonicNs::new(102), &counters), Ingress::Consumed));
     assert_eq!(counters.fragment_drops.load(Ordering::Relaxed), 1);
     let frame = build_valid_tcp_v4_frame();
-    assert!(matches!(owner.ingest(&frame, false, MonotonicNs::new(103), &counters), Ingress::Original));
+    assert!(matches!(frag::ingest(&mut owner, &frame, false, MonotonicNs::new(103), &counters), Ingress::Original));
 }
 
 #[test]
@@ -159,11 +163,11 @@ fn incomplete_datagram_is_buffered_until_expiry_then_counted_once() {
     let [first, _] = fragments();
     let mut port = FragmentPort::local();
     let counters = WorkerCounters::default();
-    port.ingest(&first, true, MonotonicNs::new(1_000_000), &counters);
+    frag::ingest(&mut port, &first, true, MonotonicNs::new(1_000_000), &counters);
     assert_eq!(counters.fragments_buffered.load(Ordering::Relaxed), 1);
     assert_eq!(counters.fragment_drops.load(Ordering::Relaxed), 0);
-    port.reap(MonotonicNs::new(1_000_000_000), &counters);
-    port.reap(MonotonicNs::new(2_000_000_000), &counters);
+    frag::reap(&mut port, MonotonicNs::new(1_000_000_000), &counters);
+    frag::reap(&mut port, MonotonicNs::new(2_000_000_000), &counters);
     assert_eq!(counters.fragment_drops.load(Ordering::Relaxed), 1);
     assert_eq!(counters.drop_packets.load(Ordering::Relaxed), 0);
 }

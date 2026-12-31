@@ -39,6 +39,10 @@ thunderwall/
 
 The root workspace unifies all **10 host crates** (with `default-members` set to the 6 core crates and one shared `Cargo.lock`). Only `crates/thunderwall-ebpf` is excluded (`exclude = ["crates/thunderwall-ebpf"]`) because it targets `bpfel-unknown-none` with `panic = "abort"` and keeps its own `Cargo.lock`.
 
+Keep implementation modules private. Use `pub` for items shared between siblings and choose external exports with
+explicit `pub use` lists in `mod.rs` or `lib.rs`. Public methods follow their exported type, so keep internal operations
+on those types in private modules as free functions.
+
 ### Dependency Boundary Policy
 
 - `thunderwall-common` has **zero external dependencies**. Only the x86-64 host checksum backend imports `std` for CPU detection. The eBPF target stays `no_std`.

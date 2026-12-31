@@ -2,7 +2,7 @@
 //! publication thread. The sampler owns a duplicated descriptor, independent
 //! of the coordinator's mutable eviction handle.
 
-use super::{LiveControlMaps, now_unix_ms};
+use super::{LiveControlMaps, maps::stats_map, now_unix_ms};
 use crate::control_bridge::{PodFlowStats, PodKey, record_stats_sample, sum_per_cpu_stats};
 use aya::maps::{IterableMap, Map, MapData, MapError, PerCpuHashMap};
 use std::{
@@ -38,7 +38,7 @@ impl StatsSampler {
     /// # Errors
     /// Returns the map descriptor or thread creation failure.
     pub fn spawn(maps: &LiveControlMaps, telemetry: Arc<TelemetryHub>) -> Result<Self, Box<dyn std::error::Error>> {
-        let fd = maps.stats_map().map().fd().as_fd().try_clone_to_owned()?;
+        let fd = stats_map(maps).map().fd().as_fd().try_clone_to_owned()?;
         let data = MapData::from_fd(fd)?;
         let capacity = data.info()?.max_entries() as usize;
         let map = PerCpuHashMap::<_, PodKey, PodFlowStats>::try_from(Map::from_map_data(data)?)?;

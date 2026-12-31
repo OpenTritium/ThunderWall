@@ -380,7 +380,7 @@ pub fn parse_trace_packets_flag(val: Option<&std::ffi::OsStr>) -> bool {
     val.is_some_and(|v| v == "1")
 }
 
-pub(super) fn observe_rst_if_enabled(
+pub fn observe_rst_if_enabled(
     send_rst: bool, rst_cache: &mut RstMetaCache, frame: &[u8], pkt: &ParsedIp<'_>, ingress_is_a: bool,
 ) -> Option<RstFlowMeta> {
     if !(send_rst || cfg!(feature = "rpc")) {

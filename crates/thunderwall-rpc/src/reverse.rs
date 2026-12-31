@@ -8,8 +8,8 @@
 use crate::{
     EngineState,
     connection::ReconnectBackoff,
-    tls::{HotReloadClientTls, HotReloadServerTls, TLS_HANDSHAKE_TIMEOUT, TlsClientConfig},
-    transport::one_shot_connector,
+    tls::{HotReloadClientTls, HotReloadServerTls, TlsClientConfig},
+    transport::{TLS_HANDSHAKE_TIMEOUT, one_shot_connector},
 };
 use connectrpc::{
     ConnectionInfo, Router, Server,

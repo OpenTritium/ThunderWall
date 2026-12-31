@@ -1,5 +1,8 @@
 use super::{
-    super::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport, types::DecisionFlags},
+    super::{
+        InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport,
+        types::{DecisionFlags, record_outcome},
+    },
     FlowDecision, FlowFlags, record_flow_decision,
 };
 use std::net::Ipv4Addr;
@@ -275,7 +278,7 @@ fn outcome_decision_matches_emitted_tcp_and_dns_decisions() {
     let mut report = PipelineReport::recording();
 
     // Pre-seed report.decisions() with a bogus Drop sentinel; undecided TCP packet must NOT see it.
-    report.observe(&super::super::PacketOutcome::Decided(sentinel_decision(RuleAction::Drop)));
+    record_outcome(&mut report, &super::super::PacketOutcome::Decided(sentinel_decision(RuleAction::Drop)));
     let hello_blocked = build_tls_client_hello_record("blocked.example");
     let partial = build_ipv4_tcp_frame(false, 51001, 443, 1, 0, 0x18, &hello_blocked[..16]);
     let partial_out = pipeline.inspect_frame(&partial, 10, &mut report);
@@ -296,7 +299,7 @@ fn outcome_decision_matches_emitted_tcp_and_dns_decisions() {
 
     // Untracked UDP/53 DNS drop ignores a stale Allow sentinel and returns its own Drop decision.
     report.clear_decisions();
-    report.observe(&super::super::PacketOutcome::Decided(sentinel_decision(RuleAction::Allow)));
+    record_outcome(&mut report, &super::super::PacketOutcome::Decided(sentinel_decision(RuleAction::Allow)));
     let dns_bad = build_ipv4_udp_frame(
         [10, 0, 0, 1].into(),
         [8, 8, 8, 8].into(),

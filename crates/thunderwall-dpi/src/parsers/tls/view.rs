@@ -1,4 +1,4 @@
-use super::{Ja4Fingerprint, MAX_RECORDS, TlsParseStatus};
+use super::{Ja4Fingerprint, MAX_RECORDS};
 use core::cell::Cell;
 
 #[derive(Clone, Copy, Default)]
@@ -90,22 +90,6 @@ impl HandshakeView<'_, '_> {
             idx += 1;
         }
         written == dst.len()
-    }
-}
-
-pub enum TlsErrorStatus {
-    NeedMore,
-    NotTls,
-    Truncated,
-}
-
-impl TlsErrorStatus {
-    pub fn into_status<'a>(self) -> TlsParseStatus<'a> {
-        match self {
-            Self::NeedMore => TlsParseStatus::NeedMore,
-            Self::NotTls => TlsParseStatus::NotTls,
-            Self::Truncated => TlsParseStatus::Truncated,
-        }
     }
 }
 

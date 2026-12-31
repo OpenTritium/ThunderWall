@@ -9,7 +9,7 @@ use std::{
 use thunderwall_dpi::FlowIdx;
 use thunderwall_policy::RuleAction;
 
-pub(super) struct PendingAllows {
+pub struct PendingAllows {
     slots: Box<[Option<PendingAllow>]>,
     occupied: Box<[u64]>,
     len: usize,
@@ -17,7 +17,7 @@ pub(super) struct PendingAllows {
 }
 
 impl PendingAllows {
-    pub(super) fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize) -> Self {
         Self {
             slots: vec![None; capacity].into_boxed_slice(),
             occupied: vec![0; capacity.div_ceil(64)].into_boxed_slice(),
@@ -26,17 +26,17 @@ impl PendingAllows {
         }
     }
 
-    pub(super) const fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.len
     }
 
     #[inline]
-    pub(super) fn get(&self, idx: FlowIdx) -> Option<&PendingAllow> {
+    pub fn get(&self, idx: FlowIdx) -> Option<&PendingAllow> {
         self.slots[idx.as_usize()].as_ref()
     }
 
     #[inline]
-    pub(super) fn set(&mut self, idx: FlowIdx, value: &PendingAllow) {
+    pub fn set(&mut self, idx: FlowIdx, value: &PendingAllow) {
         let slot = idx.as_usize();
         let bit = 1u64 << (slot % 64);
         let word = &mut self.occupied[slot / 64];
@@ -46,7 +46,7 @@ impl PendingAllows {
     }
 
     #[inline]
-    pub(super) fn clear(&mut self, idx: FlowIdx) {
+    pub fn clear(&mut self, idx: FlowIdx) {
         let slot = idx.as_usize();
         let bit = 1u64 << (slot % 64);
         let word = &mut self.occupied[slot / 64];
@@ -58,7 +58,7 @@ impl PendingAllows {
     }
 
     /// Find the next occupied slot without scanning the payload array.
-    pub(super) fn next_from(&self, start: usize) -> Option<FlowIdx> {
+    pub fn next_from(&self, start: usize) -> Option<FlowIdx> {
         if self.len == 0 {
             return None;
         }

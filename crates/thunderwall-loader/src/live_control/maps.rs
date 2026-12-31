@@ -140,11 +140,11 @@ impl LiveControlMaps {
     fn write_global_cfg(&mut self, cfg: &PodGlobalCfg) -> Result<(), String> {
         self.global_cfg.set(0, cfg, 0).map_err(|e| map_err_string("write", PinnedMap::GLOBAL_CFG, &e))
     }
+}
 
-    #[cfg(feature = "rpc")]
-    pub(super) fn stats_map(&self) -> &PerCpuHashMap<MapData, PodKey, PodFlowStats> {
-        &self.flow_stats
-    }
+#[cfg(feature = "rpc")]
+pub fn stats_map(maps: &LiveControlMaps) -> &PerCpuHashMap<MapData, PodKey, PodFlowStats> {
+    &maps.flow_stats
 }
 
 fn remove_or_enoent(res: Result<(), MapError>, map: PinnedMap) -> Result<bool, String> {

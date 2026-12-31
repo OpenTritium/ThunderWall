@@ -2,7 +2,7 @@
 
 use super::{
     L1WorkerParams, ReadySignal, WorkerCounters, WorkerInbox,
-    frag::{Datagram, FragmentPort, Ingress},
+    frag::{self, Datagram, FragmentPort, Ingress},
     shared::{InspectedFrame, PortPair, WorkerCore},
     tx::TxBatch,
 };
@@ -122,7 +122,7 @@ impl Burst<'_> {
             let _ = self.ports.pool.release_cq_addr(CqFrameAddr::new(desc.addr));
             return;
         };
-        match fragments.ingest(frame, ingress_is_a, self.tick_ns, self.counters) {
+        match frag::ingest(fragments, frame, ingress_is_a, self.tick_ns, self.counters) {
             Ingress::Original => {
                 let inspected = self.core.inspect(frame, self.now_sec, ingress_is_a, self.counters);
                 self.deliver(&inspected, ingress_is_a, Source::Rx(desc));
@@ -263,7 +263,7 @@ pub fn run_l1_worker(
         let tick_ns = clock_monotonic_ns().map_err(|e| format!("clock_monotonic_ns: {e}"))?;
         let now_sec = tick_ns.as_sec().raw();
         core.maybe_reap_flows(now_sec);
-        params.fragments.reap(tick_ns, counters);
+        frag::reap(&mut params.fragments, tick_ns, counters);
         let mut work = drain_tx_cq(ports.sock_a, ports.pool, &mut core, now_sec, counters)
             + drain_tx_cq(ports.sock_b, ports.pool, &mut core, now_sec, counters);
         let mut burst = Burst { ports, core: &mut core, counters, tick_ns, now_sec, wake_a: false, wake_b: false };
@@ -271,7 +271,7 @@ pub fn run_l1_worker(
         // Bound cross-queue work as well. An active reassembler cannot starve
         // control, heartbeat, completion processing or normal RX rings.
         for _ in 0..BURST {
-            let Some(datagram) = params.fragments.try_datagram() else {
+            let Some(datagram) = frag::try_datagram(&params.fragments) else {
                 break;
             };
             work += 1;

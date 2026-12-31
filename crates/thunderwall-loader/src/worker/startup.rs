@@ -22,13 +22,13 @@ impl ReadySignal<'_> {
 }
 
 #[derive(Debug)]
-pub(super) struct StartingThread {
+pub struct StartingThread {
     started: mpsc::Receiver<WorkerResult>,
     thread: JoinHandle<WorkerResult>,
 }
 
 impl StartingThread {
-    pub(super) fn spawn(
+    pub fn spawn(
         name: &str, run: impl FnOnce(ReadySignal<'_>) -> WorkerResult + Send + 'static,
     ) -> Result<Self, String> {
         let (signal, started) = mpsc::sync_channel(1);
@@ -58,7 +58,7 @@ impl StartingThread {
         }
     }
 
-    pub(super) fn wait(self) -> Result<JoinHandle<WorkerResult>, String> {
+    pub fn wait(self) -> Result<JoinHandle<WorkerResult>, String> {
         self.wait_until(Instant::now() + STARTUP_TIMEOUT)
     }
 }

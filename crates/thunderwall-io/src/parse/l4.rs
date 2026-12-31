@@ -25,7 +25,7 @@ pub fn parse_l4<'a>(
     }
 }
 
-pub(super) fn tcp_header_len(payload: &[u8]) -> Result<usize, ParseError> {
+pub fn tcp_header_len(payload: &[u8]) -> Result<usize, ParseError> {
     if payload.len() < TCP_MIN_HDR_LEN {
         return Err(ParseError::TruncatedTcp);
     }

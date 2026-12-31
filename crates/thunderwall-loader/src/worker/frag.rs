@@ -50,39 +50,39 @@ impl FragmentPort {
     pub fn local() -> Self {
         Self(Route::Local(FragBridge::new()))
     }
+}
 
-    pub(super) fn ingest(
-        &mut self, frame: &[u8], ingress_is_a: bool, tick_ns: MonotonicNs, counters: &WorkerCounters,
-    ) -> Ingress<'_> {
-        match &mut self.0 {
-            Route::Local(bridge) => reassemble(bridge, frame, ingress_is_a, tick_ns, counters),
-            Route::Shared { input, .. } => {
-                if !is_ip_fragment(frame) {
-                    return Ingress::Original;
-                }
-                if input.try_send(Fragment { ingress_is_a, bytes: frame.to_vec() }).is_err() {
-                    counters.fragment_drops.fetch_add(1, Ordering::Relaxed);
-                }
-                Ingress::Consumed
+pub fn ingest<'a>(
+    port: &'a mut FragmentPort, frame: &[u8], ingress_is_a: bool, tick_ns: MonotonicNs, counters: &WorkerCounters,
+) -> Ingress<'a> {
+    match &mut port.0 {
+        Route::Local(bridge) => reassemble(bridge, frame, ingress_is_a, tick_ns, counters),
+        Route::Shared { input, .. } => {
+            if !is_ip_fragment(frame) {
+                return Ingress::Original;
             }
-        }
-    }
-
-    pub(super) fn reap(&mut self, tick_ns: MonotonicNs, counters: &WorkerCounters) {
-        if let Route::Local(bridge) = &mut self.0 {
-            reap(bridge, tick_ns, counters);
-        }
-    }
-
-    pub(super) fn try_datagram(&self) -> Option<Datagram<Vec<u8>>> {
-        match &self.0 {
-            Route::Shared { output: Some(output), .. } => output.try_recv().ok(),
-            _ => None,
+            if input.try_send(Fragment { ingress_is_a, bytes: frame.to_vec() }).is_err() {
+                counters.fragment_drops.fetch_add(1, Ordering::Relaxed);
+            }
+            Ingress::Consumed
         }
     }
 }
 
-fn reap(bridge: &mut FragBridge, tick_ns: MonotonicNs, counters: &WorkerCounters) {
+pub fn reap(port: &mut FragmentPort, tick_ns: MonotonicNs, counters: &WorkerCounters) {
+    if let Route::Local(bridge) = &mut port.0 {
+        reap_bridge(bridge, tick_ns, counters);
+    }
+}
+
+pub fn try_datagram(port: &FragmentPort) -> Option<Datagram<Vec<u8>>> {
+    match &port.0 {
+        Route::Shared { output: Some(output), .. } => output.try_recv().ok(),
+        _ => None,
+    }
+}
+
+fn reap_bridge(bridge: &mut FragBridge, tick_ns: MonotonicNs, counters: &WorkerCounters) {
     let reaped = bridge.reap_expired(tick_ns);
     if reaped > 0 {
         counters.fragment_drops.fetch_add(reaped as u64, Ordering::Relaxed);
@@ -151,7 +151,7 @@ impl FragmentRouter {
             while !shutdown.load(Ordering::Relaxed) {
                 let next = self.jobs.recv_timeout(IDLE_SLEEP);
                 let tick = clock_monotonic_ns().map_err(|err| format!("frag clock: {err}"))?;
-                reap(&mut bridge, tick, &counters);
+                reap_bridge(&mut bridge, tick, &counters);
                 match next {
                     Ok(job) => handle_job(job, &mut bridge, tick, &self.completed, &counters),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}

@@ -405,12 +405,6 @@ impl FlowOffload {
         }
     }
 
-    pub(super) fn confirmed(decision: FlowDecision) -> Self {
-        debug_assert_eq!(decision.mode, RuleMode::Enforce);
-        debug_assert_eq!(decision.action, RuleAction::Allow);
-        Self { decision, peer_confirmed: true }
-    }
-
     /// The original decision, including its exact flow key and action.
     pub const fn decision(&self) -> &FlowDecision {
         &self.decision
@@ -467,18 +461,24 @@ impl PacketOutcome {
             _ => None,
         }
     }
+}
 
-    /// Ordinary tracked decisions can immediately offload only an enforced drop.
-    pub(super) fn tracked(decision: FlowDecision) -> Self {
-        if decision.action == RuleAction::Drop { Self::eligible(decision) } else { Self::Decided(decision) }
-    }
+/// Ordinary tracked decisions can immediately offload only an enforced drop.
+pub fn tracked_outcome(decision: FlowDecision) -> PacketOutcome {
+    if decision.action == RuleAction::Drop { eligible_outcome(decision) } else { PacketOutcome::Decided(decision) }
+}
 
-    pub(super) fn eligible(decision: FlowDecision) -> Self {
-        match FlowOffload::new(decision) {
-            Some(off) => Self::Offload(off),
-            None => Self::Decided(decision),
-        }
+pub fn eligible_outcome(decision: FlowDecision) -> PacketOutcome {
+    match FlowOffload::new(decision) {
+        Some(off) => PacketOutcome::Offload(off),
+        None => PacketOutcome::Decided(decision),
     }
+}
+
+pub fn confirmed_outcome(decision: FlowDecision) -> PacketOutcome {
+    debug_assert_eq!(decision.mode, RuleMode::Enforce);
+    debug_assert_eq!(decision.action, RuleAction::Allow);
+    PacketOutcome::Offload(FlowOffload { decision, peer_confirmed: true })
 }
 
 /// Packet counters. The default live path retains no decision history.
@@ -521,14 +521,14 @@ impl PipelineReport {
             entries.clear();
         }
     }
+}
 
-    #[inline]
-    pub(super) fn observe(&mut self, outcome: &PacketOutcome) {
-        if let Some(entries) = &mut self.decisions
-            && let Some(decision) = outcome.decision()
-        {
-            entries.push(*decision);
-        }
+#[inline]
+pub fn record_outcome(report: &mut PipelineReport, outcome: &PacketOutcome) {
+    if let Some(entries) = &mut report.decisions
+        && let Some(decision) = outcome.decision()
+    {
+        entries.push(*decision);
     }
 }
 
@@ -612,20 +612,20 @@ mod tests {
         ] {
             let decision = sample_decision(mode, action);
             assert!(FlowOffload::new(decision).is_none());
-            let out = PacketOutcome::eligible(decision);
+            let out = eligible_outcome(decision);
             assert_eq!(out.verdict(), PacketVerdict::Forward);
             assert_eq!(out.decision(), Some(&decision));
             assert!(out.offload().is_none());
         }
         let allow = sample_decision(RuleMode::Enforce, RuleAction::Allow);
-        let awaiting = PacketOutcome::tracked(allow);
+        let awaiting = tracked_outcome(allow);
         assert!(awaiting.offload().is_none());
-        let confirmed = PacketOutcome::Offload(FlowOffload::confirmed(allow));
+        let confirmed = confirmed_outcome(allow);
         assert_eq!(confirmed.verdict(), PacketVerdict::Forward);
         assert_eq!(confirmed.offload().unwrap().decision(), &allow);
         assert!(confirmed.decision().is_none());
         let drop = sample_decision(RuleMode::Enforce, RuleAction::Drop);
-        let out = PacketOutcome::tracked(drop);
+        let out = tracked_outcome(drop);
         assert_eq!(out.verdict(), PacketVerdict::Drop);
         assert_eq!(out.decision(), Some(out.offload().unwrap().decision()));
         assert!(std::ptr::eq(out.decision().unwrap(), out.offload().unwrap().decision()));

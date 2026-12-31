@@ -6,7 +6,7 @@
 
 use crate::{
     EngineState,
-    transport::{one_shot_connector, serve_connections, until_shutdown},
+    transport::{TLS_HANDSHAKE_TIMEOUT, one_shot_connector, serve_connections, until_shutdown},
 };
 use connectrpc::{
     ConnectionInfo, Server,
@@ -29,7 +29,6 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-pub(super) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Server-side TLS / optional mTLS configuration with hot-reload polling interval.

@@ -1,14 +1,14 @@
 //! Per-protocol packet tracking, reassembly, DNS caching, and allow-confirmation lifecycle.
 
 use super::{
-    InspectionPipeline,
+    FlowStore, InspectionPipeline,
     eval::{EvalCtx, EvalInput, evaluate_packet, expected_ack_for, peer_confirms_allow, record_flow_decision},
     fact_view::DnsView,
     pending_dns::PendingDnsKey,
     quic::{UdpQuicCtx, peer_confirms_quic_allow},
     types::{
-        DecisionFlags, EvalResult, FlowDecision, FlowFlags, FlowOffload, PacketOutcome, PendingAllow, PendingTcpAllow,
-        PipelineReport, server_endpoint_from_meta,
+        DecisionFlags, EvalResult, FlowDecision, FlowFlags, PacketOutcome, PendingAllow, PendingTcpAllow,
+        PipelineReport, confirmed_outcome, server_endpoint_from_meta, tracked_outcome,
     },
 };
 use thunderwall_common::{DomainHash, Etld1Hash, FactMask, MonotonicSec, PacketMeta};
@@ -28,6 +28,47 @@ use thunderwall_policy::{RuleAction, RuleMode};
 enum Stage2Acquire {
     Ready(Stage2Idx),
     Exhausted(FlowDecision),
+}
+
+/// Reuse a resolved flow by slot. The matching tunnel and direction
+/// were checked before dispatch. Only a pending grant can emit a new hint.
+pub fn reuse_decision(
+    store: &mut FlowStore, idx: FlowIdx, flags: FlowFlags, pkt: &ParsedIp<'_>, now: MonotonicSec,
+) -> PacketOutcome {
+    store.flows.touch(idx, now);
+    if flags.is_enforce() && flags.is_drop() {
+        return PacketOutcome::Drop;
+    }
+    if !flags.is_allow_pending() {
+        return PacketOutcome::Forward;
+    }
+    let Some(pending) = store.pending_allows.get(idx) else {
+        return PacketOutcome::Forward;
+    };
+    debug_assert_eq!(pending.decision().flow_key, pkt.flow_key);
+    if pending.decision().flow_key != pkt.flow_key {
+        return PacketOutcome::Forward;
+    }
+    match pending {
+        PendingAllow::Tcp(tcp) if peer_confirms_allow(pkt, tcp) => {}
+        PendingAllow::Quic(quic) if peer_confirms_quic_allow(pkt, quic) => {
+            if let Some(hdr) = parse_quic_long_header(pkt.l4_payload)
+                && let Some(cid) = hdr.scid.try_into_tracked()
+            {
+                let key = QuicCidKey::new(quic.server, cid);
+                let mut saved = quic.saved;
+                saved.blocked = false;
+                saved.last_seen_sec = now;
+                let _ = store.quic_cids.insert(key, saved);
+            }
+        }
+        _ => return PacketOutcome::Forward,
+    }
+    let decision = *pending.decision();
+    store.pending_allows.clear(idx);
+    let entry = store.flows.get_by_idx_mut(idx).expect("pending flow must remain live");
+    entry.hot.flags = flags.without_allow_pending().raw();
+    confirmed_outcome(decision)
 }
 
 pub fn track_other(
@@ -140,7 +181,7 @@ pub fn track_tcp(
         );
         if let EvalResult::Decided { decision, .. } = outcome {
             pipeline.apply_tcp_decision(flow_idx, pkt, &decision);
-            return PacketOutcome::tracked(decision);
+            return tracked_outcome(decision);
         }
         return PacketOutcome::Forward;
     }
@@ -148,7 +189,7 @@ pub fn track_tcp(
     let stage2_idx = match pipeline.ensure_tcp_stage2_slot(flow_idx, existing_stage2_idx, pkt, meta, now_sec, report) {
         Stage2Acquire::Ready(idx) => idx,
         Stage2Acquire::Exhausted(decision) => {
-            return PacketOutcome::tracked(decision);
+            return tracked_outcome(decision);
         }
     };
 
@@ -189,7 +230,7 @@ pub fn track_tcp(
 
     if let EvalResult::Decided { decision, .. } = outcome {
         pipeline.apply_tcp_decision(flow_idx, pkt, &decision);
-        PacketOutcome::tracked(decision)
+        tracked_outcome(decision)
     } else {
         report.pending_segments += 1;
         PacketOutcome::Forward
@@ -293,47 +334,6 @@ impl InspectionPipeline {
         } else {
             self.store.pending_allows.clear(flow_idx);
         }
-    }
-
-    /// Reuse a resolved flow by slot. The matching tunnel and direction
-    /// were checked before dispatch. Only a pending grant can emit a new hint.
-    pub(super) fn reuse_decision(
-        &mut self, idx: FlowIdx, flags: FlowFlags, pkt: &ParsedIp<'_>, now: MonotonicSec,
-    ) -> PacketOutcome {
-        self.store.flows.touch(idx, now);
-        if flags.is_enforce() && flags.is_drop() {
-            return PacketOutcome::Drop;
-        }
-        if !flags.is_allow_pending() {
-            return PacketOutcome::Forward;
-        }
-        let Some(pending) = self.store.pending_allows.get(idx) else {
-            return PacketOutcome::Forward;
-        };
-        debug_assert_eq!(pending.decision().flow_key, pkt.flow_key);
-        if pending.decision().flow_key != pkt.flow_key {
-            return PacketOutcome::Forward;
-        }
-        match pending {
-            PendingAllow::Tcp(tcp) if peer_confirms_allow(pkt, tcp) => {}
-            PendingAllow::Quic(quic) if peer_confirms_quic_allow(pkt, quic) => {
-                if let Some(hdr) = parse_quic_long_header(pkt.l4_payload)
-                    && let Some(cid) = hdr.scid.try_into_tracked()
-                {
-                    let key = QuicCidKey::new(quic.server, cid);
-                    let mut saved = quic.saved;
-                    saved.blocked = false;
-                    saved.last_seen_sec = now;
-                    let _ = self.store.quic_cids.insert(key, saved);
-                }
-            }
-            _ => return PacketOutcome::Forward,
-        }
-        let decision = *pending.decision();
-        self.store.pending_allows.clear(idx);
-        let entry = self.store.flows.get_by_idx_mut(idx).expect("pending flow must remain live");
-        entry.hot.flags = flags.without_allow_pending().raw();
-        PacketOutcome::Offload(FlowOffload::confirmed(decision))
     }
 
     fn ensure_tcp_stage2_slot(

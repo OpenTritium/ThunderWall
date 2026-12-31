@@ -30,7 +30,7 @@ pub struct Ipv6Fragment<'a> {
     pub payload: &'a [u8],
 }
 
-pub(super) struct UpperLayer<'a> {
+pub struct UpperLayer<'a> {
     pub proto: IpProto,
     pub payload: &'a [u8],
     pub fragment: Option<IpFragInfo>,
@@ -133,7 +133,7 @@ pub fn ipv6_fragment_layout(next_header: IpProto, payload: &[u8]) -> Result<Ipv6
     Ok(Ipv6FragmentLayout { point, min_first_chunk: ext.point.offset - point.offset + transport_len })
 }
 
-pub(super) fn parse_payload(proto: IpProto, payload: &[u8], dst: Ipv6Addr) -> Result<UpperLayer<'_>, ParseError> {
+pub fn parse_payload(proto: IpProto, payload: &[u8], dst: Ipv6Addr) -> Result<UpperLayer<'_>, ParseError> {
     let mut ext = Extensions::new(proto, payload);
     let mut routing_dst = None;
     let mut fragment: Option<IpFragInfo> = None;
@@ -162,7 +162,7 @@ pub(super) fn parse_payload(proto: IpProto, payload: &[u8], dst: Ipv6Addr) -> Re
 }
 
 #[inline]
-pub(super) fn checksum_ips(ips: IpAddrPair, routing_dst: Option<Ipv6Addr>) -> IpAddrPair {
+pub fn checksum_ips(ips: IpAddrPair, routing_dst: Option<Ipv6Addr>) -> IpAddrPair {
     match (ips, routing_dst) {
         (IpAddrPair::V6(src, _), Some(dst)) => IpAddrPair::V6(src, dst),
         _ => ips,

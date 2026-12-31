@@ -9,7 +9,7 @@ use thunderwall_io::{
     umem::{ChunkBaseAddr, CqFrameAddr, FramePool},
 };
 
-pub(super) struct Completions {
+pub struct Completions {
     shift: u32,
     receipts: Box<[Option<DeliveryReceipt>]>,
 }
@@ -44,7 +44,7 @@ impl Completions {
 
 /// Owns all allocated chunks until the ring atomically accepts the batch.
 /// Any allocation, copy, fragmentation or submission failure releases them.
-pub(super) struct TxBatch<'a> {
+pub struct TxBatch<'a> {
     pool: &'a mut FramePool,
     descriptors: [XdpDesc; MAX_EGRESS_FRAGS],
     count: usize,

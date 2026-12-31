@@ -5,7 +5,7 @@ use super::{
     fact_view::LiveFactView,
     types::{
         EvalResult, FlowDecision, FlowFlags, PacketOutcome, PendingAllow, PendingQuicAllow, PipelineReport,
-        server_endpoint_from_meta,
+        eligible_outcome, server_endpoint_from_meta, tracked_outcome,
     },
 };
 use thunderwall_common::{CanonicalFlowKey, DomainHash, Etld1Hash, Ja4Hash, MonotonicSec, PacketMeta};
@@ -118,7 +118,7 @@ impl UdpQuicCtx<'_> {
                     // Initial. Ignore a peer Initial seen first.
                     if quic_meta.is_none() && decision.action == RuleAction::Allow {
                         self.store.finish_reassembly(flow_idx);
-                        return PacketOutcome::tracked(*decision);
+                        return tracked_outcome(*decision);
                     }
                     flow_idx
                 } else if *explicit_zero_rtt_drop
@@ -130,13 +130,13 @@ impl UdpQuicCtx<'_> {
                 {
                     self.track(flow_key, now_sec, report).idx
                 } else {
-                    return PacketOutcome::tracked(*decision);
+                    return tracked_outcome(*decision);
                 };
                 self.store.finish_reassembly(flow_idx);
                 let entry = self.store.flows.get_by_idx_mut(flow_idx).expect("QUIC flow slot must remain live");
                 record_flow_decision(entry, decision);
                 self.finish_quic_flow_decision(flow_idx, now_sec, decision, quic_meta.as_ref());
-                if is_migrated { PacketOutcome::eligible(*decision) } else { PacketOutcome::tracked(*decision) }
+                if is_migrated { eligible_outcome(*decision) } else { tracked_outcome(*decision) }
             }
             EvalResult::Pending { quic_buffered, held_0rtt } => {
                 if *quic_buffered {

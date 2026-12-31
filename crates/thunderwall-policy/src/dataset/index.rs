@@ -11,13 +11,13 @@ use std::{
 };
 use thunderwall_common::{DomainHash, Etld1Hash, Ja4Hash};
 
-pub(super) type Names = HashSet<Box<str>, RandomState>;
+pub type Names = HashSet<Box<str>, RandomState>;
 type Counts = HashMap<Signature, usize, RandomState>;
 const PARTITION_THRESHOLD: usize = 4096;
 const PARTITIONS: usize = 256;
 
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
-pub(super) enum Signature {
+pub enum Signature {
     Domain(DomainHash),
     Wildcard(Etld1Hash),
     Ja4(Ja4Hash),
@@ -84,7 +84,7 @@ impl<T: Default + Clone> Table<T> {
 /// Every name is stored in its canonical wire form. The secondary index counts
 /// distinct names, so removing one of two equal signatures preserves the other.
 #[derive(Clone, Debug)]
-pub(super) struct LiveSet {
+pub struct LiveSet {
     pub kind: LiveDataSetKind,
     pub len: usize,
     pub wildcards: usize,
