@@ -819,6 +819,7 @@ async fn apply_rule_set_honors_engine_state_default_action() {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines)]
 async fn dry_run_dataset_optimistic_lock_override_revoke_priority_and_status_fields() {
     let hook = Arc::new(RecordingHook::default());
     let state = Arc::new(EngineState::default().with_hook(Arc::clone(&hook) as _));
@@ -839,7 +840,7 @@ async fn dry_run_dataset_optimistic_lock_override_revoke_priority_and_status_fie
     assert!(dry_ok.accepted);
     assert_eq!(dry_ok.generation, 0);
     assert_eq!(state.policy_generation(), 0);
-    assert!(state.active_policy_version().is_empty());
+    assert_eq!(state.active_policy_version(), "");
     assert!(hook.policy_calls.lock().unwrap().is_empty());
 
     let mut bad_rule = sample_rule("r-bad", 443);
@@ -866,10 +867,10 @@ async fn dry_run_dataset_optimistic_lock_override_revoke_priority_and_status_fie
     assert!(p1.accepted);
     assert_eq!(p1.revision, 1);
 
-    let mut stale = sample_delta("block-cidrs", &["203.0.113.0/24"], &[]);
-    stale.expected_base_revision = 99;
+    let mut outdated = sample_delta("block-cidrs", &["203.0.113.0/24"], &[]);
+    outdated.expected_base_revision = 99;
     let p_stale = control
-        .patch_data_set(stale)
+        .patch_data_set(outdated)
         .await
         .expect("stale patch")
         .into_owned();

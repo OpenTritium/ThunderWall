@@ -208,7 +208,7 @@ pub fn run_eviction_scan_with_datasets(
     report
 }
 
-fn ipv4_matches_prefix(ip: &[u8; 16], prefix_len: u8, addr: &[u8; 4]) -> bool {
+fn ipv4_matches_prefix(ip: &[u8; 16], prefix_len: u8, addr: [u8; 4]) -> bool {
     if prefix_len == 0 {
         return true;
     }
@@ -217,7 +217,7 @@ fn ipv4_matches_prefix(ip: &[u8; 16], prefix_len: u8, addr: &[u8; 4]) -> bool {
     }
     let mask = u32::MAX << (32 - prefix_len);
     let ip_u32 = u32::from_be_bytes([ip[0], ip[1], ip[2], ip[3]]);
-    let addr_u32 = u32::from_be_bytes(*addr);
+    let addr_u32 = u32::from_be_bytes(addr);
     (ip_u32 & mask) == (addr_u32 & mask)
 }
 
@@ -254,8 +254,8 @@ fn entry_matches_stage0_targets(
             ];
             ips_v4.iter().any(|ip| *ip == ep0 || *ip == ep1)
                 || cidrs_v4.iter().any(|&(plen, addr)| {
-                    ipv4_matches_prefix(&entry.key.ep0_ip, plen, &addr)
-                        || ipv4_matches_prefix(&entry.key.ep1_ip, plen, &addr)
+                    ipv4_matches_prefix(&entry.key.ep0_ip, plen, addr)
+                        || ipv4_matches_prefix(&entry.key.ep1_ip, plen, addr)
                 })
         }
         6 => cidrs_v6.iter().any(|&(plen, addr)| {

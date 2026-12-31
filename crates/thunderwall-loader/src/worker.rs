@@ -924,9 +924,10 @@ impl WorkerCore {
         counters
             .active_flows
             .store(self.pipeline.active_flows() as u64, Ordering::Relaxed);
-        counters
-            .stage2_flows
-            .store(self.pipeline.active_stage2_slots() as u64, Ordering::Relaxed);
+        counters.stage2_flows.store(
+            self.pipeline.active_stage2_slots() as u64,
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -1243,32 +1244,51 @@ fn run_l1_worker(
                     &mut burst,
                 );
             }
-            if burst.tx_enqueued {
-                if dir_is_a {
-                    params.sock_b.wakeup_tx_if_needed();
-                } else {
-                    params.sock_a.wakeup_tx_if_needed();
-                }
-            }
-            for off in burst.deferred_allows[..burst.deferred_len].iter().flatten() {
-                core.commit_deferred_allow(off, now_sec);
-            }
+            flush_burst_tx(&mut core, &mut params, dir_is_a, &burst, now_sec);
         }
 
         core.publish_counters(counters);
         refill_fill_queue(&mut params.sock_a, &mut params.pool, &mut inflight_a);
         refill_fill_queue(&mut params.sock_b, &mut params.pool, &mut inflight_b);
-        let tx_full = params.sock_a.tx_is_full() || params.sock_b.tx_is_full();
-        if let PollAction::Sleep { events, timeout_ms } = poller.on_iteration(work, tx_full) {
-            let ev = if events == 0 { POLLIN_BIT } else { events };
-            let _ = poll_fds(
-                &[(params.sock_a.raw_fd(), ev), (params.sock_b.raw_fd(), ev)],
-                timeout_ms,
-            )
-            .map_err(|e| format!("poll worker {}: {e}", params.worker_id))?;
-        }
+        maybe_sleep_l1_worker(&mut params, &mut poller, work)?;
     }
     Ok(())
+}
+
+fn maybe_sleep_l1_worker(
+    params: &mut L1WorkerParams,
+    poller: &mut AdaptivePoller,
+    work: usize,
+) -> Result<(), String> {
+    let tx_full = params.sock_a.tx_is_full() || params.sock_b.tx_is_full();
+    if let PollAction::Sleep { events, timeout_ms } = poller.on_iteration(work, tx_full) {
+        let ev = if events == 0 { POLLIN_BIT } else { events };
+        let _ = poll_fds(
+            &[(params.sock_a.raw_fd(), ev), (params.sock_b.raw_fd(), ev)],
+            timeout_ms,
+        )
+        .map_err(|e| format!("poll worker {}: {e}", params.worker_id))?;
+    }
+    Ok(())
+}
+
+fn flush_burst_tx(
+    core: &mut WorkerCore,
+    params: &mut L1WorkerParams,
+    dir_is_a: bool,
+    burst: &BurstTxState,
+    now_sec: u32,
+) {
+    if burst.tx_enqueued {
+        if dir_is_a {
+            params.sock_b.wakeup_tx_if_needed();
+        } else {
+            params.sock_a.wakeup_tx_if_needed();
+        }
+    }
+    for off in burst.deferred_allows[..burst.deferred_len].iter().flatten() {
+        core.commit_deferred_allow(off, now_sec);
+    }
 }
 
 fn process_frag_job(
@@ -1304,12 +1324,10 @@ fn process_frag_job(
             if inspected.should_forward && core.deploy_mode == 0 {
                 let mut frames = Vec::new();
                 let reasm_frame = &core.frag_bridge.out_frame()[..len];
-                let ok = fragment_egress_frame(
-                    reasm_frame,
-                    core.egress_l3_mtu,
-                    ipv6_frag_id,
-                    |frag| frames.push(frag.to_vec()),
-                );
+                let ok =
+                    fragment_egress_frame(reasm_frame, core.egress_l3_mtu, ipv6_frag_id, |frag| {
+                        frames.push(frag.to_vec());
+                    });
                 if let Ok(frags) = ok
                     && frags > 0
                     && tx_inject_tx

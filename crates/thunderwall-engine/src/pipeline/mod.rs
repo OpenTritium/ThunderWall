@@ -116,7 +116,8 @@ impl InspectionPipeline {
         let flow_tunnel_hash = vec![0u64; config.flow_capacity].into_boxed_slice();
         let stage2 = Stage2Slab::new(config.stage2_capacity);
         let stage2_owner = vec![FlowIdx::NONE; config.stage2_capacity].into_boxed_slice();
-        let stage2_alloc_sec = vec![MonotonicSec::new(0); config.stage2_capacity].into_boxed_slice();
+        let stage2_alloc_sec =
+            vec![MonotonicSec::new(0); config.stage2_capacity].into_boxed_slice();
         let reasm = ReasmSlab::with_limits(
             config.reasm_pages,
             DEFAULT_MAX_FLOW_BYTES,

@@ -449,6 +449,56 @@ pub fn encode_datasets_lkg(datasets: &LiveDataSetStore) -> Vec<u8> {
 /// # Errors
 /// Returns [`LkgError`] if the snapshot is truncated, corrupted, oversized, or malformed.
 pub fn decode_datasets_lkg(bytes: &[u8]) -> Result<LiveDataSetStore, LkgError> {
+    let (set_count, payload_end) = validate_dataset_lkg_header(bytes)?;
+    let mut reader = Reader {
+        buf: &bytes[DATASET_HEADER_LEN..payload_end],
+        pos: 0,
+    };
+    let mut store = LiveDataSetStore::new();
+    let mut total_seen = 0usize;
+    for _ in 0..set_count {
+        let kind_tag = reader.read_u8()?;
+        let kind = match kind_tag {
+            0 => LiveDataSetKind::Domain,
+            1 => LiveDataSetKind::Ja4,
+            other => {
+                return Err(LkgError::InvalidFormat(format!(
+                    "invalid dataset kind tag {other}"
+                )));
+            }
+        };
+        let set_id = reader.read_str()?;
+        let entry_count = reader.read_u32()? as usize;
+        if entry_count > reader.remaining() / 4 {
+            return Err(LkgError::InvalidFormat(format!(
+                "dataset '{set_id}' entry count {entry_count} exceeds remaining bytes ({})",
+                reader.remaining()
+            )));
+        }
+        total_seen = total_seen.saturating_add(entry_count);
+        if total_seen > DEFAULT_MAX_DATASET_ENTRIES {
+            return Err(LkgError::LimitExceeded(format!(
+                "dataset total entries {total_seen} exceeds maximum {DEFAULT_MAX_DATASET_ENTRIES}"
+            )));
+        }
+        let mut entries = Vec::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            entries.push(reader.read_str()?);
+        }
+        store
+            .apply_patch(&set_id, kind, &entries, &[], true)
+            .map_err(LkgError::InvalidFormat)?;
+    }
+    if reader.remaining() != 0 {
+        return Err(LkgError::InvalidFormat(format!(
+            "{} unexpected trailing bytes inside dataset LKG body",
+            reader.remaining()
+        )));
+    }
+    Ok(store)
+}
+
+fn validate_dataset_lkg_header(bytes: &[u8]) -> Result<(usize, usize), LkgError> {
     if bytes.len() > MAX_LKG_DATASET_BYTES {
         return Err(LkgError::LimitExceeded(format!(
             "dataset snapshot size {} exceeds maximum {MAX_LKG_DATASET_BYTES}",
@@ -517,53 +567,7 @@ pub fn decode_datasets_lkg(bytes: &[u8]) -> Result<LiveDataSetStore, LkgError> {
             "dataset count {set_count} exceeds maximum {DEFAULT_MAX_DATASET_ENTRIES}"
         )));
     }
-
-    let mut reader = Reader {
-        buf: &bytes[DATASET_HEADER_LEN..payload_end],
-        pos: 0,
-    };
-    let mut store = LiveDataSetStore::new();
-    let mut total_seen = 0usize;
-    for _ in 0..set_count {
-        let kind_tag = reader.read_u8()?;
-        let kind = match kind_tag {
-            0 => LiveDataSetKind::Domain,
-            1 => LiveDataSetKind::Ja4,
-            other => {
-                return Err(LkgError::InvalidFormat(format!(
-                    "invalid dataset kind tag {other}"
-                )));
-            }
-        };
-        let set_id = reader.read_str()?;
-        let entry_count = reader.read_u32()? as usize;
-        if entry_count > reader.remaining() / 4 {
-            return Err(LkgError::InvalidFormat(format!(
-                "dataset '{set_id}' entry count {entry_count} exceeds remaining bytes ({})",
-                reader.remaining()
-            )));
-        }
-        total_seen = total_seen.saturating_add(entry_count);
-        if total_seen > DEFAULT_MAX_DATASET_ENTRIES {
-            return Err(LkgError::LimitExceeded(format!(
-                "dataset total entries {total_seen} exceeds maximum {DEFAULT_MAX_DATASET_ENTRIES}"
-            )));
-        }
-        let mut entries = Vec::with_capacity(entry_count);
-        for _ in 0..entry_count {
-            entries.push(reader.read_str()?);
-        }
-        store
-            .apply_patch(&set_id, kind, &entries, &[], true)
-            .map_err(LkgError::InvalidFormat)?;
-    }
-    if reader.remaining() != 0 {
-        return Err(LkgError::InvalidFormat(format!(
-            "{} unexpected trailing bytes inside dataset LKG body",
-            reader.remaining()
-        )));
-    }
-    Ok(store)
+    Ok((set_count, payload_end))
 }
 
 /// Atomically writes a companion dataset LKG snapshot to `path`.

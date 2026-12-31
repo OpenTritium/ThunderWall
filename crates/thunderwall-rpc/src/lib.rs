@@ -591,6 +591,32 @@ impl EngineState {
         }
     }
 
+    fn override_nack(error_detail: String) -> OverrideReceipt {
+        OverrideReceipt {
+            accepted: false,
+            override_id: 0,
+            expire_unix_sec: 0,
+            error_detail,
+            ..OverrideReceipt::default()
+        }
+    }
+
+    fn validate_dataset_kind(&self, req: &DataSetDelta) -> Result<DataSetKind, PatchReceipt> {
+        match req.kind {
+            EnumValue::Known(DataSetKind::DATA_SET_KIND_UNSPECIFIED) => {
+                Err(Self::patch_data_set_nack(
+                    self.lock().dataset_revision,
+                    "kind must be specified".to_owned(),
+                ))
+            }
+            EnumValue::Unknown(raw) => Err(Self::patch_data_set_nack(
+                self.lock().dataset_revision,
+                format!("unknown DataSetKind value {raw}"),
+            )),
+            EnumValue::Known(k) => Ok(k),
+        }
+    }
+
     fn patch_data_set(&self, req: DataSetDelta) -> PatchReceipt {
         if req.set_id.trim().is_empty() {
             return Self::patch_data_set_nack(
@@ -598,21 +624,9 @@ impl EngineState {
                 "set_id must not be empty".to_owned(),
             );
         }
-
-        let kind = match req.kind {
-            EnumValue::Known(DataSetKind::DATA_SET_KIND_UNSPECIFIED) => {
-                return Self::patch_data_set_nack(
-                    self.lock().dataset_revision,
-                    "kind must be specified".to_owned(),
-                );
-            }
-            EnumValue::Unknown(raw) => {
-                return Self::patch_data_set_nack(
-                    self.lock().dataset_revision,
-                    format!("unknown DataSetKind value {raw}"),
-                );
-            }
-            EnumValue::Known(k) => k,
+        let kind = match self.validate_dataset_kind(&req) {
+            Ok(k) => k,
+            Err(nack) => return nack,
         };
 
         let _op_guard = self.lock_control_op();
@@ -707,88 +721,35 @@ impl EngineState {
         }
     }
 
-    fn upsert_flow_override(&self, req: FlowOverrideRequest) -> OverrideReceipt {
+    fn upsert_flow_override(&self, req: &FlowOverrideRequest) -> OverrideReceipt {
         if req.ttl_sec > MAX_OVERRIDE_TTL_SEC {
-            return OverrideReceipt {
-                accepted: false,
-                override_id: 0,
-                expire_unix_sec: 0,
-                error_detail: format!("ttl_sec must be in 0..={MAX_OVERRIDE_TTL_SEC}"),
-                ..OverrideReceipt::default()
-            };
+            return Self::override_nack(format!("ttl_sec must be in 0..={MAX_OVERRIDE_TTL_SEC}"));
         }
         if req.ttl_sec == 0 && req.send_rst {
-            return OverrideReceipt {
-                accepted: false,
-                override_id: 0,
-                expire_unix_sec: 0,
-                error_detail: "send_rst cannot be set when revoking an override (ttl_sec == 0)"
-                    .to_owned(),
-                ..OverrideReceipt::default()
-            };
+            return Self::override_nack(
+                "send_rst cannot be set when revoking an override (ttl_sec == 0)".to_owned(),
+            );
         }
-
         if let Err(detail) = validate_override_target(req.target.as_ref()) {
-            return OverrideReceipt {
-                accepted: false,
-                override_id: 0,
-                expire_unix_sec: 0,
-                error_detail: detail,
-                ..OverrideReceipt::default()
-            };
+            return Self::override_nack(detail);
         }
 
         let target_key = canonical_override_target_key(req.target.as_ref());
         let _op_guard = self.lock_control_op();
         let now = now_unix_sec();
-        let (override_id, next_id) = {
-            let mut state = self.lock();
-            if let Some(existing) = state.overrides.get(&target_key) {
-                if existing.expire_unix_sec <= now {
-                    state.overrides.remove(&target_key);
-                } else if existing.priority > req.priority {
-                    return OverrideReceipt {
-                        accepted: false,
-                        override_id: 0,
-                        expire_unix_sec: 0,
-                        error_detail:
-                            "PERMISSION_DENIED: cannot overwrite or revoke higher-priority override"
-                                .to_owned(),
-                        ..OverrideReceipt::default()
-                    };
-                }
-            }
-            if req.ttl_sec == 0 {
-                (0, state.next_override_id)
-            } else {
-                let override_id = state.next_override_id;
-                let Some(next_id) = override_id.checked_add(1) else {
-                    return OverrideReceipt {
-                        accepted: false,
-                        override_id: 0,
-                        expire_unix_sec: 0,
-                        error_detail: "override id exhausted".to_owned(),
-                        ..OverrideReceipt::default()
-                    };
-                };
-                (override_id, next_id)
-            }
+        let (override_id, next_id) = match self.prepare_override_slot(&target_key, req, now) {
+            Ok(pair) => pair,
+            Err(nack) => return nack,
         };
 
         if let Some(hook) = &self.hook
-            && let Err(err) = hook.on_upsert_override(override_id, &req)
+            && let Err(err) = hook.on_upsert_override(override_id, req)
         {
-            return OverrideReceipt {
-                accepted: false,
-                override_id: 0,
-                expire_unix_sec: 0,
-                error_detail: err.to_string(),
-                ..OverrideReceipt::default()
-            };
+            return Self::override_nack(err.to_string());
         }
 
+        let mut state = self.lock();
         if req.ttl_sec == 0 {
-            let mut state = self.lock();
             state.overrides.remove(&target_key);
             return OverrideReceipt {
                 accepted: true,
@@ -800,7 +761,6 @@ impl EngineState {
         }
 
         let expire_unix_sec = now.saturating_add(u64::from(req.ttl_sec));
-        let mut state = self.lock();
         state.next_override_id = next_id;
         state.overrides.insert(
             target_key,
@@ -809,7 +769,6 @@ impl EngineState {
                 expire_unix_sec,
             },
         );
-
         OverrideReceipt {
             accepted: true,
             override_id,
@@ -817,6 +776,33 @@ impl EngineState {
             error_detail: String::new(),
             ..OverrideReceipt::default()
         }
+    }
+
+    fn prepare_override_slot(
+        &self,
+        target_key: &str,
+        req: &FlowOverrideRequest,
+        now: u64,
+    ) -> Result<(u64, u64), OverrideReceipt> {
+        let mut state = self.lock();
+        if let Some(existing) = state.overrides.get(target_key) {
+            if existing.expire_unix_sec <= now {
+                state.overrides.remove(target_key);
+            } else if existing.priority > req.priority {
+                return Err(Self::override_nack(
+                    "PERMISSION_DENIED: cannot overwrite or revoke higher-priority override"
+                        .to_owned(),
+                ));
+            }
+        }
+        if req.ttl_sec == 0 {
+            return Ok((0, state.next_override_id));
+        }
+        let override_id = state.next_override_id;
+        let next_id = override_id
+            .checked_add(1)
+            .ok_or_else(|| Self::override_nack("override id exhausted".to_owned()))?;
+        Ok((override_id, next_id))
     }
 
     fn engine_status(&self) -> EngineStatus {
@@ -1305,7 +1291,7 @@ impl FirewallControl for ThunderwallRpcService {
             .map(|()| (Arc::clone(&self.state), request.to_owned_message()));
         async move {
             let (state, req) = prepared?;
-            run_control_op(move || state.upsert_flow_override(req)).await
+            run_control_op(move || state.upsert_flow_override(&req)).await
         }
     }
 

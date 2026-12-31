@@ -1466,7 +1466,6 @@ mod tests {
     fn retry_dcid_change_resets_crypto_only_after_authentication_and_at_most_once() {
         let dcid1 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
         let dcid2 = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11];
-        let dcid3 = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04];
         let hs1 = build_client_hello("first.example.com", 1600, false);
         let hs2 = build_client_hello("retry-ok.example.com", 1600, false);
         let split = 900usize;
@@ -1562,8 +1561,35 @@ mod tests {
         };
         assert_eq!(retry_facts.sni, Some("retry-ok.example.com"));
         assert!(core::str::from_utf8(&ja4).unwrap().starts_with('q'));
+    }
 
-        // Negative (single-Retry cap): a second DCID change (DCID2 -> DCID3) must be rejected.
+    #[test]
+    fn retry_dcid_change_rejects_second_dcid_change() {
+        let dcid1 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let dcid2 = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11];
+        let dcid3 = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04];
+        let hs = build_client_hello("retry-cap.example.com", 1600, false);
+        let split = 900usize;
+        let frag1_d1 = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid1,
+            &[1, 2, 3, 4],
+            &[],
+            0,
+            2,
+            &crypto_frame(0, &hs[..split]),
+            true,
+        );
+        let frag1_d2 = seal_initial_packet(
+            QUIC_VERSION_1,
+            &dcid2,
+            &[1, 2, 3, 4],
+            &[0x77; 16],
+            0,
+            2,
+            &crypto_frame(0, &hs[..split]),
+            true,
+        );
         let frag1_d3 = seal_initial_packet(
             QUIC_VERSION_1,
             &dcid3,
@@ -1571,10 +1597,12 @@ mod tests {
             &[0x55; 8],
             0,
             2,
-            &crypto_frame(0, &hs2[..split]),
+            &crypto_frame(0, &hs[..split]),
             true,
         );
-        reasm.reset();
+        let mut reasm = QuicCryptoReasm::new();
+        let mut scratch = TlsScratch::new();
+        let mut ja4 = [0u8; 36];
         assert_eq!(
             reasm.process_initial(&frag1_d1, &mut ja4, &mut scratch),
             QuicInitialOutcome::NeedMore

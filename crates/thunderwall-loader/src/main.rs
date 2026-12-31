@@ -354,6 +354,22 @@ fn start_rpc_session(
     })
 }
 
+#[cfg(feature = "rpc")]
+fn maybe_start_rpc_session(
+    rpc_cfg: Option<RpcRuntimeConfig>,
+    default_action: RuleAction,
+    lkg_version: Option<&str>,
+) -> Result<Option<RpcSession>, Box<dyn std::error::Error>> {
+    let Some(rpc_cfg) = rpc_cfg else {
+        return Ok(None);
+    };
+    let session = start_rpc_session(rpc_cfg, default_action)?;
+    if let Some(ver) = lkg_version {
+        session.state.set_initial_policy_version(ver);
+    }
+    Ok(Some(session))
+}
+
 fn build_cli_global_cfg(cfg: &Config, ifindex_a: u32, ifindex_b: u32) -> PodGlobalCfg {
     let mut l2_flags = 0u32;
     if cfg.allow_stp {
@@ -374,16 +390,25 @@ fn build_cli_global_cfg(cfg: &Config, ifindex_a: u32, ifindex_b: u32) -> PodGlob
     }
 }
 
+struct SharedWorkerCtx<'a> {
+    maps_dir: &'a Path,
+    egress_l3_mtu: usize,
+    policy_arc: &'a Arc<PolicySnapshot>,
+    datasets_arc: &'a Arc<LiveDataSetStore>,
+    shutdown: &'a Arc<AtomicBool>,
+}
+
 fn spawn_all_workers(
     cfg: &Config,
-    maps_dir: &Path,
-    egress_l3_mtu: usize,
     queue_pairs: Vec<QueuePair>,
-    policy_arc: &Arc<PolicySnapshot>,
-    datasets_arc: &Arc<LiveDataSetStore>,
-    shutdown: &Arc<AtomicBool>,
+    shared: &SharedWorkerCtx<'_>,
     #[cfg(feature = "rpc")] telemetry_ring_shared: Option<Arc<DualTelemetryRing>>,
 ) -> Result<Vec<WorkerHandle>, Box<dyn std::error::Error>> {
+    let maps_dir = shared.maps_dir;
+    let egress_l3_mtu = shared.egress_l3_mtu;
+    let policy_arc = shared.policy_arc;
+    let datasets_arc = shared.datasets_arc;
+    let shutdown = shared.shutdown;
     let total_workers = cfg.queues + u32::from(cfg.frag_worker);
     let (frag_sender, frag_receiver, inject_sender, inject_receiver) = if cfg.frag_worker {
         let (ftx, frx) = mpsc::sync_channel(FRAG_JOB_CAPACITY);
@@ -510,6 +535,25 @@ fn init_dir_reloader(
         ctrl.apply_file_reload_event(event, watch_sec);
     }
     Ok(Some(reloader))
+}
+
+fn attach_dir_reloader(
+    watch_dir: Option<PathBuf>,
+    ctx: &mut CoordinatorCtx,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut ctrl = Core0ControlCtx {
+        maps: &mut ctx.live.control_maps,
+        evict_policy: &mut ctx.evict_policy,
+        workers: &ctx.workers,
+        syscall_prog: ctx.syscall_evict.as_ref(),
+        allow_map: &mut ctx.live.allow_map,
+        block_map: &mut ctx.live.block_map,
+        block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
+        watch_dir_owns_policy: ctx.watch_dir_owns_policy,
+        lkg_dir: ctx.lkg_dir.as_deref(),
+    };
+    ctx.dir_reloader = init_dir_reloader(watch_dir, &mut ctrl)?;
+    Ok(())
 }
 
 struct LiveMaps {
@@ -857,52 +901,67 @@ fn check_iface_mtu_parity(iface_a: &str, iface_b: &str) -> Result<u16, String> {
     Ok(mtu_a as u16)
 }
 
-fn load_cold_start_lkg(
-    cfg: &Config,
-) -> Result<(Option<(String, PolicySnapshot)>, LiveDataSetStore), Box<dyn std::error::Error>> {
-    let Some(dir) = &cfg.lkg_dir else {
-        return Ok((None, LiveDataSetStore::new()));
-    };
-    std::fs::create_dir_all(dir)?;
-    let mut loaded_policy = None;
-    if cfg.deny_snis.is_empty() && !cfg.deny_ssh && cfg.watch_dir.is_none() {
-        let policy_path = dir.join("policy.lkg");
-        match load_lkg_file(&policy_path) {
-            Ok(lkg) => match PolicyCompiler::compile(&lkg.rules, lkg.default_action) {
-                Ok(snap) => {
-                    println!(
-                        "LKG_LOADED kind=policy version={} rules={}",
-                        lkg.version,
-                        snap.rule_count()
-                    );
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
-                    loaded_policy = Some((lkg.version, snap));
-                }
-                Err(err) => eprintln!("WARN LKG_LOAD kind=policy compile_err={err}"),
-            },
+struct InitialState {
+    #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
+    lkg_version: Option<String>,
+    policy: PolicySnapshot,
+    datasets: LiveDataSetStore,
+}
+
+fn load_cold_start_lkg(cfg: &Config) -> Result<InitialState, Box<dyn std::error::Error>> {
+    let mut lkg_version = None;
+    let mut lkg_policy = None;
+    let mut loaded_datasets = LiveDataSetStore::new();
+    if let Some(dir) = &cfg.lkg_dir {
+        std::fs::create_dir_all(dir)?;
+        if cfg.deny_snis.is_empty() && !cfg.deny_ssh && cfg.watch_dir.is_none() {
+            let policy_path = dir.join("policy.lkg");
+            match load_lkg_file(&policy_path) {
+                Ok(lkg) => match PolicyCompiler::compile(&lkg.rules, lkg.default_action) {
+                    Ok(snap) => {
+                        println!(
+                            "LKG_LOADED kind=policy version={} rules={}",
+                            lkg.version,
+                            snap.rule_count()
+                        );
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        lkg_version = Some(lkg.version);
+                        lkg_policy = Some(snap);
+                    }
+                    Err(err) => eprintln!("WARN LKG_LOAD kind=policy compile_err={err}"),
+                },
+                Err(thunderwall_policy::LkgError::Io(err))
+                    if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => eprintln!("WARN LKG_LOAD kind=policy err={err}"),
+            }
+        }
+        let datasets_path = dir.join("datasets.lkg");
+        match load_datasets_lkg_file(&datasets_path) {
+            Ok(ds) => {
+                println!("LKG_LOADED kind=datasets entries={}", ds.total_entries());
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                loaded_datasets = ds;
+            }
             Err(thunderwall_policy::LkgError::Io(err))
                 if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => eprintln!("WARN LKG_LOAD kind=policy err={err}"),
+            Err(err) => eprintln!("WARN LKG_LOAD kind=datasets err={err}"),
         }
     }
-    let datasets_path = dir.join("datasets.lkg");
-    let loaded_datasets = match load_datasets_lkg_file(&datasets_path) {
-        Ok(ds) => {
-            println!("LKG_LOADED kind=datasets entries={}", ds.total_entries());
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-            ds
-        }
-        Err(thunderwall_policy::LkgError::Io(err))
-            if err.kind() == std::io::ErrorKind::NotFound =>
-        {
-            LiveDataSetStore::new()
-        }
-        Err(err) => {
-            eprintln!("WARN LKG_LOAD kind=datasets err={err}");
-            LiveDataSetStore::new()
-        }
+    let policy = match lkg_policy {
+        Some(snap) => snap,
+        None => compile_policy(&cfg.deny_snis, cfg.deny_ssh, cfg.default_action)?,
     };
-    Ok((loaded_policy, loaded_datasets))
+    let initial_wildcards = policy.wildcard_l3_l4_rule_count();
+    if initial_wildcards > WILDCARD_RULE_WARN_THRESHOLD {
+        eprintln!(
+            "WARN POLICY_WILDCARD count={initial_wildcards} threshold={WILDCARD_RULE_WARN_THRESHOLD}"
+        );
+    }
+    Ok(InitialState {
+        lkg_version,
+        policy,
+        datasets: loaded_datasets,
+    })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -911,23 +970,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "rpc"))]
     let cfg = cli::parse_args()?;
     install_shutdown_handlers()?;
-    let (lkg_policy, initial_datasets) = load_cold_start_lkg(&cfg)?;
-    let (lkg_version, initial_policy) = match lkg_policy {
-        Some((ver, snap)) => (Some(ver), snap),
-        None => (
-            None,
-            compile_policy(&cfg.deny_snis, cfg.deny_ssh, cfg.default_action)?,
-        ),
-    };
-    #[cfg(not(feature = "rpc"))]
-    let _ = lkg_version;
-    let initial_wildcards = initial_policy.wildcard_l3_l4_rule_count();
-    if initial_wildcards > WILDCARD_RULE_WARN_THRESHOLD {
-        eprintln!(
-            "WARN POLICY_WILDCARD count={initial_wildcards} threshold={WILDCARD_RULE_WARN_THRESHOLD}"
-        );
-    }
-    let mut evict_policy = initial_policy.clone();
+    let init = load_cold_start_lkg(&cfg)?;
+    #[cfg(feature = "rpc")]
+    let lkg_version = init.lkg_version;
+    let initial_policy = init.policy;
+    let initial_datasets = init.datasets;
+    let evict_policy = initial_policy.clone();
     let policy_arc = Arc::new(initial_policy);
     #[cfg(feature = "rpc")]
     let datasets_store = initial_datasets.clone();
@@ -943,7 +991,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut promisc_a = enable_promisc_guard(&cfg.iface_a, cfg.no_promisc)?;
     let mut promisc_b = enable_promisc_guard(&cfg.iface_b, cfg.no_promisc)?;
     let queue_pairs = bind_queue_pairs(&mut loaded.bpf, &cfg, mtu)?;
-    let (mut live, override_tracker) = prepare_live_maps(
+    let (live, override_tracker) = prepare_live_maps(
         &mut loaded.bpf,
         &cfg,
         loaded.existing_global_cfg,
@@ -957,26 +1005,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         load_and_attach_xdp(&mut loaded.bpf, &cfg, &mut promisc_a, &mut promisc_b)?;
 
     #[cfg(feature = "rpc")]
-    let rpc_session = cfg
-        .rpc
-        .take()
-        .map(|rpc_cfg| {
-            let session = start_rpc_session(rpc_cfg, cfg.default_action)?;
-            if let Some(ver) = lkg_version.as_deref() {
-                session.state.set_initial_policy_version(ver);
-            }
-            Ok::<_, Box<dyn std::error::Error>>(session)
-        })
-        .transpose()?;
+    let rpc_session =
+        maybe_start_rpc_session(cfg.rpc.take(), cfg.default_action, lkg_version.as_deref())?;
     let shutdown = Arc::new(AtomicBool::new(false));
+    let shared = SharedWorkerCtx {
+        maps_dir: &maps_dir,
+        egress_l3_mtu: usize::from(mtu),
+        policy_arc: &policy_arc,
+        datasets_arc: &datasets_arc,
+        shutdown: &shutdown,
+    };
     let workers = spawn_all_workers(
         &cfg,
-        &maps_dir,
-        usize::from(mtu),
         queue_pairs,
-        &policy_arc,
-        &datasets_arc,
-        &shutdown,
+        &shared,
         #[cfg(feature = "rpc")]
         rpc_session.as_ref().map(|s| Arc::clone(&s.ring)),
     )?;
@@ -985,27 +1027,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let watch_dir_owns_policy = cfg.watch_dir.is_some();
     let lkg_dir = cfg.lkg_dir.clone();
-    let dir_reloader = {
-        let mut ctrl = Core0ControlCtx {
-            maps: &mut live.control_maps,
-            evict_policy: &mut evict_policy,
-            workers: &workers,
-            syscall_prog: syscall_evict.as_ref(),
-            allow_map: &mut live.allow_map,
-            block_map: &mut live.block_map,
-            block_ttl_sec: FLOW_IDLE_TIMEOUT_SEC,
-            watch_dir_owns_policy,
-            lkg_dir: lkg_dir.as_deref(),
-        };
-        init_dir_reloader(cfg.watch_dir, &mut ctrl)?
-    };
-
     let mut ctx = CoordinatorCtx {
         max_seconds: cfg.max_seconds,
         live,
         override_tracker,
         evict_policy,
-        dir_reloader,
+        dir_reloader: None,
         syscall_evict,
         workers,
         watch_dir_owns_policy,
@@ -1015,6 +1042,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "rpc")]
         rpc_session,
     };
+    attach_dir_reloader(cfg.watch_dir, &mut ctx)?;
     let (stop_reason, arp_total) = run_coordinator_loop(&mut ctx)?;
     shutdown_and_cleanup(
         ctx,

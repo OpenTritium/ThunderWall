@@ -76,6 +76,24 @@ fn normalize_domain_into(raw: &str, out: &mut [u8; MAX_DOMAIN_LEN + 1]) -> Optio
     Some(bytes.len())
 }
 
+fn rebuild_domain_hashes(
+    exact: &HashSet<String>,
+    wildcards: &HashSet<String>,
+    exact_hashes: &mut HashSet<u64>,
+    wildcard_etld1_hashes: &mut HashSet<u64>,
+) {
+    exact_hashes.clear();
+    for dom in exact {
+        exact_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
+    }
+    wildcard_etld1_hashes.clear();
+    for dom in wildcards {
+        if is_registrable_etld1(dom) {
+            wildcard_etld1_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
+        }
+    }
+}
+
 fn parse_domain_key(raw: &str) -> Result<(bool, String), String> {
     if raw.is_empty() || raw.len() > MAX_DOMAIN_LEN + 2 {
         return Err(format!("invalid domain dataset entry {raw:?}"));
@@ -381,16 +399,7 @@ impl LiveDataSetStore {
             }
         }
         if explicit_removed {
-            exact_hashes.clear();
-            for dom in exact.iter() {
-                exact_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
-            }
-            wildcard_etld1_hashes.clear();
-            for dom in wildcards.iter() {
-                if is_registrable_etld1(dom) {
-                    wildcard_etld1_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
-                }
-            }
+            rebuild_domain_hashes(exact, wildcards, exact_hashes, wildcard_etld1_hashes);
         }
 
         self.check_capacity(set_id, exact.len() + wildcards.len())?;
@@ -689,8 +698,10 @@ mod tests {
         );
         assert!(store.matches_ja4_hash("j1", fnv1a_64_ascii_lower(fp.as_bytes())));
         assert!(!store.matches_ja4_hash("j1", 0));
+    }
 
-        // Wildcard L3/L4 rule count counts only rules wild across all 4 dimensions.
+    #[test]
+    fn wildcard_l3_l4_rule_count_counts_only_fully_wildcard_rules() {
         let rules = vec![
             crate::RuleSpec {
                 priority: 1,

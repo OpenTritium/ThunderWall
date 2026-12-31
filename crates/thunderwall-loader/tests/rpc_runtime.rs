@@ -938,7 +938,7 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
 }
 
 #[test]
-fn convert_event_batch_stamps_policy_version_and_forwards_revoke_priority_evict() {
+fn convert_event_batch_stamps_policy_version() {
     let batch = ApiFlowEventBatch {
         sequence: 1,
         events: vec![FlowEventRecord {
@@ -979,7 +979,10 @@ fn convert_event_batch_stamps_policy_version_and_forwards_revoke_priority_evict(
         panic!("expected Verdict");
     };
     assert_eq!(v.policy_version, "v2026-12-31");
+}
 
+#[test]
+fn hook_forwards_revoke_priority_and_dataset_evict() {
     let (hook, rx) = make_hook(Duration::from_millis(200));
     let worker = std::thread::spawn(move || {
         let mut saw_revoke = false;

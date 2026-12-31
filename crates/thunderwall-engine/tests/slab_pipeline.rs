@@ -592,7 +592,15 @@ fn stage2_independent_timeout_reaps_stalled_tcp_and_fails_closed() {
     let split = 20;
     let mut report = thunderwall_engine::PipelineReport::default();
 
-    let seg1 = build_eth_ipv4_tcp([10, 0, 9, 1], [1, 1, 1, 1], 56_001, 443, 1, 0x10, &ch[..split]);
+    let seg1 = build_eth_ipv4_tcp(
+        [10, 0, 9, 1],
+        [1, 1, 1, 1],
+        56_001,
+        443,
+        1,
+        0x10,
+        &ch[..split],
+    );
     let seg2 = build_eth_ipv4_tcp(
         [10, 0, 9, 1],
         [1, 1, 1, 1],
@@ -622,7 +630,7 @@ fn stage2_independent_timeout_reaps_stalled_tcp_and_fails_closed() {
     report.decisions.clear();
     let o2 = pipeline.inspect_frame(&seg2, 14, &mut report);
     assert_eq!(o2.verdict, thunderwall_engine::PacketVerdict::Drop);
-    assert!(report.decisions.is_empty());
+    assert_eq!(report.decisions, []);
 
     // Disabled timeout (0) never reaps even long-stalled Stage2 slots.
     let disabled_cfg = PipelineConfig {

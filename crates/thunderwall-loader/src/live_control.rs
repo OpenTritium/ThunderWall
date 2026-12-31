@@ -756,34 +756,15 @@ impl Core0ControlCtx<'_> {
                     evict_existing,
                     reply,
                 } => {
-                    if self.watch_dir_owns_policy {
-                        let _ = reply.send(Err(HookError::new(
-                            "FAILED_PRECONDITION",
-                            "ApplyRuleSet is disabled while --watch-dir owns policy",
-                        )));
-                        continue;
-                    }
-                    let evicted = self.swap_policy_and_evict(
+                    let res = self.handle_apply_policy_cmd(
+                        &version,
+                        generation,
                         &snapshot,
-                        Some(datasets),
+                        datasets,
                         evict_existing,
                         now_sec,
                     );
-                    if let Some(dir) = self.lkg_dir
-                        && let Err(err) = save_lkg_atomic(
-                            &dir.join("policy.lkg"),
-                            &version,
-                            snapshot.default_action(),
-                            snapshot.source_rules(),
-                        )
-                    {
-                        eprintln!("WARN LKG_SAVE kind=policy err={err}");
-                    }
-                    println!(
-                        "RPC_POLICY version={version} gen={generation} evict={evict_existing} evicted={evicted}"
-                    );
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
-                    let _ = reply.send(Ok(evicted));
+                    let _ = reply.send(res);
                 }
                 ControlCmd::UpsertOverride {
                     override_id,
@@ -795,59 +776,20 @@ impl Core0ControlCtx<'_> {
                     priority,
                     reply,
                 } => {
-                    if ttl_sec == 0 {
-                        let result = override_tracker
-                            .revoke_and_untrack(self.maps, target, priority, now_sec);
-                        match &result {
-                            Ok((removed, mask)) => {
-                                println!(
-                                    "RPC_OVERRIDE_REVOKE removed={removed} priority={priority} mask=0x{mask:x}"
-                                );
-                                let _ = std::io::Write::flush(&mut std::io::stdout());
-                            }
-                            Err(err) => {
-                                eprintln!("WARN RPC_OVERRIDE_REVOKE err={err}");
-                            }
-                        }
-                        let _ = reply.send(result.map(|_| ()).map_err(|err| {
-                            let code = if err.contains("higher-priority") {
-                                "PERMISSION_DENIED"
-                            } else {
-                                "DATA_PLANE_ERROR"
-                            };
-                            HookError::new(code, err)
-                        }));
-                        continue;
-                    }
-                    let result = override_tracker.apply_and_track_with_priority(
-                        self.maps, target, bypass, ttl_sec, now_sec, rule_id, priority,
+                    let res = self.handle_override_cmd(
+                        override_tracker,
+                        &OverrideCmdArgs {
+                            override_id,
+                            target,
+                            bypass,
+                            ttl_sec,
+                            rule_id,
+                            send_rst,
+                            priority,
+                        },
+                        now_sec,
                     );
-                    match &result {
-                        Ok(mask) => {
-                            if send_rst {
-                                let _ = worker::broadcast_inject_rst(
-                                    self.workers,
-                                    target,
-                                    WORKER_ACK_TIMEOUT,
-                                );
-                            }
-                            println!(
-                                "RPC_OVERRIDE id={override_id} bypass={bypass} send_rst={send_rst} ttl={ttl_sec} priority={priority} mask=0x{mask:x}"
-                            );
-                            let _ = std::io::Write::flush(&mut std::io::stdout());
-                        }
-                        Err(err) => {
-                            eprintln!("WARN RPC_OVERRIDE id={override_id} err={err}");
-                        }
-                    }
-                    let _ = reply.send(result.map(|_| ()).map_err(|err| {
-                        let code = if err.contains("higher-priority") {
-                            "PERMISSION_DENIED"
-                        } else {
-                            "DATA_PLANE_ERROR"
-                        };
-                        HookError::new(code, err)
-                    }));
+                    let _ = reply.send(res);
                 }
                 ControlCmd::PatchDataSet {
                     kind,
@@ -857,43 +799,148 @@ impl Core0ControlCtx<'_> {
                     evict_existing,
                     reply,
                 } => {
-                    let res = handle_patch_dataset(
-                        self.maps,
+                    let res = self.handle_patch_dataset_cmd(
                         datasets,
-                        self.workers,
-                        &kind,
-                        &upserts,
-                        &deletes,
-                        replace_all,
-                    );
-                    let final_res = res.map(|(applied_upserts, applied_deletes)| {
-                        let evicted_flows = if evict_existing {
-                            self.evict_for_dataset_patch(datasets, &kind, &upserts, now_sec)
-                        } else {
-                            0
-                        };
-                        PatchHookResult {
-                            applied_upserts,
-                            applied_deletes,
-                            evicted_flows,
-                        }
-                    });
-                    if final_res.is_ok()
-                        && matches!(
+                        &PatchCmdArgs {
                             kind,
-                            DataSetPatchKind::Domain { .. } | DataSetPatchKind::Ja4 { .. }
-                        )
-                        && let Some(dir) = self.lkg_dir
-                        && let Err(err) =
-                            save_datasets_lkg_atomic(&dir.join("datasets.lkg"), datasets)
-                    {
-                        eprintln!("WARN LKG_SAVE kind=datasets err={err}");
-                    }
-                    let _ = reply.send(final_res);
+                            upserts,
+                            deletes,
+                            replace_all,
+                            evict_existing,
+                        },
+                        now_sec,
+                    );
+                    let _ = reply.send(res);
                 }
             }
         }
         processed
+    }
+
+    #[cfg(feature = "rpc")]
+    fn handle_apply_policy_cmd(
+        &mut self,
+        version: &str,
+        generation: u32,
+        snapshot: &Arc<PolicySnapshot>,
+        datasets: &LiveDataSetStore,
+        evict_existing: bool,
+        now_sec: u32,
+    ) -> Result<u64, HookError> {
+        if self.watch_dir_owns_policy {
+            return Err(HookError::new(
+                "FAILED_PRECONDITION",
+                "ApplyRuleSet is disabled while --watch-dir owns policy",
+            ));
+        }
+        let evicted = self.swap_policy_and_evict(snapshot, Some(datasets), evict_existing, now_sec);
+        if let Some(dir) = self.lkg_dir
+            && let Err(err) = save_lkg_atomic(
+                &dir.join("policy.lkg"),
+                version,
+                snapshot.default_action(),
+                snapshot.source_rules(),
+            )
+        {
+            eprintln!("WARN LKG_SAVE kind=policy err={err}");
+        }
+        println!(
+            "RPC_POLICY version={version} gen={generation} evict={evict_existing} evicted={evicted}"
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        Ok(evicted)
+    }
+
+    #[cfg(feature = "rpc")]
+    fn handle_patch_dataset_cmd(
+        &mut self,
+        datasets: &mut LiveDataSetStore,
+        cmd: &PatchCmdArgs,
+        now_sec: u32,
+    ) -> Result<PatchHookResult, HookError> {
+        let (applied_upserts, applied_deletes) = handle_patch_dataset(
+            self.maps,
+            datasets,
+            self.workers,
+            &cmd.kind,
+            &cmd.upserts,
+            &cmd.deletes,
+            cmd.replace_all,
+        )?;
+        let evicted_flows = if cmd.evict_existing {
+            self.evict_for_dataset_patch(datasets, &cmd.kind, &cmd.upserts, now_sec)
+        } else {
+            0
+        };
+        if matches!(
+            cmd.kind,
+            DataSetPatchKind::Domain { .. } | DataSetPatchKind::Ja4 { .. }
+        ) && let Some(dir) = self.lkg_dir
+            && let Err(err) = save_datasets_lkg_atomic(&dir.join("datasets.lkg"), datasets)
+        {
+            eprintln!("WARN LKG_SAVE kind=datasets err={err}");
+        }
+        Ok(PatchHookResult {
+            applied_upserts,
+            applied_deletes,
+            evicted_flows,
+        })
+    }
+
+    #[cfg(feature = "rpc")]
+    fn handle_override_cmd(
+        &mut self,
+        override_tracker: &mut OverrideTracker,
+        cmd: &OverrideCmdArgs,
+        now_sec: u32,
+    ) -> Result<(), HookError> {
+        let map_err = |err: String| {
+            let code = if err.contains("higher-priority") {
+                "PERMISSION_DENIED"
+            } else {
+                "DATA_PLANE_ERROR"
+            };
+            HookError::new(code, err)
+        };
+        if cmd.ttl_sec == 0 {
+            let result =
+                override_tracker.revoke_and_untrack(self.maps, cmd.target, cmd.priority, now_sec);
+            match &result {
+                Ok((removed, mask)) => {
+                    println!(
+                        "RPC_OVERRIDE_REVOKE removed={removed} priority={} mask=0x{mask:x}",
+                        cmd.priority
+                    );
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                }
+                Err(err) => eprintln!("WARN RPC_OVERRIDE_REVOKE err={err}"),
+            }
+            return result.map(|_| ()).map_err(map_err);
+        }
+        let result = override_tracker.apply_and_track_with_priority(
+            self.maps,
+            cmd.target,
+            cmd.bypass,
+            cmd.ttl_sec,
+            now_sec,
+            cmd.rule_id,
+            cmd.priority,
+        );
+        match &result {
+            Ok(mask) => {
+                if cmd.send_rst {
+                    let _ =
+                        worker::broadcast_inject_rst(self.workers, cmd.target, WORKER_ACK_TIMEOUT);
+                }
+                println!(
+                    "RPC_OVERRIDE id={} bypass={} send_rst={} ttl={} priority={} mask=0x{mask:x}",
+                    cmd.override_id, cmd.bypass, cmd.send_rst, cmd.ttl_sec, cmd.priority
+                );
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            }
+            Err(err) => eprintln!("WARN RPC_OVERRIDE id={} err={err}", cmd.override_id),
+        }
+        result.map(|_| ()).map_err(map_err)
     }
 
     #[cfg(feature = "rpc")]
@@ -959,6 +1006,26 @@ impl Core0ControlCtx<'_> {
             DataSetPatchKind::Stage0BypassCidr => 0,
         }
     }
+}
+
+#[cfg(feature = "rpc")]
+struct PatchCmdArgs {
+    kind: DataSetPatchKind,
+    upserts: Vec<(String, u32)>,
+    deletes: Vec<String>,
+    replace_all: bool,
+    evict_existing: bool,
+}
+
+#[cfg(feature = "rpc")]
+struct OverrideCmdArgs {
+    override_id: u64,
+    target: OverrideTargetSpec,
+    bypass: bool,
+    ttl_sec: u32,
+    rule_id: u32,
+    send_rst: bool,
+    priority: u32,
 }
 
 #[cfg(feature = "rpc")]
