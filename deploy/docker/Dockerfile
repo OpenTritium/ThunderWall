@@ -83,13 +83,19 @@ RUN cargo "+${RUST_NIGHTLY}" build \
         --features "${LOADER_FEATURES}" \
         --release
 
-FROM debian:trixie-slim AS runtime
+FROM debian:trixie-slim AS runtime-base
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         iproute2 \
+        nftables \
     && rm -rf /var/lib/apt/lists/*
+
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/thunderwall-loader"]
+
+FROM runtime-base AS runtime
 
 COPY --from=builder \
     /src/crates/thunderwall-loader/target/release/thunderwall-loader \
@@ -98,22 +104,10 @@ COPY --from=builder \
     /src/crates/thunderwall-ebpf/target/bpfel-unknown-none/release/thunderwall-ebpf \
     /usr/lib/thunderwall/thunderwall-ebpf
 
-STOPSIGNAL SIGTERM
-ENTRYPOINT ["/usr/local/bin/thunderwall-loader"]
-
 # Default target (last stage): fast packaging from pre-built host release artifacts.
-FROM debian:trixie-slim AS runtime-prebuilt
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        iproute2 \
-    && rm -rf /var/lib/apt/lists/*
+FROM runtime-base AS runtime-prebuilt
 
 COPY crates/thunderwall-loader/target/release/thunderwall-loader \
     /usr/local/bin/thunderwall-loader
 COPY crates/thunderwall-ebpf/target/bpfel-unknown-none/release/thunderwall-ebpf \
     /usr/lib/thunderwall/thunderwall-ebpf
-
-STOPSIGNAL SIGTERM
-ENTRYPOINT ["/usr/local/bin/thunderwall-loader"]

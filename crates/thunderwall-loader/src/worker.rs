@@ -670,6 +670,7 @@ struct WorkerCore {
     worker_id: u32,
     deploy_mode: u32,
     send_rst: bool,
+    trace_packets: bool,
     egress_l3_mtu: usize,
     flow_capacity: usize,
     ws_map: Array<MapData, PodWorkerState>,
@@ -729,6 +730,9 @@ impl WorkerCore {
             worker_id: init.worker_id,
             deploy_mode: init.deploy_mode,
             send_rst: init.send_rst,
+            trace_packets: parse_trace_packets_flag(
+                std::env::var_os("THUNDERWALL_TRACE_PKT").as_deref(),
+            ),
             egress_l3_mtu: init.egress_l3_mtu,
             flow_capacity: pipe_cfg.flow_capacity,
             ws_map,
@@ -811,7 +815,7 @@ impl WorkerCore {
 
     fn reap_expired_frags(&mut self, tick_ns: u64) {
         let reaped = self.frag_bridge.reap_expired(tick_ns / 1_000_000);
-        if reaped > 0 {
+        if self.trace_packets && reaped > 0 {
             println!("L1_FRAG status=drop reason=timeout reaped={reaped}");
             let _ = std::io::stdout().flush();
         }
@@ -826,11 +830,8 @@ impl WorkerCore {
     ) -> InspectedFrame {
         let frame = raw_frame.unwrap_or_else(|| &self.frag_bridge.out_frame()[..reasm_len]);
         self.report.decisions.clear();
-        let rst_meta = observe_rst_dir.and_then(|is_a| {
-            self.rst_cache
-                .observe_frame(frame, is_a)
-                .and_then(|k| self.rst_cache.get(&k))
-        });
+        let rst_meta =
+            observe_rst_if_enabled(self.send_rst, &mut self.rst_cache, frame, observe_rst_dir);
         let outcome = self
             .pipeline
             .inspect_frame(frame, now_sec, &mut self.report);
@@ -971,7 +972,6 @@ fn forward_reassembled_l1(
 ) {
     let ipv6_frag_id = core.frag_bridge.last_ipv6_frag_id();
     let inspected = core.inspect_reassembled(len, now_sec, None);
-    let mut label = inspected.label;
     if inspected.should_forward && core.deploy_mode == 0 {
         let mut alloc_addrs = [0u64; MAX_EGRESS_FRAGS];
         let mut tx_descs = [XdpDesc::default(); MAX_EGRESS_FRAGS];
@@ -1014,9 +1014,12 @@ fn forward_reassembled_l1(
             {
                 core.commit_deferred_allow(&overflow, now_sec);
             }
-            println!(
-                "L1_FRAG status=reassembled_forward len={len} frags={frag_count} dir={dir} verdict={label}"
-            );
+            if core.trace_packets {
+                let label = inspected.label;
+                println!(
+                    "L1_FRAG status=reassembled_forward len={len} frags={frag_count} dir={dir} verdict={label}"
+                );
+            }
             return;
         }
         for &addr in &alloc_addrs[..frag_count] {
@@ -1024,10 +1027,44 @@ fn forward_reassembled_l1(
         }
     }
     core.drop_total += 1;
-    if inspected.deferred_allow.is_some() {
-        label = "drop";
+    if core.trace_packets {
+        let label = if inspected.deferred_allow.is_some() {
+            "drop"
+        } else {
+            inspected.label
+        };
+        println!("L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}");
     }
-    println!("L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}");
+}
+
+fn try_offload_l1_frag(
+    core: &mut WorkerCore,
+    frag_tx: &mpsc::SyncSender<FragJob>,
+    pool: &mut FramePool,
+    frame: &[u8],
+    dir_is_a: bool,
+    desc: XdpDesc,
+) -> bool {
+    if !is_ip_fragment(frame) {
+        return false;
+    }
+    let job = FragJob {
+        ingress_is_a: dir_is_a,
+        data: frame.to_vec(),
+    };
+    if frag_tx.try_send(job).is_err() {
+        core.drop_total += 1;
+        if core.trace_packets {
+            let dir = if dir_is_a { "A->B" } else { "B->A" };
+            println!(
+                "L1_FRAG status=drop reason=queue_full dir={dir} len={}",
+                desc.len
+            );
+            let _ = std::io::stdout().flush();
+        }
+    }
+    let _ = pool.release_cq_addr(desc.addr);
+    true
 }
 
 fn process_l1_rx_desc(
@@ -1046,30 +1083,21 @@ fn process_l1_rx_desc(
     } else {
         (&mut params.sock_b, &mut params.sock_a)
     };
-    let Some(frame) = sock_rx.umem().slice(desc.addr, desc.len) else {
+    // SAFETY: `desc` was just dequeued from this worker's RX ring and is exclusively owned here
+    // until handed back via `tx_enqueue` or `release_cq_addr` (after the last use of `frame`).
+    let Some(frame) = (unsafe { sock_rx.umem().slice(desc.addr, desc.len) }) else {
         core.drop_total += 1;
         let _ = params.pool.release_cq_addr(desc.addr);
-        println!("L1_PKT dir={dir} len={} verdict=oob", desc.len);
-        let _ = std::io::stdout().flush();
+        if core.trace_packets {
+            println!("L1_PKT dir={dir} len={} verdict=oob", desc.len);
+            let _ = std::io::stdout().flush();
+        }
         return;
     };
 
     if let Some(frag_tx) = params.frag_tx.as_ref()
-        && is_ip_fragment(frame)
+        && try_offload_l1_frag(core, frag_tx, &mut params.pool, frame, dir_is_a, desc)
     {
-        let job = FragJob {
-            ingress_is_a: dir_is_a,
-            data: frame.to_vec(),
-        };
-        if frag_tx.try_send(job).is_err() {
-            core.drop_total += 1;
-            println!(
-                "L1_FRAG status=drop reason=queue_full dir={dir} len={}",
-                desc.len
-            );
-            let _ = std::io::stdout().flush();
-        }
-        let _ = params.pool.release_cq_addr(desc.addr);
         return;
     }
 
@@ -1081,7 +1109,7 @@ fn process_l1_rx_desc(
     match frag_res {
         FragBridgeResult::NotFragment => {
             let inspected = core.inspect_and_classify(frame, now_sec, Some(dir_is_a));
-            let mut label = inspected.label;
+            let mut deferred_dropped = false;
             if inspected.should_forward && core.deploy_mode == 0 && sock_tx.tx_enqueue(desc) {
                 core.tx_total += 1;
                 burst.tx_enqueued = true;
@@ -1091,9 +1119,7 @@ fn process_l1_rx_desc(
                     core.commit_deferred_allow(&overflow, now_sec);
                 }
             } else {
-                if inspected.deferred_allow.is_some() {
-                    label = "drop";
-                }
+                deferred_dropped = inspected.deferred_allow.is_some();
                 core.drop_total += 1;
                 let _ = params.pool.release_cq_addr(desc.addr);
                 let mut emitter = DirectSocketRstEmitter {
@@ -1108,27 +1134,40 @@ fn process_l1_rx_desc(
                     counters,
                 );
             }
-            println!("L1_PKT dir={dir} len={} verdict={label}", desc.len);
+            if core.trace_packets {
+                let label = if deferred_dropped {
+                    "drop"
+                } else {
+                    inspected.label
+                };
+                println!("L1_PKT dir={dir} len={} verdict={label}", desc.len);
+            }
         }
         FragBridgeResult::Pending => {
             core.drop_total += 1;
             let _ = params.pool.release_cq_addr(desc.addr);
-            println!("L1_FRAG status=pending dir={dir} len={}", desc.len);
+            if core.trace_packets {
+                println!("L1_FRAG status=pending dir={dir} len={}", desc.len);
+            }
         }
         FragBridgeResult::Dropped(reason) => {
             core.drop_total += 1;
             let _ = params.pool.release_cq_addr(desc.addr);
-            println!(
-                "L1_FRAG status=drop reason={reason} dir={dir} len={}",
-                desc.len
-            );
+            if core.trace_packets {
+                println!(
+                    "L1_FRAG status=drop reason={reason} dir={dir} len={}",
+                    desc.len
+                );
+            }
         }
         FragBridgeResult::Reassembled { len } => {
             let _ = params.pool.release_cq_addr(desc.addr);
             forward_reassembled_l1(core, len, dir, now_sec, sock_tx, &mut params.pool, burst);
         }
     }
-    let _ = std::io::stdout().flush();
+    if core.trace_packets {
+        let _ = std::io::stdout().flush();
+    }
 }
 
 fn drain_tx_inject_jobs(core: &mut WorkerCore, params: &mut L1WorkerParams) -> usize {
@@ -1307,14 +1346,18 @@ fn process_frag_job(
     match core.frag_bridge.process_frame(&job.data, tick_ns) {
         FragBridgeResult::Pending => {
             core.drop_total += 1;
-            println!("L1_FRAG status=pending dir={dir} len={}", job.data.len());
+            if core.trace_packets {
+                println!("L1_FRAG status=pending dir={dir} len={}", job.data.len());
+            }
         }
         FragBridgeResult::Dropped(reason) => {
             core.drop_total += 1;
-            println!(
-                "L1_FRAG status=drop reason={reason} dir={dir} len={}",
-                job.data.len()
-            );
+            if core.trace_packets {
+                println!(
+                    "L1_FRAG status=drop reason={reason} dir={dir} len={}",
+                    job.data.len()
+                );
+            }
         }
         FragBridgeResult::NotFragment => {
             core.drop_total += 1;
@@ -1322,7 +1365,6 @@ fn process_frag_job(
         FragBridgeResult::Reassembled { len } => {
             let ipv6_frag_id = core.frag_bridge.last_ipv6_frag_id();
             let inspected = core.inspect_reassembled(len, now_sec, Some(job.ingress_is_a));
-            let mut label = inspected.label;
             let mut forwarded = false;
             if inspected.should_forward && core.deploy_mode == 0 {
                 let mut frames = Vec::new();
@@ -1344,17 +1386,17 @@ fn process_frag_job(
                     if let Some(off) = &inspected.deferred_allow {
                         core.commit_deferred_allow(off, now_sec);
                     }
-                    println!(
-                        "L1_FRAG status=reassembled_forward len={len} frags={frags} dir={dir} verdict={label}"
-                    );
+                    if core.trace_packets {
+                        let label = inspected.label;
+                        println!(
+                            "L1_FRAG status=reassembled_forward len={len} frags={frags} dir={dir} verdict={label}"
+                        );
+                    }
                     forwarded = true;
                 }
             }
             if !forwarded {
                 core.drop_total += 1;
-                if inspected.deferred_allow.is_some() {
-                    label = "drop";
-                }
                 if !inspected.should_forward || core.deploy_mode != 0 {
                     let mut emitter = ChannelRstEmitter { tx_inject_tx };
                     core.maybe_emit_policy_rst(
@@ -1364,12 +1406,41 @@ fn process_frag_job(
                         counters,
                     );
                 }
-                println!("L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}");
+                if core.trace_packets {
+                    let label = if inspected.deferred_allow.is_some() {
+                        "drop"
+                    } else {
+                        inspected.label
+                    };
+                    println!("L1_FRAG status=reassembled_drop len={len} dir={dir} verdict={label}");
+                }
             }
         }
     }
-    let _ = std::io::stdout().flush();
+    if core.trace_packets {
+        let _ = std::io::stdout().flush();
+    }
     core.publish_counters(counters);
+}
+
+fn parse_trace_packets_flag(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+fn observe_rst_if_enabled(
+    send_rst: bool,
+    rst_cache: &mut RstMetaCache,
+    frame: &[u8],
+    observe_rst_dir: Option<bool>,
+) -> Option<RstFlowMeta> {
+    if !(send_rst || cfg!(feature = "rpc")) {
+        return None;
+    }
+    observe_rst_dir.and_then(|is_a| {
+        rst_cache
+            .observe_frame(frame, is_a)
+            .and_then(|k| rst_cache.get(&k))
+    })
 }
 
 fn run_frag_worker(
@@ -1426,4 +1497,89 @@ fn run_frag_worker(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn sum_bytes(data: &[u8]) -> u32 {
+        let mut sum = 0u32;
+        let (chunks, remainder) = data.as_chunks::<2>();
+        for &c in chunks {
+            sum += u32::from(u16::from_be_bytes(c));
+        }
+        if let Some(&b) = remainder.first() {
+            sum += u32::from(u16::from_be_bytes([b, 0]));
+        }
+        sum
+    }
+
+    fn finalize_checksum(mut sum: u32) -> u16 {
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn build_valid_tcp_v4_frame() -> Vec<u8> {
+        let src_ip = [10, 0, 0, 1];
+        let dst_ip = [10, 0, 0, 2];
+        let mut frame = Vec::with_capacity(54);
+        frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x01, 0x02]);
+        frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x01, 0x01]);
+        frame.extend_from_slice(&0x0800u16.to_be_bytes());
+
+        let mut tcp = [0u8; 20];
+        tcp[0..2].copy_from_slice(&12345u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp[4..8].copy_from_slice(&1u32.to_be_bytes());
+        tcp[8..12].copy_from_slice(&2u32.to_be_bytes());
+        tcp[12] = 0x50;
+        tcp[13] = 0x10;
+        let pseudo = sum_bytes(&src_ip)
+            + sum_bytes(&dst_ip)
+            + u32::from(IP_PROTO_TCP)
+            + u32::try_from(tcp.len()).unwrap();
+        let tcp_csum = finalize_checksum(pseudo + sum_bytes(&tcp));
+        tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+
+        let mut ip = [0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&40u16.to_be_bytes());
+        ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = IP_PROTO_TCP;
+        ip[12..16].copy_from_slice(&src_ip);
+        ip[16..20].copy_from_slice(&dst_ip);
+        let ip_csum = finalize_checksum(sum_bytes(&ip));
+        ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        frame.extend_from_slice(&ip);
+        frame.extend_from_slice(&tcp);
+        frame
+    }
+
+    #[test]
+    fn parse_trace_packets_flag_matches_only_one() {
+        assert!(!parse_trace_packets_flag(None));
+        assert!(!parse_trace_packets_flag(Some(OsStr::new(""))));
+        assert!(!parse_trace_packets_flag(Some(OsStr::new("0"))));
+        assert!(!parse_trace_packets_flag(Some(OsStr::new("true"))));
+        assert!(!parse_trace_packets_flag(Some(OsStr::new("1 "))));
+        assert!(parse_trace_packets_flag(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn observe_rst_gated_by_send_rst_or_rpc_feature() {
+        let frame = build_valid_tcp_v4_frame();
+        let mut cache_disabled = RstMetaCache::new(16);
+        let disabled = observe_rst_if_enabled(false, &mut cache_disabled, &frame, Some(true));
+        assert_eq!(disabled.is_some(), cfg!(feature = "rpc"));
+
+        let mut cache_enabled = RstMetaCache::new(16);
+        let enabled = observe_rst_if_enabled(true, &mut cache_enabled, &frame, Some(true));
+        assert!(enabled.is_some());
+    }
 }

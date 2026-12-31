@@ -21,7 +21,7 @@ use thunderwall_io::nfqueue_abi::{
     NetlinkEvent, NfqueueConfig, NfqueuePacket, parse_netlink_messages,
 };
 use thunderwall_io::nfqueue_linux::NfqueueSocket;
-use thunderwall_io::parse::{IP_PROTO_TCP, parse_ip_packet_with_l4_csum};
+use thunderwall_io::parse::IP_PROTO_TCP;
 use thunderwall_policy::{LiveDataSetStore, PolicySnapshot};
 
 use crate::nft::{NFQ_MARK_BLOCK, NFQ_MARK_BLOCK_RST, allow_mark};
@@ -98,25 +98,22 @@ pub fn spawn_nfq_worker(params: NfqWorkerParams) -> Result<WorkerHandle, String>
     })
 }
 
-fn is_tcp_ip_packet(payload: &[u8], trust_l4_csum: bool) -> bool {
-    parse_ip_packet_with_l4_csum(payload, trust_l4_csum).is_ok_and(|p| p.ip_proto == IP_PROTO_TCP)
-}
-
 fn resolve_nfq_verdict(
     outcome: PacketOutcome,
-    pkt: &NfqueuePacket<'_>,
     send_rst: bool,
     allow_gen: u32,
 ) -> (bool, Option<u32>) {
     match (outcome.verdict, outcome.offload) {
         (
             PacketVerdict::Drop,
-            Some(FlowOffload {
-                action: thunderwall_policy::RuleAction::Drop,
-                ..
-            }),
+            Some(
+                off @ FlowOffload {
+                    action: thunderwall_policy::RuleAction::Drop,
+                    ..
+                },
+            ),
         ) => {
-            let mark = if send_rst && is_tcp_ip_packet(pkt.payload, pkt.csum_not_ready()) {
+            let mark = if send_rst && off.flow_key.ip_proto == IP_PROTO_TCP {
                 NFQ_MARK_BLOCK_RST
             } else {
                 NFQ_MARK_BLOCK
@@ -148,6 +145,18 @@ fn drain_nfq_control(
                 let _ = ack.send(0);
             }
         }
+    }
+}
+
+fn record_nfq_counters(counters: &WorkerCounters, verdict: PacketVerdict, mark: Option<u32>) {
+    counters.rx_packets.fetch_add(1, Ordering::Relaxed);
+    if matches!(verdict, PacketVerdict::Drop | PacketVerdict::Hold) {
+        counters.drop_packets.fetch_add(1, Ordering::Relaxed);
+        if mark == Some(NFQ_MARK_BLOCK_RST) {
+            counters.rst_sent.fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        counters.tx_packets.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -184,19 +193,10 @@ fn handle_nfq_packet(
 
     let (accept, mark) = resolve_nfq_verdict(
         outcome,
-        pkt,
         params.send_rst,
         params.allow_gen.load(Ordering::Relaxed),
     );
-    counters.rx_packets.fetch_add(1, Ordering::Relaxed);
-    if outcome.verdict == PacketVerdict::Drop {
-        counters.drop_packets.fetch_add(1, Ordering::Relaxed);
-        if mark == Some(NFQ_MARK_BLOCK_RST) {
-            counters.rst_sent.fetch_add(1, Ordering::Relaxed);
-        }
-    } else {
-        counters.tx_packets.fetch_add(1, Ordering::Relaxed);
-    }
+    record_nfq_counters(counters, outcome.verdict, mark);
     (accept, mark)
 }
 
@@ -242,6 +242,7 @@ fn run_nfq_worker(
         if last_reap.elapsed() >= FLOW_REAP_INTERVAL {
             let _ =
                 pipeline.reap_expired_flows(now_sec, FLOW_IDLE_TIMEOUT_SEC, FLOW_REAP_MAX_STEPS);
+            let _ = pipeline.reap_stale_stage2(now_sec, 256);
             last_reap = Instant::now();
         }
         counters
@@ -297,26 +298,16 @@ mod tests {
     use thunderwall_engine::{FlowDecision, FlowOffload};
     use thunderwall_policy::{RuleAction, RuleMode};
 
-    fn dummy_pkt(payload: &[u8]) -> NfqueuePacket<'_> {
-        NfqueuePacket {
-            queue_num: 0,
-            packet_id: 7,
-            hw_protocol: 0x0800,
-            hook: 3,
-            indev: 1,
-            outdev: 1,
-            mark: 0,
-            skb_info: 0,
-            payload,
-        }
-    }
-
-    fn dummy_offload(action: RuleAction) -> FlowOffload {
+    fn dummy_offload(action: RuleAction, ip_proto: u8) -> FlowOffload {
+        let flow_key = thunderwall_common::CanonicalFlowKey {
+            ip_proto,
+            ..thunderwall_common::CanonicalFlowKey::default()
+        };
         FlowOffload {
-            flow_key: thunderwall_common::CanonicalFlowKey::default(),
+            flow_key,
             action,
             decision: FlowDecision {
-                flow_key: thunderwall_common::CanonicalFlowKey::default(),
+                flow_key,
                 action,
                 mode: RuleMode::Enforce,
                 matched_rule_id: Some(1),
@@ -344,20 +335,12 @@ mod tests {
 
     #[test]
     fn resolve_nfq_verdict_maps_all_outcomes() {
-        let mut tcp_v4 = [0u8; 40];
-        tcp_v4[0] = 0x45;
-        tcp_v4[2..4].copy_from_slice(&40u16.to_be_bytes());
-        tcp_v4[9] = IP_PROTO_TCP;
-        tcp_v4[32] = 0x50;
-        let pkt = dummy_pkt(&tcp_v4);
-
         assert_eq!(
             resolve_nfq_verdict(
                 PacketOutcome {
                     verdict: PacketVerdict::Forward,
                     offload: None,
                 },
-                &pkt,
                 true,
                 5
             ),
@@ -369,7 +352,6 @@ mod tests {
                     verdict: PacketVerdict::Drop,
                     offload: None,
                 },
-                &pkt,
                 true,
                 5
             ),
@@ -381,7 +363,6 @@ mod tests {
                     verdict: PacketVerdict::Hold,
                     offload: None,
                 },
-                &pkt,
                 true,
                 5
             ),
@@ -389,34 +370,76 @@ mod tests {
         );
         let allow_out = PacketOutcome {
             verdict: PacketVerdict::Forward,
-            offload: Some(dummy_offload(RuleAction::Allow)),
+            offload: Some(dummy_offload(RuleAction::Allow, IP_PROTO_TCP)),
         };
         assert_eq!(
-            resolve_nfq_verdict(allow_out, &pkt, true, 5),
+            resolve_nfq_verdict(allow_out, true, 5),
             (true, Some(0xA000_0005))
         );
         let block_out = PacketOutcome {
             verdict: PacketVerdict::Drop,
-            offload: Some(dummy_offload(RuleAction::Drop)),
+            offload: Some(dummy_offload(RuleAction::Drop, IP_PROTO_TCP)),
         };
         assert_eq!(
-            resolve_nfq_verdict(block_out, &pkt, false, 5),
+            resolve_nfq_verdict(block_out, false, 5),
             (true, Some(NFQ_MARK_BLOCK))
         );
         assert_eq!(
-            resolve_nfq_verdict(block_out, &pkt, true, 5),
+            resolve_nfq_verdict(block_out, true, 5),
             (true, Some(NFQ_MARK_BLOCK_RST))
         );
 
         // Non-TCP drops with NFQ_MARK_BLOCK even when send_rst=true.
-        let mut udp_v4 = [0u8; 28];
-        udp_v4[0] = 0x45;
-        udp_v4[2..4].copy_from_slice(&28u16.to_be_bytes());
-        udp_v4[9] = 17;
-        udp_v4[24..26].copy_from_slice(&8u16.to_be_bytes());
+        let udp_block_out = PacketOutcome {
+            verdict: PacketVerdict::Drop,
+            offload: Some(dummy_offload(RuleAction::Drop, 17)),
+        };
         assert_eq!(
-            resolve_nfq_verdict(block_out, &dummy_pkt(&udp_v4), true, 5),
+            resolve_nfq_verdict(udp_block_out, true, 5),
             (true, Some(NFQ_MARK_BLOCK))
         );
+    }
+
+    #[test]
+    fn resolve_nfq_verdict_trusts_offload_flow_key_without_parsing_payload() {
+        let tcp_block = PacketOutcome {
+            verdict: PacketVerdict::Drop,
+            offload: Some(dummy_offload(RuleAction::Drop, IP_PROTO_TCP)),
+        };
+        assert_eq!(
+            resolve_nfq_verdict(tcp_block, true, 5),
+            (true, Some(NFQ_MARK_BLOCK_RST))
+        );
+
+        let udp_block = PacketOutcome {
+            verdict: PacketVerdict::Drop,
+            offload: Some(dummy_offload(RuleAction::Drop, 17)),
+        };
+        assert_eq!(
+            resolve_nfq_verdict(udp_block, true, 5),
+            (true, Some(NFQ_MARK_BLOCK))
+        );
+    }
+
+    #[test]
+    fn hold_verdict_increments_drop_not_tx() {
+        let counters = WorkerCounters::default();
+        record_nfq_counters(&counters, PacketVerdict::Hold, None);
+        assert_eq!(counters.rx_packets.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.drop_packets.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.tx_packets.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.rst_sent.load(Ordering::Relaxed), 0);
+
+        record_nfq_counters(&counters, PacketVerdict::Drop, Some(NFQ_MARK_BLOCK_RST));
+        assert_eq!(counters.rx_packets.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.drop_packets.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.tx_packets.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.rst_sent.load(Ordering::Relaxed), 1);
+
+        record_nfq_counters(&counters, PacketVerdict::Forward, Some(0xA000_0001));
+        assert_eq!(counters.rx_packets.load(Ordering::Relaxed), 3);
+        assert_eq!(counters.drop_packets.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.tx_packets.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.rst_sent.load(Ordering::Relaxed), 1);
     }
 }

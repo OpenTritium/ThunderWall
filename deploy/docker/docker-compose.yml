@@ -92,7 +92,7 @@ services:
       # - --reverse-tls-ca
       # - /etc/thunderwall/tls/controller-ca.crt
       # - --wasm-plugin
-      # - /etc/thunderwall/plugins/socks5.cwasm
+      # - socks5:/etc/thunderwall/plugins/socks5.cwasm
       # - --deny-sni
       # - example.invalid
       # - --fail-mode

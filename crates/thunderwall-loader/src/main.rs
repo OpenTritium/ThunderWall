@@ -1039,25 +1039,7 @@ fn load_cold_start_lkg(cfg: &Config) -> Result<InitialState, Box<dyn std::error:
             cfg.default_action,
         )?
     };
-    let initial_wildcards = policy.wildcard_l3_l4_rule_count();
-    if initial_wildcards > WILDCARD_RULE_WARN_THRESHOLD {
-        eprintln!(
-            "WARN POLICY_WILDCARD count={initial_wildcards} threshold={WILDCARD_RULE_WARN_THRESHOLD}"
-        );
-    }
-    let initial_shadowed = policy.find_shadowed_rules();
-    if !initial_shadowed.is_empty() {
-        let ids: Vec<&str> = initial_shadowed
-            .iter()
-            .take(8)
-            .map(|item| item.rule_id.as_str())
-            .collect();
-        eprintln!(
-            "WARN POLICY_SHADOWED count={} rules={}",
-            initial_shadowed.len(),
-            ids.join(",")
-        );
-    }
+    warn_policy_diagnostics(&policy);
     Ok(InitialState {
         lkg_version,
         policy,
@@ -1162,6 +1144,7 @@ fn apply_nfq_watch_event(
         let rule_count = parsed.snapshot.rule_count();
         let default_action = parsed.snapshot.default_action();
         let snap_arc = Arc::new(parsed.snapshot);
+        warn_policy_diagnostics(&snap_arc);
         worker::broadcast_policy(workers, &snap_arc, Duration::from_secs(2));
         if parsed.evict_existing
             && let Err(err) = bump_nfq_allow_gen(cfg, allow_gen)
@@ -1266,6 +1249,7 @@ fn drain_nfq_rpc_cmds(
                     )));
                     continue;
                 }
+                warn_policy_diagnostics(&snapshot);
                 worker::broadcast_policy(workers, &snapshot, Duration::from_secs(2));
                 if evict_existing && let Err(err) = bump_nfq_allow_gen(cfg, allow_gen) {
                     eprintln!("WARN NFQ_EVICT err={err}");
@@ -1372,6 +1356,123 @@ fn shutdown_nfq_daemon(
     println!("STOP reason={stop_reason} rx={rx_total} tx={tx_total} drop={drop_total}");
 }
 
+struct NftTableGuard {
+    table: String,
+    armed: bool,
+}
+
+impl NftTableGuard {
+    fn new(table: String, armed: bool) -> Self {
+        Self { table, armed }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for NftTableGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = delete_nft_table(&self.table);
+        }
+    }
+}
+
+struct WorkerShutdownGuard {
+    shutdown: Arc<AtomicBool>,
+}
+
+impl Drop for WorkerShutdownGuard {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+}
+
+struct BpfUnpinGuard<'a> {
+    pin_dir: &'a Path,
+    pin_a: &'a Path,
+    pin_b: &'a Path,
+    armed: bool,
+}
+
+impl BpfUnpinGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BpfUnpinGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(self.pin_a);
+            let _ = std::fs::remove_file(self.pin_b);
+            let _ = map_pin::unpin_all_maps(self.pin_dir);
+        }
+    }
+}
+
+fn policy_diagnostic_warnings(snapshot: &PolicySnapshot) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let wildcards = snapshot.wildcard_l3_l4_rule_count();
+    if wildcards > WILDCARD_RULE_WARN_THRESHOLD {
+        warnings.push(format!(
+            "WARN POLICY_WILDCARD count={wildcards} threshold={WILDCARD_RULE_WARN_THRESHOLD}"
+        ));
+    }
+    let shadowed = snapshot.find_shadowed_rules();
+    if !shadowed.is_empty() {
+        let ids: Vec<&str> = shadowed
+            .iter()
+            .take(8)
+            .map(|item| item.rule_id.as_str())
+            .collect();
+        warnings.push(format!(
+            "WARN POLICY_SHADOWED count={} rules={}",
+            shadowed.len(),
+            ids.join(",")
+        ));
+    }
+    warnings
+}
+
+fn warn_policy_diagnostics(snapshot: &PolicySnapshot) {
+    for warning in policy_diagnostic_warnings(snapshot) {
+        eprintln!("{warning}");
+    }
+}
+
+fn install_nfq_nft_guard(
+    cfg: &Config,
+) -> Result<Option<NftTableGuard>, Box<dyn std::error::Error>> {
+    if !cfg.manage_nft {
+        return Ok(None);
+    }
+    let script = render_nft_ruleset(&build_nft_render_config(cfg, 1)?)?;
+    apply_nft_ruleset(&script)?;
+    Ok(Some(NftTableGuard::new(
+        cfg.nft_table.clone(),
+        !cfg.keep_nft_on_exit,
+    )))
+}
+
+fn init_nfq_reloader(
+    cfg: &Config,
+    workers: &[WorkerHandle],
+    allow_gen: &std::sync::atomic::AtomicU32,
+) -> Result<Option<DirReloader>, Box<dyn std::error::Error>> {
+    match cfg.watch_dir.clone() {
+        Some(dir) => {
+            let mut r = DirReloader::new(dir, WATCH_POLL_INTERVAL)?;
+            if let Some(ev) = r.poll()? {
+                apply_nfq_watch_event(cfg, workers, allow_gen, ev);
+            }
+            Ok(Some(r))
+        }
+        None => Ok(None),
+    }
+}
+
 fn run_nfqueue_daemon(
     #[cfg(feature = "rpc")] cfg: &mut Config,
     #[cfg(not(feature = "rpc"))] cfg: &Config,
@@ -1405,21 +1506,12 @@ fn run_nfqueue_daemon(
         #[cfg(feature = "rpc")]
         rpc_session.as_ref().map(|s| &s.ring),
     )?;
-
-    if cfg.manage_nft {
-        let script = render_nft_ruleset(&build_nft_render_config(cfg, 1)?)?;
-        apply_nft_ruleset(&script)?;
-    }
-    let mut reloader = match cfg.watch_dir.clone() {
-        Some(dir) => {
-            let mut r = DirReloader::new(dir, WATCH_POLL_INTERVAL)?;
-            if let Some(ev) = r.poll()? {
-                apply_nfq_watch_event(cfg, &workers, &allow_gen, ev);
-            }
-            Some(r)
-        }
-        None => None,
+    let _shutdown_guard = WorkerShutdownGuard {
+        shutdown: Arc::clone(&shutdown),
     };
+
+    let mut nft_guard = install_nfq_nft_guard(cfg)?;
+    let mut reloader = init_nfq_reloader(cfg, &workers, &allow_gen)?;
 
     println!(
         "READY mode={} iface={} queues={} nfq_base={} nft_table={} manage_nft={}",
@@ -1471,6 +1563,9 @@ fn run_nfqueue_daemon(
         std::thread::sleep(COORDINATOR_SLEEP);
     };
 
+    if let Some(guard) = nft_guard.as_mut() {
+        guard.disarm();
+    }
     shutdown_nfq_daemon(
         cfg,
         &shutdown,
@@ -1519,6 +1614,12 @@ fn run_xdp_daemon(
     let syscall_evict = load_syscall_evict(&maps_dir);
     let (pin_a, pin_b) =
         load_and_attach_xdp(&mut loaded.bpf, &cfg, &mut promisc_a, &mut promisc_b)?;
+    let mut bpf_unpin_guard = BpfUnpinGuard {
+        pin_dir: &cfg.pin_dir,
+        pin_a: &pin_a,
+        pin_b: &pin_b,
+        armed: cfg.unpin_on_exit,
+    };
 
     #[cfg(feature = "rpc")]
     let rpc_session =
@@ -1538,6 +1639,9 @@ fn run_xdp_daemon(
         #[cfg(feature = "rpc")]
         rpc_session.as_ref().map(|s| &s.ring),
     )?;
+    let _shutdown_guard = WorkerShutdownGuard {
+        shutdown: Arc::clone(&shutdown),
+    };
 
     print_ready(&cfg, ifindex_a, ifindex_b, &pin_a, &pin_b);
 
@@ -1560,6 +1664,7 @@ fn run_xdp_daemon(
     };
     attach_dir_reloader(cfg.watch_dir, &mut ctx)?;
     let (stop_reason, arp_total) = run_coordinator_loop(&mut ctx)?;
+    bpf_unpin_guard.disarm();
     shutdown_and_cleanup(
         ctx,
         &shutdown,
@@ -1605,6 +1710,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
+    fn wildcard_rule(priority: u32, id: &str, action: RuleAction) -> RuleSpec {
+        RuleSpec {
+            priority,
+            id: id.to_owned(),
+            src_cidrs: Vec::new(),
+            dst_cidrs: Vec::new(),
+            ip_protos: Vec::new(),
+            dst_ports: Vec::new(),
+            cel_expr: "true".to_owned(),
+            action,
+            mode: RuleMode::Enforce,
+            max_packets: 16,
+            max_bytes: 16_384,
+        }
+    }
+
     #[test]
     fn shutdown_signal_handler_sets_atomic_flag() {
         SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
@@ -1612,5 +1733,90 @@ mod tests {
         handle_shutdown_signal(libc::SIGTERM);
         assert!(SHUTDOWN_REQUESTED.load(Ordering::Relaxed));
         SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn worker_shutdown_guard_sets_flag_on_drop() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = WorkerShutdownGuard {
+                shutdown: Arc::clone(&shutdown),
+            };
+            assert!(!shutdown.load(Ordering::Acquire));
+        }
+        assert!(shutdown.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn nft_table_guard_disarms_cleanly() {
+        let mut guard = NftTableGuard::new("thunderwall_test_guard".to_owned(), true);
+        assert!(guard.armed);
+        guard.disarm();
+        assert!(!guard.armed);
+    }
+
+    #[test]
+    fn bpf_unpin_guard_removes_pins_and_maps_only_when_armed() {
+        let base = std::env::temp_dir().join(format!("tw-bpf-unpin-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let maps_dir = map_pin::maps_pin_dir(&base);
+        std::fs::create_dir_all(&maps_dir).unwrap();
+        let pin_a = base.join("xdp_a");
+        let pin_b = base.join("xdp_b");
+        let map_file = maps_dir.join("GLOBAL_CFG");
+        std::fs::write(&pin_a, b"a").unwrap();
+        std::fs::write(&pin_b, b"b").unwrap();
+        std::fs::write(&map_file, b"m").unwrap();
+
+        {
+            let _guard = BpfUnpinGuard {
+                pin_dir: &base,
+                pin_a: &pin_a,
+                pin_b: &pin_b,
+                armed: false,
+            };
+        }
+        assert!(pin_a.exists() && pin_b.exists() && map_file.exists());
+
+        {
+            let mut guard = BpfUnpinGuard {
+                pin_dir: &base,
+                pin_a: &pin_a,
+                pin_b: &pin_b,
+                armed: true,
+            };
+            guard.disarm();
+        }
+        assert!(pin_a.exists() && pin_b.exists() && map_file.exists());
+
+        {
+            let _guard = BpfUnpinGuard {
+                pin_dir: &base,
+                pin_a: &pin_a,
+                pin_b: &pin_b,
+                armed: true,
+            };
+        }
+        assert!(!pin_a.exists() && !pin_b.exists() && !map_file.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn policy_diagnostic_warnings_reports_wildcard_and_shadowed() {
+        let rules: Vec<RuleSpec> = (0..=WILDCARD_RULE_WARN_THRESHOLD)
+            .map(|i| wildcard_rule(i as u32 + 1, &format!("r{i}"), RuleAction::Allow))
+            .collect();
+        let snap = PolicyCompiler::compile(&rules, RuleAction::Allow).unwrap();
+        let warnings = policy_diagnostic_warnings(&snap);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("WARN POLICY_WILDCARD "))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("WARN POLICY_SHADOWED "))
+        );
     }
 }
