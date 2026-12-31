@@ -109,6 +109,25 @@ fn fragments() -> [Vec<u8>; 2] {
 }
 
 #[test]
+fn bad_ipv4_fragment_is_dropped_before_buffering_or_cross_queue_handoff() {
+    use super::{WorkerCounters, frag::Ingress};
+    use std::sync::atomic::Ordering;
+    use thunderwall_common::wire::ETH_HDR_LEN;
+
+    let [mut first, _] = fragments();
+    first[ETH_HDR_LEN + 10] ^= 1;
+    // Leave the shared receiver idle. The ingress worker must account for the drop immediately.
+    let mut router = frag::FragmentRouter::default();
+    for mut port in [frag::FragmentPort::local(), router.port()] {
+        let counters = WorkerCounters::default();
+        let result = frag::ingest(&mut port, &first, true, MonotonicNs::new(100), &counters);
+        assert!(matches!(result, Ingress::Consumed));
+        assert_eq!(counters.fragment_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.fragments_buffered.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
 fn local_and_cross_queue_reassembly_have_the_same_single_consumer_boundary() {
     use super::{
         WorkerCounters,

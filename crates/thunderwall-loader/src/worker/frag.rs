@@ -2,7 +2,7 @@
 //! A completed datagram is inspected by the TX owner using its current snapshot.
 
 use super::{WorkerCounters, startup::StartingThread};
-use crate::frag_bridge::{FragBridge, FragBridgeResult, is_ip_fragment};
+use crate::frag_bridge::{FragBridge, FragBridgeResult, Fragment, parse_fragment};
 use std::{
     sync::{
         Arc,
@@ -19,18 +19,18 @@ const INPUT_CAPACITY: usize = 512;
 const OUTPUT_CAPACITY: usize = 256;
 const IDLE_SLEEP: Duration = Duration::from_millis(2);
 
-struct Fragment {
+struct FragmentJob {
     ingress_is_a: bool,
-    bytes: Vec<u8>,
+    fragment: Fragment<Vec<u8>>,
 }
 
-pub(super) struct Datagram<T> {
+pub struct Datagram<T> {
     pub ingress_is_a: bool,
     pub ipv6_frag_id: u32,
     pub bytes: T,
 }
 
-pub(super) enum Ingress<'a> {
+pub enum Ingress<'a> {
     Original,
     Consumed,
     Complete(Datagram<&'a [u8]>),
@@ -39,7 +39,7 @@ pub(super) enum Ingress<'a> {
 #[derive(Debug)]
 enum Route {
     Local(FragBridge),
-    Shared { input: mpsc::SyncSender<Fragment>, output: Option<mpsc::Receiver<Datagram<Vec<u8>>>> },
+    Shared { input: mpsc::SyncSender<FragmentJob>, output: Option<mpsc::Receiver<Datagram<Vec<u8>>>> },
 }
 
 /// Exclusive reassembly endpoint for one RX queue pair.
@@ -55,13 +55,20 @@ impl FragmentPort {
 pub fn ingest<'a>(
     port: &'a mut FragmentPort, frame: &[u8], ingress_is_a: bool, tick_ns: MonotonicNs, counters: &WorkerCounters,
 ) -> Ingress<'a> {
+    let fragment = match parse_fragment(frame) {
+        Ok(None) => return Ingress::Original,
+        Ok(Some(fragment)) => fragment,
+        Err(_) => {
+            counters.fragment_drops.fetch_add(1, Ordering::Relaxed);
+            return Ingress::Consumed;
+        }
+    };
     match &mut port.0 {
-        Route::Local(bridge) => reassemble(bridge, frame, ingress_is_a, tick_ns, counters),
+        Route::Local(bridge) => {
+            reassemble(bridge, &fragment, ingress_is_a, tick_ns, counters).map_or(Ingress::Consumed, Ingress::Complete)
+        }
         Route::Shared { input, .. } => {
-            if !is_ip_fragment(frame) {
-                return Ingress::Original;
-            }
-            if input.try_send(Fragment { ingress_is_a, bytes: frame.to_vec() }).is_err() {
+            if input.try_send(FragmentJob { ingress_is_a, fragment: fragment.into_owned() }).is_err() {
                 counters.fragment_drops.fetch_add(1, Ordering::Relaxed);
             }
             Ingress::Consumed
@@ -90,23 +97,21 @@ fn reap_bridge(bridge: &mut FragBridge, tick_ns: MonotonicNs, counters: &WorkerC
 }
 
 fn reassemble<'a>(
-    bridge: &'a mut FragBridge, frame: &[u8], ingress_is_a: bool, tick_ns: MonotonicNs, counters: &WorkerCounters,
-) -> Ingress<'a> {
-    match bridge.process_frame(frame, tick_ns) {
-        FragBridgeResult::NotFragment => Ingress::Original,
+    bridge: &'a mut FragBridge, fragment: &Fragment<impl AsRef<[u8]>>, ingress_is_a: bool, tick_ns: MonotonicNs,
+    counters: &WorkerCounters,
+) -> Option<Datagram<&'a [u8]>> {
+    match bridge.push(fragment, tick_ns) {
         FragBridgeResult::Pending => {
             counters.fragments_buffered.fetch_add(1, Ordering::Relaxed);
-            Ingress::Consumed
+            None
         }
         FragBridgeResult::Dropped(_) => {
             counters.fragment_drops.fetch_add(1, Ordering::Relaxed);
-            Ingress::Consumed
+            None
         }
-        FragBridgeResult::Reassembled { len } => Ingress::Complete(Datagram {
-            ingress_is_a,
-            ipv6_frag_id: bridge.last_ipv6_frag_id(),
-            bytes: &bridge.out_frame()[..len],
-        }),
+        FragBridgeResult::Reassembled { len } => {
+            Some(Datagram { ingress_is_a, ipv6_frag_id: bridge.last_ipv6_frag_id(), bytes: &bridge.out_frame()[..len] })
+        }
     }
 }
 
@@ -114,8 +119,8 @@ fn reassemble<'a>(
 /// the return path. Other queues cannot inspect or submit completed datagrams.
 #[derive(Debug)]
 pub struct FragmentRouter {
-    input: mpsc::SyncSender<Fragment>,
-    jobs: mpsc::Receiver<Fragment>,
+    input: mpsc::SyncSender<FragmentJob>,
+    jobs: mpsc::Receiver<FragmentJob>,
     completed: mpsc::SyncSender<Datagram<Vec<u8>>>,
     output: Option<mpsc::Receiver<Datagram<Vec<u8>>>>,
 }
@@ -166,31 +171,19 @@ impl FragmentRouter {
 }
 
 fn handle_job(
-    mut job: Fragment, bridge: &mut FragBridge, tick: MonotonicNs, completed: &mpsc::SyncSender<Datagram<Vec<u8>>>,
+    job: FragmentJob, bridge: &mut FragBridge, tick: MonotonicNs, completed: &mpsc::SyncSender<Datagram<Vec<u8>>>,
     counters: &WorkerCounters,
 ) {
-    match reassemble(bridge, &job.bytes, job.ingress_is_a, tick, counters) {
-        Ingress::Original => {
-            // Only fragments may cross the handoff.
-            counters.fragment_drops.fetch_add(1, Ordering::Relaxed);
-        }
-        Ingress::Consumed => {}
-        Ingress::Complete(datagram) => {
-            // Reuse the last input allocation. Re-fragment directly into the
-            // destination UMEM after inspection instead of allocating per frame.
-            job.bytes.clear();
-            job.bytes.extend_from_slice(datagram.bytes);
-            if completed
-                .try_send(Datagram {
-                    ingress_is_a: datagram.ingress_is_a,
-                    ipv6_frag_id: datagram.ipv6_frag_id,
-                    bytes: job.bytes,
-                })
-                .is_err()
-            {
-                counters.fragment_drops.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    let Some(datagram) = reassemble(bridge, &job.fragment, job.ingress_is_a, tick, counters) else {
+        return;
+    };
+    // Reuse the last input allocation for the reassembled datagram.
+    let mut bytes = job.fragment.into_bytes();
+    bytes.clear();
+    bytes.extend_from_slice(datagram.bytes);
+    let output = Datagram { ingress_is_a: datagram.ingress_is_a, ipv6_frag_id: datagram.ipv6_frag_id, bytes };
+    if completed.try_send(output).is_err() {
+        counters.fragment_drops.fetch_add(1, Ordering::Relaxed);
     }
 }
 

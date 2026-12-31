@@ -61,6 +61,18 @@ assert_eq!(CanonicalFlowKey::from_packet(packet.reversed()).0, flow);
 assert_eq!(flow.to_wire().decode(), Some(flow));
 ```
 
+## 收包校验与分片重组
+
+[分片入口](../crates/thunderwall-loader/src/frag_bridge/mod.rs) 按 [RFC 791 §3.1](https://www.rfc-editor.org/rfc/rfc791.html#section-3.1)
+对每个 IPv4 分片校验 IHL 指定的完整首部，包含选项，不含负载和以太网填充。首部校验失败时，
+接收线程直接丢弃该片并计入 `fragment_drops`，不向跨队列通道复制数据，也不改变已有重组状态。
+重组完成后重新计算 IPv4 首部校验和，再由主解析器对完整的 TCP 或 UDP 报文应用校验规则。未分片 IPv4 报文的首部只在主解析器校验。
+
+Linux 的 [XDP RX 元数据接口](https://docs.kernel.org/networking/xdp-rx-metadata.html) 提供时间戳、RSS 哈希和 VLAN 标签，
+[AF_XDP 接收描述符](https://github.com/torvalds/linux/blob/master/include/uapi/linux/if_xdp.h) 也没有逐包校验结果。
+因此即使网卡启用了 RX checksum offload，AF_XDP 路径仍执行软件校验。
+[`XDP_TXMD_FLAGS_CHECKSUM`](https://docs.kernel.org/networking/xsk-tx-metadata.html) 仅用于发送时请求计算四层校验和。
+
 ## 上层校验和与 IPv6 路由
 
 流键和策略通过 `ParsedIp::packet_meta()` 读取当前 IP 报头的地址。TCP、UDP 和 NDP 的 ICMPv6 校验使用最终目的地址，

@@ -1,8 +1,7 @@
 //! Bridges raw Ethernet `IPv4`/`IPv6` fragmented frames through [`IpFragReasm`].
 //!
-//! Non-fragmented frames bypass reassembly via [`FragBridgeResult::NotFragment`] so the caller
-//! preserves zero-copy `AF_XDP` forwarding. Incomplete, malformed, overlapping, timed-out, or
-//! over-capacity fragments are held or dropped fail-closed without forwarding uninspected bytes.
+//! [`parse_fragment`] leaves ordinary frames on the zero-copy forwarding path. Both worker routes
+//! accept the same checked fragment, so a bad header never reaches the queue or reassembly table.
 
 use std::fmt;
 use thunderwall_common::{
@@ -12,8 +11,8 @@ use thunderwall_common::{
         ipv6_addresses,
     },
 };
-use thunderwall_dpi::frag::{FragError, FragInput, FragKey, FragStatus, IpFragReasm, Ipv6FragHeaders};
-use thunderwall_io::{IpFragInfo, ParseError, find_ipv6_fragment, parse_eth_header};
+use thunderwall_dpi::frag::{FragAddrs, FragError, FragInput, FragKey, FragStatus, IpFragReasm, Ipv6FragHeaders};
+use thunderwall_io::{IpFragInfo, Ipv6FragmentPoint, ParseError, find_ipv6_fragment, parse_eth_header};
 
 mod egress;
 #[cfg(test)]
@@ -30,6 +29,7 @@ pub const MAX_EGRESS_FRAGS: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FragDropReason {
     Malformed,
+    BadIpv4Checksum,
     TooManyVlans,
     TooManyExtHeaders,
     InvalidOffset,
@@ -48,6 +48,7 @@ impl FragDropReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Malformed => "malformed",
+            Self::BadIpv4Checksum => "bad_ipv4_checksum",
             Self::TooManyVlans => "too_many_vlans",
             Self::TooManyExtHeaders => "too_many_ext_headers",
             Self::InvalidOffset => "invalid_offset",
@@ -69,11 +70,9 @@ impl fmt::Display for FragDropReason {
     }
 }
 
-/// Outcome of passing one raw Ethernet frame through [`FragBridge::process_frame`].
+/// Outcome of adding a validated fragment to [`FragBridge`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FragBridgeResult {
-    /// Frame is not an `IPv4`/`IPv6` fragment; inspect and forward the original frame unchanged.
-    NotFragment,
     /// Fragment was buffered safely in [`IpFragReasm`]; do not forward raw fragment bytes.
     Pending,
     /// Reassembled contiguous Ethernet + `VLAN` + `IP` frame is ready at `&out_frame()[..len]`.
@@ -85,30 +84,89 @@ pub enum FragBridgeResult {
     Dropped(FragDropReason),
 }
 
-/// Fast zero-allocation check returning `true` when `frame` is an `IPv4` or `IPv6` fragment.
-pub fn is_ip_fragment(frame: &[u8]) -> bool {
-    let Ok(eth) = parse_eth_header(frame) else {
-        return false;
+/// The same validated fragment can borrow an RX frame or own its copy on the shared queue.
+#[derive(Debug)]
+pub struct Fragment<T> {
+    frame: T,
+    meta: FragmentMeta,
+}
+
+#[derive(Debug)]
+struct FragmentMeta {
+    key: FragKey,
+    info: IpFragInfo,
+    l3_off: usize,
+    payload_off: usize,
+    ipv6_headers: Option<(Ipv6FragmentPoint, IpProto)>,
+}
+
+impl Fragment<&[u8]> {
+    pub fn into_owned(self) -> Fragment<Vec<u8>> {
+        Fragment { frame: self.frame.to_vec(), meta: self.meta }
+    }
+}
+
+impl Fragment<Vec<u8>> {
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.frame
+    }
+}
+
+/// Returns a checked fragment, or `None` to pass the original frame to the main decoder.
+/// Each `IPv4` fragment has its own checksum over the header including options
+/// ([RFC 791 §3.1](https://www.rfc-editor.org/rfc/rfc791.html#section-3.1)).
+///
+/// # Errors
+/// Reject malformed headers and invalid checksums before queueing or reassembly.
+pub fn parse_fragment(frame: &[u8]) -> Result<Option<Fragment<&[u8]>>, FragDropReason> {
+    let eth = match parse_eth_header(frame) {
+        Ok(eth) => eth,
+        Err(ParseError::TruncatedEthernet) => return Ok(None),
+        Err(err) => return Err(map_parse_error(err)),
     };
     let ip = eth.payload;
-    match eth.ethertype {
+    let l3_off = frame.len() - ip.len();
+    let vlan_id = eth.vlan_id.raw();
+    let (meta, total_len) = match eth.ethertype {
         EtherType::IPV4 => {
-            if ip.len() < IPV4_MIN_HDR_LEN || (ip[0] >> 4) != 4 {
-                return false;
-            }
+            let header = ip.first_chunk::<IPV4_MIN_HDR_LEN>().ok_or(FragDropReason::Malformed)?;
             let flags_frag = u16::from_be_bytes([ip[6], ip[7]]);
-            IpFragInfo::from_ipv4_field(flags_frag).is_some()
+            let Some(info) = IpFragInfo::from_ipv4_field(flags_frag) else { return Ok(None) };
+            let ihl = usize::from(ip[0] & 0x0F) * 4;
+            let total_len = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+            if ip[0] >> 4 != 4
+                || !(IPV4_MIN_HDR_LEN..=IPV4_MAX_HDR_LEN).contains(&ihl)
+                || !(ihl..=ip.len()).contains(&total_len)
+            {
+                return Err(FragDropReason::Malformed);
+            }
+            if !checksum::verify(0, &ip[..ihl]) {
+                return Err(FragDropReason::BadIpv4Checksum);
+            }
+            let (src, dst) = ipv4_addresses(header);
+            let key = FragKey::ipv4(src, dst, u16::from_be_bytes([ip[4], ip[5]]), IpProto::new(ip[9]), vlan_id);
+            (FragmentMeta { key, info, l3_off, payload_off: l3_off + ihl, ipv6_headers: None }, total_len)
         }
         EtherType::IPV6 => {
-            if ip.len() < IPV6_HDR_LEN || (ip[0] >> 4) != 6 {
-                return false;
+            let header = ip.first_chunk::<IPV6_HDR_LEN>().ok_or(FragDropReason::Malformed)?;
+            let total_len = IPV6_HDR_LEN + usize::from(u16::from_be_bytes([ip[4], ip[5]]));
+            if ip[0] >> 4 != 6 || total_len > ip.len() {
+                return Err(FragDropReason::Malformed);
             }
-            let payload_len = usize::from(u16::from_be_bytes([ip[4], ip[5]]));
-            let available = (ip.len() - IPV6_HDR_LEN).min(payload_len);
-            matches!(find_ipv6_fragment(IpProto::new(ip[6]), &ip[IPV6_HDR_LEN..IPV6_HDR_LEN + available]), Ok(Some(_)))
+            let Some(frag) =
+                find_ipv6_fragment(IpProto::new(ip[6]), &ip[IPV6_HDR_LEN..total_len]).map_err(map_parse_error)?
+            else {
+                return Ok(None);
+            };
+            let (src, dst) = ipv6_addresses(header);
+            let key = FragKey::ipv6(src, dst, frag.ident, vlan_id);
+            let payload_off = l3_off + total_len - frag.payload.len();
+            let ipv6_headers = (frag.info.offset == 0).then_some((frag.point, frag.next_header));
+            (FragmentMeta { key, info: frag.info, l3_off, payload_off, ipv6_headers }, total_len)
         }
-        _ => false,
-    }
+        _ => return Ok(None),
+    };
+    Ok(Some(Fragment { frame: &frame[..l3_off + total_len], meta }))
 }
 
 /// Zero-allocation-after-`new()` wrapper around [`IpFragReasm`] that rebuilds Ethernet frames.
@@ -139,14 +197,13 @@ impl FragBridge {
         &self.out_frame
     }
 
-    /// Returns the 32-bit Fragment Header identification from the most recently reassembled IPv6
-    /// datagram (`0` if none has completed yet).
+    /// Fragment identification for the current output, or zero for `IPv4`.
     #[inline]
     pub const fn last_ipv6_frag_id(&self) -> u32 {
         self.last_ipv6_frag_id
     }
 
-    /// Reclaims expired incomplete datagram slots relative to the same clock as [`Self::process_frame`].
+    /// Reclaims expired incomplete datagram slots relative to the same clock as [`Self::push`].
     #[inline]
     pub fn reap_expired(&mut self, now: MonotonicNs) -> usize {
         self.reasm.reap_expired(now.as_ms())
@@ -159,129 +216,50 @@ impl FragBridge {
         self.reasm.active_datagrams()
     }
 
-    /// Inspects `frame` for `IPv4`/`IPv6` fragmentation and reassembles fragmented datagrams.
-    pub fn process_frame(&mut self, frame: &[u8], now: MonotonicNs) -> FragBridgeResult {
-        let eth = match parse_eth_header(frame) {
-            Ok(eth) => eth,
-            Err(ParseError::TruncatedEthernet) => return FragBridgeResult::NotFragment,
-            Err(err) => return FragBridgeResult::Dropped(map_parse_error(err)),
-        };
-        let l3_off = frame.len() - eth.payload.len();
-        let vlan_id = eth.vlan_id.raw();
-        let ts_ms = now.as_ms();
-        match eth.ethertype {
-            EtherType::IPV4 => self.process_ipv4(frame, l3_off, vlan_id, ts_ms),
-            EtherType::IPV6 => self.process_ipv6(frame, l3_off, vlan_id, ts_ms),
-            _ => FragBridgeResult::NotFragment,
-        }
-    }
-
-    fn process_ipv4(&mut self, frame: &[u8], l3_off: usize, vlan_id: u16, now_ms: u64) -> FragBridgeResult {
-        let ip = &frame[l3_off..];
-        let Some(header) = ip.first_chunk::<IPV4_MIN_HDR_LEN>() else {
-            return FragBridgeResult::Dropped(FragDropReason::Malformed);
-        };
-        if (ip[0] >> 4) != 4 {
-            return FragBridgeResult::Dropped(FragDropReason::Malformed);
-        }
-        let ihl = usize::from(ip[0] & 0x0F) * 4;
-        if !(IPV4_MIN_HDR_LEN..=IPV4_MAX_HDR_LEN).contains(&ihl) || ip.len() < ihl {
-            return FragBridgeResult::Dropped(FragDropReason::Malformed);
-        }
-        let total_len = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
-        if total_len < ihl || total_len > ip.len() {
-            return FragBridgeResult::Dropped(FragDropReason::Malformed);
-        }
-
-        let flags_frag = u16::from_be_bytes([ip[6], ip[7]]);
-        let Some(IpFragInfo { offset: frag_offset_bytes, more_fragments }) = IpFragInfo::from_ipv4_field(flags_frag)
-        else {
-            return FragBridgeResult::NotFragment;
-        };
-
-        let ident = u16::from_be_bytes([ip[4], ip[5]]);
-        let ip_proto = IpProto::new(ip[9]);
-        let (src, dst) = ipv4_addresses(header);
-        let payload = &ip[ihl..total_len];
-
-        let hdr_len = l3_off + IPV4_MIN_HDR_LEN;
-        let max_payload = self.reasm.max_datagram_bytes();
+    pub fn push(&mut self, fragment: &Fragment<impl AsRef<[u8]>>, now: MonotonicNs) -> FragBridgeResult {
+        let frame = fragment.frame.as_ref();
+        let FragmentMeta { key, info, l3_off, payload_off, ipv6_headers } = fragment.meta;
         let input = FragInput {
-            key: FragKey::ipv4(src, dst, ident, ip_proto, vlan_id),
-            frag_offset_bytes,
-            ipv6_headers: None,
-            more_fragments,
-            payload,
-            now_ms,
+            key,
+            frag_offset_bytes: info.offset,
+            ipv6_headers: ipv6_headers.map(|(point, next_header)| Ipv6FragHeaders {
+                bytes: &frame[l3_off..l3_off + point.offset],
+                next_header_offset: point.next_header_offset,
+                next_header,
+            }),
+            more_fragments: info.more_fragments,
+            payload: &frame[payload_off..],
+            now_ms: now.as_ms(),
         };
-
-        match self.reasm.push(input, &mut self.out_frame[hdr_len..hdr_len + max_payload]) {
-            FragStatus::Pending => FragBridgeResult::Pending,
-            FragStatus::Rejected(err) => FragBridgeResult::Dropped(map_frag_error(err)),
-            FragStatus::Complete { len, .. } => {
-                let Ok(ip_total_len) = u16::try_from(IPV4_MIN_HDR_LEN + len) else {
+        // IPv6 reassembly writes its own headers. Reserve room for the rebuilt IPv4 header here.
+        let out_off = match key.addrs {
+            FragAddrs::V4 { .. } => l3_off + IPV4_MIN_HDR_LEN,
+            FragAddrs::V6 { .. } => l3_off,
+        };
+        let len = match self.reasm.push(input, &mut self.out_frame[out_off..]) {
+            FragStatus::Pending => return FragBridgeResult::Pending,
+            FragStatus::Rejected(err) => return FragBridgeResult::Dropped(map_frag_error(err)),
+            FragStatus::Complete { len, .. } => len,
+        };
+        self.out_frame[..l3_off].copy_from_slice(&frame[..l3_off]);
+        match key.addrs {
+            FragAddrs::V4 { .. } => {
+                let Ok(total_len) = u16::try_from(IPV4_MIN_HDR_LEN + len) else {
                     return FragBridgeResult::Dropped(FragDropReason::TooLarge);
                 };
-                self.out_frame[..l3_off].copy_from_slice(&frame[..l3_off]);
-                let mut hdr = [0u8; IPV4_MIN_HDR_LEN];
-                hdr.copy_from_slice(&ip[..IPV4_MIN_HDR_LEN]);
-                // Rebuild a contiguous 20-byte IPv4 header with DF/MF/offset cleared.
+                let hdr = &mut self.out_frame[l3_off..out_off];
+                hdr.copy_from_slice(&frame[l3_off..out_off]);
                 hdr[0] = 0x45;
-                hdr[2..4].copy_from_slice(&ip_total_len.to_be_bytes());
-                hdr[6..8].copy_from_slice(&0u16.to_be_bytes());
-                hdr[10..12].copy_from_slice(&0u16.to_be_bytes());
-                let csum = checksum::compute(0, &hdr);
+                hdr[2..4].copy_from_slice(&total_len.to_be_bytes());
+                hdr[6..8].fill(0);
+                hdr[10..12].fill(0);
+                let csum = checksum::compute(0, hdr);
                 hdr[10..12].copy_from_slice(&csum.to_be_bytes());
-                self.out_frame[l3_off..hdr_len].copy_from_slice(&hdr);
-                FragBridgeResult::Reassembled { len: hdr_len + len }
+                self.last_ipv6_frag_id = 0;
             }
+            FragAddrs::V6 { ident, .. } => self.last_ipv6_frag_id = ident,
         }
-    }
-
-    fn process_ipv6(&mut self, frame: &[u8], l3_off: usize, vlan_id: u16, now_ms: u64) -> FragBridgeResult {
-        let ip = &frame[l3_off..];
-        let Some(header) = ip.first_chunk::<IPV6_HDR_LEN>() else {
-            return FragBridgeResult::Dropped(FragDropReason::Malformed);
-        };
-        if (ip[0] >> 4) != 6 {
-            return FragBridgeResult::Dropped(FragDropReason::Malformed);
-        }
-        let payload_len = usize::from(u16::from_be_bytes([ip[4], ip[5]]));
-        let available = ip.len() - IPV6_HDR_LEN;
-        if payload_len > available {
-            return FragBridgeResult::Dropped(FragDropReason::Malformed);
-        }
-
-        let frag = match find_ipv6_fragment(IpProto::new(ip[6]), &ip[IPV6_HDR_LEN..IPV6_HDR_LEN + payload_len]) {
-            Ok(Some(frag)) => frag,
-            Ok(None) => return FragBridgeResult::NotFragment,
-            Err(err) => return FragBridgeResult::Dropped(map_parse_error(err)),
-        };
-
-        let (src_ip, dst_ip) = ipv6_addresses(header);
-
-        let input = FragInput {
-            key: FragKey::ipv6(src_ip, dst_ip, frag.ident, vlan_id),
-            frag_offset_bytes: frag.info.offset,
-            ipv6_headers: (frag.info.offset == 0).then(|| Ipv6FragHeaders {
-                bytes: &ip[..frag.point.offset],
-                next_header_offset: frag.point.next_header_offset,
-                next_header: frag.next_header,
-            }),
-            more_fragments: frag.info.more_fragments,
-            payload: frag.payload,
-            now_ms,
-        };
-
-        match self.reasm.push(input, &mut self.out_frame[l3_off..]) {
-            FragStatus::Pending => FragBridgeResult::Pending,
-            FragStatus::Rejected(err) => FragBridgeResult::Dropped(map_frag_error(err)),
-            FragStatus::Complete { len, .. } => {
-                self.last_ipv6_frag_id = frag.ident;
-                self.out_frame[..l3_off].copy_from_slice(&frame[..l3_off]);
-                FragBridgeResult::Reassembled { len: l3_off + len }
-            }
-        }
+        FragBridgeResult::Reassembled { len: out_off + len }
     }
 }
 

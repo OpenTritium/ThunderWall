@@ -101,16 +101,71 @@ fn at_ms(ms: u64) -> MonotonicNs {
     MonotonicNs::new(ms * 1_000_000)
 }
 
+impl FragBridge {
+    fn process_frame(&mut self, frame: &[u8], now: MonotonicNs) -> FragBridgeResult {
+        match parse_fragment(frame) {
+            Ok(Some(fragment)) => self.push(&fragment, now),
+            Ok(None) => panic!("expected a fragment"),
+            Err(reason) => FragBridgeResult::Dropped(reason),
+        }
+    }
+}
+
 #[test]
-fn non_fragmented_ipv4_and_ipv6_return_not_fragment() {
-    let mut bridge = FragBridge::new();
+fn non_fragmented_ipv4_and_ipv6_bypass_reassembly() {
     let tcp4 = build_tcp_segment_v4(SRC_V4, DST_V4, b"hello");
-    let v4 = build_ipv4_frame(None, 0x1234, 0, false, IpProto::TCP.raw(), &tcp4);
-    assert_eq!(bridge.process_frame(&v4, at_ms(1)), FragBridgeResult::NotFragment);
+    let mut v4 = build_ipv4_frame(None, 0x1234, 0, false, IpProto::TCP.raw(), &tcp4);
+    assert!(parse_fragment(&v4).unwrap().is_none());
+    v4[ETH_HDR_LEN + 8] ^= 1;
+    assert!(parse_fragment(&v4).unwrap().is_none());
+    assert!(matches!(parse_frame(&v4), Ok(ParsedFrame::Ip(pkt)) if !pkt.csum_valid));
 
     let tcp6 = build_tcp_segment_v6(SRC_V6, DST_V6, b"hello");
     let v6 = build_ipv6_frame(None, IpProto::TCP.raw(), None, &tcp6);
-    assert_eq!(bridge.process_frame(&v6, at_ms(2)), FragBridgeResult::NotFragment);
+    assert!(parse_fragment(&v6).unwrap().is_none());
+}
+
+#[test]
+fn invalid_ipv4_headers_cannot_start_or_complete_reassembly() {
+    let mut bridge = FragBridge::new();
+    let tcp = build_tcp_segment_v4(SRC_V4, DST_V4, b"fragment-checksum");
+    let mut first = build_ipv4_frame(None, 42, 0, true, IpProto::TCP.raw(), &tcp[..24]);
+    let mut last = build_ipv4_frame(None, 42, 24, false, IpProto::TCP.raw(), &tcp[24..]);
+    let bad = FragBridgeResult::Dropped(FragDropReason::BadIpv4Checksum);
+
+    first[ETH_HDR_LEN + 8] ^= 1;
+    assert_eq!(bridge.process_frame(&first, at_ms(1)), bad);
+    assert_eq!(bridge.active_datagrams(), 0);
+    first[ETH_HDR_LEN + 8] ^= 1;
+    assert_eq!(bridge.process_frame(&first, at_ms(2)), FragBridgeResult::Pending);
+
+    last[ETH_HDR_LEN + 10] ^= 1;
+    assert_eq!(bridge.process_frame(&last, at_ms(3)), bad);
+    assert_eq!(bridge.active_datagrams(), 1);
+    last[ETH_HDR_LEN + 10] ^= 1;
+    let len = ETH_HDR_LEN + IPV4_MIN_HDR_LEN + tcp.len();
+    assert_eq!(bridge.process_frame(&last, at_ms(4)), FragBridgeResult::Reassembled { len });
+    assert_eq!(&bridge.out_frame()[ETH_HDR_LEN + IPV4_MIN_HDR_LEN..len], tcp.as_slice());
+}
+
+#[test]
+fn ipv4_fragment_checksum_covers_options_but_excludes_payload_and_padding() {
+    let mut frame = build_ipv4_frame(Some(42), 7, 0, true, IpProto::UDP.raw(), &[0xab; 8]);
+    let l3 = ETH_HDR_LEN + VLAN_HDR_LEN;
+    let options = l3 + IPV4_MIN_HDR_LEN;
+    frame.splice(options..options, [1, 1, 0, 0]); // NOP, NOP, end, padding
+    let ip = &mut frame[l3..];
+    let len = u16::try_from(ip.len()).unwrap();
+    ip[0] = 0x46;
+    ip[2..4].copy_from_slice(&len.to_be_bytes());
+    ip[10..12].fill(0);
+    let csum = checksum::compute(0, &ip[..IPV4_MIN_HDR_LEN + 4]);
+    ip[10..12].copy_from_slice(&csum.to_be_bytes());
+    frame.extend_from_slice(&[0xcd; 10]);
+    let fragment = parse_fragment(&frame).unwrap().unwrap();
+    assert_eq!(fragment.frame.len(), l3 + usize::from(len));
+    frame[options + 1] ^= 1;
+    assert_eq!(parse_fragment(&frame).unwrap_err(), FragDropReason::BadIpv4Checksum);
 }
 
 #[test]
@@ -155,7 +210,8 @@ fn ipv6_fragments_with_32bit_ident_reassemble_cleanly() {
     let frag2 = build_ipv6_frame(None, IpProto::TCP.raw(), Some((IpProto::TCP.raw(), 24, false, ident)), &tcp[24..]);
 
     assert_eq!(bridge.process_frame(&frag1, at_ms(20)), FragBridgeResult::Pending);
-    let res = bridge.process_frame(&frag2, at_ms(21));
+    let owned = parse_fragment(&frag2).unwrap().unwrap().into_owned();
+    let res = bridge.push(&owned, at_ms(21));
     let FragBridgeResult::Reassembled { len } = res else {
         panic!("expected Reassembled, got {res:?}");
     };
@@ -359,7 +415,7 @@ fn ipv6_fragmentation_retains_routing_and_restores_the_first_fragments_headers()
         assert_eq!(frame[routing], IpProto::FRAGMENT.raw());
         assert_eq!(&frame[routing + 8..fragment], &dst.octets());
         assert_eq!(frame[fragment], IpProto::DSTOPT.raw());
-        assert!(is_ip_fragment(frame));
+        assert!(parse_fragment(frame).unwrap().is_some());
     }
 
     // RFC 8200 §4.5 permits different per-fragment headers and Next Header values.
