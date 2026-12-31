@@ -13,6 +13,7 @@ pub mod index;
 pub mod ir;
 pub mod lkg;
 pub mod parser;
+pub mod verify;
 
 pub use cidr::{Cidr, CidrParseError};
 pub use compiler::{
@@ -31,6 +32,10 @@ pub use lkg::{
 };
 pub use parser::{
     MAX_EXPR_DEPTH, MAX_EXPR_NODES, ParseError, ParseErrorKind, ParsedExpr, parse_expr,
+};
+pub use verify::{
+    InvariantExpectation, InvariantResult, MAX_VERIFICATION_CELLS, PolicyAnalysis,
+    PolicyCounterexample, PolicyInvariant, ShadowedRule, UnreachableReason,
 };
 
 /// Action returned by a matched policy rule.

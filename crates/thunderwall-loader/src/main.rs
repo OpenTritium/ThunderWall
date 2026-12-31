@@ -1045,6 +1045,19 @@ fn load_cold_start_lkg(cfg: &Config) -> Result<InitialState, Box<dyn std::error:
             "WARN POLICY_WILDCARD count={initial_wildcards} threshold={WILDCARD_RULE_WARN_THRESHOLD}"
         );
     }
+    let initial_shadowed = policy.find_shadowed_rules();
+    if !initial_shadowed.is_empty() {
+        let ids: Vec<&str> = initial_shadowed
+            .iter()
+            .take(8)
+            .map(|item| item.rule_id.as_str())
+            .collect();
+        eprintln!(
+            "WARN POLICY_SHADOWED count={} rules={}",
+            initial_shadowed.len(),
+            ids.join(",")
+        );
+    }
     Ok(InitialState {
         lkg_version,
         policy,

@@ -653,6 +653,19 @@ impl Core0ControlCtx<'_> {
                 "WARN POLICY_WILDCARD count={wildcards} threshold={WILDCARD_RULE_WARN_THRESHOLD}"
             );
         }
+        let shadowed = snapshot.find_shadowed_rules();
+        if !shadowed.is_empty() {
+            let ids: Vec<&str> = shadowed
+                .iter()
+                .take(8)
+                .map(|item| item.rule_id.as_str())
+                .collect();
+            eprintln!(
+                "WARN POLICY_SHADOWED count={} rules={}",
+                shadowed.len(),
+                ids.join(",")
+            );
+        }
         *self.evict_policy = (**snapshot).clone();
         worker::broadcast_policy(self.workers, snapshot, WORKER_ACK_TIMEOUT);
         if evict_existing {

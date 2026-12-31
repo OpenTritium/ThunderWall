@@ -858,6 +858,32 @@ async fn dry_run_dataset_optimistic_lock_override_revoke_priority_and_status_fie
     assert!(!dry_bad.accepted);
     assert_eq!(dry_bad.error_code, "INVALID_CEL");
 
+    let mut r_broad = sample_rule("r-broad", 443);
+    r_broad.priority = 10;
+    r_broad.cel_expr = String::new();
+    let mut r_shadowed = sample_rule("r-shadowed", 443);
+    r_shadowed.priority = 20;
+    let dry_warn = control
+        .apply_rule_set(RuleSetSnapshot {
+            version: "dry-warn".to_owned(),
+            rules: vec![r_broad, r_shadowed],
+            dry_run: true,
+            ..RuleSetSnapshot::default()
+        })
+        .await
+        .expect("dry_run shadowed warning")
+        .into_owned();
+    assert!(dry_warn.accepted);
+    assert!(
+        dry_warn
+            .error_detail
+            .contains("WARN shadowed_rules=1: r-shadowed"),
+        "unexpected error_detail: {:?}",
+        dry_warn.error_detail
+    );
+    assert_eq!(state.policy_generation(), 0);
+    assert!(hook.policy_calls.lock().unwrap().is_empty());
+
     // 2) Dataset optimistic lock: NEED_FULL_SYNC on base mismatch, replace_all bypasses check.
     let p1 = control
         .patch_data_set(sample_delta("block-cidrs", &["198.51.100.0/24"], &[]))

@@ -24,6 +24,7 @@ use connectrpc::{
 use thunderwall_api::{AuthError, ControlMethod, TokenAuthorizer};
 use thunderwall_policy::{
     PolicyCompiler, PolicySnapshot, RuleAction, RuleMode as PolicyRuleMode, RuleSpec,
+    WILDCARD_RULE_WARN_THRESHOLD,
 };
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, watch};
@@ -511,13 +512,34 @@ impl EngineState {
         };
 
         if req.dry_run {
+            let analysis = compiled.analyze();
+            let mut warnings = Vec::new();
+            if !analysis.shadowed.is_empty() {
+                let ids: Vec<&str> = analysis
+                    .shadowed
+                    .iter()
+                    .take(8)
+                    .map(|item| item.rule_id.as_str())
+                    .collect();
+                warnings.push(format!(
+                    "WARN shadowed_rules={}: {}",
+                    analysis.shadowed.len(),
+                    ids.join(",")
+                ));
+            }
+            if analysis.wildcard_l3_l4_rules > WILDCARD_RULE_WARN_THRESHOLD {
+                warnings.push(format!(
+                    "WARN wildcard_rules={}",
+                    analysis.wildcard_l3_l4_rules
+                ));
+            }
             let state = self.lock();
             return ApplyReceipt {
                 accepted: true,
                 active_version: state.active_policy_version.clone(),
                 generation: state.policy_generation,
                 error_code: String::new(),
-                error_detail: String::new(),
+                error_detail: warnings.join("; "),
                 evicted_flows: 0,
                 ..ApplyReceipt::default()
             };
