@@ -15,8 +15,11 @@ pub mod lkg;
 pub mod parser;
 
 pub use cidr::{Cidr, CidrParseError};
-pub use compiler::{CompileError, CompileErrorCode, PolicyCompiler, PolicySnapshot, RuleSpec};
-pub use dataset::{LiveDataSetKind, LiveDataSetStore};
+pub use compiler::{
+    CompileError, CompileErrorCode, PolicyCompiler, PolicySnapshot, RuleSpec,
+    WILDCARD_RULE_WARN_THRESHOLD,
+};
+pub use dataset::{DEFAULT_MAX_DATASET_ENTRIES, LiveDataSetKind, LiveDataSetStore};
 pub use eval::EvalOutcome;
 pub use evict::{EstablishedFingerprint, EvictionIndex};
 pub use index::{BitVectorIndex, PacketMeta};
@@ -75,6 +78,12 @@ impl CandidateMask2048 {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.words.iter().all(|&w| w == 0)
+    }
+
+    /// Returns the number of set candidate bits.
+    #[inline]
+    pub fn count_ones(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     /// Computes bitwise intersection with zero heap allocation.

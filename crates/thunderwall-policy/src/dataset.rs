@@ -7,7 +7,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use thunderwall_common::hash::fnv1a_64_ascii_lower;
+
+use crate::evict::is_registrable_etld1;
+
 const MAX_DOMAIN_LEN: usize = 255;
+
+/// Default maximum total entries permitted across all sets inside [`LiveDataSetStore`].
+pub const DEFAULT_MAX_DATASET_ENTRIES: usize = 250_000;
 
 /// Kind of live Stage 1 dataset stored in [`LiveDataSetStore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,16 +28,40 @@ enum LiveSet {
     Domain {
         exact: HashSet<String>,
         wildcards: HashSet<String>,
+        exact_hashes: HashSet<u64>,
+        wildcard_etld1_hashes: HashSet<u64>,
     },
     Ja4 {
         entries: HashSet<String>,
+        hashes: HashSet<u64>,
     },
 }
 
+impl LiveSet {
+    fn len(&self) -> usize {
+        match self {
+            Self::Domain {
+                exact, wildcards, ..
+            } => exact.len() + wildcards.len(),
+            Self::Ja4 { entries, .. } => entries.len(),
+        }
+    }
+}
+
 /// Snapshot-friendly store of live `DOMAIN` and `JA4` datasets shared across L1 workers via `Arc`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveDataSetStore {
     sets: HashMap<String, LiveSet>,
+    max_total_entries: usize,
+}
+
+impl Default for LiveDataSetStore {
+    fn default() -> Self {
+        Self {
+            sets: HashMap::new(),
+            max_total_entries: DEFAULT_MAX_DATASET_ENTRIES,
+        }
+    }
 }
 
 fn normalize_domain_into(raw: &str, out: &mut [u8; MAX_DOMAIN_LEN + 1]) -> Option<usize> {
@@ -84,25 +115,60 @@ fn parse_ja4_key(raw: &str) -> Result<String, String> {
 }
 
 impl LiveDataSetStore {
-    /// Creates an empty dataset store.
+    /// Creates an empty dataset store bounded by [`DEFAULT_MAX_DATASET_ENTRIES`].
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Creates an empty dataset store bounded by `max_total_entries`.
+    pub fn with_max_entries(max_total_entries: usize) -> Self {
+        Self {
+            sets: HashMap::new(),
+            max_total_entries,
+        }
+    }
+
+    /// Returns the total number of entries currently stored across all sets.
+    pub fn total_entries(&self) -> usize {
+        self.sets.values().map(LiveSet::len).sum()
+    }
+
+    /// Returns the configured hard maximum total entries across all sets.
+    pub const fn max_total_entries(&self) -> usize {
+        self.max_total_entries
+    }
+
+    /// Iterates all stored `Domain` datasets as `(set_id, exact_entries, wildcard_bases)`.
+    pub fn iter_domain_sets(
+        &self,
+    ) -> impl Iterator<Item = (&str, &HashSet<String>, &HashSet<String>)> {
+        self.sets.iter().filter_map(|(id, set)| match set {
+            LiveSet::Domain {
+                exact, wildcards, ..
+            } => Some((id.as_str(), exact, wildcards)),
+            LiveSet::Ja4 { .. } => None,
+        })
+    }
+
+    /// Iterates all stored `Ja4` datasets as `(set_id, entries)`.
+    pub fn iter_ja4_sets(&self) -> impl Iterator<Item = (&str, &HashSet<String>)> {
+        self.sets.iter().filter_map(|(id, set)| match set {
+            LiveSet::Ja4 { entries, .. } => Some((id.as_str(), entries)),
+            LiveSet::Domain { .. } => None,
+        })
+    }
+
     /// Returns `true` if `set_id` exists and contains at least one entry.
     pub fn has_entries(&self, set_id: &str) -> bool {
-        match self.sets.get(set_id) {
-            Some(LiveSet::Domain { exact, wildcards }) => {
-                !(exact.is_empty() && wildcards.is_empty())
-            }
-            Some(LiveSet::Ja4 { entries }) => !entries.is_empty(),
-            None => false,
-        }
+        self.sets.get(set_id).is_some_and(|s| s.len() > 0)
     }
 
     /// Matches `value` against a `Domain` dataset with zero heap allocation.
     pub fn matches_domain(&self, set_id: &str, value: &str) -> bool {
-        let Some(LiveSet::Domain { exact, wildcards }) = self.sets.get(set_id) else {
+        let Some(LiveSet::Domain {
+            exact, wildcards, ..
+        }) = self.sets.get(set_id)
+        else {
             return false;
         };
         let mut buf = [0u8; MAX_DOMAIN_LEN + 1];
@@ -126,12 +192,55 @@ impl LiveDataSetStore {
         false
     }
 
+    /// Matches pre-hashed `(sni_hash, etld1_hash)` against a `Domain` dataset in O(1).
+    pub fn matches_domain_hash(&self, set_id: &str, sni_hash: u64, etld1_hash: u64) -> bool {
+        let Some(LiveSet::Domain {
+            exact_hashes,
+            wildcard_etld1_hashes,
+            ..
+        }) = self.sets.get(set_id)
+        else {
+            return false;
+        };
+        (sni_hash != 0 && exact_hashes.contains(&sni_hash))
+            || (etld1_hash != 0
+                && sni_hash != etld1_hash
+                && wildcard_etld1_hashes.contains(&etld1_hash))
+    }
+
+    /// Matches a pre-hashed `eTLD+1` against a `Domain` dataset in O(1).
+    pub fn matches_etld1_hash(&self, set_id: &str, etld1_hash: u64) -> bool {
+        if etld1_hash == 0 {
+            return false;
+        }
+        let Some(LiveSet::Domain {
+            exact_hashes,
+            wildcard_etld1_hashes,
+            ..
+        }) = self.sets.get(set_id)
+        else {
+            return false;
+        };
+        exact_hashes.contains(&etld1_hash) || wildcard_etld1_hashes.contains(&etld1_hash)
+    }
+
     /// Matches `value` exactly against a `Ja4` dataset with zero heap allocation.
     pub fn matches_ja4(&self, set_id: &str, value: &str) -> bool {
-        let Some(LiveSet::Ja4 { entries }) = self.sets.get(set_id) else {
+        let Some(LiveSet::Ja4 { entries, .. }) = self.sets.get(set_id) else {
             return false;
         };
         entries.contains(value)
+    }
+
+    /// Matches a pre-hashed `JA4` fingerprint against a `Ja4` dataset in O(1).
+    pub fn matches_ja4_hash(&self, set_id: &str, ja4_hash: u64) -> bool {
+        if ja4_hash == 0 {
+            return false;
+        }
+        let Some(LiveSet::Ja4 { hashes, .. }) = self.sets.get(set_id) else {
+            return false;
+        };
+        hashes.contains(&ja4_hash)
     }
 
     /// Validates all inputs first and applies a delta or zero-blind-spot `replace_all` patch.
@@ -194,14 +303,24 @@ impl LiveDataSetStore {
             LiveSet::Domain {
                 exact: HashSet::new(),
                 wildcards: HashSet::new(),
+                exact_hashes: HashSet::new(),
+                wildcard_etld1_hashes: HashSet::new(),
             }
         } else {
             self.sets.get(set_id).cloned().unwrap_or(LiveSet::Domain {
                 exact: HashSet::new(),
                 wildcards: HashSet::new(),
+                exact_hashes: HashSet::new(),
+                wildcard_etld1_hashes: HashSet::new(),
             })
         };
-        let LiveSet::Domain { exact, wildcards } = &mut next else {
+        let LiveSet::Domain {
+            exact,
+            wildcards,
+            exact_hashes,
+            wildcard_etld1_hashes,
+        } = &mut next
+        else {
             unreachable!();
         };
 
@@ -209,8 +328,10 @@ impl LiveDataSetStore {
             self.sets
                 .get(set_id)
                 .map_or((HashSet::new(), HashSet::new()), |s| match s {
-                    LiveSet::Domain { exact, wildcards } => (exact.clone(), wildcards.clone()),
-                    LiveSet::Ja4 { entries } => (entries.clone(), HashSet::new()),
+                    LiveSet::Domain {
+                        exact, wildcards, ..
+                    } => (exact.clone(), wildcards.clone()),
+                    LiveSet::Ja4 { entries, .. } => (entries.clone(), HashSet::new()),
                 })
         } else {
             (HashSet::new(), HashSet::new())
@@ -222,9 +343,13 @@ impl LiveDataSetStore {
         for (is_wild, dom) in parsed_upserts {
             if is_wild {
                 keep_wild.insert(dom.clone());
+                if is_registrable_etld1(&dom) {
+                    wildcard_etld1_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
+                }
                 wildcards.insert(dom);
             } else {
                 keep_exact.insert(dom.clone());
+                exact_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
                 exact.insert(dom);
             }
             applied_upserts = applied_upserts.saturating_add(1);
@@ -243,6 +368,7 @@ impl LiveDataSetStore {
                 }
             }
         }
+        let mut explicit_removed = false;
         for (is_wild, dom) in parsed_deletes {
             let removed = if is_wild {
                 wildcards.remove(&dom)
@@ -250,9 +376,24 @@ impl LiveDataSetStore {
                 exact.remove(&dom)
             };
             if removed {
+                explicit_removed = true;
                 applied_deletes = applied_deletes.saturating_add(1);
             }
         }
+        if explicit_removed {
+            exact_hashes.clear();
+            for dom in exact.iter() {
+                exact_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
+            }
+            wildcard_etld1_hashes.clear();
+            for dom in wildcards.iter() {
+                if is_registrable_etld1(dom) {
+                    wildcard_etld1_hashes.insert(fnv1a_64_ascii_lower(dom.as_bytes()));
+                }
+            }
+        }
+
+        self.check_capacity(set_id, exact.len() + wildcards.len())?;
 
         if exact.is_empty() && wildcards.is_empty() {
             self.sets.remove(set_id);
@@ -260,6 +401,19 @@ impl LiveDataSetStore {
             self.sets.insert(set_id.to_owned(), next);
         }
         Ok((applied_upserts, applied_deletes))
+    }
+
+    fn check_capacity(&self, set_id: &str, next_set_len: usize) -> Result<(), String> {
+        let current_set_len = self.sets.get(set_id).map_or(0, LiveSet::len);
+        let other_entries = self.total_entries().saturating_sub(current_set_len);
+        let next_total = other_entries.saturating_add(next_set_len);
+        if next_total > self.max_total_entries {
+            return Err(format!(
+                "dataset store capacity exceeded: {next_total} > {}",
+                self.max_total_entries
+            ));
+        }
+        Ok(())
     }
 
     fn apply_ja4_patch(
@@ -282,21 +436,21 @@ impl LiveDataSetStore {
             self.sets
                 .get(set_id)
                 .map_or_else(HashSet::new, |s| match s {
-                    LiveSet::Ja4 { entries } => entries.clone(),
-                    LiveSet::Domain { exact, wildcards } => {
-                        exact.union(wildcards).cloned().collect()
-                    }
+                    LiveSet::Ja4 { entries, .. } => entries.clone(),
+                    LiveSet::Domain {
+                        exact, wildcards, ..
+                    } => exact.union(wildcards).cloned().collect(),
                 })
         } else {
             HashSet::new()
         };
 
-        let mut next = if replace_all {
-            HashSet::new()
+        let (mut next, mut next_hashes) = if replace_all {
+            (HashSet::new(), HashSet::new())
         } else {
             match self.sets.get(set_id) {
-                Some(LiveSet::Ja4 { entries }) => entries.clone(),
-                _ => HashSet::new(),
+                Some(LiveSet::Ja4 { entries, hashes }) => (entries.clone(), hashes.clone()),
+                _ => (HashSet::new(), HashSet::new()),
             }
         };
 
@@ -304,6 +458,7 @@ impl LiveDataSetStore {
         let mut keep = HashSet::new();
         for key in parsed_upserts {
             keep.insert(key.clone());
+            next_hashes.insert(fnv1a_64_ascii_lower(key.as_bytes()));
             next.insert(key);
             applied_upserts = applied_upserts.saturating_add(1);
         }
@@ -316,17 +471,32 @@ impl LiveDataSetStore {
                 }
             }
         }
+        let mut explicit_removed = false;
         for key in parsed_deletes {
             if next.remove(&key) {
+                explicit_removed = true;
                 applied_deletes = applied_deletes.saturating_add(1);
             }
         }
+        if explicit_removed {
+            next_hashes.clear();
+            for key in &next {
+                next_hashes.insert(fnv1a_64_ascii_lower(key.as_bytes()));
+            }
+        }
+
+        self.check_capacity(set_id, next.len())?;
 
         if next.is_empty() {
             self.sets.remove(set_id);
         } else {
-            self.sets
-                .insert(set_id.to_owned(), LiveSet::Ja4 { entries: next });
+            self.sets.insert(
+                set_id.to_owned(),
+                LiveSet::Ja4 {
+                    entries: next,
+                    hashes: next_hashes,
+                },
+            );
         }
         Ok((applied_upserts, applied_deletes))
     }
@@ -437,5 +607,133 @@ mod tests {
         );
         assert!(!store.matches_ja4("ja4_deny", &fp1));
         assert!(store.matches_ja4("ja4_deny", &fp2));
+    }
+
+    #[test]
+    fn capacity_cap_hash_matching_and_wildcard_rule_count() {
+        let mut store = LiveDataSetStore::with_max_entries(2);
+        assert_eq!(store.max_total_entries(), 2);
+        assert_eq!(
+            store.apply_patch(
+                "d1",
+                LiveDataSetKind::Domain,
+                &["evil.example".to_owned(), "*.bad.org".to_owned()],
+                &[],
+                false,
+            ),
+            Ok((2, 0))
+        );
+        assert_eq!(store.total_entries(), 2);
+
+        // Exceeding capacity across another set rejects atomically.
+        assert!(
+            store
+                .apply_patch(
+                    "j1",
+                    LiveDataSetKind::Ja4,
+                    &["t13d1516h2_aa_bb".to_owned()],
+                    &[],
+                    false,
+                )
+                .is_err()
+        );
+        assert_eq!(store.total_entries(), 2);
+        assert!(!store.has_entries("j1"));
+
+        // replace_all exceeding cap also rejects without mutating existing set.
+        assert!(
+            store
+                .apply_patch(
+                    "d1",
+                    LiveDataSetKind::Domain,
+                    &["a.com".to_owned(), "b.com".to_owned(), "c.com".to_owned()],
+                    &[],
+                    true,
+                )
+                .is_err()
+        );
+        assert!(store.matches_domain("d1", "evil.example"));
+
+        // Hash lookups: exact, wildcard subdomain (not bare apex), zero hash = false.
+        let evil_h = fnv1a_64_ascii_lower(b"evil.example");
+        let bad_h = fnv1a_64_ascii_lower(b"bad.org");
+        let sub_h = fnv1a_64_ascii_lower(b"x.bad.org");
+        assert!(store.matches_domain_hash("d1", evil_h, evil_h));
+        assert!(store.matches_domain_hash("d1", sub_h, bad_h));
+        assert!(!store.matches_domain_hash("d1", bad_h, bad_h));
+        assert!(store.matches_etld1_hash("d1", bad_h));
+        assert!(!store.matches_domain_hash("d1", 0, 0));
+        assert!(!store.matches_etld1_hash("d1", 0));
+
+        // Deleting frees capacity for a JA4 set and verifies JA4 hash lookup.
+        assert_eq!(
+            store.apply_patch(
+                "d1",
+                LiveDataSetKind::Domain,
+                &[],
+                &["evil.example".to_owned()],
+                false,
+            ),
+            Ok((0, 1))
+        );
+        let fp = "t13d1516h2_aa_bb".to_owned();
+        assert_eq!(
+            store.apply_patch(
+                "j1",
+                LiveDataSetKind::Ja4,
+                std::slice::from_ref(&fp),
+                &[],
+                false,
+            ),
+            Ok((1, 0))
+        );
+        assert!(store.matches_ja4_hash("j1", fnv1a_64_ascii_lower(fp.as_bytes())));
+        assert!(!store.matches_ja4_hash("j1", 0));
+
+        // Wildcard L3/L4 rule count counts only rules wild across all 4 dimensions.
+        let rules = vec![
+            crate::RuleSpec {
+                priority: 1,
+                id: "scoped".to_owned(),
+                src_cidrs: Vec::new(),
+                dst_cidrs: Vec::new(),
+                ip_protos: vec![6],
+                dst_ports: vec![(443, 443)],
+                cel_expr: "tls.has_sni".to_owned(),
+                action: crate::RuleAction::Allow,
+                mode: crate::RuleMode::Enforce,
+                max_packets: 16,
+                max_bytes: 16_384,
+            },
+            crate::RuleSpec {
+                priority: 2,
+                id: "wild-empty".to_owned(),
+                src_cidrs: Vec::new(),
+                dst_cidrs: Vec::new(),
+                ip_protos: Vec::new(),
+                dst_ports: Vec::new(),
+                cel_expr: "tls.sni.inDataSet('d1')".to_owned(),
+                action: crate::RuleAction::Drop,
+                mode: crate::RuleMode::Enforce,
+                max_packets: 16,
+                max_bytes: 16_384,
+            },
+            crate::RuleSpec {
+                priority: 3,
+                id: "wild-full-port".to_owned(),
+                src_cidrs: Vec::new(),
+                dst_cidrs: Vec::new(),
+                ip_protos: Vec::new(),
+                dst_ports: vec![(0, u16::MAX)],
+                cel_expr: String::new(),
+                action: crate::RuleAction::Allow,
+                mode: crate::RuleMode::Enforce,
+                max_packets: 16,
+                max_bytes: 16_384,
+            },
+        ];
+        let snap = crate::PolicyCompiler::compile(&rules, crate::RuleAction::Allow).unwrap();
+        assert_eq!(snap.wildcard_l3_l4_rule_count(), 2);
+        assert_eq!(snap.source_rules().len(), 3);
     }
 }

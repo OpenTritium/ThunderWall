@@ -299,4 +299,13 @@ impl BitVectorIndex {
         mask.and_with(&dst_mask);
         mask
     }
+
+    /// Returns the number of rules that are wildcard (`Any`) across all four L3/L4 dimensions.
+    pub fn wildcard_l3_l4_rule_count(&self) -> usize {
+        let mut mask = self.proto_any;
+        mask.and_with(&self.port_any);
+        mask.and_with(&self.src_cidrs.any);
+        mask.and_with(&self.dst_cidrs.any);
+        mask.count_ones()
+    }
 }

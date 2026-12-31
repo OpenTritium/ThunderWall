@@ -1,6 +1,7 @@
 //! Policy compiler and immutable compiled snapshot representation.
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::cidr::Cidr;
 use crate::evict::EvictionIndex;
@@ -74,10 +75,14 @@ impl fmt::Display for CompileError {
 
 impl std::error::Error for CompileError {}
 
+/// Warn threshold for rules left completely wildcard across L3/L4 bit-vector dimensions.
+pub const WILDCARD_RULE_WARN_THRESHOLD: usize = 64;
+
 /// Immutable compiled policy snapshot shared read-only across L1 workers.
 #[derive(Clone, Debug)]
 pub struct PolicySnapshot {
     pub(crate) rules: Vec<CompiledRule>,
+    pub(crate) source_rules: Arc<[RuleSpec]>,
     pub(crate) index: BitVectorIndex,
     pub(crate) arena: ExprArena,
     pub(crate) eviction: EvictionIndex,
@@ -89,6 +94,11 @@ impl PolicySnapshot {
     /// Returns the priority-sorted compiled rules.
     pub fn rules(&self) -> &[CompiledRule] {
         &self.rules
+    }
+
+    /// Returns the original declarative [`RuleSpec`] list compiled into this snapshot.
+    pub fn source_rules(&self) -> &[RuleSpec] {
+        &self.source_rules
     }
 
     /// Returns the pre-built L3/L4 bit-vector index.
@@ -114,6 +124,11 @@ impl PolicySnapshot {
     /// Returns the number of compiled rules in this snapshot.
     pub fn rule_count(&self) -> usize {
         self.rules.len()
+    }
+
+    /// Returns the number of rules that are wildcard across all four L3/L4 bit-vector dimensions.
+    pub fn wildcard_l3_l4_rule_count(&self) -> usize {
+        self.index.wildcard_l3_l4_rule_count()
     }
 }
 
@@ -215,6 +230,7 @@ impl PolicyCompiler {
 
         Ok(PolicySnapshot {
             rules: compiled_rules,
+            source_rules: Arc::from(rules),
             index,
             arena,
             eviction,

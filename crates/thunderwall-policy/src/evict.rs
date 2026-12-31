@@ -906,7 +906,7 @@ const fn cmp_u64(lhs: u64, op: CmpOp, rhs: u64) -> bool {
     }
 }
 
-fn is_registrable_etld1(domain: &str) -> bool {
+pub(crate) fn is_registrable_etld1(domain: &str) -> bool {
     !domain.is_empty()
         && domain.contains('.')
         && !is_two_part_suffix(domain)
