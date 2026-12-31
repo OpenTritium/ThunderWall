@@ -3,6 +3,9 @@
 //! Executes `ALLOW_FLOW_MAP` lookup, `flow_gen` equality guard, `BLOCK_FLOW_MAP` insert, and
 //! `ALLOW_FLOW_MAP` delete in a single kernel invocation via `SYS_bpf(BPF_PROG_TEST_RUN)`,
 //! eliminating userspace multi-syscall scheduling race windows.
+//!
+//! Assembled directly here because `aya-ebpf 0.3` / `aya 0.16` do not yet provide a
+//! `BPF_PROG_TYPE_SYSCALL` program type.
 
 use std::ffi::CString;
 use std::mem::{offset_of, size_of};
