@@ -73,8 +73,7 @@ impl SniField {
         if raw.is_empty() {
             return Self::Absent;
         }
-        InlineStr::<MAX_TLS_STR_BYTES>::try_from_bytes(raw)
-            .map_or(Self::PresentUnparsed, Self::Valid)
+        InlineStr::<MAX_TLS_STR_BYTES>::try_from_bytes(raw).map_or(Self::PresentUnparsed, Self::Valid)
     }
 
     /// Returns `true` when a non-empty `SNI` entry was present on the wire, including when it
@@ -112,10 +111,7 @@ impl Default for TlsScratch {
 impl TlsScratch {
     /// Creates an empty scratch buffer.
     pub const fn new() -> Self {
-        Self {
-            sni: SniField::Absent,
-            alpn: Alpn::EMPTY,
-        }
+        Self { sni: SniField::Absent, alpn: Alpn::EMPTY }
     }
 
     #[inline]
@@ -165,9 +161,7 @@ pub enum TlsParseStatus<'a> {
 /// `has_sni` and [`TlsFacts::ja4`] remain populated on [`TlsParseStatus::Complete`]. On error,
 /// `scratch` is cleared.
 pub fn parse_client_hello_body<'s>(
-    hs: &[u8],
-    transport: Ja4Transport,
-    scratch: &'s mut TlsScratch,
+    hs: &[u8], transport: Ja4Transport, scratch: &'s mut TlsScratch,
 ) -> TlsParseStatus<'s> {
     scratch.clear();
     let hs_end = match client_hello_len(hs) {
@@ -177,11 +171,7 @@ pub fn parse_client_hello_body<'s>(
     if hs.len() < hs_end {
         return TlsParseStatus::NeedMore;
     }
-    let spans = [RecordSpan {
-        hs_start: 0,
-        payload_start: 0,
-        len: hs_end,
-    }];
+    let spans = [RecordSpan { hs_start: 0, payload_start: 0, len: hs_end }];
     let view = HandshakeView::new(&hs[..hs_end], &spans, hs_end);
     finish_client_hello_parse(&view, hs_end, transport, scratch)
 }
@@ -194,28 +184,18 @@ pub fn parse_client_hello_body<'s>(
 /// or containing invalid `UTF-8` are left as `None` (never truncated or lossily decoded), while
 /// `has_sni` and [`TlsFacts::ja4`] remain populated on [`TlsParseStatus::Complete`]. On error,
 /// `scratch` is cleared.
-pub fn parse_tls_client_hello_buffered<'s>(
-    payload: &[u8],
-    scratch: &'s mut TlsScratch,
-) -> TlsParseStatus<'s> {
+pub fn parse_tls_client_hello_buffered<'s>(payload: &[u8], scratch: &'s mut TlsScratch) -> TlsParseStatus<'s> {
     scratch.clear();
     let collected = match collect_client_hello_records(payload) {
         Ok(collected) => collected,
         Err(err) => return err.into_status(),
     };
-    let view = HandshakeView::new(
-        payload,
-        &collected.spans[..collected.span_count],
-        collected.total_len,
-    );
+    let view = HandshakeView::new(payload, &collected.spans[..collected.span_count], collected.total_len);
     finish_client_hello_parse(&view, collected.hs_end, Ja4Transport::Tcp, scratch)
 }
 
 fn finish_client_hello_parse<'s>(
-    view: &HandshakeView<'_, '_>,
-    hs_end: usize,
-    transport: Ja4Transport,
-    scratch: &'s mut TlsScratch,
+    view: &HandshakeView<'_, '_>, hs_end: usize, transport: Ja4Transport, scratch: &'s mut TlsScratch,
 ) -> TlsParseStatus<'s> {
     match parse_client_hello_view(view, hs_end, transport, scratch) {
         Ok(meta) => {
@@ -240,10 +220,7 @@ fn finish_client_hello_parse<'s>(
 }
 
 fn parse_client_hello_view(
-    view: &HandshakeView<'_, '_>,
-    hs_end: usize,
-    transport: Ja4Transport,
-    scratch: &mut TlsScratch,
+    view: &HandshakeView<'_, '_>, hs_end: usize, transport: Ja4Transport, scratch: &mut TlsScratch,
 ) -> Result<ParsedClientHelloMeta, TlsErrorStatus> {
     let mut pos = TLS_HANDSHAKE_HEADER_LEN;
     let legacy_version = view.u16_at(pos).ok_or(TlsErrorStatus::NotTls)?;
@@ -296,12 +273,7 @@ fn parse_client_hello_view(
     let has_domain_sni = has_sni && !scratch.sni().is_some_and(is_ip_literal);
     let ja4 = ja4.build_ja4(transport, tls_version, has_domain_sni);
 
-    Ok(ParsedClientHelloMeta {
-        tls_version,
-        has_sni,
-        has_ech: ext.has_ech,
-        ja4,
-    })
+    Ok(ParsedClientHelloMeta { tls_version, has_sni, has_ech: ext.has_ech, ja4 })
 }
 
 /// Fast record-type check for optional enrichment before parsing a full handshake.
@@ -354,26 +326,15 @@ fn collect_client_hello_records(payload: &[u8]) -> Result<CollectedRecords, TlsE
         if let Some(req) = required_hs_len
             && total_len >= req
         {
-            return Ok(CollectedRecords {
-                spans,
-                span_count,
-                total_len,
-                hs_end: req,
-            });
+            return Ok(CollectedRecords { spans, span_count, total_len, hs_end: req });
         }
         if offset == payload.len() || payload.len() - offset < TLS_RECORD_HEADER_LEN {
             return Err(TlsErrorStatus::NeedMore);
         }
-        if payload[offset] != TLS_CONTENT_HANDSHAKE
-            || payload[offset + 1] != 0x03
-            || payload[offset + 2] > 0x04
-        {
+        if payload[offset] != TLS_CONTENT_HANDSHAKE || payload[offset + 1] != 0x03 || payload[offset + 2] > 0x04 {
             return Err(TlsErrorStatus::NotTls);
         }
-        let rec_len = usize::from(u16::from_be_bytes([
-            payload[offset + 3],
-            payload[offset + 4],
-        ]));
+        let rec_len = usize::from(u16::from_be_bytes([payload[offset + 3], payload[offset + 4]]));
         if rec_len == 0 {
             return Err(TlsErrorStatus::NotTls);
         }
@@ -386,10 +347,7 @@ fn collect_client_hello_records(payload: &[u8]) -> Result<CollectedRecords, TlsE
         let avail_len = rec_len.min(payload.len() - rec_data_start);
         if total_len == 0 && avail_len >= TLS_HANDSHAKE_HEADER_LEN {
             required_hs_len = Some(client_hello_len(&payload[rec_data_start..])?);
-        } else if total_len == 0
-            && avail_len > 0
-            && payload[rec_data_start] != TLS_HANDSHAKE_CLIENT_HELLO
-        {
+        } else if total_len == 0 && avail_len > 0 && payload[rec_data_start] != TLS_HANDSHAKE_CLIENT_HELLO {
             return Err(TlsErrorStatus::NotTls);
         } else if rec_len > MAX_TLS_HANDSHAKE_BYTES && required_hs_len.is_none() {
             return Err(TlsErrorStatus::Truncated);
@@ -402,11 +360,7 @@ fn collect_client_hello_records(payload: &[u8]) -> Result<CollectedRecords, TlsE
             return Err(TlsErrorStatus::Truncated);
         }
 
-        spans[span_count] = RecordSpan {
-            hs_start: total_len,
-            payload_start: rec_data_start,
-            len: rec_len,
-        };
+        spans[span_count] = RecordSpan { hs_start: total_len, payload_start: rec_data_start, len: rec_len };
         span_count += 1;
         total_len += rec_len;
         offset = rec_end;

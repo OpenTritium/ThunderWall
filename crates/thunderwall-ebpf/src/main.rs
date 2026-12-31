@@ -8,21 +8,17 @@ use aya_ebpf::{
     bindings::xdp_action,
     helpers::bpf_ktime_get_ns,
     macros::{map, xdp},
-    maps::{
-        Array, DevMap, HashMap, LpmTrie, LruHashMap, LruPerCpuHashMap, RingBuf, XskMap,
-        lpm_trie::Key as LpmKey,
-    },
+    maps::{Array, DevMap, HashMap, LpmTrie, LruHashMap, LruPerCpuHashMap, RingBuf, XskMap, lpm_trie::Key as LpmKey},
     programs::XdpContext,
 };
 use thunderwall_common::{
-    AllowFlowState, AllowFlowVal, ArpInfo, ArpSummaryEvent, BlockFlowVal, CanonicalFlowKey,
-    ConfigFlags, CtrlNotifyKey, EtherType, FailMode, FlowStats, GlobalCfg, IpAddrPair, IpProto,
-    Ipv6Extension, MAX_QUEUES_PER_PORT, MonotonicSec, OverrideMap, RateBucket, RateLimitCfg,
-    TcpFlags, VlanId, WireFlowKey, WorkerState,
+    AllowFlowState, AllowFlowVal, ArpInfo, ArpSummaryEvent, BlockFlowVal, CanonicalFlowKey, ConfigFlags, CtrlNotifyKey,
+    EtherType, FailMode, FlowStats, GlobalCfg, IpAddrPair, IpProto, Ipv6Extension, MAX_QUEUES_PER_PORT, MonotonicSec,
+    OverrideMap, RateBucket, RateLimitCfg, TcpFlags, VlanId, WireFlowKey, WorkerState,
     wire::{
-        ARP_IPV4_LEN, ETH_HDR_LEN, IPV4_FRAG_OFFSET_MASK, IPV4_MAX_HDR_LEN, IPV4_MF,
-        IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, MAX_IPV6_EXT_HEADERS, MAX_VLAN_TAGS, TCP_MIN_HDR_LEN,
-        UDP_HDR_LEN, VLAN_HDR_LEN, ipv4_addresses, ipv6_addresses,
+        ARP_IPV4_LEN, ETH_HDR_LEN, IPV4_FRAG_OFFSET_MASK, IPV4_MAX_HDR_LEN, IPV4_MF, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN,
+        MAX_IPV6_EXT_HEADERS, MAX_VLAN_TAGS, TCP_MIN_HDR_LEN, UDP_HDR_LEN, VLAN_HDR_LEN, ipv4_addresses,
+        ipv6_addresses,
     },
 };
 
@@ -41,35 +37,28 @@ const CTRL_NOTIFY_INTERVAL_NS: u64 = 5_000_000_000; // 5 s
 static GLOBAL_CFG: Array<GlobalCfg> = Array::with_max_entries(1, 0);
 
 #[map]
-static OVERRIDE_FLOW_MAP: HashMap<WireFlowKey, BlockFlowVal> =
-    HashMap::with_max_entries(OVERRIDES_PER_MAP, 0);
+static OVERRIDE_FLOW_MAP: HashMap<WireFlowKey, BlockFlowVal> = HashMap::with_max_entries(OVERRIDES_PER_MAP, 0);
 
 #[map]
-static OVERRIDE_IPV4_MAP: HashMap<[u8; 4], BlockFlowVal> =
-    HashMap::with_max_entries(OVERRIDES_PER_MAP, 0);
+static OVERRIDE_IPV4_MAP: HashMap<[u8; 4], BlockFlowVal> = HashMap::with_max_entries(OVERRIDES_PER_MAP, 0);
 
 #[map]
-static OVERRIDE_IPV6_MAP: HashMap<[u8; 16], BlockFlowVal> =
-    HashMap::with_max_entries(OVERRIDES_PER_MAP, 0);
+static OVERRIDE_IPV6_MAP: HashMap<[u8; 16], BlockFlowVal> = HashMap::with_max_entries(OVERRIDES_PER_MAP, 0);
 
 /// Emergency IPv4 CIDR override map (gated by `OverrideMap::Cidr.mask()`).
 #[map]
-static OVERRIDE_CIDR_V4: LpmTrie<[u8; 4], BlockFlowVal> =
-    LpmTrie::with_max_entries(OVERRIDES_PER_MAP, 0);
+static OVERRIDE_CIDR_V4: LpmTrie<[u8; 4], BlockFlowVal> = LpmTrie::with_max_entries(OVERRIDES_PER_MAP, 0);
 
 /// Emergency IPv6 CIDR override map (gated by `OverrideMap::Cidr.mask()`).
 #[map]
-static OVERRIDE_CIDR_V6: LpmTrie<[u8; 16], BlockFlowVal> =
-    LpmTrie::with_max_entries(OVERRIDES_PER_MAP, 0);
+static OVERRIDE_CIDR_V6: LpmTrie<[u8; 16], BlockFlowVal> = LpmTrie::with_max_entries(OVERRIDES_PER_MAP, 0);
 
 /// Checked BEFORE `ALLOW_FLOW_MAP` and never evicted back to L1 by `SYN`.
 #[map]
-static BLOCK_FLOW_MAP: LruHashMap<WireFlowKey, BlockFlowVal> =
-    LruHashMap::with_max_entries(65_536, 0);
+static BLOCK_FLOW_MAP: LruHashMap<WireFlowKey, BlockFlowVal> = LruHashMap::with_max_entries(65_536, 0);
 
 #[map]
-static ALLOW_FLOW_MAP: LruHashMap<WireFlowKey, AllowFlowVal> =
-    LruHashMap::with_max_entries(131_072, 0);
+static ALLOW_FLOW_MAP: LruHashMap<WireFlowKey, AllowFlowVal> = LruHashMap::with_max_entries(131_072, 0);
 
 /// Per-direction rate-limit timestamp (`CLOCK_MONOTONIC` ns) for `SYN`/`FIN`/`RST` notifications to L1.
 #[map]
@@ -78,18 +67,15 @@ static CTRL_NOTIFY_MAP: LruHashMap<CtrlNotifyKey, u64> = LruHashMap::with_max_en
 /// Per-CPU LRU counters split from `ALLOW_FLOW_MAP` to avoid cross-CPU cache-line bouncing
 /// and prevent `-E2BIG` orphan counter leaks when `ALLOW_FLOW_MAP` LRU-evicts old flows.
 #[map]
-static FLOW_STATS_MAP: LruPerCpuHashMap<WireFlowKey, FlowStats> =
-    LruPerCpuHashMap::with_max_entries(196_608, 0);
+static FLOW_STATS_MAP: LruPerCpuHashMap<WireFlowKey, FlowStats> = LruPerCpuHashMap::with_max_entries(196_608, 0);
 
 /// Stage 0 highest-priority IPv4 CIDR denylist.
 #[map]
-static STAGE0_DENY_V4: LpmTrie<[u8; 4], u32> =
-    LpmTrie::with_max_entries(DENY_PREFIXES_PER_FAMILY, 0);
+static STAGE0_DENY_V4: LpmTrie<[u8; 4], u32> = LpmTrie::with_max_entries(DENY_PREFIXES_PER_FAMILY, 0);
 
 /// Stage 0 highest-priority IPv6 CIDR denylist.
 #[map]
-static STAGE0_DENY_V6: LpmTrie<[u8; 16], u32> =
-    LpmTrie::with_max_entries(DENY_PREFIXES_PER_FAMILY, 0);
+static STAGE0_DENY_V6: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(DENY_PREFIXES_PER_FAMILY, 0);
 
 /// Static IPv4 entity-tag block map updated in place (gated by `ConfigFlags::IP_TAG_ACTIVE`).
 #[map]
@@ -99,22 +85,19 @@ static IP_TAG_V4_MAP: HashMap<[u8; 4], u32> = HashMap::with_max_entries(65_536, 
 ///
 /// Keyed by symmetric `WireFlowKey`; any non-zero value bypasses L1 after deny checks.
 #[map]
-static STAGE0_BYPASS_FLOW: HashMap<WireFlowKey, u32> =
-    HashMap::with_max_entries(BYPASS_ENTRIES_PER_MAP, 0);
+static STAGE0_BYPASS_FLOW: HashMap<WireFlowKey, u32> = HashMap::with_max_entries(BYPASS_ENTRIES_PER_MAP, 0);
 
 /// Stage 0 IPv4 CIDR bypass group bitmasks.
 ///
 /// Bypasses only when both endpoints match and `(src_mask & dst_mask) != 0`.
 #[map]
-static STAGE0_BYPASS_V4: LpmTrie<[u8; 4], u32> =
-    LpmTrie::with_max_entries(BYPASS_ENTRIES_PER_MAP, 0);
+static STAGE0_BYPASS_V4: LpmTrie<[u8; 4], u32> = LpmTrie::with_max_entries(BYPASS_ENTRIES_PER_MAP, 0);
 
 /// Stage 0 IPv6 CIDR bypass group bitmasks.
 ///
 /// Bypasses only when both endpoints match and `(src_mask & dst_mask) != 0`.
 #[map]
-static STAGE0_BYPASS_V6: LpmTrie<[u8; 16], u32> =
-    LpmTrie::with_max_entries(BYPASS_ENTRIES_PER_MAP, 0);
+static STAGE0_BYPASS_V6: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(BYPASS_ENTRIES_PER_MAP, 0);
 
 /// Stage 0 global new-flow IPv4 rate-limit parameters (gated by `ConfigFlags::RATE_LIMIT_ACTIVE`).
 #[map]
@@ -162,9 +145,7 @@ fn peer_port_redirect(ctx: &XdpContext, cfg: &GlobalCfg) -> u32 {
     } else {
         return xdp_action::XDP_DROP;
     };
-    DEVMAP
-        .redirect(peer_slot, xdp_action::XDP_DROP as u64)
-        .unwrap_or(xdp_action::XDP_DROP)
+    DEVMAP.redirect(peer_slot, xdp_action::XDP_DROP as u64).unwrap_or(xdp_action::XDP_DROP)
 }
 
 #[inline(always)]
@@ -201,19 +182,11 @@ fn handle_arp(ctx: &XdpContext, offset: usize, vlan_id: u16, cfg: &GlobalCfg) ->
 
 #[inline(always)]
 fn apply_override(ctx: &XdpContext, cfg: &GlobalCfg, flags: u16) -> u32 {
-    if (flags & BlockFlowVal::BYPASS) != 0 {
-        bypass_action(ctx, cfg)
-    } else {
-        xdp_action::XDP_DROP
-    }
+    if (flags & BlockFlowVal::BYPASS) != 0 { bypass_action(ctx, cfg) } else { xdp_action::XDP_DROP }
 }
 
 #[inline(always)]
-fn parse_l4_ports(
-    ctx: &XdpContext,
-    offset: usize,
-    ip_proto: IpProto,
-) -> Result<(u16, u16, bool), ()> {
+fn parse_l4_ports(ctx: &XdpContext, offset: usize, ip_proto: IpProto) -> Result<(u16, u16, bool), ()> {
     if ip_proto == IpProto::TCP {
         let hdr = ptr_at::<[u8; TCP_MIN_HDR_LEN]>(ctx, offset)?;
         let b = unsafe { *hdr };
@@ -227,11 +200,7 @@ fn parse_l4_ports(
     } else if ip_proto == IpProto::UDP {
         let hdr = ptr_at::<[u8; UDP_HDR_LEN]>(ctx, offset)?;
         let b = unsafe { *hdr };
-        Ok((
-            u16::from_be_bytes([b[0], b[1]]),
-            u16::from_be_bytes([b[2], b[3]]),
-            false,
-        ))
+        Ok((u16::from_be_bytes([b[0], b[1]]), u16::from_be_bytes([b[2], b[3]]), false))
     } else {
         Ok((0, 0, false))
     }
@@ -275,12 +244,7 @@ fn send_frag_to_l1(ctx: &XdpContext, cfg: &GlobalCfg, now_ns: u64) -> u32 {
 }
 
 #[inline(always)]
-fn forward_l2_if_allowed(
-    ctx: &XdpContext,
-    cfg: &GlobalCfg,
-    allow_a: ConfigFlags,
-    allow_b: ConfigFlags,
-) -> u32 {
+fn forward_l2_if_allowed(ctx: &XdpContext, cfg: &GlobalCfg, allow_a: ConfigFlags, allow_b: ConfigFlags) -> u32 {
     let pid = port_id(ctx, cfg);
     let required = if pid == 0 { allow_a } else { allow_b };
     if !cfg.flags.intersects(required) {
@@ -297,24 +261,13 @@ fn record_allow_stats(flow_key: &WireFlowKey, pkt_len: u64) {
             (*stats).bytes = (*stats).bytes.saturating_add(pkt_len);
         }
     } else {
-        let _ = FLOW_STATS_MAP.insert(
-            flow_key,
-            &FlowStats {
-                packets: 1,
-                bytes: pkt_len,
-            },
-            0,
-        );
+        let _ = FLOW_STATS_MAP.insert(flow_key, &FlowStats { packets: 1, bytes: pkt_len }, 0);
     }
 }
 
 #[inline(always)]
 fn bypass_action(ctx: &XdpContext, cfg: &GlobalCfg) -> u32 {
-    if cfg.deploy_mode == 1 {
-        xdp_action::XDP_DROP
-    } else {
-        peer_port_redirect(ctx, cfg)
-    }
+    if cfg.deploy_mode == 1 { xdp_action::XDP_DROP } else { peer_port_redirect(ctx, cfg) }
 }
 
 /// Exact 64-bit saturating multiply via 32-bit limbs so LLVM does not emit `__multi3`
@@ -329,9 +282,7 @@ fn sat_mul_u64(a: u64, b: u64) -> u64 {
         return u64::MAX;
     }
     let lo = a_lo.wrapping_mul(b_lo);
-    let mid = a_hi
-        .wrapping_mul(b_lo)
-        .wrapping_add(a_lo.wrapping_mul(b_hi));
+    let mid = a_hi.wrapping_mul(b_lo).wrapping_add(a_lo.wrapping_mul(b_hi));
     if (mid >> 32) != 0 {
         return u64::MAX;
     }
@@ -346,7 +297,7 @@ fn allow_new_ipv4_rate(src: Ipv4Addr, now_ns: u64) -> bool {
     if rate.tokens_per_sec == 0 || rate.burst == 0 {
         return true;
     }
-    // Best-effort lock-free token bucket: single-packet precision under multi-CPU softirq is traded for zero contention.
+    // Lock-free rate limiting trades single-packet precision across CPUs for zero contention.
     if let Some(bucket) = STAGE0_RATE_V4.get_ptr_mut(&src.octets()) {
         let last_ns = unsafe { (*bucket).last_ns };
         let cur_tokens = unsafe { (*bucket).tokens };
@@ -364,14 +315,7 @@ fn allow_new_ipv4_rate(src: Ipv4Addr, now_ns: u64) -> bool {
         }
         true
     } else {
-        let _ = STAGE0_RATE_V4.insert(
-            &src.octets(),
-            &RateBucket {
-                tokens: rate.burst - 1,
-                last_ns: now_ns,
-            },
-            0,
-        );
+        let _ = STAGE0_RATE_V4.insert(&src.octets(), &RateBucket { tokens: rate.burst - 1, last_ns: now_ns }, 0);
         true
     }
 }
@@ -384,21 +328,11 @@ fn is_expired(expire_sec: u32, now_sec: u32) -> bool {
 #[inline(always)]
 fn check_override_hit(ov: Option<&BlockFlowVal>, now_sec: u32) -> Option<u16> {
     let ov = ov?;
-    if is_expired(ov.expire_sec, now_sec) {
-        None
-    } else {
-        Some(ov.flags)
-    }
+    if is_expired(ov.expire_sec, now_sec) { None } else { Some(ov.flags) }
 }
 
 #[inline(always)]
-fn check_override_lpm<K>(
-    map: &LpmTrie<K, BlockFlowVal>,
-    prefix_len: u32,
-    src: K,
-    dst: K,
-    now_sec: u32,
-) -> Option<u16> {
+fn check_override_lpm<K>(map: &LpmTrie<K, BlockFlowVal>, prefix_len: u32, src: K, dst: K, now_sec: u32) -> Option<u16> {
     let src_key = LpmKey::new(prefix_len, src);
     if let Some(flags) = check_override_hit(map.get(&src_key), now_sec) {
         return Some(flags);
@@ -409,11 +343,7 @@ fn check_override_lpm<K>(
 
 #[inline(always)]
 fn check_overrides(
-    ctx: &XdpContext,
-    cfg: &GlobalCfg,
-    flow_key: &WireFlowKey,
-    ips: IpAddrPair,
-    now_sec: u32,
+    ctx: &XdpContext, cfg: &GlobalCfg, flow_key: &WireFlowKey, ips: IpAddrPair, now_sec: u32,
 ) -> Option<u32> {
     let ov_mask = cfg.override_active_mask;
     if ov_mask.intersects(OverrideMap::Flow.mask())
@@ -424,39 +354,27 @@ fn check_overrides(
     if ov_mask.intersects(OverrideMap::Ipv4.mask())
         && let IpAddrPair::V4(src, dst) = ips
     {
-        if let Some(flags) =
-            check_override_hit(unsafe { OVERRIDE_IPV4_MAP.get(&src.octets()) }, now_sec)
-        {
+        if let Some(flags) = check_override_hit(unsafe { OVERRIDE_IPV4_MAP.get(&src.octets()) }, now_sec) {
             return Some(apply_override(ctx, cfg, flags));
         }
-        if let Some(flags) =
-            check_override_hit(unsafe { OVERRIDE_IPV4_MAP.get(&dst.octets()) }, now_sec)
-        {
+        if let Some(flags) = check_override_hit(unsafe { OVERRIDE_IPV4_MAP.get(&dst.octets()) }, now_sec) {
             return Some(apply_override(ctx, cfg, flags));
         }
     }
     if ov_mask.intersects(OverrideMap::Ipv6.mask())
         && let IpAddrPair::V6(src, dst) = ips
     {
-        if let Some(flags) =
-            check_override_hit(unsafe { OVERRIDE_IPV6_MAP.get(&src.octets()) }, now_sec)
-        {
+        if let Some(flags) = check_override_hit(unsafe { OVERRIDE_IPV6_MAP.get(&src.octets()) }, now_sec) {
             return Some(apply_override(ctx, cfg, flags));
         }
-        if let Some(flags) =
-            check_override_hit(unsafe { OVERRIDE_IPV6_MAP.get(&dst.octets()) }, now_sec)
-        {
+        if let Some(flags) = check_override_hit(unsafe { OVERRIDE_IPV6_MAP.get(&dst.octets()) }, now_sec) {
             return Some(apply_override(ctx, cfg, flags));
         }
     }
     if ov_mask.intersects(OverrideMap::Cidr.mask()) {
         let hit = match ips {
-            IpAddrPair::V4(src, dst) => {
-                check_override_lpm(&OVERRIDE_CIDR_V4, 32, src.octets(), dst.octets(), now_sec)
-            }
-            IpAddrPair::V6(src, dst) => {
-                check_override_lpm(&OVERRIDE_CIDR_V6, 128, src.octets(), dst.octets(), now_sec)
-            }
+            IpAddrPair::V4(src, dst) => check_override_lpm(&OVERRIDE_CIDR_V4, 32, src.octets(), dst.octets(), now_sec),
+            IpAddrPair::V6(src, dst) => check_override_lpm(&OVERRIDE_CIDR_V6, 128, src.octets(), dst.octets(), now_sec),
         };
         if let Some(flags) = hit {
             return Some(apply_override(ctx, cfg, flags));
@@ -493,11 +411,7 @@ fn stage0_bypass_lpm<K>(map: &LpmTrie<K, u32>, prefix_len: u32, src: K, dst: K) 
 
 #[inline(always)]
 fn check_stage0_filters(
-    ctx: &XdpContext,
-    cfg: &GlobalCfg,
-    flow_key: &WireFlowKey,
-    ips: IpAddrPair,
-    now_ns: u64,
+    ctx: &XdpContext, cfg: &GlobalCfg, flow_key: &WireFlowKey, ips: IpAddrPair, now_ns: u64,
 ) -> Option<u32> {
     // Step 4a: Stage 0 highest-priority CIDR denylist & optional IP tag map (new flows only).
     if let IpAddrPair::V4(src, dst) = ips {
@@ -530,12 +444,8 @@ fn check_stage0_filters(
             return Some(bypass_action(ctx, cfg));
         }
         let bypassed = match ips {
-            IpAddrPair::V4(src, dst) => {
-                stage0_bypass_lpm(&STAGE0_BYPASS_V4, 32, src.octets(), dst.octets())
-            }
-            IpAddrPair::V6(src, dst) => {
-                stage0_bypass_lpm(&STAGE0_BYPASS_V6, 128, src.octets(), dst.octets())
-            }
+            IpAddrPair::V4(src, dst) => stage0_bypass_lpm(&STAGE0_BYPASS_V4, 32, src.octets(), dst.octets()),
+            IpAddrPair::V6(src, dst) => stage0_bypass_lpm(&STAGE0_BYPASS_V6, 128, src.octets(), dst.octets()),
         };
         if bypassed {
             return Some(bypass_action(ctx, cfg));
@@ -565,12 +475,7 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
 
     // Controlled per-port passthrough for untagged link-local LLDP and IEEE 802.1D STP.
     if eth_type == EtherType::LLDP {
-        return Ok(forward_l2_if_allowed(
-            ctx,
-            &cfg,
-            ConfigFlags::ALLOW_LLDP_A,
-            ConfigFlags::ALLOW_LLDP_B,
-        ));
+        return Ok(forward_l2_if_allowed(ctx, &cfg, ConfigFlags::ALLOW_LLDP_A, ConfigFlags::ALLOW_LLDP_B));
     }
     if eth_type.is_802_3_length()
         && eth[0] == STP_DST_MAC[0]
@@ -580,12 +485,7 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
         && eth[4] == STP_DST_MAC[4]
         && eth[5] == STP_DST_MAC[5]
     {
-        return Ok(forward_l2_if_allowed(
-            ctx,
-            &cfg,
-            ConfigFlags::ALLOW_STP_A,
-            ConfigFlags::ALLOW_STP_B,
-        ));
+        return Ok(forward_l2_if_allowed(ctx, &cfg, ConfigFlags::ALLOW_STP_A, ConfigFlags::ALLOW_STP_B));
     }
 
     // Keep the loop bound visible to the verifier.
@@ -629,8 +529,7 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
         let (src, dst) = ipv4_addresses(&ip);
         let (src_port, dst_port, ctrl) = parse_l4_ports(ctx, l4_off, ip_proto)?;
         let ips = IpAddrPair::V4(src, dst);
-        let (key, fwd) =
-            CanonicalFlowKey::from_endpoints(ips, src_port, dst_port, ip_proto.raw(), vlan_id);
+        let (key, fwd) = CanonicalFlowKey::from_endpoints(ips, src_port, dst_port, ip_proto.raw(), vlan_id);
         (key.to_wire(), fwd, ctrl, ips)
     } else if eth_type == EtherType::IPV6 {
         let ip6 = unsafe { *ptr_at::<[u8; IPV6_HDR_LEN]>(ctx, offset)? };
@@ -663,8 +562,7 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
         }
         let (src_port, dst_port, ctrl) = parse_l4_ports(ctx, l4_off, next_hdr)?;
         let ips = IpAddrPair::V6(src, dst);
-        let (key, fwd) =
-            CanonicalFlowKey::from_endpoints(ips, src_port, dst_port, next_hdr.raw(), vlan_id);
+        let (key, fwd) = CanonicalFlowKey::from_endpoints(ips, src_port, dst_port, next_hdr.raw(), vlan_id);
         (key.to_wire(), fwd, ctrl, ips)
     } else {
         // Fail-closed on unknown EtherType (or >2 stacked VLAN tags).
@@ -685,18 +583,12 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
 
     // Step 3b: AllowFlowMap fast-path offload (1 lookup on 90%+ elephant flows).
     if let Some(allow) = unsafe { ALLOW_FLOW_MAP.get(&flow_key) } {
-        let idle = allow.timeout_sec != 0
-            && now_sec.saturating_sub(allow.last_seen_sec) > allow.timeout_sec;
-        if (allow.state == AllowFlowState::ALLOW || allow.state == AllowFlowState::CLOSING) && !idle
-        {
+        let idle = allow.timeout_sec != 0 && now_sec.saturating_sub(allow.last_seen_sec) > allow.timeout_sec;
+        if (allow.state == AllowFlowState::ALLOW || allow.state == AllowFlowState::CLOSING) && !idle {
             if is_ctrl_flag {
                 // Rate-limit SYN/SYN-ACK/FIN/FIN-ACK/RST per direction (1 per 5s) so peer
                 // confirmations reach L1 independently while single-side floods cannot DoS L1.
-                let ctrl_key = CtrlNotifyKey {
-                    flow_key,
-                    is_forward: u8::from(is_forward),
-                    reserved: [0; 7],
-                };
+                let ctrl_key = CtrlNotifyKey { flow_key, is_forward: u8::from(is_forward), reserved: [0; 7] };
                 let should_notify = match unsafe { CTRL_NOTIFY_MAP.get(&ctrl_key) } {
                     Some(last_ns) => now_ns.saturating_sub(*last_ns) >= CTRL_NOTIFY_INTERVAL_NS,
                     None => true,

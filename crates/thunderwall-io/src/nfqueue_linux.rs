@@ -9,9 +9,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use crate::nfqueue_abi::{
-    CMD_MSG_LEN, CONFIG_MSG_LEN, MARKED_VERDICT_MSG_LEN, NetlinkEvent, NfqueueConfig,
-    encode_bind_msg, encode_config_msg, encode_unbind_msg, encode_verdict_msg,
-    parse_netlink_messages,
+    CMD_MSG_LEN, CONFIG_MSG_LEN, MARKED_VERDICT_MSG_LEN, NetlinkEvent, NfqueueConfig, encode_bind_msg,
+    encode_config_msg, encode_unbind_msg, encode_verdict_msg, parse_netlink_messages,
 };
 use libc::{NETLINK_NETFILTER, NETLINK_NO_ENOBUFS, SOL_NETLINK};
 
@@ -25,11 +24,7 @@ fn remaining_timeout_ms(deadline: Instant, now: Instant) -> Option<i32> {
     Some(i32::try_from(rem.as_millis().max(1)).unwrap_or(i32::MAX))
 }
 
-fn process_ack_datagram(
-    data: &[u8],
-    target_seq: u32,
-    mut accept_packet: impl FnMut(u32),
-) -> Option<i32> {
+fn process_ack_datagram(data: &[u8], target_seq: u32, mut accept_packet: impl FnMut(u32)) -> Option<i32> {
     let mut result = None;
     parse_netlink_messages(data, |ev| match ev {
         NetlinkEvent::Error { seq, errno } if seq == target_seq => {
@@ -59,11 +54,7 @@ impl NfqueueSocket {
     pub fn open(cfg: NfqueueConfig) -> io::Result<Self> {
         // SAFETY: Valid `AF_NETLINK` socket creation returning a fresh fd or -1.
         let raw_fd = unsafe {
-            libc::socket(
-                libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                NETLINK_NETFILTER,
-            )
+            libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, NETLINK_NETFILTER)
         };
         if raw_fd < 0 {
             return Err(io::Error::last_os_error());
@@ -111,11 +102,7 @@ impl NfqueueSocket {
             );
         }
 
-        let mut sock = Self {
-            fd,
-            queue_num: cfg.queue_num,
-            next_seq: 1,
-        };
+        let mut sock = Self { fd, queue_num: cfg.queue_num, next_seq: 1 };
 
         let mut msg = [0u8; CONFIG_MSG_LEN];
         let bind_seq = sock.alloc_seq();
@@ -125,8 +112,8 @@ impl NfqueueSocket {
         sock.wait_for_ack(bind_seq)?;
 
         let cfg_seq = sock.alloc_seq();
-        let cfg_len = encode_config_msg(&mut msg, cfg, cfg_seq)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let cfg_len =
+            encode_config_msg(&mut msg, cfg, cfg_seq).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         sock.send_kernel(&msg[..cfg_len])?;
         sock.wait_for_ack(cfg_seq)?;
 
@@ -150,11 +137,7 @@ impl NfqueueSocket {
     /// # Errors
     /// Returns [`io::Error`] if `poll(2)` fails with an error other than `EINTR`.
     pub fn poll_readable(&self, timeout_ms: i32) -> io::Result<bool> {
-        let mut pfd = libc::pollfd {
-            fd: self.fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut pfd = libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: `pfd` points to one valid `pollfd` struct.
         let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
         if rc < 0 {
@@ -175,14 +158,7 @@ impl NfqueueSocket {
     /// Returns [`io::Error`] for fatal socket read errors.
     pub fn recv_raw<'a>(&self, buf: &'a mut [u8]) -> io::Result<Option<&'a [u8]>> {
         // SAFETY: `buf` is uniquely borrowed and writable for `buf.len()` bytes.
-        let n = unsafe {
-            libc::recv(
-                self.fd.as_raw_fd(),
-                buf.as_mut_ptr().cast::<libc::c_void>(),
-                buf.len(),
-                0,
-            )
-        };
+        let n = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr().cast::<libc::c_void>(), buf.len(), 0) };
         if n < 0 {
             let err = io::Error::last_os_error();
             return match err.raw_os_error() {
@@ -200,12 +176,7 @@ impl NfqueueSocket {
     ///
     /// # Errors
     /// Returns [`io::Error`] if the netlink send fails.
-    pub fn send_verdict(
-        &mut self,
-        packet_id: u32,
-        accept: bool,
-        mark: Option<u32>,
-    ) -> io::Result<()> {
+    pub fn send_verdict(&mut self, packet_id: u32, accept: bool, mark: Option<u32>) -> io::Result<()> {
         let mut msg = [0u8; MARKED_VERDICT_MSG_LEN];
         let seq = self.alloc_seq();
         let len = encode_verdict_msg(&mut msg, self.queue_num, packet_id, accept, mark, seq)
@@ -238,10 +209,7 @@ impl NfqueueSocket {
             return Err(io::Error::last_os_error());
         }
         if usize::try_from(sent).ok() != Some(msg.len()) {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "short netlink sendto",
-            ));
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "short netlink sendto"));
         }
         Ok(())
     }
@@ -260,19 +228,12 @@ impl NfqueueSocket {
                 let _ = self.send_verdict(packet_id, true, None);
             });
             if let Some(errno) = result {
-                return if errno == 0 {
-                    Ok(())
-                } else {
-                    Err(io::Error::from_raw_os_error(-errno))
-                };
+                return if errno == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(-errno)) };
             }
         }
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            format!(
-                "timed out waiting for NFQUEUE ACK on queue {}",
-                self.queue_num
-            ),
+            format!("timed out waiting for NFQUEUE ACK on queue {}", self.queue_num),
         ))
     }
 }
@@ -304,29 +265,15 @@ mod tests {
     }
 
     fn append_packet_msg(out: &mut Vec<u8>, queue: u16, packet_id: u32, payload: &[u8]) {
-        out.extend_from_slice(&build_packet_msg(
-            queue,
-            packet_id,
-            EtherType::IPV4.raw(),
-            0,
-            0,
-            0,
-            payload,
-        ));
+        out.extend_from_slice(&build_packet_msg(queue, packet_id, EtherType::IPV4.raw(), 0, 0, 0, payload));
     }
 
     #[test]
     fn remaining_timeout_ms_bounds_deadline() {
         let now = Instant::now();
         assert_eq!(remaining_timeout_ms(now, now), None);
-        assert_eq!(
-            remaining_timeout_ms(now, now + Duration::from_millis(1)),
-            None
-        );
-        assert_eq!(
-            remaining_timeout_ms(now + Duration::from_micros(250), now),
-            Some(1)
-        );
+        assert_eq!(remaining_timeout_ms(now, now + Duration::from_millis(1)), None);
+        assert_eq!(remaining_timeout_ms(now + Duration::from_micros(250), now), Some(1));
         assert_eq!(remaining_timeout_ms(now + ACK_TIMEOUT, now), Some(5_000));
     }
 
@@ -344,10 +291,7 @@ mod tests {
         assert_eq!(accepted, vec![101, 202]);
 
         let mut accepted_miss = Vec::new();
-        assert_eq!(
-            process_ack_datagram(&buf, 3, |id| accepted_miss.push(id)),
-            None
-        );
+        assert_eq!(process_ack_datagram(&buf, 3, |id| accepted_miss.push(id)), None);
         assert_eq!(accepted_miss, vec![101, 202]);
     }
 }

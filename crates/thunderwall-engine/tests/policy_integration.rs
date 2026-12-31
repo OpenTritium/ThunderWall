@@ -53,10 +53,7 @@ fn build_split_sni_client_hello(sni: &str) -> Vec<u8> {
     hs.extend_from_slice(&ch);
 
     // Split right in the middle of the SNI bytes across two TLS records.
-    let sni_pos = hs
-        .windows(sni.len())
-        .position(|w| w == sni.as_bytes())
-        .expect("sni must appear in handshake");
+    let sni_pos = hs.windows(sni.len()).position(|w| w == sni.as_bytes()).expect("sni must appear in handshake");
     let split = sni_pos + sni.len() / 2;
     let mut records = Vec::new();
     for part in [&hs[..split], &hs[split..]] {
@@ -86,13 +83,7 @@ fn build_dns_txt_query(txid: u16, label: &str, domain: &str) -> Vec<u8> {
     buf
 }
 
-fn rule(
-    priority: u32,
-    id: &str,
-    dst_ports: Vec<PortRange>,
-    ip_protos: Vec<u8>,
-    cel: &str,
-) -> RuleSpec {
+fn rule(priority: u32, id: &str, dst_ports: Vec<PortRange>, ip_protos: Vec<u8>, cel: &str) -> RuleSpec {
     RuleSpec {
         priority,
         id: id.to_string(),
@@ -111,13 +102,7 @@ fn rule(
 #[test]
 fn split_sni_symbolic_dns_lkg_and_eviction_hash_parity() {
     let rules = vec![
-        rule(
-            10,
-            "block-evil-wildcard",
-            vec![PortRange::single(443)],
-            vec![6],
-            "tls.sni.endsWith('.evil.com')",
-        ),
+        rule(10, "block-evil-wildcard", vec![PortRange::single(443)], vec![6], "tls.sni.endsWith('.evil.com')"),
         rule(
             20,
             "block-dns-txt-exfil",
@@ -131,8 +116,7 @@ fn split_sni_symbolic_dns_lkg_and_eviction_hash_parity() {
     let encoded = encode_lkg("v2.0", RuleAction::Allow, &rules).unwrap();
     let decoded = decode_lkg(&encoded).expect("decode LKG");
     assert_eq!(decoded.version, "v2.0");
-    let snapshot =
-        PolicyCompiler::compile(&decoded.rules, decoded.default_action).expect("compile");
+    let snapshot = PolicyCompiler::compile(&decoded.rules, decoded.default_action).expect("compile");
 
     let split_evil = build_eth_ipv4_tcp(
         [10, 0, 0, 1].into(),
@@ -168,13 +152,8 @@ fn split_sni_symbolic_dns_lkg_and_eviction_hash_parity() {
     let mut pipeline = InspectionPipeline::new(snapshot, &PipelineConfig::default());
     let report = pipeline.run_io(&mut io).expect("run pipeline");
 
-    let by_port = |port: u16| {
-        report
-            .decisions()
-            .iter()
-            .find(|d| d.flow_key.ports().contains(&port))
-            .expect("decision present")
-    };
+    let by_port =
+        |port: u16| report.decisions().iter().find(|d| d.flow_key.ports().contains(&port)).expect("decision present");
 
     let d_evil = by_port(51001);
     assert_eq!(d_evil.action, RuleAction::Drop);

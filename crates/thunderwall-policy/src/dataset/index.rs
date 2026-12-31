@@ -30,9 +30,7 @@ impl Signature {
             LiveDataSetKind::Domain => match name.strip_prefix("*.") {
                 // The L0 summary only contains the registrable suffix. A
                 // wildcard on a deeper name must stay a text-only match.
-                Some(base) => {
-                    is_registrable_etld1(base).then(|| Self::Wildcard(Etld1Hash::from_etld1(base)))
-                }
+                Some(base) => is_registrable_etld1(base).then(|| Self::Wildcard(Etld1Hash::from_etld1(base))),
                 None => Some(Self::Domain(DomainHash::from_domain(name))),
             },
         }
@@ -96,28 +94,18 @@ pub(super) struct LiveSet {
 
 impl PartialEq for LiveSet {
     fn eq(&self, other: &Self) -> bool {
-        self.kind == other.kind
-            && self.len == other.len
-            && self.entries().all(|name| other.contains(name))
+        self.kind == other.kind && self.len == other.len && self.entries().all(|name| other.contains(name))
     }
 }
 impl Eq for LiveSet {}
 
 impl LiveSet {
     pub fn new(kind: LiveDataSetKind, len: usize) -> Self {
-        Self {
-            kind,
-            len: 0,
-            wildcards: 0,
-            names: Table::new(len),
-            counts: Table::new(len),
-        }
+        Self { kind, len: 0, wildcards: 0, names: Table::new(len), counts: Table::new(len) }
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &str> {
-        self.names
-            .iter()
-            .flat_map(|shard| shard.iter().map(AsRef::as_ref))
+        self.names.iter().flat_map(|shard| shard.iter().map(AsRef::as_ref))
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -143,8 +131,7 @@ impl LiveSet {
     pub fn remove(&mut self, name: &str) {
         if self.names.write(&name).remove(name) {
             self.len -= 1;
-            self.wildcards -=
-                usize::from(self.kind == LiveDataSetKind::Domain && name.starts_with("*."));
+            self.wildcards -= usize::from(self.kind == LiveDataSetKind::Domain && name.starts_with("*."));
             if let Some(hash) = Signature::of(self.kind, name) {
                 self.remove_hash(hash);
             }
@@ -153,9 +140,7 @@ impl LiveSet {
 
     fn remove_hash(&mut self, hash: Signature) {
         let counts = self.counts.write(&hash);
-        let count = counts
-            .get_mut(&hash)
-            .expect("a stored name owns its signature");
+        let count = counts.get_mut(&hash).expect("a stored name owns its signature");
         *count -= 1;
         if *count == 0 {
             counts.remove(&hash);
@@ -194,9 +179,7 @@ mod tests {
     }
 
     fn detached<T>(a: &Table<T>, b: &Table<T>) -> usize {
-        let (Table::Large(a), Table::Large(b)) = (a, b) else {
-            panic!("expected partitions")
-        };
+        let (Table::Large(a), Table::Large(b)) = (a, b) else { panic!("expected partitions") };
         a.iter().zip(b).filter(|(x, y)| !Arc::ptr_eq(x, y)).count()
     }
 

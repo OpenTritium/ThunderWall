@@ -44,11 +44,7 @@ fn refill_fill_queue(sock: &mut AfXdpSocket, pool: &mut FramePool, in_flight: &m
 }
 
 fn drain_tx_cq(
-    sock: &mut AfXdpSocket,
-    pool: &mut FramePool,
-    core: &mut WorkerCore,
-    now_sec: u32,
-    counters: &WorkerCounters,
+    sock: &mut AfXdpSocket, pool: &mut FramePool, core: &mut WorkerCore, now_sec: u32, counters: &WorkerCounters,
 ) -> usize {
     let mut cq = [0u64; BURST];
     let n = sock.drain_completion(&mut cq);
@@ -85,10 +81,7 @@ fn inject_single_frame(sock_tx: &mut AfXdpSocket, pool: &mut FramePool, frame: &
 }
 
 pub fn emit_rst_pair_direct(
-    meta: &RstFlowMeta,
-    sock_a: &mut AfXdpSocket,
-    sock_b: &mut AfXdpSocket,
-    pool: &mut FramePool,
+    meta: &RstFlowMeta, sock_a: &mut AfXdpSocket, sock_b: &mut AfXdpSocket, pool: &mut FramePool,
 ) -> usize {
     let (to_b, len_b, to_a, len_a) = build_tcp_rst_pair(meta);
     let mut sent = 0usize;
@@ -119,11 +112,7 @@ struct Burst<'a> {
 
 impl Burst<'_> {
     fn receive(&mut self, fragments: &mut FragmentPort, ingress_is_a: bool, desc: XdpDesc) {
-        let rx = if ingress_is_a {
-            &self.ports.sock_a
-        } else {
-            &self.ports.sock_b
-        };
+        let rx = if ingress_is_a { &self.ports.sock_a } else { &self.ports.sock_b };
         // SAFETY: this descriptor was just dequeued and is exclusive until it
         // is submitted to TX or released. The shared fragment port copies it.
         let Some(frame) = (unsafe { rx.umem().slice(desc.addr, desc.len) }) else {
@@ -133,9 +122,7 @@ impl Burst<'_> {
         };
         match fragments.ingest(frame, ingress_is_a, self.tick_ns, self.counters) {
             Ingress::Original => {
-                let inspected = self
-                    .core
-                    .inspect(frame, self.now_sec, ingress_is_a, self.counters);
+                let inspected = self.core.inspect(frame, self.now_sec, ingress_is_a, self.counters);
                 self.deliver(&inspected, ingress_is_a, Source::Rx(desc));
             }
             result => {
@@ -149,16 +136,11 @@ impl Burst<'_> {
 
     fn reassembled(&mut self, datagram: &Datagram<impl AsRef<[u8]>>) {
         let bytes = datagram.bytes.as_ref();
-        let inspected =
-            self.core
-                .inspect(bytes, self.now_sec, datagram.ingress_is_a, self.counters);
+        let inspected = self.core.inspect(bytes, self.now_sec, datagram.ingress_is_a, self.counters);
         self.deliver(
             &inspected,
             datagram.ingress_is_a,
-            Source::Reassembled {
-                bytes,
-                ipv6_frag_id: datagram.ipv6_frag_id,
-            },
+            Source::Reassembled { bytes, ipv6_frag_id: datagram.ipv6_frag_id },
         );
     }
 
@@ -176,12 +158,7 @@ impl Burst<'_> {
                 self.core.pipeline.abort_delivery(outcome);
             } else {
                 self.core.emit_decision(outcome);
-                self.core.maybe_emit_policy_rst(
-                    outcome,
-                    inspected.rst_meta,
-                    &mut self.ports,
-                    self.counters,
-                );
+                self.core.maybe_emit_policy_rst(outcome, inspected.rst_meta, &mut self.ports, self.counters);
             }
             if !forward || needs_tx {
                 self.core.drop_total += 1;
@@ -199,17 +176,8 @@ impl Burst<'_> {
         }
     }
 
-    fn submit(
-        &mut self,
-        inspected: &InspectedFrame,
-        ingress_is_a: bool,
-        source: &Source<'_>,
-    ) -> bool {
-        let tx = if ingress_is_a {
-            &mut *self.ports.sock_b
-        } else {
-            &mut *self.ports.sock_a
-        };
+    fn submit(&mut self, inspected: &InspectedFrame, ingress_is_a: bool, source: &Source<'_>) -> bool {
+        let tx = if ingress_is_a { &mut *self.ports.sock_b } else { &mut *self.ports.sock_a };
         let core = &mut *self.core;
         match source {
             Source::Rx(desc) => {
@@ -218,10 +186,7 @@ impl Burst<'_> {
                 }
                 core.submitted(&inspected.outcome, std::slice::from_ref(desc));
             }
-            Source::Reassembled {
-                bytes,
-                ipv6_frag_id,
-            } => {
+            Source::Reassembled { bytes, ipv6_frag_id } => {
                 let mut batch = TxBatch::new(self.ports.pool);
                 if fragment_egress_frame(bytes, core.egress_l3_mtu, *ipv6_frag_id, |frame| {
                     batch.write(|base| {
@@ -262,11 +227,8 @@ impl Burst<'_> {
 }
 
 pub fn run_l1_worker(
-    mut params: L1WorkerParams,
-    initial: thunderwall_engine::InspectionSnapshot,
-    mut inbox: WorkerInbox,
-    counters: &WorkerCounters,
-    ready: ReadySignal<'_>,
+    mut params: L1WorkerParams, initial: thunderwall_engine::InspectionSnapshot, mut inbox: WorkerInbox,
+    counters: &WorkerCounters, ready: ReadySignal<'_>,
 ) -> Result<(), String> {
     let mut core = WorkerCore::init(&params, initial)?;
     let mut bp_monitor = BackpressureMonitor::new();
@@ -287,21 +249,14 @@ pub fn run_l1_worker(
         let [stage2, pages] = core.pipeline.inspection_pressure();
         let now_overloaded = bp_monitor.update(&[
             Occupancy {
-                used: params
-                    .pool
-                    .total_frames()
-                    .saturating_sub(params.pool.free_count()),
+                used: params.pool.total_frames().saturating_sub(params.pool.free_count()),
                 capacity: params.pool.total_frames(),
             },
             stage2,
             pages,
         ]);
         core.maybe_heartbeat(now_overloaded, now_overloaded != prev_overloaded, counters)?;
-        let mut ports = PortPair {
-            sock_a: &mut params.sock_a,
-            sock_b: &mut params.sock_b,
-            pool: &mut params.pool,
-        };
+        let mut ports = PortPair { sock_a: &mut params.sock_a, sock_b: &mut params.sock_b, pool: &mut params.pool };
         core.drain_control(&mut inbox, counters, &mut ports);
         let tick_ns = clock_monotonic_ns().map_err(|e| format!("clock_monotonic_ns: {e}"))?;
         let now_sec = tick_ns.as_sec().raw();
@@ -309,15 +264,7 @@ pub fn run_l1_worker(
         params.fragments.reap(tick_ns, counters);
         let mut work = drain_tx_cq(ports.sock_a, ports.pool, &mut core, now_sec, counters)
             + drain_tx_cq(ports.sock_b, ports.pool, &mut core, now_sec, counters);
-        let mut burst = Burst {
-            ports,
-            core: &mut core,
-            counters,
-            tick_ns,
-            now_sec,
-            wake_a: false,
-            wake_b: false,
-        };
+        let mut burst = Burst { ports, core: &mut core, counters, tick_ns, now_sec, wake_a: false, wake_b: false };
 
         // Bound cross-queue work as well. An active reassembler cannot starve
         // control, heartbeat, completion processing or normal RX rings.
@@ -355,11 +302,7 @@ pub fn run_l1_worker(
     Ok(())
 }
 
-fn maybe_sleep_l1_worker(
-    params: &mut L1WorkerParams,
-    poller: &mut AdaptivePoller,
-    work: usize,
-) -> Result<(), String> {
+fn maybe_sleep_l1_worker(params: &mut L1WorkerParams, poller: &mut AdaptivePoller, work: usize) -> Result<(), String> {
     if let PollAction::Sleep { timeout_ms } = poller.on_iteration(work) {
         params
             .sock_a

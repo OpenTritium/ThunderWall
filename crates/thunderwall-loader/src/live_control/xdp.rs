@@ -34,37 +34,18 @@ pub struct XdpBackend {
 
 impl std::fmt::Debug for XdpBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("XdpBackend")
-            .field("syscall_prog", &self.syscall_prog.is_some())
-            .finish_non_exhaustive()
+        f.debug_struct("XdpBackend").field("syscall_prog", &self.syscall_prog.is_some()).finish_non_exhaustive()
     }
 }
 
 impl ControlBackend for XdpBackend {
     const INVALIDATE_ON_EVICTION: FlowInvalidation = FlowInvalidation::MatchingAllows;
 
-    fn evict(
-        &mut self,
-        active: &InspectionSnapshot,
-        now_sec: u32,
-    ) -> Result<CommitReport, EvictionError> {
-        let mut ops = EbpfEvictOps::new(
-            &mut self.allow_map,
-            &mut self.block_map,
-            self.syscall_prog.as_ref(),
-        )
-        .with_flow_stats(super::maps::flow_stats_mut(&mut self.maps));
-        run_eviction_scan(
-            active,
-            &mut ops,
-            EVICT_BATCH_SIZE,
-            now_sec,
-            FLOW_TIMEOUT_SEC,
-        )
-        .map(|report| CommitReport {
-            evicted_flows: report.evicted,
-            warnings: Vec::new(),
-        })
+    fn evict(&mut self, active: &InspectionSnapshot, now_sec: u32) -> Result<CommitReport, EvictionError> {
+        let mut ops = EbpfEvictOps::new(&mut self.allow_map, &mut self.block_map, self.syscall_prog.as_ref())
+            .with_flow_stats(super::maps::flow_stats_mut(&mut self.maps));
+        run_eviction_scan(active, &mut ops, EVICT_BATCH_SIZE, now_sec, FLOW_TIMEOUT_SEC)
+            .map(|report| CommitReport { evicted_flows: report.evicted, warnings: Vec::new() })
     }
 
     #[cfg(feature = "rpc")]
@@ -78,23 +59,14 @@ impl ControlBackend for XdpBackend {
 
     #[cfg(feature = "rpc")]
     fn patch_stage0(
-        &mut self,
-        payload: &Stage0Patch,
-        mode: PatchMode,
-        evict_existing: bool,
-        now_sec: u32,
+        &mut self, payload: &Stage0Patch, mode: PatchMode, evict_existing: bool, now_sec: u32,
     ) -> Result<PatchHookResult, HookError> {
-        let summary = payload
-            .apply(&mut self.maps, mode)
-            .map_err(|err| HookError::new(HookErrorCode::DataPlaneError, err))?;
+        let summary =
+            payload.apply(&mut self.maps, mode).map_err(|err| HookError::new(HookErrorCode::DataPlaneError, err))?;
         let mut warnings = Vec::new();
         let evicted_flows = if evict_existing {
-            let mut ops = EbpfEvictOps::new(
-                &mut self.allow_map,
-                &mut self.block_map,
-                self.syscall_prog.as_ref(),
-            )
-            .with_flow_stats(super::maps::flow_stats_mut(&mut self.maps));
+            let mut ops = EbpfEvictOps::new(&mut self.allow_map, &mut self.block_map, self.syscall_prog.as_ref())
+                .with_flow_stats(super::maps::flow_stats_mut(&mut self.maps));
             match run_stage0_dataset_eviction_scan(
                 payload.eviction_targets(),
                 &mut ops,
@@ -132,12 +104,8 @@ impl ControlBackend for XdpBackend {
         };
         match cmd.op {
             OverrideOp::Revoke => {
-                let result = self.override_tracker.revoke_and_untrack(
-                    &mut self.maps,
-                    cmd.target,
-                    cmd.priority,
-                    now_sec,
-                );
+                let result =
+                    self.override_tracker.revoke_and_untrack(&mut self.maps, cmd.target, cmd.priority, now_sec);
                 match &result {
                     Ok((removed, mask)) => {
                         tracing::info!(

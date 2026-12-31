@@ -16,10 +16,7 @@ pub enum CidrParseError {
     /// Prefix length was empty, contained non-ASCII-digit bytes, or overflowed `u8`.
     InvalidPrefix,
     /// Prefix length exceeded `32` (IPv4) or `128` (IPv6).
-    PrefixOutOfRange {
-        ip_version: IpVersion,
-        prefix_len: u8,
-    },
+    PrefixOutOfRange { ip_version: IpVersion, prefix_len: u8 },
 }
 
 impl fmt::Display for CidrParseError {
@@ -28,13 +25,9 @@ impl fmt::Display for CidrParseError {
             Self::MissingPrefix => f.write_str("missing '/' prefix length"),
             Self::InvalidIp => f.write_str("invalid IP address"),
             Self::InvalidPrefix => f.write_str("invalid prefix length"),
-            Self::PrefixOutOfRange {
-                ip_version,
-                prefix_len,
-            } => write!(
-                f,
-                "prefix length {prefix_len} out of range for {ip_version}"
-            ),
+            Self::PrefixOutOfRange { ip_version, prefix_len } => {
+                write!(f, "prefix length {prefix_len} out of range for {ip_version}")
+            }
         }
     }
 }
@@ -43,29 +36,19 @@ impl core::error::Error for CidrParseError {}
 
 #[inline]
 const fn mask_u32_for(prefix_len: u8) -> u32 {
-    if prefix_len == 0 {
-        0
-    } else {
-        !0u32 << (32 - prefix_len)
-    }
+    if prefix_len == 0 { 0 } else { !0u32 << (32 - prefix_len) }
 }
 
 #[inline]
 const fn mask_u128_for(prefix_len: u8) -> u128 {
-    if prefix_len == 0 {
-        0
-    } else {
-        !0u128 << (128 - prefix_len)
-    }
+    if prefix_len == 0 { 0 } else { !0u128 << (128 - prefix_len) }
 }
 
 fn parse_prefix_len(prefix_str: &str) -> Result<u8, CidrParseError> {
     if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(CidrParseError::InvalidPrefix);
     }
-    prefix_str
-        .parse::<u8>()
-        .map_err(|_| CidrParseError::InvalidPrefix)
+    prefix_str.parse::<u8>().map_err(|_| CidrParseError::InvalidPrefix)
 }
 
 /// Canonical masked IPv4 CIDR prefix (`prefix_len <= 32`, host bits always zero).
@@ -77,10 +60,7 @@ pub struct Ipv4Cidr {
 
 impl Ipv4Cidr {
     /// Matches every IPv4 address (`0.0.0.0/0`).
-    pub const ALL: Self = Self {
-        network: Ipv4Addr::UNSPECIFIED,
-        prefix_len: 0,
-    };
+    pub const ALL: Self = Self { network: Ipv4Addr::UNSPECIFIED, prefix_len: 0 };
 
     /// Constructs a canonical IPv4 CIDR with host bits masked to zero.
     ///
@@ -89,25 +69,16 @@ impl Ipv4Cidr {
     #[inline]
     pub const fn new(addr: Ipv4Addr, prefix_len: u8) -> Result<Self, CidrParseError> {
         if prefix_len > 32 {
-            return Err(CidrParseError::PrefixOutOfRange {
-                ip_version: IpVersion::V4,
-                prefix_len,
-            });
+            return Err(CidrParseError::PrefixOutOfRange { ip_version: IpVersion::V4, prefix_len });
         }
         let mask = mask_u32_for(prefix_len);
-        Ok(Self {
-            network: Ipv4Addr::from_bits(addr.to_bits() & mask),
-            prefix_len,
-        })
+        Ok(Self { network: Ipv4Addr::from_bits(addr.to_bits() & mask), prefix_len })
     }
 
     /// Constructs a `/32` host prefix.
     #[inline]
     pub const fn from_addr(addr: Ipv4Addr) -> Self {
-        Self {
-            network: addr,
-            prefix_len: 32,
-        }
+        Self { network: addr, prefix_len: 32 }
     }
 
     /// Parses a strict IPv4 CIDR string (`"<ipv4>/<prefix>"`).
@@ -116,9 +87,7 @@ impl Ipv4Cidr {
     /// Returns [`CidrParseError`] on missing `/`, invalid IP, or invalid/out-of-range prefix.
     pub fn parse(input: &str) -> Result<Self, CidrParseError> {
         let (ip_str, prefix_str) = input.split_once('/').ok_or(CidrParseError::MissingPrefix)?;
-        let addr = ip_str
-            .parse::<Ipv4Addr>()
-            .map_err(|_| CidrParseError::InvalidIp)?;
+        let addr = ip_str.parse::<Ipv4Addr>().map_err(|_| CidrParseError::InvalidIp)?;
         let prefix_len = parse_prefix_len(prefix_str)?;
         Self::new(addr, prefix_len)
     }
@@ -131,9 +100,7 @@ impl Ipv4Cidr {
         if input.contains('/') {
             Self::parse(input)
         } else {
-            let addr = input
-                .parse::<Ipv4Addr>()
-                .map_err(|_| CidrParseError::InvalidIp)?;
+            let addr = input.parse::<Ipv4Addr>().map_err(|_| CidrParseError::InvalidIp)?;
             Ok(Self::from_addr(addr))
         }
     }
@@ -173,11 +140,7 @@ impl Ipv4Cidr {
     /// Returns `true` if `self` and `other` share at least one IPv4 address.
     #[inline]
     pub const fn overlaps(self, other: Self) -> bool {
-        let min_prefix = if self.prefix_len < other.prefix_len {
-            self.prefix_len
-        } else {
-            other.prefix_len
-        };
+        let min_prefix = if self.prefix_len < other.prefix_len { self.prefix_len } else { other.prefix_len };
         let mask = mask_u32_for(min_prefix);
         (self.network.to_bits() & mask) == (other.network.to_bits() & mask)
     }
@@ -206,10 +169,7 @@ pub struct Ipv6Cidr {
 
 impl Ipv6Cidr {
     /// Matches every IPv6 address (`::/0`).
-    pub const ALL: Self = Self {
-        network: Ipv6Addr::UNSPECIFIED,
-        prefix_len: 0,
-    };
+    pub const ALL: Self = Self { network: Ipv6Addr::UNSPECIFIED, prefix_len: 0 };
 
     /// Constructs a canonical IPv6 CIDR with host bits masked to zero.
     ///
@@ -218,25 +178,16 @@ impl Ipv6Cidr {
     #[inline]
     pub const fn new(addr: Ipv6Addr, prefix_len: u8) -> Result<Self, CidrParseError> {
         if prefix_len > 128 {
-            return Err(CidrParseError::PrefixOutOfRange {
-                ip_version: IpVersion::V6,
-                prefix_len,
-            });
+            return Err(CidrParseError::PrefixOutOfRange { ip_version: IpVersion::V6, prefix_len });
         }
         let mask = mask_u128_for(prefix_len);
-        Ok(Self {
-            network: Ipv6Addr::from_bits(addr.to_bits() & mask),
-            prefix_len,
-        })
+        Ok(Self { network: Ipv6Addr::from_bits(addr.to_bits() & mask), prefix_len })
     }
 
     /// Constructs a `/128` host prefix.
     #[inline]
     pub const fn from_addr(addr: Ipv6Addr) -> Self {
-        Self {
-            network: addr,
-            prefix_len: 128,
-        }
+        Self { network: addr, prefix_len: 128 }
     }
 
     /// Parses a strict IPv6 CIDR string (`"<ipv6>/<prefix>"`).
@@ -245,9 +196,7 @@ impl Ipv6Cidr {
     /// Returns [`CidrParseError`] on missing `/`, invalid IP, or invalid/out-of-range prefix.
     pub fn parse(input: &str) -> Result<Self, CidrParseError> {
         let (ip_str, prefix_str) = input.split_once('/').ok_or(CidrParseError::MissingPrefix)?;
-        let addr = ip_str
-            .parse::<Ipv6Addr>()
-            .map_err(|_| CidrParseError::InvalidIp)?;
+        let addr = ip_str.parse::<Ipv6Addr>().map_err(|_| CidrParseError::InvalidIp)?;
         let prefix_len = parse_prefix_len(prefix_str)?;
         Self::new(addr, prefix_len)
     }
@@ -260,9 +209,7 @@ impl Ipv6Cidr {
         if input.contains('/') {
             Self::parse(input)
         } else {
-            let addr = input
-                .parse::<Ipv6Addr>()
-                .map_err(|_| CidrParseError::InvalidIp)?;
+            let addr = input.parse::<Ipv6Addr>().map_err(|_| CidrParseError::InvalidIp)?;
             Ok(Self::from_addr(addr))
         }
     }
@@ -302,11 +249,7 @@ impl Ipv6Cidr {
     /// Returns `true` if `self` and `other` share at least one IPv6 address.
     #[inline]
     pub const fn overlaps(self, other: Self) -> bool {
-        let min_prefix = if self.prefix_len < other.prefix_len {
-            self.prefix_len
-        } else {
-            other.prefix_len
-        };
+        let min_prefix = if self.prefix_len < other.prefix_len { self.prefix_len } else { other.prefix_len };
         let mask = mask_u128_for(min_prefix);
         (self.network.to_bits() & mask) == (other.network.to_bits() & mask)
     }
@@ -341,9 +284,7 @@ impl IpCidr {
     /// or out of range for the address family.
     pub fn parse(input: &str) -> Result<Self, CidrParseError> {
         let (ip_str, prefix_str) = input.split_once('/').ok_or(CidrParseError::MissingPrefix)?;
-        let ip = ip_str
-            .parse::<IpAddr>()
-            .map_err(|_| CidrParseError::InvalidIp)?;
+        let ip = ip_str.parse::<IpAddr>().map_err(|_| CidrParseError::InvalidIp)?;
         let prefix_len = parse_prefix_len(prefix_str)?;
         Self::from_ip_and_prefix(ip, prefix_len)
     }
@@ -356,9 +297,7 @@ impl IpCidr {
         if input.contains('/') {
             Self::parse(input)
         } else {
-            let ip = input
-                .parse::<IpAddr>()
-                .map_err(|_| CidrParseError::InvalidIp)?;
+            let ip = input.parse::<IpAddr>().map_err(|_| CidrParseError::InvalidIp)?;
             Ok(Self::from_ip(ip))
         }
     }
@@ -489,19 +428,10 @@ mod tests {
         assert_eq!(c.prefix_len(), 24);
         assert!(c.contains(Ipv4Addr::new(192, 0, 2, 255)));
         assert!(!c.contains(Ipv4Addr::new(192, 0, 3, 0)));
-        assert_eq!(
-            c.range(),
-            (
-                u32::from_be_bytes([192, 0, 2, 0]),
-                u32::from_be_bytes([192, 0, 2, 255])
-            )
-        );
+        assert_eq!(c.range(), (u32::from_be_bytes([192, 0, 2, 0]), u32::from_be_bytes([192, 0, 2, 255])));
         assert!(c.overlaps(Ipv4Cidr::parse("192.0.2.128/25").unwrap()));
         assert!(!c.overlaps(Ipv4Cidr::parse("192.0.3.0/24").unwrap()));
-        assert_eq!(
-            Ipv4Cidr::parse_ip_or_cidr("10.0.0.9").unwrap(),
-            Ipv4Cidr::parse("10.0.0.9/32").unwrap()
-        );
+        assert_eq!(Ipv4Cidr::parse_ip_or_cidr("10.0.0.9").unwrap(), Ipv4Cidr::parse("10.0.0.9/32").unwrap());
         assert!(Ipv4Cidr::ALL.contains(Ipv4Addr::BROADCAST));
     }
 
@@ -513,11 +443,7 @@ mod tests {
         assert!(!v6.contains("2001:db9::1".parse().unwrap()));
         assert!(IpCidr::from(v6).overlaps(IpCidr::parse("2001:db8:1::/48").unwrap()));
         assert!(!IpCidr::from(v6).overlaps(IpCidr::parse("10.0.0.0/8").unwrap()));
-        assert!(
-            !IpCidr::parse("10.0.0.0/8")
-                .unwrap()
-                .contains("a00:1::".parse().unwrap())
-        );
+        assert!(!IpCidr::parse("10.0.0.0/8").unwrap().contains("a00:1::".parse().unwrap()));
 
         for bad in [
             "",
@@ -530,10 +456,7 @@ mod tests {
             "2001:db8::/129",
             "not-an-ip/16",
         ] {
-            assert!(
-                IpCidr::parse(bad).is_err(),
-                "expected parse failure for {bad:?}"
-            );
+            assert!(IpCidr::parse(bad).is_err(), "expected parse failure for {bad:?}");
         }
     }
 }

@@ -14,11 +14,8 @@ fn build_valid_tcp_v4_frame() -> Vec<u8> {
 fn tcp_frame(reverse: bool, payload: &[u8]) -> Vec<u8> {
     let src_ip = [10, 0, 0, 1];
     let dst_ip = [10, 0, 0, 2];
-    let (src_ip, dst_ip, sport, dport) = if reverse {
-        (dst_ip, src_ip, 443u16, 12345u16)
-    } else {
-        (src_ip, dst_ip, 12345, 443)
-    };
+    let (src_ip, dst_ip, sport, dport) =
+        if reverse { (dst_ip, src_ip, 443u16, 12345u16) } else { (src_ip, dst_ip, 12345, 443) };
     let mut frame = Vec::with_capacity(54 + payload.len());
     frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x01, 0x02]);
     frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x01, 0x01]);
@@ -32,12 +29,7 @@ fn tcp_frame(reverse: bool, payload: &[u8]) -> Vec<u8> {
     tcp[8..12].copy_from_slice(&2u32.to_be_bytes());
     tcp[12] = 0x50;
     tcp[13] = 0x10;
-    let pseudo = ipv4_pseudo_sum(
-        src_ip.into(),
-        dst_ip.into(),
-        IpProto::TCP.raw(),
-        tcp.len() as u32,
-    );
+    let pseudo = ipv4_pseudo_sum(src_ip.into(), dst_ip.into(), IpProto::TCP.raw(), tcp.len() as u32);
     let tcp_csum = ones_complement_checksum(pseudo, &tcp);
     tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
@@ -96,22 +88,8 @@ fn joined_totals_include_the_last_worker_publication() {
         worker.verdict_errors.store(2, Ordering::Relaxed);
         Ok(())
     });
-    let totals = join_workers(vec![WorkerHandle {
-        worker_id: 0,
-        ctrl_tx,
-        counters,
-        join,
-    }]);
-    assert_eq!(
-        totals,
-        WorkerTotals {
-            rx: 9,
-            tx: 5,
-            dropped: 2,
-            verdict_errors: 2,
-            ..WorkerTotals::default()
-        }
-    );
+    let totals = join_workers(vec![WorkerHandle { worker_id: 0, ctrl_tx, counters, join }]);
+    assert_eq!(totals, WorkerTotals { rx: 9, tx: 5, dropped: 2, verdict_errors: 2, ..WorkerTotals::default() });
 }
 
 fn fragments() -> [Vec<u8>; 2] {
@@ -138,13 +116,8 @@ fn local_and_cross_queue_reassembly_have_the_same_single_consumer_boundary() {
     let [first, last] = fragments();
     let mut local = FragmentPort::local();
     let local_counts = WorkerCounters::default();
-    assert!(matches!(
-        local.ingest(&last, false, MonotonicNs::new(100), &local_counts),
-        Ingress::Consumed
-    ));
-    let Ingress::Complete(expected) =
-        local.ingest(&first, false, MonotonicNs::new(101), &local_counts)
-    else {
+    assert!(matches!(local.ingest(&last, false, MonotonicNs::new(100), &local_counts), Ingress::Consumed));
+    let Ingress::Complete(expected) = local.ingest(&first, false, MonotonicNs::new(101), &local_counts) else {
         panic!("missing reassembled datagram")
     };
     assert_eq!(local_counts.fragments_buffered.load(Ordering::Relaxed), 1);
@@ -153,14 +126,8 @@ fn local_and_cross_queue_reassembly_have_the_same_single_consumer_boundary() {
     let mut router = FragmentRouter::default();
     let mut owner = router.port();
     let mut peer = router.port();
-    assert!(matches!(
-        peer.ingest(&last, false, MonotonicNs::new(100), &counters),
-        Ingress::Consumed
-    ));
-    assert!(matches!(
-        owner.ingest(&first, false, MonotonicNs::new(101), &counters),
-        Ingress::Consumed
-    ));
+    assert!(matches!(peer.ingest(&last, false, MonotonicNs::new(100), &counters), Ingress::Consumed));
+    assert!(matches!(owner.ingest(&first, false, MonotonicNs::new(101), &counters), Ingress::Consumed));
     let service = router.spawn(2, None, Arc::clone(&counters)).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let datagram = loop {
@@ -180,16 +147,10 @@ fn local_and_cross_queue_reassembly_have_the_same_single_consumer_boundary() {
     assert_eq!(counters.rx_packets.load(Ordering::Relaxed), 0);
     assert_eq!(counters.tx_packets.load(Ordering::Relaxed), 0);
     drop(service);
-    assert!(matches!(
-        owner.ingest(&first, false, MonotonicNs::new(102), &counters),
-        Ingress::Consumed
-    ));
+    assert!(matches!(owner.ingest(&first, false, MonotonicNs::new(102), &counters), Ingress::Consumed));
     assert_eq!(counters.fragment_drops.load(Ordering::Relaxed), 1);
     let frame = build_valid_tcp_v4_frame();
-    assert!(matches!(
-        owner.ingest(&frame, false, MonotonicNs::new(103), &counters),
-        Ingress::Original
-    ));
+    assert!(matches!(owner.ingest(&frame, false, MonotonicNs::new(103), &counters), Ingress::Original));
 }
 
 #[test]
@@ -227,11 +188,8 @@ fn cq_matches_headroom_and_reordered_descriptors_and_retires_each_once() {
 
     let mut pool = FramePool::new(3, ChunkSize::new(4096).unwrap()).unwrap();
     let mut cq = Completions::new(&pool);
-    let descs = [0, 256, 512].map(|headroom| XdpDesc {
-        addr: pool.alloc().unwrap().raw() + headroom,
-        len: 80,
-        options: 0,
-    });
+    let descs =
+        [0, 256, 512].map(|headroom| XdpDesc { addr: pool.alloc().unwrap().raw() + headroom, len: 80, options: 0 });
     cq.record(&mut pipeline, off, &descs);
     for idx in [2, 0, 1] {
         let addr = CqFrameAddr::new(descs[idx].addr);

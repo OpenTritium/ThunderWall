@@ -3,10 +3,7 @@
 #[inline]
 pub(crate) const fn byte(value: u8) -> [u8; 2] {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    [
-        DIGITS[(value >> 4) as usize],
-        DIGITS[(value & 0x0f) as usize],
-    ]
+    [DIGITS[(value >> 4) as usize], DIGITS[(value & 0x0f) as usize]]
 }
 
 #[cfg(test)]

@@ -144,9 +144,9 @@ impl FlowIpBytes {
     #[inline]
     pub(crate) fn decode(self, version: IpVersion) -> Option<IpAddr> {
         match version {
-            IpVersion::V4 if self.0[4..] == [0; 12] => Some(IpAddr::V4(Ipv4Addr::new(
-                self.0[0], self.0[1], self.0[2], self.0[3],
-            ))),
+            IpVersion::V4 if self.0[4..] == [0; 12] => {
+                Some(IpAddr::V4(Ipv4Addr::new(self.0[0], self.0[1], self.0[2], self.0[3])))
+            }
             IpVersion::V4 => None,
             IpVersion::V6 => Some(IpAddr::from(self.0)),
         }
@@ -185,10 +185,7 @@ mod tests {
         assert_eq!(parse_ip_bytes(&v6.octets()), Some(v6.into()));
         assert_eq!(parse_ip_bytes(&[]), None);
         assert_eq!(parse_ip_bytes(&[1, 2, 3]), None);
-        assert_eq!(
-            IpAddrPair::from_slices(&v4.octets(), &v4.octets()),
-            Some(IpAddrPair::V4(v4, v4))
-        );
+        assert_eq!(IpAddrPair::from_slices(&v4.octets(), &v4.octets()), Some(IpAddrPair::V4(v4, v4)));
         assert_eq!(IpAddrPair::from_slices(&v4.octets(), &v6.octets()), None);
         assert_eq!(IpAddrPair::from_slices(&v6.octets(), &[]), None);
         assert_eq!(IpAddrPair::from_slices(&[1, 2, 3], &v4.octets()), None);
@@ -201,12 +198,7 @@ mod tests {
         assert_eq!(ip_to_words(v4).1, ip_to_words(v6).1);
         assert!(IpAddrPair::new(v4, v6).is_none());
         assert!(IpAddrPair::new(v6, v4).is_none());
-        for ip in [
-            v4,
-            v6,
-            IpAddr::V6(Ipv6Addr::LOCALHOST),
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        ] {
+        for ip in [v4, v6, IpAddr::V6(Ipv6Addr::LOCALHOST), IpAddr::V4(Ipv4Addr::UNSPECIFIED)] {
             let (version, words) = ip_to_words(ip);
             assert_eq!(ip_from_words(version.as_u8(), words), Some(ip));
         }

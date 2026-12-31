@@ -7,9 +7,8 @@ use thunderwall_common::PacketMeta;
 use thunderwall_common::hash::{fnv1a_64, fnv1a_64_ascii_lower};
 use thunderwall_common::{AppProtoId, DomainHash, Etld1Hash, FactMask, Ja4Hash};
 use thunderwall_policy::{
-    EstablishedFingerprint, FactView, FieldId, LkgError, ParseErrorKind, PolicyCompiler, PortRange,
-    RuleAction, RuleMode, RuleSpec, decode_lkg, encode_lkg, load_lkg_file, parse_expr,
-    save_lkg_atomic,
+    EstablishedFingerprint, FactView, FieldId, LkgError, ParseErrorKind, PolicyCompiler, PortRange, RuleAction,
+    RuleMode, RuleSpec, decode_lkg, encode_lkg, load_lkg_file, parse_expr, save_lkg_atomic,
 };
 
 // Independent v1 wire values keep the compatibility check separate from the codec.
@@ -58,12 +57,7 @@ fn rule(id: &str, priority: u32, cel_expr: &str, action: RuleAction) -> RuleSpec
 }
 
 fn fp_v4(
-    dst_ip: Ipv4Addr,
-    ip_proto: u8,
-    dst_port: u16,
-    sni: Option<&str>,
-    etld1: Option<&str>,
-    ja4: Option<&str>,
+    dst_ip: Ipv4Addr, ip_proto: u8, dst_port: u16, sni: Option<&str>, etld1: Option<&str>, ja4: Option<&str>,
 ) -> EstablishedFingerprint {
     let meta = PacketMeta::from_ipv4([10, 0, 0, 5].into(), dst_ip, 51_000, dst_port, ip_proto, 0);
     EstablishedFingerprint {
@@ -76,14 +70,8 @@ fn fp_v4(
 }
 
 fn unique_temp_dir(label: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock after epoch")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "thunderwall-policy-{label}-{}-{nanos}",
-        std::process::id()
-    ));
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock after epoch").as_nanos();
+    let dir = std::env::temp_dir().join(format!("thunderwall-policy-{label}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
@@ -126,46 +114,24 @@ fn dns_symbolic_qtype_and_rcode_match_numeric_ir_and_eval() {
         assert_eq!(parse_expr(&flipped_expr).expect("flipped qtype"), expected);
     }
 
-    let rcodes = [
-        ("NOERROR", 0u64),
-        ("FORMERR", 1),
-        ("SERVFAIL", 2),
-        ("NXDOMAIN", 3),
-        ("NOTIMP", 4),
-        ("REFUSED", 5),
-    ];
+    let rcodes = [("NOERROR", 0u64), ("FORMERR", 1), ("SERVFAIL", 2), ("NXDOMAIN", 3), ("NOTIMP", 4), ("REFUSED", 5)];
     for (name, code) in rcodes {
-        let sym = parse_expr(&format!("dns.rcode == \"{}\"", name.to_ascii_lowercase()))
-            .expect("symbolic rcode");
+        let sym = parse_expr(&format!("dns.rcode == \"{}\"", name.to_ascii_lowercase())).expect("symbolic rcode");
         let num = parse_expr(&format!("dns.rcode == {code}")).expect("numeric rcode");
         assert_eq!(sym, num);
     }
 
-    let sym_list =
-        parse_expr("dns.qtype in [\"TXT\", \"null\", \"Cname\"]").expect("symbolic list");
+    let sym_list = parse_expr("dns.qtype in [\"TXT\", \"null\", \"Cname\"]").expect("symbolic list");
     let num_list = parse_expr("dns.qtype in [16, 10, 5]").expect("numeric list");
     assert_eq!(sym_list, num_list);
 
     let mixed_list = parse_expr("dns.qtype in [\"TXT\", 65, \"any\"]").expect("mixed list");
-    assert_eq!(
-        mixed_list,
-        parse_expr("dns.qtype in [16, 65, 255]").expect("numeric mixed")
-    );
+    assert_eq!(mixed_list, parse_expr("dns.qtype in [16, 65, 255]").expect("numeric mixed"));
 
     let sym_policy = PolicyCompiler::compile(
         &[
-            rule(
-                "drop-dns-tunnel",
-                10,
-                "dns.qtype in [\"TXT\", \"NULL\", \"CNAME\"]",
-                RuleAction::Drop,
-            ),
-            rule(
-                "drop-nxdomain",
-                20,
-                "dns.rcode == \"NXDOMAIN\"",
-                RuleAction::Drop,
-            ),
+            rule("drop-dns-tunnel", 10, "dns.qtype in [\"TXT\", \"NULL\", \"CNAME\"]", RuleAction::Drop),
+            rule("drop-nxdomain", 20, "dns.rcode == \"NXDOMAIN\"", RuleAction::Drop),
         ],
         RuleAction::Allow,
     )
@@ -173,12 +139,7 @@ fn dns_symbolic_qtype_and_rcode_match_numeric_ir_and_eval() {
 
     let num_policy = PolicyCompiler::compile(
         &[
-            rule(
-                "drop-dns-tunnel",
-                10,
-                "dns.qtype in [16, 10, 5]",
-                RuleAction::Drop,
-            ),
+            rule("drop-dns-tunnel", 10, "dns.qtype in [16, 10, 5]", RuleAction::Drop),
             rule("drop-nxdomain", 20, "dns.rcode == 3", RuleAction::Drop),
         ],
         RuleAction::Allow,
@@ -187,10 +148,7 @@ fn dns_symbolic_qtype_and_rcode_match_numeric_ir_and_eval() {
 
     let meta = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [8, 8, 8, 8].into(), 50_000, 53, 17, 0);
     for (qtype, rcode) in [(1, 0), (16, 0), (10, 0), (5, 0), (28, 3), (1, 5)] {
-        let mut s_facts = DnsFacts {
-            dns_qtype: qtype,
-            dns_rcode: rcode,
-        };
+        let mut s_facts = DnsFacts { dns_qtype: qtype, dns_rcode: rcode };
         let mut n_facts = s_facts;
         let s_out = sym_policy.eval_lazy(&meta, &mut s_facts, FactMask::L3_L4, |m, _| m);
         let n_out = num_policy.eval_lazy(&meta, &mut n_facts, FactMask::L3_L4, |m, _| m);
@@ -202,15 +160,9 @@ fn dns_symbolic_qtype_and_rcode_match_numeric_ir_and_eval() {
 fn dns_unknown_symbols_and_invalid_uses_are_rejected() {
     let invalid_cases = [
         ("dns.qtype == \"BOGUS\"", ParseErrorKind::InvalidLiteral),
-        (
-            "dns.qtype in [\"TXT\", \"BOGUS\"]",
-            ParseErrorKind::InvalidLiteral,
-        ),
+        ("dns.qtype in [\"TXT\", \"BOGUS\"]", ParseErrorKind::InvalidLiteral),
         ("dns.rcode == \"BOGUS\"", ParseErrorKind::InvalidLiteral),
-        (
-            "dns.rcode in [\"NOERROR\", \"BOGUS\"]",
-            ParseErrorKind::InvalidLiteral,
-        ),
+        ("dns.rcode in [\"NOERROR\", \"BOGUS\"]", ParseErrorKind::InvalidLiteral),
         // Cross-namespace misuse must fail.
         ("dns.qtype == \"NXDOMAIN\"", ParseErrorKind::InvalidLiteral),
         ("dns.rcode == \"TXT\"", ParseErrorKind::InvalidLiteral),
@@ -220,20 +172,14 @@ fn dns_unknown_symbols_and_invalid_uses_are_rejected() {
         ("dns.qtype < \"TXT\"", ParseErrorKind::TypeMismatch),
         ("dns.qtype < \"DNSKEY\"", ParseErrorKind::TypeMismatch),
         ("dns.rcode >= \"NXDOMAIN\"", ParseErrorKind::TypeMismatch),
-        (
-            "dns.qtype == \"DNSKEY_BAD\"",
-            ParseErrorKind::InvalidLiteral,
-        ),
+        ("dns.qtype == \"DNSKEY_BAD\"", ParseErrorKind::InvalidLiteral),
         // Non-DNS u64 fields must continue rejecting strings.
         ("dst.port == \"HTTPS\"", ParseErrorKind::TypeMismatch),
     ];
 
     for (expr, expected_kind) in invalid_cases {
         let err = parse_expr(expr).expect_err(&format!("expected error for {expr}"));
-        assert_eq!(
-            err.kind, expected_kind,
-            "wrong error kind for {expr}: {err}"
-        );
+        assert_eq!(err.kind, expected_kind, "wrong error kind for {expr}: {err}");
     }
 }
 
@@ -242,12 +188,7 @@ fn dns_unknown_symbols_and_invalid_uses_are_rejected() {
 // ---------------------------------------------------------------------------
 
 fn sample_rules() -> Vec<RuleSpec> {
-    let mut r0 = rule(
-        "block-dns-exfil",
-        10,
-        "dst.port == 53 && dns.qtype in [\"TXT\", \"NULL\"]",
-        RuleAction::Drop,
-    );
+    let mut r0 = rule("block-dns-exfil", 10, "dst.port == 53 && dns.qtype in [\"TXT\", \"NULL\"]", RuleAction::Drop);
     r0.src_cidrs = vec!["10.0.0.0/8".to_string(), "192.168.0.0/16".to_string()];
     r0.dst_cidrs = vec!["0.0.0.0/0".to_string()];
     r0.ip_protos = vec![17];
@@ -255,19 +196,11 @@ fn sample_rules() -> Vec<RuleSpec> {
 
     let mut r1 = rule("shadow-ech", 20, "tls.has_ech", RuleAction::ShadowLog);
     r1.mode = RuleMode::Shadow;
-    r1.dst_ports = vec![
-        PortRange::single(443),
-        PortRange::new(8443, 8445).expect("valid range"),
-    ];
+    r1.dst_ports = vec![PortRange::single(443), PortRange::new(8443, 8445).expect("valid range")];
     r1.max_packets = 8;
     r1.max_bytes = 4096;
 
-    let mut r2 = rule(
-        "allow-ipv6-corp",
-        30,
-        "tls.sni == \"corp.example.com\"",
-        RuleAction::Allow,
-    );
+    let mut r2 = rule("allow-ipv6-corp", 30, "tls.sni == \"corp.example.com\"", RuleAction::Allow);
     r2.src_cidrs = vec!["2001:db8::/32".to_string()];
     r2.ip_protos = vec![6];
 
@@ -281,10 +214,7 @@ fn lkg_roundtrip_and_atomic_file_persistence() {
     let encoded_b = encode_lkg("v42-2026-12-30", RuleAction::Allow, &rules).unwrap();
     assert_eq!(encoded_a, encoded_b, "encoding must be deterministic");
     assert_eq!(&encoded_a[..8], RULES_V1_MAGIC);
-    assert_eq!(
-        u32::from_le_bytes(encoded_a[8..12].try_into().unwrap()),
-        RULES_V1_VERSION
-    );
+    assert_eq!(u32::from_le_bytes(encoded_a[8..12].try_into().unwrap()), RULES_V1_VERSION);
 
     let decoded = decode_lkg(&encoded_a).expect("valid LKG decodes");
     assert_eq!(decoded.version, "v42-2026-12-30");
@@ -307,19 +237,12 @@ fn lkg_roundtrip_and_atomic_file_persistence() {
     assert_eq!(loaded_v2.default_action, RuleAction::Allow);
     assert_eq!(loaded_v2.rules, rules);
 
-    let entries: Vec<_> = fs::read_dir(&dir)
-        .expect("read temp dir")
-        .map(|e| e.expect("entry").file_name())
-        .collect();
-    assert_eq!(
-        entries.len(),
-        1,
-        "temp sibling must be renamed/cleaned: {entries:?}"
-    );
+    let entries: Vec<_> = fs::read_dir(&dir).expect("read temp dir").map(|e| e.expect("entry").file_name()).collect();
+    assert_eq!(entries.len(), 1, "temp sibling must be renamed/cleaned: {entries:?}");
 
     // Recompiling decoded rules produces a working snapshot.
-    let recompiled = PolicyCompiler::compile(&loaded_v2.rules, loaded_v2.default_action)
-        .expect("decoded LKG rules recompile");
+    let recompiled =
+        PolicyCompiler::compile(&loaded_v2.rules, loaded_v2.default_action).expect("decoded LKG rules recompile");
     assert_eq!(recompiled.rule_count(), rules.len());
 
     // Corrupted file on disk must be rejected by load_lkg_file.
@@ -327,10 +250,7 @@ fn lkg_roundtrip_and_atomic_file_persistence() {
     let mid = disk_bytes.len() / 2;
     disk_bytes[mid] ^= 0x01;
     fs::write(&path, &disk_bytes).expect("write corrupted file");
-    assert!(matches!(
-        load_lkg_file(&path),
-        Err(LkgError::ChecksumMismatch { .. })
-    ));
+    assert!(matches!(load_lkg_file(&path), Err(LkgError::ChecksumMismatch { .. })));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -339,10 +259,7 @@ fn lkg_roundtrip_and_atomic_file_persistence() {
 fn fnv1a_vectors_match_thunderwall_dpi() {
     assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
     assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
-    assert_eq!(
-        fnv1a_64_ascii_lower(b"Example.COM"),
-        fnv1a_64(b"example.com")
-    );
+    assert_eq!(fnv1a_64_ascii_lower(b"Example.COM"), fnv1a_64(b"example.com"));
     assert_ne!(fnv1a_64(b"Example.COM"), fnv1a_64(b"example.com"));
 }
 
@@ -356,10 +273,7 @@ fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_count
         for bit in 0..8 {
             let mut corrupted = encoded.clone();
             corrupted[byte_idx] ^= 1 << bit;
-            assert!(
-                decode_lkg(&corrupted).is_err(),
-                "1-bit flip at byte {byte_idx} bit {bit} was accepted"
-            );
+            assert!(decode_lkg(&corrupted).is_err(), "1-bit flip at byte {byte_idx} bit {bit} was accepted");
         }
     }
 
@@ -370,27 +284,18 @@ fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_count
 
     let mut bad_ver = encoded.clone();
     bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
-    assert!(matches!(
-        decode_lkg(&bad_ver),
-        Err(LkgError::UnsupportedVersion(99))
-    ));
+    assert!(matches!(decode_lkg(&bad_ver), Err(LkgError::UnsupportedVersion(99))));
 
     // Flipping a bit in body and checksum specifically yields ChecksumMismatch.
     let mut bad_body = encoded.clone();
     let body_mid = encoded.len() / 2;
     bad_body[body_mid] ^= 0x04;
-    assert!(matches!(
-        decode_lkg(&bad_body),
-        Err(LkgError::ChecksumMismatch { .. })
-    ));
+    assert!(matches!(decode_lkg(&bad_body), Err(LkgError::ChecksumMismatch { .. })));
 
     let mut bad_csum = encoded.clone();
     let last = bad_csum.len() - 1;
     bad_csum[last] ^= 0x80;
-    assert!(matches!(
-        decode_lkg(&bad_csum),
-        Err(LkgError::ChecksumMismatch { .. })
-    ));
+    assert!(matches!(decode_lkg(&bad_csum), Err(LkgError::ChecksumMismatch { .. })));
 
     // Every truncation length must fail.
     for cut in [0, 1, 8, 24, 31, encoded.len() - 8, encoded.len() - 1] {
@@ -403,10 +308,7 @@ fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_count
     // Trailing garbage byte must fail.
     let mut trailing = encoded.clone();
     trailing.push(0x00);
-    assert!(matches!(
-        decode_lkg(&trailing),
-        Err(LkgError::LengthMismatch { .. })
-    ));
+    assert!(matches!(decode_lkg(&trailing), Err(LkgError::LengthMismatch { .. })));
 
     // Crafted oversized rule_count WITH a valid checksum must fail with LimitExceeded.
     let mut crafted = Vec::new();
@@ -419,10 +321,7 @@ fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_count
     crafted.extend_from_slice(&0u32.to_le_bytes()); // empty version
     let csum = fnv1a_64(&crafted);
     crafted.extend_from_slice(&csum.to_le_bytes());
-    assert!(matches!(
-        decode_lkg(&crafted),
-        Err(LkgError::LimitExceeded(_))
-    ));
+    assert!(matches!(decode_lkg(&crafted), Err(LkgError::LimitExceeded(_))));
 
     // Crafted non-zero reserved bytes WITH valid checksum must fail.
     let mut reserved_bad = encode_lkg("v1", RuleAction::Allow, &[]).unwrap();
@@ -430,10 +329,7 @@ fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_count
     reserved_bad[17] = 1;
     let new_csum = fnv1a_64(&reserved_bad[..end_without_csum]);
     reserved_bad[end_without_csum..].copy_from_slice(&new_csum.to_le_bytes());
-    assert!(matches!(
-        decode_lkg(&reserved_bad),
-        Err(LkgError::InvalidFormat(_))
-    ));
+    assert!(matches!(decode_lkg(&reserved_bad), Err(LkgError::InvalidFormat(_))));
 
     // Crafted oversized version string length WITH valid checksum must fail with LimitExceeded.
     let mut big_str = Vec::new();
@@ -446,10 +342,7 @@ fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_count
     big_str.extend_from_slice(&1_000_000u32.to_le_bytes()); // version len > MAX_LKG_STRING_BYTES
     let big_csum = fnv1a_64(&big_str);
     big_str.extend_from_slice(&big_csum.to_le_bytes());
-    assert!(matches!(
-        decode_lkg(&big_str),
-        Err(LkgError::LimitExceeded(_))
-    ));
+    assert!(matches!(decode_lkg(&big_str), Err(LkgError::LimitExceeded(_))));
 }
 
 // ---------------------------------------------------------------------------
@@ -462,66 +355,21 @@ fn compile_eviction_matrix_policy() -> thunderwall_policy::PolicySnapshot {
     cidr_rule.ip_protos = vec![6];
     cidr_rule.dst_ports = vec![PortRange::single(8443)];
 
-    let mut shadow_drop = rule(
-        "shadow-ignore",
-        1,
-        "tls.sni == \"shadowed.example.com\"",
-        RuleAction::Drop,
-    );
+    let mut shadow_drop = rule("shadow-ignore", 1, "tls.sni == \"shadowed.example.com\"", RuleAction::Drop);
     shadow_drop.mode = RuleMode::Shadow;
 
     PolicyCompiler::compile(
         &[
             shadow_drop,
-            rule(
-                "drop-exact-sni",
-                10,
-                "tls.sni == \"BAD.Example.COM\"",
-                RuleAction::Drop,
-            ),
-            rule(
-                "drop-wildcard-evil",
-                20,
-                "tls.sni.endsWith(\".EVIL.COM\")",
-                RuleAction::Drop,
-            ),
-            rule(
-                "drop-ja4",
-                30,
-                "tls.ja4 == \"T13D1516H2_8DAFAF615277_E5627EFA2AB1\"",
-                RuleAction::Drop,
-            ),
+            rule("drop-exact-sni", 10, "tls.sni == \"BAD.Example.COM\"", RuleAction::Drop),
+            rule("drop-wildcard-evil", 20, "tls.sni.endsWith(\".EVIL.COM\")", RuleAction::Drop),
+            rule("drop-ja4", 30, "tls.ja4 == \"T13D1516H2_8DAFAF615277_E5627EFA2AB1\"", RuleAction::Drop),
             cidr_rule,
-            rule(
-                "drop-etld1",
-                50,
-                "tls.etld1 == \"tracker.co.uk\"",
-                RuleAction::Drop,
-            ),
-            rule(
-                "drop-contains-ignored",
-                60,
-                "tls.sni.contains(\"evil\")",
-                RuleAction::Drop,
-            ),
-            rule(
-                "drop-sub-wildcard-ignored",
-                70,
-                "tls.sni.endsWith(\".sub.nested.com\")",
-                RuleAction::Drop,
-            ),
-            rule(
-                "drop-no-dot-suffix-ignored",
-                80,
-                "tls.sni.endsWith(\"notevil.net\")",
-                RuleAction::Drop,
-            ),
-            rule(
-                "drop-public-suffix-ignored",
-                90,
-                "tls.sni.endsWith(\".co.uk\")",
-                RuleAction::Drop,
-            ),
+            rule("drop-etld1", 50, "tls.etld1 == \"tracker.co.uk\"", RuleAction::Drop),
+            rule("drop-contains-ignored", 60, "tls.sni.contains(\"evil\")", RuleAction::Drop),
+            rule("drop-sub-wildcard-ignored", 70, "tls.sni.endsWith(\".sub.nested.com\")", RuleAction::Drop),
+            rule("drop-no-dot-suffix-ignored", 80, "tls.sni.endsWith(\"notevil.net\")", RuleAction::Drop),
+            rule("drop-public-suffix-ignored", 90, "tls.sni.endsWith(\".co.uk\")", RuleAction::Drop),
         ],
         RuleAction::Allow,
     )
@@ -537,47 +385,19 @@ fn evict_matches_exact_sni_wildcard_etld1_ja4_and_l3_l4_case_insensitively() {
     assert_eq!(policy.eviction_index().eligible_drop_count(), 5);
 
     // Shadow rule must NOT evict.
-    let shadowed_fp = fp_v4(
-        [93, 184, 216, 34].into(),
-        6,
-        443,
-        Some("shadowed.example.com"),
-        Some("example.com"),
-        None,
-    );
+    let shadowed_fp = fp_v4([93, 184, 216, 34].into(), 6, 443, Some("shadowed.example.com"), Some("example.com"), None);
     assert_eq!(policy.should_evict_established(&shadowed_fp), None);
 
     // Exact SNI match (case-insensitive).
-    let exact_fp = fp_v4(
-        [93, 184, 216, 34].into(),
-        6,
-        443,
-        Some("bad.example.com"),
-        Some("example.com"),
-        None,
-    );
+    let exact_fp = fp_v4([93, 184, 216, 34].into(), 6, 443, Some("bad.example.com"), Some("example.com"), None);
     assert_eq!(policy.should_evict_established(&exact_fp), Some(1));
 
     // Wildcard `.EVIL.COM` matches `rand123.evil.com` via etld1_hash.
-    let wild_fp = fp_v4(
-        [203, 0, 113, 10].into(),
-        6,
-        443,
-        Some("rand123.evil.com"),
-        Some("evil.com"),
-        None,
-    );
+    let wild_fp = fp_v4([203, 0, 113, 10].into(), 6, 443, Some("rand123.evil.com"), Some("evil.com"), None);
     assert_eq!(policy.should_evict_established(&wild_fp), Some(2));
 
     // Bare apex `evil.com` does NOT match `.evil.com`.
-    let apex_fp = fp_v4(
-        [203, 0, 113, 10].into(),
-        6,
-        443,
-        Some("evil.com"),
-        Some("evil.com"),
-        None,
-    );
+    let apex_fp = fp_v4([203, 0, 113, 10].into(), 6, 443, Some("evil.com"), Some("evil.com"), None);
     assert_eq!(policy.should_evict_established(&apex_fp), None);
 
     // Exact JA4 match (case-insensitive).
@@ -598,14 +418,7 @@ fn evict_matches_exact_sni_wildcard_etld1_ja4_and_l3_l4_case_insensitively() {
     assert_eq!(policy.should_evict_established(&cidr_wrong_port), None);
 
     // Two-part public suffix `tls.etld1 == "tracker.co.uk"`.
-    let etld_fp = fp_v4(
-        [203, 0, 113, 30].into(),
-        6,
-        443,
-        Some("cdn.tracker.co.uk"),
-        Some("tracker.co.uk"),
-        None,
-    );
+    let etld_fp = fp_v4([203, 0, 113, 30].into(), 6, 443, Some("cdn.tracker.co.uk"), Some("tracker.co.uk"), None);
     assert_eq!(policy.should_evict_established(&etld_fp), Some(5));
 
     // Unrelated domain, substring-only, sub-wildcard, no-dot suffix, and bare public suffix do NOT evict.
@@ -616,19 +429,8 @@ fn evict_matches_exact_sni_wildcard_etld1_ja4_and_l3_l4_case_insensitively() {
         ("foo.notevil.net", "notevil.net"),
         ("benign.co.uk", "benign.co.uk"),
     ] {
-        let fp = fp_v4(
-            [203, 0, 113, 99].into(),
-            6,
-            443,
-            Some(sni),
-            Some(etld1),
-            None,
-        );
-        assert_eq!(
-            policy.should_evict_established(&fp),
-            None,
-            "unexpected eviction for sni={sni}"
-        );
+        let fp = fp_v4([203, 0, 113, 99].into(), 6, 443, Some(sni), Some(etld1), None);
+        assert_eq!(policy.should_evict_established(&fp), None, "unexpected eviction for sni={sni}");
     }
 }
 
@@ -636,19 +438,9 @@ fn compile_precedence_policy() -> thunderwall_policy::PolicySnapshot {
     PolicyCompiler::compile(
         &[
             // Higher-priority Allow rule for a trusted subdomain under .evil.com.
-            rule(
-                "allow-trusted-evil",
-                10,
-                "tls.sni == \"trusted.evil.com\"",
-                RuleAction::Allow,
-            ),
+            rule("allow-trusted-evil", 10, "tls.sni == \"trusted.evil.com\"", RuleAction::Allow),
             // Un-evaluable Allow rule (plaintext HTTP substring) must NOT disable eviction.
-            rule(
-                "allow-http-health",
-                15,
-                "http.uri.contains(\"/health\")",
-                RuleAction::Allow,
-            ),
+            rule("allow-http-health", 15, "http.uri.contains(\"/health\")", RuleAction::Allow),
             // Partial conjunction with un-evaluable leaf must NOT falsely evict.
             rule(
                 "drop-partial-conjunction",
@@ -657,12 +449,7 @@ fn compile_precedence_policy() -> thunderwall_policy::PolicySnapshot {
                 RuleAction::Drop,
             ),
             // Broad wildcard drop rule.
-            rule(
-                "drop-evil-wildcard",
-                20,
-                "tls.sni.endsWith(\".evil.com\")",
-                RuleAction::Drop,
-            ),
+            rule("drop-evil-wildcard", 20, "tls.sni.endsWith(\".evil.com\")", RuleAction::Drop),
             // Disjunction where one branch IS fingerprint-evaluable still evicts.
             rule(
                 "drop-or-branch",
@@ -672,12 +459,7 @@ fn compile_precedence_policy() -> thunderwall_policy::PolicySnapshot {
             ),
             // Negation rule must NOT evict flows with absent (0) sni_hash; scope to port 8443
             // so it does not shadow the wildcard rule on port 443.
-            rule(
-                "drop-not-good",
-                40,
-                "dst.port == 8443 && !(tls.sni == \"good.example.net\")",
-                RuleAction::Drop,
-            ),
+            rule("drop-not-good", 40, "dst.port == 8443 && !(tls.sni == \"good.example.net\")", RuleAction::Drop),
         ],
         RuleAction::Allow,
     )
@@ -688,67 +470,25 @@ fn compile_precedence_policy() -> thunderwall_policy::PolicySnapshot {
 fn evict_respects_higher_priority_allow_and_three_valued_logic() {
     let policy = compile_precedence_policy();
 
-    let trusted = fp_v4(
-        [1, 1, 1, 1].into(),
-        6,
-        443,
-        Some("trusted.evil.com"),
-        Some("evil.com"),
-        None,
-    );
+    let trusted = fp_v4([1, 1, 1, 1].into(), 6, 443, Some("trusted.evil.com"), Some("evil.com"), None);
     assert_eq!(policy.should_evict_established(&trusted), None);
 
-    let untrusted = fp_v4(
-        [1, 1, 1, 1].into(),
-        6,
-        443,
-        Some("dga99.evil.com"),
-        Some("evil.com"),
-        None,
-    );
+    let untrusted = fp_v4([1, 1, 1, 1].into(), 6, 443, Some("dga99.evil.com"), Some("evil.com"), None);
     assert_eq!(policy.should_evict_established(&untrusted), Some(3));
 
-    let partial = fp_v4(
-        [1, 1, 1, 1].into(),
-        6,
-        443,
-        Some("safe.partial.org"),
-        Some("partial.org"),
-        None,
-    );
+    let partial = fp_v4([1, 1, 1, 1].into(), 6, 443, Some("safe.partial.org"), Some("partial.org"), None);
     assert_eq!(policy.should_evict_established(&partial), None);
 
-    let or_hit = fp_v4(
-        [1, 1, 1, 1].into(),
-        6,
-        443,
-        Some("c2.example.org"),
-        Some("example.org"),
-        None,
-    );
+    let or_hit = fp_v4([1, 1, 1, 1].into(), 6, 443, Some("c2.example.org"), Some("example.org"), None);
     assert_eq!(policy.should_evict_established(&or_hit), Some(4));
 
     let no_sni = fp_v4([1, 1, 1, 1].into(), 6, 8443, None, None, None);
     assert_eq!(policy.should_evict_established(&no_sni), None);
 
-    let good_sni = fp_v4(
-        [1, 1, 1, 1].into(),
-        6,
-        8443,
-        Some("good.example.net"),
-        Some("example.net"),
-        None,
-    );
+    let good_sni = fp_v4([1, 1, 1, 1].into(), 6, 8443, Some("good.example.net"), Some("example.net"), None);
     assert_eq!(policy.should_evict_established(&good_sni), None);
 
-    let other_sni = fp_v4(
-        [1, 1, 1, 1].into(),
-        6,
-        8443,
-        Some("other.example.net"),
-        Some("example.net"),
-        None,
-    );
+    let other_sni = fp_v4([1, 1, 1, 1].into(), 6, 8443, Some("other.example.net"), Some("example.net"), None);
     assert_eq!(policy.should_evict_established(&other_sni), Some(5));
 }
 
@@ -761,30 +501,13 @@ fn evict_long_and_chain_keeps_constant_stack() {
     parts.push("tls.sni == \"target.example.com\"".to_string());
     let expr = parts.join(" && ");
 
-    let policy = PolicyCompiler::compile(
-        &[rule("long-and", 1, &expr, RuleAction::Drop)],
-        RuleAction::Allow,
-    )
-    .expect("long and chain compiles");
+    let policy = PolicyCompiler::compile(&[rule("long-and", 1, &expr, RuleAction::Drop)], RuleAction::Allow)
+        .expect("long and chain compiles");
 
-    let hit = fp_v4(
-        [1, 1, 1, 1].into(),
-        6,
-        443,
-        Some("target.example.com"),
-        Some("example.com"),
-        None,
-    );
+    let hit = fp_v4([1, 1, 1, 1].into(), 6, 443, Some("target.example.com"), Some("example.com"), None);
     assert_eq!(policy.should_evict_established(&hit), Some(0));
 
-    let miss_port = fp_v4(
-        [1, 1, 1, 1].into(),
-        6,
-        10_050,
-        Some("target.example.com"),
-        Some("example.com"),
-        None,
-    );
+    let miss_port = fp_v4([1, 1, 1, 1].into(), 6, 10_050, Some("target.example.com"), Some("example.com"), None);
     assert_eq!(policy.should_evict_established(&miss_port), None);
 }
 
@@ -812,44 +535,15 @@ fn scaling_50_vs_2000_rules_checks_candidates_and_eviction_timing() {
     let snap_50 = build_policy(50);
     let snap_2000 = build_policy(2000);
 
-    let meta = PacketMeta::from_ipv4(
-        [10, 0, 0, 5].into(),
-        [10, 0, 42, 7].into(),
-        51_000,
-        443,
-        6,
-        0,
-    );
-    let fp_miss = fp_v4(
-        [10, 0, 42, 7].into(),
-        6,
-        443,
-        Some("clean.example.org"),
-        Some("example.org"),
-        None,
-    );
-    let fp_hit_2000 = fp_v4(
-        [10, 7, 249, 7].into(),
-        6,
-        443,
-        Some("bad-1999.example.com"),
-        Some("example.com"),
-        None,
-    );
+    let meta = PacketMeta::from_ipv4([10, 0, 0, 5].into(), [10, 0, 42, 7].into(), 51_000, 443, 6, 0);
+    let fp_miss = fp_v4([10, 0, 42, 7].into(), 6, 443, Some("clean.example.org"), Some("example.org"), None);
+    let fp_hit_2000 = fp_v4([10, 7, 249, 7].into(), 6, 443, Some("bad-1999.example.com"), Some("example.com"), None);
 
     let mut facts = DnsFacts::default();
     let out_50 = snap_50.eval_lazy(&meta, &mut facts, FactMask::L3_L4, |m, _| m);
     let out_2000 = snap_2000.eval_lazy(&meta, &mut facts, FactMask::L3_L4, |m, _| m);
-    assert!(
-        out_50.candidates_checked <= 2,
-        "50-rule candidates_checked={}",
-        out_50.candidates_checked
-    );
-    assert!(
-        out_2000.candidates_checked <= 2,
-        "2000-rule candidates_checked={}",
-        out_2000.candidates_checked
-    );
+    assert!(out_50.candidates_checked <= 2, "50-rule candidates_checked={}", out_50.candidates_checked);
+    assert!(out_2000.candidates_checked <= 2, "2000-rule candidates_checked={}", out_2000.candidates_checked);
 
     let iters = 10_000u32;
     let t0 = Instant::now();

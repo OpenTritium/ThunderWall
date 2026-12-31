@@ -37,9 +37,7 @@ impl DataSetPatch {
 
     pub const fn kind(&self) -> DataSetKind {
         match &self.payload {
-            DataSetPatchPayload::Stage0(Stage0Patch::IpTagV4 { .. }) => {
-                DataSetKind::DATA_SET_KIND_ENTITY_TAG
-            }
+            DataSetPatchPayload::Stage0(Stage0Patch::IpTagV4 { .. }) => DataSetKind::DATA_SET_KIND_ENTITY_TAG,
             DataSetPatchPayload::Stage0(_) => DataSetKind::DATA_SET_KIND_CIDR,
             DataSetPatchPayload::Live(change) => match change.kind() {
                 LiveDataSetKind::Domain => DataSetKind::DATA_SET_KIND_DOMAIN,
@@ -54,11 +52,7 @@ impl TryFrom<DataSetDelta> for DataSetPatch {
 
     fn try_from(req: DataSetDelta) -> Result<Self, Self::Error> {
         let invalid = |err: String| HookError::new(HookErrorCode::InvalidArgument, err);
-        let mode = if req.replace_all {
-            PatchMode::Replace
-        } else {
-            PatchMode::Merge
-        };
+        let mode = if req.replace_all { PatchMode::Replace } else { PatchMode::Merge };
         let evict_existing = req.evict_existing;
         let kind = match req.kind {
             EnumValue::Known(DataSetKind::DATA_SET_KIND_UNSPECIFIED) => {
@@ -71,25 +65,18 @@ impl TryFrom<DataSetDelta> for DataSetPatch {
         };
 
         let id = req.set_id.as_str();
-        if !matches!(id, "ip_tag_v4" | "stage0_bypass")
-            && req.upserts.iter().any(|entry| entry.tag_bits != 0)
-        {
-            return Err(invalid(format!(
-                "membership set {id:?} does not accept tag_bits"
-            )));
+        if !matches!(id, "ip_tag_v4" | "stage0_bypass") && req.upserts.iter().any(|entry| entry.tag_bits != 0) {
+            return Err(invalid(format!("membership set {id:?} does not accept tag_bits")));
         }
         let deletes = req.deletes.iter().map(String::as_str);
-        let tagged = req
-            .upserts
-            .iter()
-            .map(|entry| (entry.key.as_str(), entry.tag_bits));
+        let tagged = req.upserts.iter().map(|entry| (entry.key.as_str(), entry.tag_bits));
         let payload = match (id, kind) {
             ("ip_tag_v4", DataSetKind::DATA_SET_KIND_ENTITY_TAG) => {
                 DataSetPatchPayload::Stage0(Stage0Patch::ip_tags(tagged, deletes).map_err(invalid)?)
             }
-            ("stage0_deny", DataSetKind::DATA_SET_KIND_CIDR) => DataSetPatchPayload::Stage0(
-                Stage0Patch::deny(tagged.map(|(key, _)| key), deletes).map_err(invalid)?,
-            ),
+            ("stage0_deny", DataSetKind::DATA_SET_KIND_CIDR) => {
+                DataSetPatchPayload::Stage0(Stage0Patch::deny(tagged.map(|(key, _)| key), deletes).map_err(invalid)?)
+            }
             ("stage0_bypass", DataSetKind::DATA_SET_KIND_CIDR) => {
                 DataSetPatchPayload::Stage0(Stage0Patch::bypass(tagged, deletes).map_err(invalid)?)
             }
@@ -110,16 +97,10 @@ impl TryFrom<DataSetDelta> for DataSetPatch {
                 )
             }
             _ => {
-                return Err(invalid(format!(
-                    "unsupported dataset {id:?} for kind {kind:?}"
-                )));
+                return Err(invalid(format!("unsupported dataset {id:?} for kind {kind:?}")));
             }
         };
-        Ok(Self {
-            payload,
-            mode,
-            evict_existing,
-        })
+        Ok(Self { payload, mode, evict_existing })
     }
 }
 
@@ -136,29 +117,14 @@ impl ControlWriter {
         let (applied_upserts, applied_deletes, set_len) = match patch.payload {
             DataSetPatchPayload::Stage0(update) => {
                 let summary = update.apply(&mut self.stage0, patch.mode)?;
-                (
-                    summary.applied_upserts,
-                    summary.applied_deletes,
-                    summary.set_len,
-                )
+                (summary.applied_upserts, summary.applied_deletes, summary.set_len)
             }
             DataSetPatchPayload::Live(update) => {
-                let summary = self
-                    .live
-                    .apply_prepared(update, patch.mode == PatchMode::Replace)?;
-                (
-                    summary.applied_upserts,
-                    summary.applied_deletes,
-                    summary.set_len,
-                )
+                let summary = self.live.apply_prepared(update, patch.mode == PatchMode::Replace)?;
+                (summary.applied_upserts, summary.applied_deletes, summary.set_len)
             }
         };
-        Ok(PatchHookResult {
-            applied_upserts,
-            applied_deletes,
-            set_len: Some(set_len),
-            ..PatchHookResult::default()
-        })
+        Ok(PatchHookResult { applied_upserts, applied_deletes, set_len: Some(set_len), ..PatchHookResult::default() })
     }
 }
 
@@ -180,11 +146,7 @@ impl Stage0Maps for EmbeddedMaps {
         &mut self.bypass
     }
     // The embedded service has no GLOBAL_CFG kernel map.
-    fn set_active(
-        &mut self,
-        _flag: thunderwall_common::ConfigFlags,
-        _active: bool,
-    ) -> Result<(), String> {
+    fn set_active(&mut self, _flag: thunderwall_common::ConfigFlags, _active: bool) -> Result<(), String> {
         Ok(())
     }
 }

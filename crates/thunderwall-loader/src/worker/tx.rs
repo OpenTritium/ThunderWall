@@ -18,20 +18,12 @@ impl Completions {
     pub fn new(pool: &FramePool) -> Self {
         let mut receipts = Vec::with_capacity(pool.total_frames());
         receipts.resize_with(pool.total_frames(), || None);
-        Self {
-            shift: pool.chunk_size().get().trailing_zeros(),
-            receipts: receipts.into_boxed_slice(),
-        }
+        Self { shift: pool.chunk_size().get().trailing_zeros(), receipts: receipts.into_boxed_slice() }
     }
 
     /// Both sockets share a pool. Each outstanding UMEM chunk has exactly
     /// one owner, regardless of RX headroom or the order of completions.
-    pub fn record(
-        &mut self,
-        pipeline: &mut InspectionPipeline,
-        offload: &FlowOffload,
-        descriptors: &[XdpDesc],
-    ) {
+    pub fn record(&mut self, pipeline: &mut InspectionPipeline, offload: &FlowOffload, descriptors: &[XdpDesc]) {
         let Some(count) = NonZeroUsize::new(descriptors.len()) else {
             return;
         };
@@ -61,12 +53,7 @@ pub(super) struct TxBatch<'a> {
 
 impl<'a> TxBatch<'a> {
     pub fn new(pool: &'a mut FramePool) -> Self {
-        Self {
-            pool,
-            descriptors: [XdpDesc::default(); MAX_EGRESS_FRAGS],
-            count: 0,
-            failed: false,
-        }
+        Self { pool, descriptors: [XdpDesc::default(); MAX_EGRESS_FRAGS], count: 0, failed: false }
     }
 
     pub fn write(&mut self, write: impl FnOnce(ChunkBaseAddr) -> Option<XdpDesc>) {
@@ -110,11 +97,7 @@ mod tests {
     use thunderwall_io::umem::ChunkSize;
 
     fn descriptor(addr: ChunkBaseAddr) -> XdpDesc {
-        XdpDesc {
-            addr: addr.raw() + 256,
-            len: 80,
-            options: 0,
-        }
+        XdpDesc { addr: addr.raw() + 256, len: 80, options: 0 }
     }
 
     #[test]

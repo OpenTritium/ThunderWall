@@ -52,18 +52,9 @@ pub trait Stage0Maps {
 /// been masked. Only the adapter chooses the IPv4 or IPv6 kernel table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stage0Patch {
-    IpTagV4 {
-        upserts: Vec<(Ipv4Addr, NonZeroU32)>,
-        deletes: Vec<Ipv4Addr>,
-    },
-    Deny {
-        upserts: Vec<IpCidr>,
-        deletes: Vec<IpCidr>,
-    },
-    Bypass {
-        upserts: Vec<(IpCidr, NonZeroU32)>,
-        deletes: Vec<IpCidr>,
-    },
+    IpTagV4 { upserts: Vec<(Ipv4Addr, NonZeroU32)>, deletes: Vec<Ipv4Addr> },
+    Deny { upserts: Vec<IpCidr>, deletes: Vec<IpCidr> },
+    Bypass { upserts: Vec<(IpCidr, NonZeroU32)>, deletes: Vec<IpCidr> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,12 +83,10 @@ impl Stage0Patch {
     /// # Errors
     /// Rejects an invalid address or a tag outside the non-zero 32-bit range.
     pub fn ip_tags<'a>(
-        upserts: impl IntoIterator<Item = (&'a str, u64)>,
-        deletes: impl IntoIterator<Item = &'a str>,
+        upserts: impl IntoIterator<Item = (&'a str, u64)>, deletes: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, String> {
         fn parse(raw: &str) -> Result<Ipv4Addr, String> {
-            raw.parse::<Ipv4Addr>()
-                .map_err(|err| format!("invalid IPv4 address {raw:?}: {err}"))
+            raw.parse::<Ipv4Addr>().map_err(|err| format!("invalid IPv4 address {raw:?}: {err}"))
         }
         Ok(Self::IpTagV4 {
             upserts: upserts
@@ -111,8 +100,7 @@ impl Stage0Patch {
     /// # Errors
     /// Rejects invalid prefixes before any writes.
     pub fn deny<'a>(
-        upserts: impl IntoIterator<Item = &'a str>,
-        deletes: impl IntoIterator<Item = &'a str>,
+        upserts: impl IntoIterator<Item = &'a str>, deletes: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, String> {
         Ok(Self::Deny {
             upserts: upserts.into_iter().map(cidr).collect::<Result<_, _>>()?,
@@ -123,8 +111,7 @@ impl Stage0Patch {
     /// # Errors
     /// Rejects an invalid prefix or a group mask outside the non-zero 32-bit range.
     pub fn bypass<'a>(
-        upserts: impl IntoIterator<Item = (&'a str, u64)>,
-        deletes: impl IntoIterator<Item = &'a str>,
+        upserts: impl IntoIterator<Item = (&'a str, u64)>, deletes: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, String> {
         Ok(Self::Bypass {
             upserts: upserts
@@ -139,23 +126,16 @@ impl Stage0Patch {
     /// # Errors
     /// Each map operation is independent. On partial failure reapply the
     /// patch to finish the writes and synchronize the relevant active bit.
-    pub fn apply(
-        &self,
-        maps: &mut impl Stage0Maps,
-        mode: PatchMode,
-    ) -> Result<DeltaSummary, String> {
+    pub fn apply(&self, maps: &mut impl Stage0Maps, mode: PatchMode) -> Result<DeltaSummary, String> {
         match self {
             Self::IpTagV4 { upserts, deletes } => {
                 let summary = execute(maps.ip_tags(), mode, upserts.iter().copied(), deletes)?;
                 maps.set_active(ConfigFlags::IP_TAG_ACTIVE, summary.set_len != 0)?;
                 Ok(summary)
             }
-            Self::Deny { upserts, deletes } => execute(
-                maps.deny(),
-                mode,
-                upserts.iter().map(|&key| (key, NonZeroU32::MIN)),
-                deletes,
-            ),
+            Self::Deny { upserts, deletes } => {
+                execute(maps.deny(), mode, upserts.iter().map(|&key| (key, NonZeroU32::MIN)), deletes)
+            }
             Self::Bypass { upserts, deletes } => {
                 let summary = execute(maps.bypass(), mode, upserts.iter().copied(), deletes)?;
                 maps.set_active(ConfigFlags::STAGE0_BYPASS_ACTIVE, summary.set_len != 0)?;
@@ -177,11 +157,7 @@ impl Stage0Patch {
             }
             Self::Deny { upserts, deletes } => {
                 let removed: HashSet<_> = deletes.iter().copied().collect();
-                upserts
-                    .iter()
-                    .copied()
-                    .filter(|net| !removed.contains(net))
-                    .collect()
+                upserts.iter().copied().filter(|net| !removed.contains(net)).collect()
             }
             Self::Bypass { .. } => Vec::new(),
         }
@@ -192,12 +168,7 @@ fn checked_mask(key: &str, value: u64) -> Result<NonZeroU32, String> {
     u32::try_from(value)
         .ok()
         .and_then(NonZeroU32::new)
-        .ok_or_else(|| {
-            format!(
-                "invalid tag_bits {value} for {key:?}, expected 1..={}",
-                u32::MAX
-            )
-        })
+        .ok_or_else(|| format!("invalid tag_bits {value} for {key:?}, expected 1..={}", u32::MAX))
 }
 
 fn cidr(raw: &str) -> Result<IpCidr, String> {
@@ -205,9 +176,7 @@ fn cidr(raw: &str) -> Result<IpCidr, String> {
 }
 
 fn execute<K: Copy + Eq + Hash>(
-    map: &mut impl Stage0Map<K>,
-    mode: PatchMode,
-    upserts: impl ExactSizeIterator<Item = (K, NonZeroU32)>,
+    map: &mut impl Stage0Map<K>, mode: PatchMode, upserts: impl ExactSizeIterator<Item = (K, NonZeroU32)>,
     deletes: &[K],
 ) -> Result<DeltaSummary, String> {
     let applied_upserts = u32::try_from(upserts.len()).unwrap_or(u32::MAX);
@@ -229,9 +198,5 @@ fn execute<K: Copy + Eq + Hash>(
             applied_deletes = applied_deletes.saturating_add(u32::from(map.delete(key)?));
         }
     }
-    Ok(DeltaSummary {
-        applied_upserts,
-        applied_deletes,
-        set_len: map.keys().len(),
-    })
+    Ok(DeltaSummary { applied_upserts, applied_deletes, set_len: map.keys().len() })
 }

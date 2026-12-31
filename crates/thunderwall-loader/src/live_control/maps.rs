@@ -8,13 +8,9 @@ use aya::Ebpf;
 use aya::maps::lpm_trie::Key as LpmKey;
 use aya::maps::{Array, HashMap, LpmTrie, MapData, MapError, PerCpuHashMap};
 use thunderwall_api::{OverrideTarget, Stage0Map, Stage0Maps};
-use thunderwall_common::{
-    BlockFlowVal, ConfigFlags, IpCidr, Ipv4Cidr, Ipv6Cidr, OverrideMask, PinnedMap,
-};
+use thunderwall_common::{BlockFlowVal, ConfigFlags, IpCidr, Ipv4Cidr, Ipv6Cidr, OverrideMask, PinnedMap};
 
-use crate::control_bridge::{
-    OverrideOps, OverrideTracker, PodBlock, PodFlowStats, PodGlobalCfg, PodKey,
-};
+use crate::control_bridge::{OverrideOps, OverrideTracker, PodBlock, PodFlowStats, PodGlobalCfg, PodKey};
 
 fn is_enoent(err: &MapError) -> bool {
     matches!(
@@ -42,9 +38,7 @@ pub struct LiveControlMaps {
 }
 
 /// Returns a mutable reference to the owned per-CPU flow stats map.
-pub fn flow_stats_mut(
-    maps: &mut LiveControlMaps,
-) -> &mut PerCpuHashMap<MapData, PodKey, PodFlowStats> {
+pub fn flow_stats_mut(maps: &mut LiveControlMaps) -> &mut PerCpuHashMap<MapData, PodKey, PodFlowStats> {
     &mut maps.flow_stats
 }
 
@@ -66,53 +60,21 @@ impl LiveControlMaps {
     /// Returns an error if any required map is missing, has an unexpected map type, or cannot be
     /// iterated for rehydration.
     pub fn take_from(bpf: &mut Ebpf) -> Result<Self, Box<dyn std::error::Error>> {
-        let ip_tag_v4: HashMap<MapData, [u8; 4], u32> = HashMap::try_from(
-            crate::map_pin::take_required_map(bpf, PinnedMap::IP_TAG_V4_MAP)?,
-        )?;
-        let keys = ip_tag_v4
-            .keys()
-            .map(|ip| ip.map(Ipv4Addr::from))
-            .collect::<Result<_, _>>()?;
+        let ip_tag_v4: HashMap<MapData, [u8; 4], u32> =
+            HashMap::try_from(crate::map_pin::take_required_map(bpf, PinnedMap::IP_TAG_V4_MAP)?)?;
+        let keys = ip_tag_v4.keys().map(|ip| ip.map(Ipv4Addr::from)).collect::<Result<_, _>>()?;
 
         Ok(Self {
-            global_cfg: Array::try_from(crate::map_pin::take_required_map(
-                bpf,
-                PinnedMap::GLOBAL_CFG,
-            )?)?,
-            override_flow: HashMap::try_from(crate::map_pin::take_required_map(
-                bpf,
-                PinnedMap::OVERRIDE_FLOW_MAP,
-            )?)?,
-            override_ipv4: HashMap::try_from(crate::map_pin::take_required_map(
-                bpf,
-                PinnedMap::OVERRIDE_IPV4_MAP,
-            )?)?,
-            override_ipv6: HashMap::try_from(crate::map_pin::take_required_map(
-                bpf,
-                PinnedMap::OVERRIDE_IPV6_MAP,
-            )?)?,
-            override_cidr_v4: LpmTrie::try_from(crate::map_pin::take_required_map(
-                bpf,
-                PinnedMap::OVERRIDE_CIDR_V4,
-            )?)?,
-            override_cidr_v6: LpmTrie::try_from(crate::map_pin::take_required_map(
-                bpf,
-                PinnedMap::OVERRIDE_CIDR_V6,
-            )?)?,
-            tags: IpTagMap {
-                map: ip_tag_v4,
-                keys,
-            },
+            global_cfg: Array::try_from(crate::map_pin::take_required_map(bpf, PinnedMap::GLOBAL_CFG)?)?,
+            override_flow: HashMap::try_from(crate::map_pin::take_required_map(bpf, PinnedMap::OVERRIDE_FLOW_MAP)?)?,
+            override_ipv4: HashMap::try_from(crate::map_pin::take_required_map(bpf, PinnedMap::OVERRIDE_IPV4_MAP)?)?,
+            override_ipv6: HashMap::try_from(crate::map_pin::take_required_map(bpf, PinnedMap::OVERRIDE_IPV6_MAP)?)?,
+            override_cidr_v4: LpmTrie::try_from(crate::map_pin::take_required_map(bpf, PinnedMap::OVERRIDE_CIDR_V4)?)?,
+            override_cidr_v6: LpmTrie::try_from(crate::map_pin::take_required_map(bpf, PinnedMap::OVERRIDE_CIDR_V6)?)?,
+            tags: IpTagMap { map: ip_tag_v4, keys },
             deny: CidrMaps::take(bpf, PinnedMap::STAGE0_DENY_V4, PinnedMap::STAGE0_DENY_V6)?,
-            bypass: CidrMaps::take(
-                bpf,
-                PinnedMap::STAGE0_BYPASS_V4,
-                PinnedMap::STAGE0_BYPASS_V6,
-            )?,
-            flow_stats: PerCpuHashMap::try_from(crate::map_pin::take_required_map(
-                bpf,
-                PinnedMap::FLOW_STATS_MAP,
-            )?)?,
+            bypass: CidrMaps::take(bpf, PinnedMap::STAGE0_BYPASS_V4, PinnedMap::STAGE0_BYPASS_V6)?,
+            flow_stats: PerCpuHashMap::try_from(crate::map_pin::take_required_map(bpf, PinnedMap::FLOW_STATS_MAP)?)?,
         })
     }
 
@@ -133,42 +95,29 @@ impl LiveControlMaps {
     pub fn rehydrate_overrides(&self, tracker: &mut OverrideTracker) -> Result<usize, String> {
         let mut count = 0usize;
         for item in &self.override_flow {
-            let (key, val) =
-                item.map_err(|e| map_err_string("iter", PinnedMap::OVERRIDE_FLOW_MAP, &e))?;
+            let (key, val) = item.map_err(|e| map_err_string("iter", PinnedMap::OVERRIDE_FLOW_MAP, &e))?;
             tracker.seed_existing(OverrideTarget::Flow(key.decode()?), val.0.expire_sec);
             count += 1;
         }
         for item in &self.override_ipv4 {
-            let (ip, val) =
-                item.map_err(|e| map_err_string("iter", PinnedMap::OVERRIDE_IPV4_MAP, &e))?;
-            tracker.seed_existing(
-                OverrideTarget::Ip(IpAddr::V4(Ipv4Addr::from(ip))),
-                val.0.expire_sec,
-            );
+            let (ip, val) = item.map_err(|e| map_err_string("iter", PinnedMap::OVERRIDE_IPV4_MAP, &e))?;
+            tracker.seed_existing(OverrideTarget::Ip(IpAddr::V4(Ipv4Addr::from(ip))), val.0.expire_sec);
             count += 1;
         }
         for item in &self.override_ipv6 {
-            let (ip, val) =
-                item.map_err(|e| map_err_string("iter", PinnedMap::OVERRIDE_IPV6_MAP, &e))?;
-            tracker.seed_existing(
-                OverrideTarget::Ip(IpAddr::V6(Ipv6Addr::from(ip))),
-                val.0.expire_sec,
-            );
+            let (ip, val) = item.map_err(|e| map_err_string("iter", PinnedMap::OVERRIDE_IPV6_MAP, &e))?;
+            tracker.seed_existing(OverrideTarget::Ip(IpAddr::V6(Ipv6Addr::from(ip))), val.0.expire_sec);
             count += 1;
         }
         for item in &self.override_cidr_v4 {
-            let (key, val) =
-                item.map_err(|e| map_err_string("iter", PinnedMap::OVERRIDE_CIDR_V4, &e))?;
-            let cidr =
-                decode_v4(key).map_err(|err| format!("invalid OVERRIDE_CIDR_V4 key: {err}"))?;
+            let (key, val) = item.map_err(|e| map_err_string("iter", PinnedMap::OVERRIDE_CIDR_V4, &e))?;
+            let cidr = decode_v4(key).map_err(|err| format!("invalid OVERRIDE_CIDR_V4 key: {err}"))?;
             tracker.seed_existing(OverrideTarget::Cidr(cidr), val.0.expire_sec);
             count += 1;
         }
         for item in &self.override_cidr_v6 {
-            let (key, val) =
-                item.map_err(|e| map_err_string("iter", PinnedMap::OVERRIDE_CIDR_V6, &e))?;
-            let cidr =
-                decode_v6(key).map_err(|err| format!("invalid OVERRIDE_CIDR_V6 key: {err}"))?;
+            let (key, val) = item.map_err(|e| map_err_string("iter", PinnedMap::OVERRIDE_CIDR_V6, &e))?;
+            let cidr = decode_v6(key).map_err(|err| format!("invalid OVERRIDE_CIDR_V6 key: {err}"))?;
             tracker.seed_existing(OverrideTarget::Cidr(cidr), val.0.expire_sec);
             count += 1;
         }
@@ -184,15 +133,11 @@ impl LiveControlMaps {
     }
 
     fn read_global_cfg(&self) -> Result<PodGlobalCfg, String> {
-        self.global_cfg
-            .get(&0, 0)
-            .map_err(|e| map_err_string("read", PinnedMap::GLOBAL_CFG, &e))
+        self.global_cfg.get(&0, 0).map_err(|e| map_err_string("read", PinnedMap::GLOBAL_CFG, &e))
     }
 
     fn write_global_cfg(&mut self, cfg: &PodGlobalCfg) -> Result<(), String> {
-        self.global_cfg
-            .set(0, cfg, 0)
-            .map_err(|e| map_err_string("write", PinnedMap::GLOBAL_CFG, &e))
+        self.global_cfg.set(0, cfg, 0).map_err(|e| map_err_string("write", PinnedMap::GLOBAL_CFG, &e))
     }
 
     #[cfg(feature = "rpc")]
@@ -227,49 +172,32 @@ impl OverrideOps for LiveControlMaps {
                 .map_err(|e| map_err_string("insert", PinnedMap::OVERRIDE_IPV6_MAP, &e)),
             OverrideTarget::Cidr(IpCidr::V4(cidr)) => self
                 .override_cidr_v4
-                .insert(
-                    &LpmKey::new(u32::from(cidr.prefix_len()), cidr.network().octets()),
-                    &pod_val,
-                    0,
-                )
+                .insert(&LpmKey::new(u32::from(cidr.prefix_len()), cidr.network().octets()), &pod_val, 0)
                 .map_err(|e| map_err_string("insert", PinnedMap::OVERRIDE_CIDR_V4, &e)),
             OverrideTarget::Cidr(IpCidr::V6(cidr)) => self
                 .override_cidr_v6
-                .insert(
-                    &LpmKey::new(u32::from(cidr.prefix_len()), cidr.network().octets()),
-                    &pod_val,
-                    0,
-                )
+                .insert(&LpmKey::new(u32::from(cidr.prefix_len()), cidr.network().octets()), &pod_val, 0)
                 .map_err(|e| map_err_string("insert", PinnedMap::OVERRIDE_CIDR_V6, &e)),
         }
     }
 
     fn delete_override(&mut self, key: &OverrideTarget) -> Result<bool, String> {
         match *key {
-            OverrideTarget::Flow(k) => remove_or_enoent(
-                self.override_flow.remove(&PodKey::from(k)),
-                PinnedMap::OVERRIDE_FLOW_MAP,
-            ),
-            OverrideTarget::Ip(IpAddr::V4(ip)) => remove_or_enoent(
-                self.override_ipv4.remove(&ip.octets()),
-                PinnedMap::OVERRIDE_IPV4_MAP,
-            ),
-            OverrideTarget::Ip(IpAddr::V6(ip)) => remove_or_enoent(
-                self.override_ipv6.remove(&ip.octets()),
-                PinnedMap::OVERRIDE_IPV6_MAP,
-            ),
+            OverrideTarget::Flow(k) => {
+                remove_or_enoent(self.override_flow.remove(&PodKey::from(k)), PinnedMap::OVERRIDE_FLOW_MAP)
+            }
+            OverrideTarget::Ip(IpAddr::V4(ip)) => {
+                remove_or_enoent(self.override_ipv4.remove(&ip.octets()), PinnedMap::OVERRIDE_IPV4_MAP)
+            }
+            OverrideTarget::Ip(IpAddr::V6(ip)) => {
+                remove_or_enoent(self.override_ipv6.remove(&ip.octets()), PinnedMap::OVERRIDE_IPV6_MAP)
+            }
             OverrideTarget::Cidr(IpCidr::V4(cidr)) => remove_or_enoent(
-                self.override_cidr_v4.remove(&LpmKey::new(
-                    u32::from(cidr.prefix_len()),
-                    cidr.network().octets(),
-                )),
+                self.override_cidr_v4.remove(&LpmKey::new(u32::from(cidr.prefix_len()), cidr.network().octets())),
                 PinnedMap::OVERRIDE_CIDR_V4,
             ),
             OverrideTarget::Cidr(IpCidr::V6(cidr)) => remove_or_enoent(
-                self.override_cidr_v6.remove(&LpmKey::new(
-                    u32::from(cidr.prefix_len()),
-                    cidr.network().octets(),
-                )),
+                self.override_cidr_v6.remove(&LpmKey::new(u32::from(cidr.prefix_len()), cidr.network().octets())),
                 PinnedMap::OVERRIDE_CIDR_V6,
             ),
         }
@@ -340,15 +268,9 @@ struct CidrMaps {
 }
 
 impl CidrMaps {
-    fn take(
-        bpf: &mut Ebpf,
-        name4: PinnedMap,
-        name6: PinnedMap,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let v4: LpmTrie<MapData, [u8; 4], u32> =
-            LpmTrie::try_from(crate::map_pin::take_required_map(bpf, name4)?)?;
-        let v6: LpmTrie<MapData, [u8; 16], u32> =
-            LpmTrie::try_from(crate::map_pin::take_required_map(bpf, name6)?)?;
+    fn take(bpf: &mut Ebpf, name4: PinnedMap, name6: PinnedMap) -> Result<Self, Box<dyn std::error::Error>> {
+        let v4: LpmTrie<MapData, [u8; 4], u32> = LpmTrie::try_from(crate::map_pin::take_required_map(bpf, name4)?)?;
+        let v6: LpmTrie<MapData, [u8; 16], u32> = LpmTrie::try_from(crate::map_pin::take_required_map(bpf, name6)?)?;
         let mut keys = HashSet::new();
         for item in v4.keys() {
             keys.insert(decode_v4(item?).map_err(|e| format!("invalid {name4} key: {e}"))?);
@@ -356,27 +278,18 @@ impl CidrMaps {
         for item in v6.keys() {
             keys.insert(decode_v6(item?).map_err(|e| format!("invalid {name6} key: {e}"))?);
         }
-        Ok(Self {
-            v4,
-            v6,
-            names: [name4, name6],
-            keys,
-        })
+        Ok(Self { v4, v6, names: [name4, name6], keys })
     }
 }
 
 fn decode_v4(key: LpmKey<[u8; 4]>) -> Result<IpCidr, String> {
     let prefix = u8::try_from(key.prefix_len()).map_err(|e| e.to_string())?;
-    Ipv4Cidr::new(key.data().into(), prefix)
-        .map(IpCidr::V4)
-        .map_err(|e| e.to_string())
+    Ipv4Cidr::new(key.data().into(), prefix).map(IpCidr::V4).map_err(|e| e.to_string())
 }
 
 fn decode_v6(key: LpmKey<[u8; 16]>) -> Result<IpCidr, String> {
     let prefix = u8::try_from(key.prefix_len()).map_err(|e| e.to_string())?;
-    Ipv6Cidr::new(key.data().into(), prefix)
-        .map(IpCidr::V6)
-        .map_err(|e| e.to_string())
+    Ipv6Cidr::new(key.data().into(), prefix).map(IpCidr::V6).map_err(|e| e.to_string())
 }
 
 impl Stage0Map<IpCidr> for CidrMaps {
@@ -387,19 +300,11 @@ impl Stage0Map<IpCidr> for CidrMaps {
         match key {
             IpCidr::V4(c) => self
                 .v4
-                .insert(
-                    &LpmKey::new(u32::from(c.prefix_len()), c.network().octets()),
-                    &value.get(),
-                    0,
-                )
+                .insert(&LpmKey::new(u32::from(c.prefix_len()), c.network().octets()), &value.get(), 0)
                 .map_err(|e| map_err_string("insert", self.names[0], &e))?,
             IpCidr::V6(c) => self
                 .v6
-                .insert(
-                    &LpmKey::new(u32::from(c.prefix_len()), c.network().octets()),
-                    &value.get(),
-                    0,
-                )
+                .insert(&LpmKey::new(u32::from(c.prefix_len()), c.network().octets()), &value.get(), 0)
                 .map_err(|e| map_err_string("insert", self.names[1], &e))?,
         }
         self.keys.insert(key);
@@ -409,17 +314,11 @@ impl Stage0Map<IpCidr> for CidrMaps {
     fn delete(&mut self, key: IpCidr) -> Result<bool, String> {
         let removed = match key {
             IpCidr::V4(c) => remove_or_enoent(
-                self.v4.remove(&LpmKey::new(
-                    u32::from(c.prefix_len()),
-                    c.network().octets(),
-                )),
+                self.v4.remove(&LpmKey::new(u32::from(c.prefix_len()), c.network().octets())),
                 self.names[0],
             )?,
             IpCidr::V6(c) => remove_or_enoent(
-                self.v6.remove(&LpmKey::new(
-                    u32::from(c.prefix_len()),
-                    c.network().octets(),
-                )),
+                self.v6.remove(&LpmKey::new(u32::from(c.prefix_len()), c.network().octets())),
                 self.names[1],
             )?,
         };
@@ -433,14 +332,8 @@ mod tests {
     use super::*;
     #[test]
     fn pinned_keys_are_validated_and_canonicalized_on_rehydration() {
-        assert_eq!(
-            decode_v4(LpmKey::new(24, [192, 0, 2, 7])).unwrap(),
-            IpCidr::parse("192.0.2.0/24").unwrap()
-        );
-        assert_eq!(
-            decode_v6(LpmKey::new(0, [255; 16])).unwrap(),
-            IpCidr::parse("::/0").unwrap()
-        );
+        assert_eq!(decode_v4(LpmKey::new(24, [192, 0, 2, 7])).unwrap(), IpCidr::parse("192.0.2.0/24").unwrap());
+        assert_eq!(decode_v6(LpmKey::new(0, [255; 16])).unwrap(), IpCidr::parse("::/0").unwrap());
         assert!(decode_v4(LpmKey::new(33, [0; 4])).is_err());
         assert!(decode_v6(LpmKey::new(129, [0; 16])).is_err());
         assert!(decode_v4(LpmKey::new(256, [0; 4])).is_err());

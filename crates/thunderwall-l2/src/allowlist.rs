@@ -9,8 +9,7 @@ const IPV4_MULTICAST: Ipv4Cidr = match Ipv4Cidr::new(Ipv4Addr::new(224, 0, 0, 0)
     Err(_) => panic!("valid IPv4 multicast CIDR"),
 };
 
-const IPV6_MULTICAST: Ipv6Cidr = match Ipv6Cidr::new(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8)
-{
+const IPV6_MULTICAST: Ipv6Cidr = match Ipv6Cidr::new(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8) {
     Ok(cidr) => cidr,
     Err(_) => panic!("valid IPv6 multicast CIDR"),
 };

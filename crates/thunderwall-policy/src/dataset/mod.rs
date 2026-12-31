@@ -42,9 +42,7 @@ impl LiveDataSetKind {
         match (id, self) {
             ("ip_tag_v4" | "stage0_deny" | "stage0_bypass", _)
             | (DOMAIN_DENY, Self::Ja4)
-            | (JA4_DENY, Self::Domain) => {
-                Err(format!("dataset {id:?} does not accept kind {self:?}"))
-            }
+            | (JA4_DENY, Self::Domain) => Err(format!("dataset {id:?} does not accept kind {self:?}")),
             _ => Ok(()),
         }
     }
@@ -62,11 +60,7 @@ pub struct LiveDataSetStore {
 
 impl Default for LiveDataSetStore {
     fn default() -> Self {
-        Self {
-            sets: Arc::new(Directory::default()),
-            total_entries: 0,
-            max_total_entries: Self::DEFAULT_MAX_ENTRIES,
-        }
+        Self { sets: Arc::new(Directory::default()), total_entries: 0, max_total_entries: Self::DEFAULT_MAX_ENTRIES }
     }
 }
 
@@ -81,11 +75,7 @@ impl LiveDataSetStore {
 
     /// Creates an empty dataset store bounded by `max_total_entries`.
     pub fn with_max_entries(max_total_entries: usize) -> Self {
-        Self {
-            sets: Arc::new(Directory::default()),
-            total_entries: 0,
-            max_total_entries,
-        }
+        Self { sets: Arc::new(Directory::default()), total_entries: 0, max_total_entries }
     }
 
     fn get(&self, id: &str) -> Option<&LiveSet> {
@@ -121,8 +111,7 @@ impl LiveDataSetStore {
     }
 
     fn domain_set(&self, id: &str) -> Option<&LiveSet> {
-        self.get(id)
-            .filter(|set| set.kind == LiveDataSetKind::Domain)
+        self.get(id).filter(|set| set.kind == LiveDataSetKind::Domain)
     }
 
     fn ja4_set(&self, id: &str) -> Option<&LiveSet> {
@@ -131,27 +120,17 @@ impl LiveDataSetStore {
 
     /// Resolve reserved names once per evaluation or scan.
     pub fn deny_lists(&self) -> DenyLists<'_> {
-        DenyLists {
-            domains: self.domain_set(DOMAIN_DENY),
-            ja4: self.ja4_set(JA4_DENY),
-        }
+        DenyLists { domains: self.domain_set(DOMAIN_DENY), ja4: self.ja4_set(JA4_DENY) }
     }
 
     /// Matches exact and wildcard domains using only stack storage.
     pub fn matches_domain(&self, set_id: &str, value: &str) -> bool {
-        self.domain_set(set_id)
-            .is_some_and(|set| set.matches_domain(value))
+        self.domain_set(set_id).is_some_and(|set| set.matches_domain(value))
     }
 
     /// Only wildcards on a registrable suffix have a pre-hashed representation.
-    pub fn matches_domain_hash(
-        &self,
-        set_id: &str,
-        sni_hash: DomainHash,
-        etld1_hash: Etld1Hash,
-    ) -> bool {
-        self.domain_set(set_id)
-            .is_some_and(|set| set.matches_domain_hash(sni_hash, etld1_hash))
+    pub fn matches_domain_hash(&self, set_id: &str, sni_hash: DomainHash, etld1_hash: Etld1Hash) -> bool {
+        self.domain_set(set_id).is_some_and(|set| set.matches_domain_hash(sni_hash, etld1_hash))
     }
 
     pub fn matches_etld1_hash(&self, set_id: &str, etld1_hash: Etld1Hash) -> bool {
@@ -164,13 +143,11 @@ impl LiveDataSetStore {
     }
 
     pub fn matches_ja4(&self, set_id: &str, value: &str) -> bool {
-        self.ja4_set(set_id)
-            .is_some_and(|set| set.matches_ja4(value))
+        self.ja4_set(set_id).is_some_and(|set| set.matches_ja4(value))
     }
 
     pub fn matches_ja4_hash(&self, set_id: &str, hash: Ja4Hash) -> bool {
-        self.ja4_set(set_id)
-            .is_some_and(|set| set.matches_ja4_hash(hash))
+        self.ja4_set(set_id).is_some_and(|set| set.matches_ja4_hash(hash))
     }
 }
 
@@ -196,8 +173,7 @@ impl DenyLists<'_> {
     }
 
     pub fn matches_fingerprint(self, sni: DomainHash, etld1: Etld1Hash, ja4: Ja4Hash) -> bool {
-        self.domains
-            .is_some_and(|set| set.matches_domain_hash(sni, etld1))
+        self.domains.is_some_and(|set| set.matches_domain_hash(sni, etld1))
             || self.ja4.is_some_and(|set| set.matches_ja4_hash(ja4))
     }
 }

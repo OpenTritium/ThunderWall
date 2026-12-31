@@ -32,10 +32,7 @@ impl BackpressureMonitor {
     /// Samples with `capacity == 0` are ignored. Uses overflow-free `u128` cross-multiplication.
     /// When `samples` contains no entry with `capacity > 0`, the current state is preserved.
     pub fn update(&mut self, samples: &[Occupancy]) -> bool {
-        let mut valid = samples
-            .iter()
-            .filter(|sample| sample.capacity != 0)
-            .peekable();
+        let mut valid = samples.iter().filter(|sample| sample.capacity != 0).peekable();
         if valid.peek().is_some() {
             // Compare to exact integer cutoffs without multiplying untrusted sizes.
             // An overloaded worker stays overloaded if any pool is at least half full.
@@ -71,42 +68,24 @@ mod tests {
         assert_eq!(mon.as_u32(), 0);
 
         // 60% from healthy stays healthy.
-        assert!(!mon.update(&[Occupancy {
-            used: 60,
-            capacity: 100,
-        }]));
+        assert!(!mon.update(&[Occupancy { used: 60, capacity: 100 }]));
         // Exact 80% stays healthy (strictly > 80% required).
-        assert!(!mon.update(&[Occupancy {
-            used: 80,
-            capacity: 100,
-        }]));
+        assert!(!mon.update(&[Occupancy { used: 80, capacity: 100 }]));
         assert_eq!(mon.as_u32(), 0);
 
         // 80.1% flips overloaded on.
-        assert!(mon.update(&[Occupancy {
-            used: 801,
-            capacity: 1_000,
-        }]));
+        assert!(mon.update(&[Occupancy { used: 801, capacity: 1_000 }]));
         assert!(mon.is_overloaded());
         assert_eq!(mon.as_u32(), 1);
 
         // 60% stays overloaded (hysteresis band).
-        assert!(mon.update(&[Occupancy {
-            used: 60,
-            capacity: 100,
-        }]));
+        assert!(mon.update(&[Occupancy { used: 60, capacity: 100 }]));
         // Exact 50% stays overloaded (strictly < 50% required).
-        assert!(mon.update(&[Occupancy {
-            used: 50,
-            capacity: 100,
-        }]));
+        assert!(mon.update(&[Occupancy { used: 50, capacity: 100 }]));
         assert_eq!(mon.as_u32(), 1);
 
         // 49.9% clears overload.
-        assert!(!mon.update(&[Occupancy {
-            used: 499,
-            capacity: 1_000,
-        }]));
+        assert!(!mon.update(&[Occupancy { used: 499, capacity: 1_000 }]));
         assert!(!mon.is_overloaded());
         assert_eq!(mon.as_u32(), 0);
     }
@@ -115,20 +94,11 @@ mod tests {
     fn empty_and_zero_capacity_samples_preserve_state() {
         let mut mon = BackpressureMonitor::default();
         assert!(!mon.update(&[]));
-        assert!(!mon.update(&[Occupancy {
-            used: 10,
-            capacity: 0,
-        }]));
+        assert!(!mon.update(&[Occupancy { used: 10, capacity: 0 }]));
 
-        assert!(mon.update(&[Occupancy {
-            used: 9,
-            capacity: 10,
-        }]));
+        assert!(mon.update(&[Occupancy { used: 9, capacity: 10 }]));
         assert!(mon.update(&[]));
-        assert!(mon.update(&[Occupancy {
-            used: 0,
-            capacity: 0,
-        }]));
+        assert!(mon.update(&[Occupancy { used: 0, capacity: 0 }]));
         assert!(mon.is_overloaded());
     }
 
@@ -137,46 +107,19 @@ mod tests {
         let mut mon = BackpressureMonitor::new();
 
         assert!(mon.update(&[
-            Occupancy {
-                used: 10,
-                capacity: 100,
-            },
-            Occupancy {
-                used: 81,
-                capacity: 100,
-            },
-            Occupancy {
-                used: 0,
-                capacity: 0,
-            },
+            Occupancy { used: 10, capacity: 100 },
+            Occupancy { used: 81, capacity: 100 },
+            Occupancy { used: 0, capacity: 0 },
         ]));
 
         // One sample below 50% and one at exactly 50% stays overloaded.
-        assert!(mon.update(&[
-            Occupancy {
-                used: 49,
-                capacity: 100,
-            },
-            Occupancy {
-                used: 50,
-                capacity: 100,
-            },
-        ]));
+        assert!(mon.update(&[Occupancy { used: 49, capacity: 100 }, Occupancy { used: 50, capacity: 100 },]));
 
         // All positive-capacity samples strictly below 50% clears overload; zero-cap ignored.
         assert!(!mon.update(&[
-            Occupancy {
-                used: 49,
-                capacity: 100,
-            },
-            Occupancy {
-                used: 499,
-                capacity: 1_000,
-            },
-            Occupancy {
-                used: 99,
-                capacity: 0,
-            },
+            Occupancy { used: 49, capacity: 100 },
+            Occupancy { used: 499, capacity: 1_000 },
+            Occupancy { used: 99, capacity: 0 },
         ]));
     }
 
@@ -196,14 +139,8 @@ mod tests {
     #[test]
     fn thresholds_do_not_overflow_at_usize_max() {
         let mut mon = BackpressureMonitor::new();
-        assert!(mon.update(&[Occupancy {
-            used: usize::MAX,
-            capacity: usize::MAX,
-        }]));
+        assert!(mon.update(&[Occupancy { used: usize::MAX, capacity: usize::MAX }]));
         // (usize::MAX / 2) * 2 == usize::MAX - 1 < usize::MAX (strictly < 50% when usize::MAX is odd).
-        assert!(!mon.update(&[Occupancy {
-            used: usize::MAX / 2,
-            capacity: usize::MAX,
-        }]));
+        assert!(!mon.update(&[Occupancy { used: usize::MAX / 2, capacity: usize::MAX }]));
     }
 }

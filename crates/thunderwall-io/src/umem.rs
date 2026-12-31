@@ -81,42 +81,25 @@ impl CqFrameAddr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FramePoolError {
     /// `num_frames * chunk_size` overflows `u64`.
-    TotalSizeOverflow {
-        num_frames: usize,
-        chunk_size: ChunkSize,
-    },
+    TotalSizeOverflow { num_frames: usize, chunk_size: ChunkSize },
     /// Completion address lies outside `[0, total_bytes)`.
     OutOfBounds { addr: CqFrameAddr, limit: u64 },
     /// Frame corresponding to `base_addr` is already free.
-    DoubleFree {
-        addr: CqFrameAddr,
-        base_addr: ChunkBaseAddr,
-    },
+    DoubleFree { addr: CqFrameAddr, base_addr: ChunkBaseAddr },
 }
 
 impl fmt::Display for FramePoolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TotalSizeOverflow {
-                num_frames,
-                chunk_size,
-            } => write!(
-                f,
-                "UMEM pool size overflows u64: num_frames={num_frames}, chunk_size={chunk_size}"
-            ),
-            Self::OutOfBounds { addr, limit } => {
-                write!(
-                    f,
-                    "completion address 0x{:x} out of UMEM bounds (limit 0x{limit:x})",
-                    addr.raw()
-                )
+            Self::TotalSizeOverflow { num_frames, chunk_size } => {
+                write!(f, "UMEM pool size overflows u64: num_frames={num_frames}, chunk_size={chunk_size}")
             }
-            Self::DoubleFree { addr, base_addr } => write!(
-                f,
-                "double-free for completion address 0x{:x} (base 0x{:x})",
-                addr.raw(),
-                base_addr.raw()
-            ),
+            Self::OutOfBounds { addr, limit } => {
+                write!(f, "completion address 0x{:x} out of UMEM bounds (limit 0x{limit:x})", addr.raw())
+            }
+            Self::DoubleFree { addr, base_addr } => {
+                write!(f, "double-free for completion address 0x{:x} (base 0x{:x})", addr.raw(), base_addr.raw())
+            }
         }
     }
 }
@@ -144,24 +127,14 @@ impl FramePool {
         let total_bytes = u64::try_from(num_frames)
             .ok()
             .and_then(|n| n.checked_mul(chunk_bytes))
-            .ok_or(FramePoolError::TotalSizeOverflow {
-                num_frames,
-                chunk_size,
-            })?;
+            .ok_or(FramePoolError::TotalSizeOverflow { num_frames, chunk_size })?;
         let chunk_shift = chunk_bytes.trailing_zeros();
         let chunk_mask = !(chunk_bytes - 1);
         let mut free_list = Vec::with_capacity(num_frames);
         for idx in (0..num_frames).rev() {
             free_list.push(ChunkBaseAddr((idx as u64) << chunk_shift));
         }
-        Ok(Self {
-            chunk_size,
-            chunk_mask,
-            chunk_shift,
-            total_bytes,
-            free_list,
-            in_use: vec![false; num_frames],
-        })
+        Ok(Self { chunk_size, chunk_mask, chunk_shift, total_bytes, free_list, in_use: vec![false; num_frames] })
     }
 
     /// Allocates a single chunk base address, or returns `None` if exhausted.
@@ -197,17 +170,10 @@ impl FramePool {
     /// or [`FramePoolError::DoubleFree`] if that frame is not currently allocated.
     pub fn release_cq_addr(&mut self, addr: CqFrameAddr) -> Result<(), FramePoolError> {
         let base_addr = ChunkBaseAddr(addr.raw() & self.chunk_mask);
-        let idx = usize::try_from(base_addr.raw() >> self.chunk_shift).map_err(|_| {
-            FramePoolError::OutOfBounds {
-                addr,
-                limit: self.total_bytes,
-            }
-        })?;
+        let idx = usize::try_from(base_addr.raw() >> self.chunk_shift)
+            .map_err(|_| FramePoolError::OutOfBounds { addr, limit: self.total_bytes })?;
         let Some(flag) = self.in_use.get_mut(idx) else {
-            return Err(FramePoolError::OutOfBounds {
-                addr,
-                limit: self.total_bytes,
-            });
+            return Err(FramePoolError::OutOfBounds { addr, limit: self.total_bytes });
         };
         if !*flag {
             return Err(FramePoolError::DoubleFree { addr, base_addr });
@@ -247,10 +213,7 @@ mod tests {
         assert_eq!(chunk_4k.to_string(), "4096");
         assert_eq!(
             FramePool::new(usize::MAX, chunk_4k).unwrap_err(),
-            FramePoolError::TotalSizeOverflow {
-                num_frames: usize::MAX,
-                chunk_size: chunk_4k,
-            }
+            FramePoolError::TotalSizeOverflow { num_frames: usize::MAX, chunk_size: chunk_4k }
         );
     }
 
@@ -267,10 +230,7 @@ mod tests {
         assert_eq!(out, [ChunkBaseAddr::new(99); 4]);
         assert_eq!(
             pool.release_cq_addr(CqFrameAddr::new(0)),
-            Err(FramePoolError::OutOfBounds {
-                addr: CqFrameAddr::new(0),
-                limit: 0,
-            })
+            Err(FramePoolError::OutOfBounds { addr: CqFrameAddr::new(0), limit: 0 })
         );
     }
 
@@ -291,14 +251,7 @@ mod tests {
         assert_eq!(pool.alloc_batch(&mut empty), 0);
         let got = pool.alloc_batch(&mut batch);
         assert_eq!(got, 3);
-        assert_eq!(
-            &batch[..3],
-            &[
-                ChunkBaseAddr::new(4096),
-                ChunkBaseAddr::new(8192),
-                ChunkBaseAddr::new(12288),
-            ]
-        );
+        assert_eq!(&batch[..3], &[ChunkBaseAddr::new(4096), ChunkBaseAddr::new(8192), ChunkBaseAddr::new(12288),]);
         assert_eq!(&batch[3..], &[sentinel, sentinel]);
         assert_eq!(pool.free_count(), 0);
         assert_eq!(pool.alloc(), None);
@@ -315,14 +268,8 @@ mod tests {
         assert_eq!(pool.free_count(), 0);
 
         // Return frame b with XDP headroom offset and frame a at the last byte of its chunk.
-        assert_eq!(
-            pool.release_cq_addr(CqFrameAddr::new(b.raw() + 256)),
-            Ok(())
-        );
-        assert_eq!(
-            pool.release_cq_addr(CqFrameAddr::new(a.raw() + 4095)),
-            Ok(())
-        );
+        assert_eq!(pool.release_cq_addr(CqFrameAddr::new(b.raw() + 256)), Ok(()));
+        assert_eq!(pool.release_cq_addr(CqFrameAddr::new(a.raw() + 4095)), Ok(()));
         assert_eq!(pool.free_count(), 2);
 
         // Reallocated addresses must be clean chunk bases.
@@ -335,10 +282,7 @@ mod tests {
         let mut pool = FramePool::new(3, ChunkSize::new(2048).unwrap()).expect("valid pool");
         assert_eq!(
             pool.release_cq_addr(CqFrameAddr::new(0)),
-            Err(FramePoolError::DoubleFree {
-                addr: CqFrameAddr::new(0),
-                base_addr: ChunkBaseAddr::new(0),
-            })
+            Err(FramePoolError::DoubleFree { addr: CqFrameAddr::new(0), base_addr: ChunkBaseAddr::new(0) })
         );
 
         let f = pool.alloc().expect("first frame");
@@ -351,26 +295,17 @@ mod tests {
         // inflating free_count.
         assert_eq!(
             pool.release_cq_addr(CqFrameAddr::new(f.raw())),
-            Err(FramePoolError::DoubleFree {
-                addr: CqFrameAddr::new(0),
-                base_addr: ChunkBaseAddr::new(0),
-            })
+            Err(FramePoolError::DoubleFree { addr: CqFrameAddr::new(0), base_addr: ChunkBaseAddr::new(0) })
         );
         assert_eq!(
             pool.release_cq_addr(f_offset),
-            Err(FramePoolError::DoubleFree {
-                addr: f_offset,
-                base_addr: ChunkBaseAddr::new(0),
-            })
+            Err(FramePoolError::DoubleFree { addr: f_offset, base_addr: ChunkBaseAddr::new(0) })
         );
         assert_eq!(pool.free_count(), 3);
 
         for oob in [6144, 6144 + 256, u64::MAX] {
             let addr = CqFrameAddr::new(oob);
-            assert_eq!(
-                pool.release_cq_addr(addr),
-                Err(FramePoolError::OutOfBounds { addr, limit: 6144 })
-            );
+            assert_eq!(pool.release_cq_addr(addr), Err(FramePoolError::OutOfBounds { addr, limit: 6144 }));
         }
         assert_eq!(pool.free_count(), 3);
     }
@@ -378,18 +313,9 @@ mod tests {
     #[test]
     fn error_display_is_non_empty() {
         let errors = [
-            FramePoolError::TotalSizeOverflow {
-                num_frames: usize::MAX,
-                chunk_size: ChunkSize::new(4096).unwrap(),
-            },
-            FramePoolError::OutOfBounds {
-                addr: CqFrameAddr::new(8192),
-                limit: 4096,
-            },
-            FramePoolError::DoubleFree {
-                addr: CqFrameAddr::new(256),
-                base_addr: ChunkBaseAddr::new(0),
-            },
+            FramePoolError::TotalSizeOverflow { num_frames: usize::MAX, chunk_size: ChunkSize::new(4096).unwrap() },
+            FramePoolError::OutOfBounds { addr: CqFrameAddr::new(8192), limit: 4096 },
+            FramePoolError::DoubleFree { addr: CqFrameAddr::new(256), base_addr: ChunkBaseAddr::new(0) },
         ];
         for err in errors {
             assert_ne!(err.to_string(), "");

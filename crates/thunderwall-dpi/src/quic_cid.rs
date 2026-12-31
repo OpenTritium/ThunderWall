@@ -180,10 +180,7 @@ impl QuicCidTable {
 
     /// Probes active CID lengths against a QUIC 1-RTT short header (`packet[1..1 + len]`).
     pub fn lookup_short_header(
-        &mut self,
-        server: ServerEndpoint,
-        packet: &[u8],
-        now_sec: MonotonicSec,
+        &mut self, server: ServerEndpoint, packet: &[u8], now_sec: MonotonicSec,
     ) -> Option<QuicCidEntry> {
         if !is_quic_short_header(packet) {
             return None;
@@ -261,10 +258,7 @@ mod tests {
     use super::*;
 
     fn ep4(ip: Ipv4Addr, port: u16) -> ServerEndpoint {
-        ServerEndpoint {
-            ip: IpAddr::V4(ip),
-            port,
-        }
+        ServerEndpoint { ip: IpAddr::V4(ip), port }
     }
 
     fn sample_entry(sni: &str, blocked: bool, now_sec: u32) -> QuicCidEntry {
@@ -290,10 +284,7 @@ mod tests {
     #[test]
     fn validates_cid_bounds_and_active_len_mask() {
         let srv = ep4([10, 0, 0, 2].into(), 443);
-        let srv_v6 = ServerEndpoint {
-            ip: IpAddr::V6(Ipv4Addr::new(10, 0, 0, 2).to_ipv6_mapped()),
-            port: 443,
-        };
+        let srv_v6 = ServerEndpoint { ip: IpAddr::V6(Ipv4Addr::new(10, 0, 0, 2).to_ipv6_mapped()), port: 443 };
         assert_ne!(srv.ip, srv_v6.ip);
         assert!(QuicCidKey::from_slice(srv, &[]).is_none());
         assert!(QuicCidKey::from_slice(srv, &[1, 2, 3]).is_none());
@@ -308,20 +299,12 @@ mod tests {
         assert_eq!(table.active_len_mask(), (1 << 4) | (1 << 8));
 
         let hit8 = table
-            .lookup_short_header(
-                srv,
-                &short_pkt(&[1, 2, 3, 4, 5, 6, 7, 8]),
-                MonotonicSec::new(15),
-            )
+            .lookup_short_header(srv, &short_pkt(&[1, 2, 3, 4, 5, 6, 7, 8]), MonotonicSec::new(15))
             .expect("8-byte hit");
         assert_eq!(hit8.sni(), Some("eight.example"));
 
         let hit4 = table
-            .lookup_short_header(
-                srv,
-                &short_pkt(&[1, 2, 3, 4, 9, 9, 9, 9]),
-                MonotonicSec::new(15),
-            )
+            .lookup_short_header(srv, &short_pkt(&[1, 2, 3, 4, 9, 9, 9, 9]), MonotonicSec::new(15))
             .expect("4-byte hit");
         assert_eq!(hit4.sni(), Some("four.example"));
 
@@ -344,36 +327,19 @@ mod tests {
                 .is_none()
         );
         assert!(
+            table.lookup_short_header(srv_v6, &short_pkt(&[1, 2, 3, 4, 9, 9, 9, 9]), MonotonicSec::new(15),).is_none()
+        );
+        assert!(
             table
                 .lookup_short_header(
-                    srv_v6,
+                    ServerEndpoint { ip: IpAddr::V6(Ipv6Addr::LOCALHOST), port: 443 },
                     &short_pkt(&[1, 2, 3, 4, 9, 9, 9, 9]),
                     MonotonicSec::new(15),
                 )
                 .is_none()
         );
-        assert!(
-            table
-                .lookup_short_header(
-                    ServerEndpoint {
-                        ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
-                        port: 443,
-                    },
-                    &short_pkt(&[1, 2, 3, 4, 9, 9, 9, 9]),
-                    MonotonicSec::new(15),
-                )
-                .is_none()
-        );
-        assert!(
-            table
-                .lookup_short_header(srv, &[0x40; 20], MonotonicSec::new(15))
-                .is_none()
-        );
-        assert!(
-            table
-                .lookup_short_header(srv, &[0xc0; 30], MonotonicSec::new(15))
-                .is_none()
-        );
+        assert!(table.lookup_short_header(srv, &[0x40; 20], MonotonicSec::new(15)).is_none());
+        assert!(table.lookup_short_header(srv, &[0xc0; 30], MonotonicSec::new(15)).is_none());
 
         // PresentUnparsed SNI preserves presence while returning None from sni().
         let k_unparsed = QuicCidKey::from_slice(srv, &[9, 8, 7, 6, 5]).unwrap();
@@ -395,16 +361,12 @@ mod tests {
         let srv = ep4([10, 1, 0, 2].into(), 443);
         let mut table = QuicCidTable::new(2, 30);
         let k_a = QuicCidKey::from_slice(srv, &[0xa1, 0xa2, 0xa3, 0xa4]).unwrap();
-        let k_b =
-            QuicCidKey::from_slice(srv, &[0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8]).unwrap();
+        let k_b = QuicCidKey::from_slice(srv, &[0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8]).unwrap();
         let k_c = QuicCidKey::from_slice(srv, &[0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6]).unwrap();
 
         assert!(!table.insert(k_a, sample_entry("a.example", false, 100)));
         assert!(!table.insert(k_b, sample_entry("b.example", true, 101)));
-        assert_eq!(
-            table.lookup(&k_a, MonotonicSec::new(102)).unwrap().sni(),
-            Some("a.example")
-        );
+        assert_eq!(table.lookup(&k_a, MonotonicSec::new(102)).unwrap().sni(), Some("a.example"));
         assert!(table.insert(k_c, sample_entry("c.example", false, 103)));
         assert_eq!(table.len(), 2);
         assert_eq!(table.active_len_mask(), (1 << 4) | (1 << 6));
@@ -412,9 +374,7 @@ mod tests {
 
         assert!(!table.insert(k_a, sample_entry("a2.example", true, 105)));
         assert_eq!(table.len(), 2);
-        let updated = table
-            .lookup(&k_a, MonotonicSec::new(105))
-            .expect("updated entry");
+        let updated = table.lookup(&k_a, MonotonicSec::new(105)).expect("updated entry");
         assert_eq!(updated.sni(), Some("a2.example"));
         assert!(updated.blocked);
 

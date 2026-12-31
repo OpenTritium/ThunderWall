@@ -28,8 +28,8 @@ use thunderwall_loader::wasm_bridge::WasmPluginBundle;
 #[cfg(feature = "rpc")]
 use thunderwall_loader::worker::WorkerHandle;
 use thunderwall_policy::{
-    IpCidr, LiveDataSetStore, PolicyCompiler, PolicySnapshot, PortRange, RuleAction, RuleMode,
-    RuleSpec, load_datasets_lkg_file, load_lkg_file,
+    IpCidr, LiveDataSetStore, PolicyCompiler, PolicySnapshot, PortRange, RuleAction, RuleMode, RuleSpec,
+    load_datasets_lkg_file, load_lkg_file,
 };
 #[cfg(feature = "rpc")]
 use thunderwall_rpc::{BindMode, EngineState, FlowStatsStatus, RuntimeStatus, WorkerStatus};
@@ -43,15 +43,11 @@ const TELEMETRY_RING_CAPACITY: usize = 1024;
 pub fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
 }
 
 fn register_shutdown_signals(
-    shutdown: &Arc<AtomicBool>,
-    signals: &[libc::c_int],
+    shutdown: &Arc<AtomicBool>, signals: &[libc::c_int],
 ) -> std::io::Result<Vec<signal_hook::SigId>> {
     let mut ids = Vec::with_capacity(signals.len());
     for &sig in signals {
@@ -61,36 +57,19 @@ fn register_shutdown_signals(
 }
 
 pub fn install_shutdown_handlers(shutdown: &Arc<AtomicBool>) -> std::io::Result<()> {
-    let _ = register_shutdown_signals(
-        shutdown,
-        &[signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT],
-    )?;
+    let _ = register_shutdown_signals(shutdown, &[signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT])?;
     Ok(())
 }
 
-fn deny_rule(
-    priority: u32,
-    id: String,
-    ip_protos: Vec<u8>,
-    dst_ports: Vec<PortRange>,
-    cel_expr: String,
-) -> RuleSpec {
-    RuleSpec {
-        ip_protos,
-        dst_ports,
-        ..RuleSpec::new(priority, id, cel_expr, RuleAction::Drop, RuleMode::Enforce)
-    }
+fn deny_rule(priority: u32, id: String, ip_protos: Vec<u8>, dst_ports: Vec<PortRange>, cel_expr: String) -> RuleSpec {
+    RuleSpec { ip_protos, dst_ports, ..RuleSpec::new(priority, id, cel_expr, RuleAction::Drop, RuleMode::Enforce) }
 }
 
 fn compile_policy(
-    deny_snis: &[String],
-    deny_cidrs: &[IpCidr],
-    deny_tag_ips: &[std::net::Ipv4Addr],
-    deny_ssh: bool,
+    deny_snis: &[String], deny_cidrs: &[IpCidr], deny_tag_ips: &[std::net::Ipv4Addr], deny_ssh: bool,
     default_action: RuleAction,
 ) -> Result<PolicySnapshot, Box<dyn std::error::Error>> {
-    let mut rules =
-        Vec::with_capacity(deny_snis.len() + deny_cidrs.len() * 2 + deny_tag_ips.len() * 2 + 1);
+    let mut rules = Vec::with_capacity(deny_snis.len() + deny_cidrs.len() * 2 + deny_tag_ips.len() * 2 + 1);
     for (idx, cidr) in deny_cidrs.iter().enumerate() {
         let cidr_str = cidr.to_string();
         rules.push(RuleSpec {
@@ -184,44 +163,23 @@ pub struct RpcSession {
 
 #[cfg(feature = "rpc")]
 fn start_rpc_session(
-    rpc_cfg: RpcRuntimeConfig,
-    default_action: RuleAction,
-    worker_count: usize,
-    initial: &InspectionSnapshot,
+    rpc_cfg: RpcRuntimeConfig, default_action: RuleAction, worker_count: usize, initial: &InspectionSnapshot,
     maps: Option<&LiveControlMaps>,
 ) -> Result<RpcSession, Box<dyn std::error::Error>> {
     let (hook, cmd_rx) = ChannelControlHook::channel();
     let hook = Arc::new(hook);
     let ring = Arc::new(TelemetryHub::new(worker_count, TELEMETRY_RING_CAPACITY));
-    let state = Arc::new(
-        EngineState::default()
-            .with_default_action(default_action)
-            .with_hook(hook),
-    );
-    state.set_external_policy(
-        initial.policy_version.as_deref().unwrap_or_default(),
-        &initial.policy,
-    );
-    let sampler = maps
-        .map(|maps| StatsSampler::spawn(maps, Arc::clone(&ring)))
-        .transpose()?;
+    let state = Arc::new(EngineState::default().with_default_action(default_action).with_hook(hook));
+    state.set_external_policy(initial.policy_version.as_deref().unwrap_or_default(), &initial.policy);
+    let sampler = maps.map(|maps| StatsSampler::spawn(maps, Arc::clone(&ring))).transpose()?;
     let bind_label = rpc_cfg.bind_mode.as_ref().map(|bm| match bm {
         BindMode::Uds { socket_path } => format!("unix://{}", socket_path.display()),
         BindMode::TcpPlaintext { bind, .. } => format!("http://{bind}"),
         BindMode::TcpTls { bind, .. } => format!("https://{bind}"),
     });
-    let metrics_label = rpc_cfg
-        .metrics
-        .as_ref()
-        .map(|m| format!("http://{}", m.bind));
-    let reverse_label = rpc_cfg.reverse.as_ref().map(|r| {
-        format!(
-            "addr={} agent={} tls={}",
-            r.controller,
-            r.agent_id,
-            r.tls.is_some()
-        )
-    });
+    let metrics_label = rpc_cfg.metrics.as_ref().map(|m| format!("http://{}", m.bind));
+    let reverse_label =
+        rpc_cfg.reverse.as_ref().map(|r| format!("addr={} agent={} tls={}", r.controller, r.agent_id, r.tls.is_some()));
     let handle = spawn_rpc_runtime(rpc_cfg, Arc::clone(&state), Arc::clone(&ring))?;
     if let Some(addr) = bind_label {
         println!("RPC_READY addr={addr}");
@@ -233,22 +191,12 @@ fn start_rpc_session(
         println!("REVERSE_READY {info}");
     }
     let _ = std::io::Write::flush(&mut std::io::stdout());
-    Ok(RpcSession {
-        _handle: handle,
-        state,
-        ring,
-        cmd_rx,
-        stats: sampler,
-        last_sample: None,
-    })
+    Ok(RpcSession { _handle: handle, state, ring, cmd_rx, stats: sampler, last_sample: None })
 }
 
 #[cfg(feature = "rpc")]
 pub fn maybe_start_rpc_session(
-    rpc_cfg: Option<RpcRuntimeConfig>,
-    default_action: RuleAction,
-    initial: &InspectionSnapshot,
-    worker_count: usize,
+    rpc_cfg: Option<RpcRuntimeConfig>, default_action: RuleAction, initial: &InspectionSnapshot, worker_count: usize,
     maps: Option<&LiveControlMaps>,
 ) -> Result<Option<RpcSession>, Box<dyn std::error::Error>> {
     let Some(rpc_cfg) = rpc_cfg else {
@@ -259,24 +207,16 @@ pub fn maybe_start_rpc_session(
 }
 
 #[cfg(feature = "wasm-aot")]
-pub fn load_wasm_bundle(
-    cfg: &Config,
-) -> Result<Option<Arc<WasmPluginBundle>>, Box<dyn std::error::Error>> {
+pub fn load_wasm_bundle(cfg: &Config) -> Result<Option<Arc<WasmPluginBundle>>, Box<dyn std::error::Error>> {
     if cfg.wasm_plugins.is_empty() {
         return Ok(None);
     }
     // SAFETY: Operator-provided `.cwasm` paths must come from a trusted compatible build.
-    Ok(Some(unsafe {
-        WasmPluginBundle::load_bundle(&cfg.wasm_plugins, cfg.wasm_max_mem_bytes, cfg.wasm_fuel)?
-    }))
+    Ok(Some(unsafe { WasmPluginBundle::load_bundle(&cfg.wasm_plugins, cfg.wasm_max_mem_bytes, cfg.wasm_fuel)? }))
 }
 
 #[cfg(feature = "rpc")]
-fn build_worker_statuses(
-    session: &RpcSession,
-    workers: &[WorkerHandle],
-    tick_ns: MonotonicNs,
-) -> Vec<WorkerStatus> {
+fn build_worker_statuses(session: &RpcSession, workers: &[WorkerHandle], tick_ns: MonotonicNs) -> Vec<WorkerStatus> {
     workers
         .iter()
         .map(|w| {
@@ -312,10 +252,7 @@ fn build_worker_statuses(
 #[cfg(feature = "rpc")]
 impl RpcSession {
     fn publish_runtime(
-        &mut self,
-        control: &Coordinator<impl ControlBackend>,
-        watch: Option<&WatchLoop>,
-        tick_ns: MonotonicNs,
+        &mut self, control: &Coordinator<impl ControlBackend>, watch: Option<&WatchLoop>, tick_ns: MonotonicNs,
     ) {
         let generation = control.generation();
         let degraded = control.is_degraded()
@@ -328,16 +265,9 @@ impl RpcSession {
         {
             return;
         }
-        if watch.is_some()
-            && self
-                .last_sample
-                .is_none_or(|(_, previous, _)| previous != generation)
-        {
+        if watch.is_some() && self.last_sample.is_none_or(|(_, previous, _)| previous != generation) {
             let current = control.current();
-            self.state.set_external_policy(
-                current.policy_version.as_deref().unwrap_or_default(),
-                &current.policy,
-            );
+            self.state.set_external_policy(current.policy_version.as_deref().unwrap_or_default(), &current.policy);
         }
         let flow_stats = self.stats.as_ref().map(|sampler| {
             let stats = sampler.health();
@@ -370,11 +300,7 @@ pub struct WatchLoop {
 }
 
 impl WatchLoop {
-    fn apply(
-        &mut self,
-        control: &mut Coordinator<impl ControlBackend>,
-        now_sec: u32,
-    ) -> std::io::Result<()> {
+    fn apply(&mut self, control: &mut Coordinator<impl ControlBackend>, now_sec: u32) -> std::io::Result<()> {
         let Some(pending) = self.reloader.poll()? else {
             return Ok(());
         };
@@ -388,17 +314,13 @@ impl WatchLoop {
 }
 
 pub fn init_dir_reloader(
-    watch_dir: Option<PathBuf>,
-    control: &mut Coordinator<impl ControlBackend>,
+    watch_dir: Option<PathBuf>, control: &mut Coordinator<impl ControlBackend>,
 ) -> Result<Option<WatchLoop>, Box<dyn std::error::Error>> {
     let Some(dir) = watch_dir else {
         return Ok(None);
     };
-    let mut watch = WatchLoop {
-        reloader: DirReloader::new(dir, WATCH_POLL_INTERVAL)?,
-        last_poll: Instant::now(),
-        failed: false,
-    };
+    let mut watch =
+        WatchLoop { reloader: DirReloader::new(dir, WATCH_POLL_INTERVAL)?, last_poll: Instant::now(), failed: false };
     let now_sec = clock_monotonic_ns()?.as_sec().raw();
     watch.apply(control, now_sec)?;
     if control.installation_pending() {
@@ -408,10 +330,8 @@ pub fn init_dir_reloader(
 }
 
 pub fn drive_control(
-    control: &mut Coordinator<impl ControlBackend>,
-    watch: &mut Option<WatchLoop>,
-    #[cfg(feature = "rpc")] session: Option<&mut RpcSession>,
-    tick_ns: MonotonicNs,
+    control: &mut Coordinator<impl ControlBackend>, watch: &mut Option<WatchLoop>,
+    #[cfg(feature = "rpc")] session: Option<&mut RpcSession>, tick_ns: MonotonicNs,
 ) {
     let now_sec = tick_ns.as_sec().raw();
     control.reconcile(now_sec);
@@ -465,53 +385,29 @@ pub fn load_cold_start_lkg(cfg: &Config) -> Result<InspectionSnapshot, Box<dyn s
                         tracing::warn!(kind = "policy", compile_err = %err, "WARN LKG_LOAD");
                     }
                 },
-                Err(thunderwall_policy::LkgError::Io(err))
-                    if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(thunderwall_policy::LkgError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => tracing::warn!(kind = "policy", %err, "WARN LKG_LOAD"),
             }
         }
         let datasets_path = dir.join("datasets.lkg");
         match load_datasets_lkg_file(&datasets_path) {
             Ok(ds) => {
-                tracing::info!(
-                    kind = "datasets",
-                    entries = ds.total_entries(),
-                    "LKG_LOADED"
-                );
+                tracing::info!(kind = "datasets", entries = ds.total_entries(), "LKG_LOADED");
                 loaded_datasets = ds;
             }
-            Err(thunderwall_policy::LkgError::Io(err))
-                if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(thunderwall_policy::LkgError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => tracing::warn!(kind = "datasets", %err, "WARN LKG_LOAD"),
         }
     }
     let policy = if let Some(snap) = lkg_policy {
         snap
     } else {
-        let cidrs: &[IpCidr] = if include_stage0_rules {
-            &cfg.deny_cidrs
-        } else {
-            &[]
-        };
-        let tags: &[std::net::Ipv4Addr] = if include_stage0_rules {
-            &cfg.deny_tag_ips
-        } else {
-            &[]
-        };
-        compile_policy(
-            &cfg.deny_snis,
-            cidrs,
-            tags,
-            cfg.deny_ssh,
-            cfg.default_action,
-        )?
+        let cidrs: &[IpCidr] = if include_stage0_rules { &cfg.deny_cidrs } else { &[] };
+        let tags: &[std::net::Ipv4Addr] = if include_stage0_rules { &cfg.deny_tag_ips } else { &[] };
+        compile_policy(&cfg.deny_snis, cidrs, tags, cfg.deny_ssh, cfg.default_action)?
     };
     live_control::warn_policy_diagnostics(&policy);
-    Ok(InspectionSnapshot {
-        policy,
-        datasets: loaded_datasets,
-        policy_version: lkg_version.map(Arc::from),
-    })
+    Ok(InspectionSnapshot { policy, datasets: loaded_datasets, policy_version: lkg_version.map(Arc::from) })
 }
 
 pub struct NftTableGuard {
@@ -575,20 +471,13 @@ mod tests {
     use super::*;
 
     fn wildcard_rule(priority: u32, id: &str, action: RuleAction) -> RuleSpec {
-        RuleSpec::new(
-            priority,
-            id.to_owned(),
-            "true".to_owned(),
-            action,
-            RuleMode::Enforce,
-        )
+        RuleSpec::new(priority, id.to_owned(), "true".to_owned(), action, RuleMode::Enforce)
     }
 
     #[test]
     fn shutdown_signal_handler_sets_atomic_flag() {
         let shutdown = Arc::new(AtomicBool::new(false));
-        let ids = register_shutdown_signals(&shutdown, &[signal_hook::consts::SIGUSR1])
-            .expect("register SIGUSR1");
+        let ids = register_shutdown_signals(&shutdown, &[signal_hook::consts::SIGUSR1]).expect("register SIGUSR1");
         assert!(!shutdown.load(Ordering::Relaxed));
         // SAFETY: `SIGUSR1` is registered above to set `shutdown` via `signal_hook::flag::register`.
         assert_eq!(unsafe { libc::raise(signal_hook::consts::SIGUSR1) }, 0);
@@ -602,9 +491,7 @@ mod tests {
     fn worker_shutdown_guard_sets_flag_on_drop() {
         let shutdown = Arc::new(AtomicBool::new(false));
         {
-            let _guard = WorkerShutdownGuard {
-                shutdown: Arc::clone(&shutdown),
-            };
+            let _guard = WorkerShutdownGuard { shutdown: Arc::clone(&shutdown) };
             assert!(!shutdown.load(Ordering::Acquire));
         }
         assert!(shutdown.load(Ordering::Acquire));
@@ -612,8 +499,7 @@ mod tests {
 
     #[test]
     fn nft_table_guard_disarms_cleanly() {
-        let mut guard =
-            NftTableGuard::new(NftTableName::parse("thunderwall_test_guard").unwrap(), true);
+        let mut guard = NftTableGuard::new(NftTableName::parse("thunderwall_test_guard").unwrap(), true);
         assert!(guard.armed);
         guard.disarm();
         assert!(!guard.armed);
@@ -633,33 +519,18 @@ mod tests {
         std::fs::write(&map_file, b"m").unwrap();
 
         {
-            let _guard = BpfUnpinGuard {
-                pin_dir: &base,
-                pin_a: &pin_a,
-                pin_b: &pin_b,
-                armed: false,
-            };
+            let _guard = BpfUnpinGuard { pin_dir: &base, pin_a: &pin_a, pin_b: &pin_b, armed: false };
         }
         assert!(pin_a.exists() && pin_b.exists() && map_file.exists());
 
         {
-            let mut guard = BpfUnpinGuard {
-                pin_dir: &base,
-                pin_a: &pin_a,
-                pin_b: &pin_b,
-                armed: true,
-            };
+            let mut guard = BpfUnpinGuard { pin_dir: &base, pin_a: &pin_a, pin_b: &pin_b, armed: true };
             guard.disarm();
         }
         assert!(pin_a.exists() && pin_b.exists() && map_file.exists());
 
         {
-            let _guard = BpfUnpinGuard {
-                pin_dir: &base,
-                pin_a: &pin_a,
-                pin_b: &pin_b,
-                armed: true,
-            };
+            let _guard = BpfUnpinGuard { pin_dir: &base, pin_a: &pin_a, pin_b: &pin_b, armed: true };
         }
         assert!(!pin_a.exists() && !pin_b.exists() && !map_file.exists());
         let _ = std::fs::remove_dir_all(&base);
@@ -672,15 +543,7 @@ mod tests {
             .collect();
         let snap = PolicyCompiler::compile(&rules, RuleAction::Allow).unwrap();
         let warnings = snap.analyze().warnings();
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.starts_with("WARN POLICY_WILDCARD "))
-        );
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.starts_with("WARN POLICY_SHADOWED "))
-        );
+        assert!(warnings.iter().any(|w| w.starts_with("WARN POLICY_WILDCARD ")));
+        assert!(warnings.iter().any(|w| w.starts_with("WARN POLICY_SHADOWED ")));
     }
 }

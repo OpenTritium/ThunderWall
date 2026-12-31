@@ -5,14 +5,11 @@ use std::fmt;
 use std::path::Path;
 
 use thunderwall_dpi::AppPluginDispatcher;
-use wasmtime::{
-    Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
-    TypedFunc,
-};
+use wasmtime::{Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc};
 
 use crate::abi::{
-    ABI_VERSION, INPUT_HEADER_LEN, MAX_PAYLOAD_BYTES, OUTPUT_FACTS_LEN, PluginFacts,
-    PluginInputMeta, PluginStatus, decode_output_facts, encode_input_header,
+    ABI_VERSION, INPUT_HEADER_LEN, MAX_PAYLOAD_BYTES, OUTPUT_FACTS_LEN, PluginFacts, PluginInputMeta, PluginStatus,
+    decode_output_facts, encode_input_header,
 };
 use crate::filter::{PluginFilter, WasmFuel, WasmMemoryLimit};
 
@@ -39,10 +36,7 @@ impl fmt::Display for PluginError {
             Self::Config(msg) => write!(f, "invalid sandbox config: {msg}"),
             Self::Compile(msg) => write!(f, "wasm compilation/deserialization failed: {msg}"),
             Self::ImportsNotAllowed { count } => {
-                write!(
-                    f,
-                    "plugin declares {count} forbidden import(s); zero imports required"
-                )
+                write!(f, "plugin declares {count} forbidden import(s); zero imports required")
             }
             Self::InvalidAbi(msg) => write!(f, "invalid plugin ABI: {msg}"),
             Self::FuelExhausted => f.write_str("plugin exceeded fuel quota"),
@@ -69,9 +63,7 @@ impl PluginName {
     pub fn new(name: impl Into<String>) -> Result<Self, PluginError> {
         let name = name.into();
         if name.trim().is_empty() {
-            return Err(PluginError::Config(
-                "plugin name must not be empty".to_owned(),
-            ));
+            return Err(PluginError::Config("plugin name must not be empty".to_owned()));
         }
         Ok(Self(name))
     }
@@ -132,9 +124,7 @@ pub struct WasmPluginRuntime {
 
 impl fmt::Debug for WasmPluginRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WasmPluginRuntime")
-            .field("config", &self.config)
-            .finish_non_exhaustive()
+        f.debug_struct("WasmPluginRuntime").field("config", &self.config).finish_non_exhaustive()
     }
 }
 
@@ -163,13 +153,8 @@ impl WasmPluginRuntime {
     /// # Errors
     /// Returns [`PluginError::Compile`] or [`PluginError::ImportsNotAllowed`].
     #[cfg(feature = "compile")]
-    pub fn compile_wasm(
-        &self,
-        name: PluginName,
-        wasm: &[u8],
-    ) -> Result<CompiledPlugin, PluginError> {
-        let module =
-            Module::new(&self.engine, wasm).map_err(|err| PluginError::Compile(err.to_string()))?;
+    pub fn compile_wasm(&self, name: PluginName, wasm: &[u8]) -> Result<CompiledPlugin, PluginError> {
+        let module = Module::new(&self.engine, wasm).map_err(|err| PluginError::Compile(err.to_string()))?;
         validate_zero_imports(&module)?;
         Ok(CompiledPlugin { name, module })
     }
@@ -180,12 +165,9 @@ impl WasmPluginRuntime {
     /// Returns [`PluginError::Compile`] or [`PluginError::ImportsNotAllowed`].
     #[cfg(feature = "compile")]
     pub fn precompile_to_cwasm(&self, wasm: &[u8]) -> Result<Vec<u8>, PluginError> {
-        let module =
-            Module::new(&self.engine, wasm).map_err(|err| PluginError::Compile(err.to_string()))?;
+        let module = Module::new(&self.engine, wasm).map_err(|err| PluginError::Compile(err.to_string()))?;
         validate_zero_imports(&module)?;
-        module
-            .serialize()
-            .map_err(|err| PluginError::Compile(err.to_string()))
+        module.serialize().map_err(|err| PluginError::Compile(err.to_string()))
     }
 
     /// Loads a trusted precompiled `.cwasm` artifact and rejects any module declaring imports.
@@ -196,15 +178,11 @@ impl WasmPluginRuntime {
     ///
     /// # Errors
     /// Returns [`PluginError::Compile`] or [`PluginError::ImportsNotAllowed`].
-    pub unsafe fn load_cwasm(
-        &self,
-        name: PluginName,
-        cwasm: &[u8],
-    ) -> Result<CompiledPlugin, PluginError> {
+    pub unsafe fn load_cwasm(&self, name: PluginName, cwasm: &[u8]) -> Result<CompiledPlugin, PluginError> {
         // SAFETY: Caller guarantees `cwasm` originates from a trusted compatible Wasmtime
         // precompilation step matching this runtime's configuration.
-        let module = unsafe { Module::deserialize(&self.engine, cwasm) }
-            .map_err(|err| PluginError::Compile(err.to_string()))?;
+        let module =
+            unsafe { Module::deserialize(&self.engine, cwasm) }.map_err(|err| PluginError::Compile(err.to_string()))?;
         validate_zero_imports(&module)?;
         Ok(CompiledPlugin { name, module })
     }
@@ -218,9 +196,7 @@ pub struct CompiledPlugin {
 
 impl fmt::Debug for CompiledPlugin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CompiledPlugin")
-            .field("name", &self.name)
-            .finish_non_exhaustive()
+        f.debug_struct("CompiledPlugin").field("name", &self.name).finish_non_exhaustive()
     }
 }
 
@@ -240,9 +216,7 @@ impl CompiledPlugin {
     /// Returns [`PluginError`] if `filter.max_memory_bytes` exceeds the runtime cap, required
     /// ABI exports are missing or invalid, or ABI buffers fall outside exported linear memory.
     pub fn instantiate(
-        &self,
-        runtime: &WasmPluginRuntime,
-        filter: PluginFilter,
+        &self, runtime: &WasmPluginRuntime, filter: PluginFilter,
     ) -> Result<PluginInstance, PluginError> {
         if filter.max_memory_bytes > runtime.config.max_memory_bytes {
             return Err(PluginError::MemoryLimitExceeded(format!(
@@ -251,19 +225,13 @@ impl CompiledPlugin {
             )));
         }
 
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(filter.max_memory_bytes.get())
-            .instances(1)
-            .tables(1)
-            .build();
+        let limits =
+            StoreLimitsBuilder::new().memory_size(filter.max_memory_bytes.get()).instances(1).tables(1).build();
         let mut store = Store::new(&runtime.engine, limits);
         store.limiter(|lim: &mut StoreLimits| lim);
-        store
-            .set_fuel(runtime.config.default_fuel.get())
-            .map_err(|err| PluginError::Config(err.to_string()))?;
+        store.set_fuel(runtime.config.default_fuel.get()).map_err(|err| PluginError::Config(err.to_string()))?;
 
-        let instance =
-            Instance::new(&mut store, &self.module, &[]).map_err(|err| map_wasm_error(&err))?;
+        let instance = Instance::new(&mut store, &self.module, &[]).map_err(|err| map_wasm_error(&err))?;
 
         let memory = instance
             .get_memory(&mut store, "memory")
@@ -281,38 +249,21 @@ impl CompiledPlugin {
             .get_typed_func(&mut store, "tw_inspect")
             .map_err(|err| PluginError::InvalidAbi(format!("missing 'tw_inspect': {err}")))?;
 
-        let abi_version = abi_fn
-            .call(&mut store, ())
-            .map_err(|err| map_wasm_error(&err))?;
+        let abi_version = abi_fn.call(&mut store, ()).map_err(|err| map_wasm_error(&err))?;
         if abi_version != ABI_VERSION {
-            return Err(PluginError::InvalidAbi(format!(
-                "expected ABI version {ABI_VERSION}, got {abi_version}"
-            )));
+            return Err(PluginError::InvalidAbi(format!("expected ABI version {ABI_VERSION}, got {abi_version}")));
         }
 
-        let input_ptr_raw = input_ptr_fn
-            .call(&mut store, ())
-            .map_err(|err| map_wasm_error(&err))?;
-        let output_ptr_raw = output_ptr_fn
-            .call(&mut store, ())
-            .map_err(|err| map_wasm_error(&err))?;
+        let input_ptr_raw = input_ptr_fn.call(&mut store, ()).map_err(|err| map_wasm_error(&err))?;
+        let output_ptr_raw = output_ptr_fn.call(&mut store, ()).map_err(|err| map_wasm_error(&err))?;
         let input_ptr = usize::try_from(input_ptr_raw)
             .map_err(|_| PluginError::BoundsError(format!("negative input_ptr {input_ptr_raw}")))?;
-        let output_ptr = usize::try_from(output_ptr_raw).map_err(|_| {
-            PluginError::BoundsError(format!("negative output_ptr {output_ptr_raw}"))
-        })?;
+        let output_ptr = usize::try_from(output_ptr_raw)
+            .map_err(|_| PluginError::BoundsError(format!("negative output_ptr {output_ptr_raw}")))?;
 
         validate_buffer_layout(memory.data_size(&store), input_ptr, output_ptr)?;
 
-        Ok(PluginInstance {
-            name: self.name.clone(),
-            store,
-            memory,
-            inspect_fn,
-            input_ptr,
-            output_ptr,
-            filter,
-        })
+        Ok(PluginInstance { name: self.name.clone(), store, memory, inspect_fn, input_ptr, output_ptr, filter })
     }
 }
 
@@ -355,15 +306,11 @@ impl PluginInstance {
     /// Returns [`PluginError`] on out-of-bounds memory layout, fuel exhaustion, Wasm traps,
     /// or invalid return status codes.
     pub fn inspect(
-        &mut self,
-        meta: &PluginInputMeta,
-        payload: &[u8],
+        &mut self, meta: &PluginInputMeta, payload: &[u8],
     ) -> Result<(PluginStatus, PluginFacts), PluginError> {
         let clamped_len = payload.len().min(MAX_PAYLOAD_BYTES);
 
-        self.store
-            .set_fuel(self.filter.fuel_per_call.get())
-            .map_err(|err| PluginError::Config(err.to_string()))?;
+        self.store.set_fuel(self.filter.fuel_per_call.get()).map_err(|err| PluginError::Config(err.to_string()))?;
 
         let header = encode_input_header(meta, clamped_len as u32);
         let mem = self.memory.data_mut(&mut self.store);
@@ -377,10 +324,7 @@ impl PluginInstance {
 
         let status_code = self
             .inspect_fn
-            .call(
-                &mut self.store,
-                i32::try_from(clamped_len).unwrap_or(i32::MAX),
-            )
+            .call(&mut self.store, i32::try_from(clamped_len).unwrap_or(i32::MAX))
             .map_err(|err| map_wasm_error(&err))?;
 
         match status_code {
@@ -388,9 +332,7 @@ impl PluginInstance {
             1 => {
                 let mem_after = self.memory.data(&self.store);
                 if out_end > mem_after.len() {
-                    return Err(PluginError::BoundsError(
-                        "output buffer outside linear memory after call".to_owned(),
-                    ));
+                    return Err(PluginError::BoundsError("output buffer outside linear memory after call".to_owned()));
                 }
                 let mut raw = [0u8; OUTPUT_FACTS_LEN];
                 raw.copy_from_slice(&mem_after[self.output_ptr..out_end]);
@@ -430,10 +372,7 @@ impl PluginRegistry {
 
     /// Creates an empty plugin registry.
     pub const fn new() -> Self {
-        Self {
-            instances: Vec::new(),
-            error_count: 0,
-        }
+        Self { instances: Vec::new(), error_count: 0 }
     }
 
     /// Returns the number of registered plugin instances.
@@ -457,10 +396,7 @@ impl PluginRegistry {
     /// Returns [`PluginError::Config`] if the registry already holds [`PluginRegistry::MAX_PLUGINS`] instances.
     pub fn register(&mut self, instance: PluginInstance) -> Result<usize, PluginError> {
         if self.instances.len() >= Self::MAX_PLUGINS {
-            return Err(PluginError::Config(format!(
-                "plugin registry capacity {} exceeded",
-                Self::MAX_PLUGINS
-            )));
+            return Err(PluginError::Config(format!("plugin registry capacity {} exceeded", Self::MAX_PLUGINS)));
         }
         let idx = self.instances.len();
         self.instances.push(instance);
@@ -468,11 +404,7 @@ impl PluginRegistry {
     }
 
     fn run_active_plugins<F>(
-        &mut self,
-        state: &mut FlowPluginState,
-        meta: &PluginInputMeta,
-        payload: &[u8],
-        mut on_match: F,
+        &mut self, state: &mut FlowPluginState, meta: &PluginInputMeta, payload: &[u8], mut on_match: F,
     ) -> bool
     where
         F: FnMut(usize, &str, PluginFacts) -> bool,
@@ -527,18 +459,11 @@ impl PluginRegistry {
     /// Plugins returning `NotMatched`, setting `facts.done`, exhausting `max_calls_per_flow`,
     /// or trapping/exceeding fuel are marked finished for this flow without affecting siblings.
     pub fn inspect_flow(
-        &mut self,
-        state: &mut FlowPluginState,
-        meta: &PluginInputMeta,
-        payload: &[u8],
+        &mut self, state: &mut FlowPluginState, meta: &PluginInputMeta, payload: &[u8],
     ) -> Vec<PluginMatch> {
         let mut matches = Vec::new();
         let _ = self.run_active_plugins(state, meta, payload, |idx, name, facts| {
-            matches.push(PluginMatch {
-                plugin_index: idx,
-                plugin_name: name.to_owned(),
-                facts,
-            });
+            matches.push(PluginMatch { plugin_index: idx, plugin_name: name.to_owned(), facts });
             false
         });
         matches
@@ -547,10 +472,7 @@ impl PluginRegistry {
     /// Evaluates active plugins in registration order and returns the first match with zero heap
     /// allocation, preserving `NeedMore` if any remaining active plugin requested another segment.
     pub fn inspect_flow_first_match(
-        &mut self,
-        state: &mut FlowPluginState,
-        meta: &PluginInputMeta,
-        payload: &[u8],
+        &mut self, state: &mut FlowPluginState, meta: &PluginInputMeta, payload: &[u8],
     ) -> (PluginStatus, PluginFacts) {
         let mut found = None;
         let any_need_more = self.run_active_plugins(state, meta, payload, |_idx, _name, facts| {
@@ -577,10 +499,7 @@ pub struct WasmPluginDispatcher {
 impl WasmPluginDispatcher {
     /// Creates a new dispatcher sized for `flow_capacity` `FlowSlab` slots.
     pub fn new(registry: PluginRegistry, flow_capacity: usize) -> Self {
-        Self {
-            registry,
-            flow_states: vec![FlowPluginState::default(); flow_capacity].into_boxed_slice(),
-        }
+        Self { registry, flow_states: vec![FlowPluginState::default(); flow_capacity].into_boxed_slice() }
     }
 
     /// Returns the number of registered plugins inside this dispatcher.
@@ -596,20 +515,15 @@ impl WasmPluginDispatcher {
 
 impl AppPluginDispatcher for WasmPluginDispatcher {
     fn inspect_packet(
-        &mut self,
-        flow_slot: Option<usize>,
-        input: &PluginInputMeta,
-        payload: &[u8],
+        &mut self, flow_slot: Option<usize>, input: &PluginInputMeta, payload: &[u8],
     ) -> (PluginStatus, PluginFacts) {
         if let Some(slot) = flow_slot
             && let Some(state) = self.flow_states.get_mut(slot)
         {
-            self.registry
-                .inspect_flow_first_match(state, input, payload)
+            self.registry.inspect_flow_first_match(state, input, payload)
         } else {
             let mut tmp = FlowPluginState::default();
-            self.registry
-                .inspect_flow_first_match(&mut tmp, input, payload)
+            self.registry.inspect_flow_first_match(&mut tmp, input, payload)
         }
     }
 
@@ -630,12 +544,9 @@ impl AppPluginDispatcher for WasmPluginDispatcher {
 /// Returns [`PluginError`] on I/O errors, unsupported extension, disabled `compile` feature,
 /// compilation/deserialization failure, or forbidden imports.
 pub unsafe fn load_plugin_file(
-    runtime: &WasmPluginRuntime,
-    name: PluginName,
-    path: &Path,
+    runtime: &WasmPluginRuntime, name: PluginName, path: &Path,
 ) -> Result<CompiledPlugin, PluginError> {
-    let bytes = std::fs::read(path)
-        .map_err(|err| PluginError::Compile(format!("read {}: {err}", path.display())))?;
+    let bytes = std::fs::read(path).map_err(|err| PluginError::Compile(format!("read {}: {err}", path.display())))?;
     match path.extension().and_then(|e| e.to_str()) {
         Some("cwasm") => {
             // SAFETY: Caller guarantees `.cwasm` originates from a trusted compatible build.
@@ -649,10 +560,7 @@ pub unsafe fn load_plugin_file(
             #[cfg(not(feature = "compile"))]
             {
                 let _ = (runtime, name);
-                Err(PluginError::Compile(format!(
-                    "cannot load raw .wasm {} without 'compile' feature",
-                    path.display()
-                )))
+                Err(PluginError::Compile(format!("cannot load raw .wasm {} without 'compile' feature", path.display())))
             }
         }
         other => Err(PluginError::Compile(format!(
@@ -670,11 +578,7 @@ fn validate_zero_imports(module: &Module) -> Result<(), PluginError> {
     Ok(())
 }
 
-fn validate_buffer_layout(
-    mem_size: usize,
-    input_ptr: usize,
-    output_ptr: usize,
-) -> Result<(), PluginError> {
+fn validate_buffer_layout(mem_size: usize, input_ptr: usize, output_ptr: usize) -> Result<(), PluginError> {
     let input_len = INPUT_HEADER_LEN + MAX_PAYLOAD_BYTES;
     let input_end = input_ptr
         .checked_add(input_len)
@@ -694,9 +598,7 @@ fn validate_buffer_layout(
         )));
     }
     if input_ptr < output_end && output_ptr < input_end {
-        return Err(PluginError::BoundsError(
-            "input and output ABI buffers overlap".to_owned(),
-        ));
+        return Err(PluginError::BoundsError("input and output ABI buffers overlap".to_owned()));
     }
     Ok(())
 }
@@ -753,10 +655,7 @@ mod validation_tests {
     #[test]
     fn plugin_name_rejects_empty_or_whitespace_and_preserves_valid_values() {
         for bad in ["", "   ", "\t\n"] {
-            assert!(
-                matches!(PluginName::new(bad), Err(PluginError::Config(_))),
-                "expected Config error for {bad:?}"
-            );
+            assert!(matches!(PluginName::new(bad), Err(PluginError::Config(_))), "expected Config error for {bad:?}");
         }
 
         let name = PluginName::new("zerotier").expect("valid name");
@@ -851,16 +750,11 @@ mod tests {
                 .expect("instantiate")
         };
 
-        reg.register(instantiate("miss", NOT_MATCHED_WAT, 10_000, 1))
-            .expect("register miss");
-        reg.register(instantiate("spin", SPIN_WAT, 2_000, 2))
-            .expect("register spin");
-        reg.register(instantiate("trap", TRAP_WAT, 10_000, 2))
-            .expect("register trap");
-        reg.register(instantiate("need_more", NEED_MORE_WAT, 10_000, 1))
-            .expect("register need_more");
-        reg.register(instantiate("match_done", MATCH_DONE_WAT, 10_000, 1))
-            .expect("register match_done");
+        reg.register(instantiate("miss", NOT_MATCHED_WAT, 10_000, 1)).expect("register miss");
+        reg.register(instantiate("spin", SPIN_WAT, 2_000, 2)).expect("register spin");
+        reg.register(instantiate("trap", TRAP_WAT, 10_000, 2)).expect("register trap");
+        reg.register(instantiate("need_more", NEED_MORE_WAT, 10_000, 1)).expect("register need_more");
+        reg.register(instantiate("match_done", MATCH_DONE_WAT, 10_000, 1)).expect("register match_done");
 
         let meta = PluginInputMeta::new(thunderwall_common::IpVersion::V4);
 
@@ -873,10 +767,7 @@ mod tests {
         assert_eq!(reg.error_count(), 2);
 
         // Repeat on same flow: all slots finished, no additional errors.
-        assert_eq!(
-            reg.inspect_flow(&mut flow1, &meta, b"pkt2"),
-            Vec::<PluginMatch>::new()
-        );
+        assert_eq!(reg.inspect_flow(&mut flow1, &meta, b"pkt2"), Vec::<PluginMatch>::new());
         assert_eq!(reg.error_count(), 2);
 
         // inspect_flow_first_match on fresh flow: errors increment again, sibling still matches.
@@ -889,9 +780,7 @@ mod tests {
 
         // Verify NeedMore exhaustion on max_calls_per_flow == 1 yields NotMatched (not NeedMore).
         let mut only_need_more = PluginRegistry::new();
-        only_need_more
-            .register(instantiate("nm", NEED_MORE_WAT, 10_000, 1))
-            .expect("register nm");
+        only_need_more.register(instantiate("nm", NEED_MORE_WAT, 10_000, 1)).expect("register nm");
         let mut flow3 = FlowPluginState::default();
         let (st, _) = only_need_more.inspect_flow_first_match(&mut flow3, &meta, b"pkt");
         assert_eq!(st, PluginStatus::NotMatched);

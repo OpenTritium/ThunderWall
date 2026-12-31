@@ -92,13 +92,7 @@ impl<R: Read> PcapIo<R> {
             return Err(IoError::UnsupportedLinkType(linktype));
         }
 
-        Ok(Self {
-            reader,
-            byte_order,
-            ts_unit,
-            snaplen,
-            buf: Vec::with_capacity(MAX_PACKET_LEN as usize),
-        })
+        Ok(Self { reader, byte_order, ts_unit, snaplen, buf: Vec::with_capacity(MAX_PACKET_LEN as usize) })
     }
 
     /// Returns the snapshot length declared in the libpcap global header.
@@ -129,9 +123,7 @@ impl<R: Read> PacketIo for PcapIo<R> {
             PcapTimestampUnit::Micros => u64::from(ts_subsec).saturating_mul(1_000),
             PcapTimestampUnit::Nanos => u64::from(ts_subsec),
         };
-        let timestamp_ns = u64::from(ts_sec)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(subsec_ns);
+        let timestamp_ns = u64::from(ts_sec).saturating_mul(1_000_000_000).saturating_add(subsec_ns);
 
         Ok(Some(PacketView {
             frame: &self.buf[..len],
@@ -216,22 +208,14 @@ impl<W: Write> PcapWriter<W> {
     /// # Errors
     /// Returns any [`io::Error`] emitted while writing the global header.
     pub fn new(writer: W) -> io::Result<Self> {
-        Self::with_format(
-            writer,
-            PcapByteOrder::LittleEndian,
-            PcapTimestampUnit::Nanos,
-        )
+        Self::with_format(writer, PcapByteOrder::LittleEndian, PcapTimestampUnit::Nanos)
     }
 
     /// Creates an Ethernet libpcap v2.4 writer with explicit byte order and timestamp unit.
     ///
     /// # Errors
     /// Returns any [`io::Error`] emitted while writing the global header.
-    pub fn with_format(
-        mut writer: W,
-        byte_order: PcapByteOrder,
-        ts_unit: PcapTimestampUnit,
-    ) -> io::Result<Self> {
+    pub fn with_format(mut writer: W, byte_order: PcapByteOrder, ts_unit: PcapTimestampUnit) -> io::Result<Self> {
         let magic = match ts_unit {
             PcapTimestampUnit::Micros => 0xa1b2_c3d4u32,
             PcapTimestampUnit::Nanos => 0xa1b2_3c4du32,
@@ -243,11 +227,7 @@ impl<W: Write> PcapWriter<W> {
         write_u32(&mut hdr[16..20], MAX_PACKET_LEN, byte_order);
         write_u32(&mut hdr[20..24], LINKTYPE_ETHERNET, byte_order);
         writer.write_all(&hdr)?;
-        Ok(Self {
-            writer,
-            byte_order,
-            ts_unit,
-        })
+        Ok(Self { writer, byte_order, ts_unit })
     }
 
     /// Appends one packet record with timestamp in nanoseconds since the Unix epoch.
@@ -257,17 +237,10 @@ impl<W: Write> PcapWriter<W> {
     /// or `timestamp_ns` seconds exceed `u32::MAX`, or propagates writer errors.
     pub fn write_packet(&mut self, timestamp_ns: u64, frame: &[u8]) -> io::Result<()> {
         if frame.len() > MAX_PACKET_LEN as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "frame exceeds MAX_PACKET_LEN",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "frame exceeds MAX_PACKET_LEN"));
         }
-        let ts_sec = u32::try_from(timestamp_ns / 1_000_000_000).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "timestamp seconds exceed u32::MAX",
-            )
-        })?;
+        let ts_sec = u32::try_from(timestamp_ns / 1_000_000_000)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "timestamp seconds exceed u32::MAX"))?;
         let rem_ns = timestamp_ns % 1_000_000_000;
         let ts_subsec = match self.ts_unit {
             PcapTimestampUnit::Micros => (rem_ns / 1_000) as u32,
@@ -318,12 +291,7 @@ mod tests {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn make_global_header(
-        magic_le_val: u32,
-        endian: PcapByteOrder,
-        major: u16,
-        minor: u16,
-        snaplen: u32,
-        linktype: u32,
+        magic_le_val: u32, endian: PcapByteOrder, major: u16, minor: u16, snaplen: u32, linktype: u32,
     ) -> Vec<u8> {
         let mut out = Vec::with_capacity(24);
         match endian {
@@ -350,12 +318,7 @@ mod tests {
     }
 
     fn append_record(
-        out: &mut Vec<u8>,
-        endian: PcapByteOrder,
-        ts_sec: u32,
-        ts_subsec: u32,
-        incl_len: u32,
-        orig_len: u32,
+        out: &mut Vec<u8>, endian: PcapByteOrder, ts_sec: u32, ts_subsec: u32, incl_len: u32, orig_len: u32,
         body: &[u8],
     ) {
         match endian {
@@ -375,17 +338,10 @@ mod tests {
         out.extend_from_slice(body);
     }
 
-    fn roundtrip_with_format(
-        byte_order: PcapByteOrder,
-        ts_unit: PcapTimestampUnit,
-        expected_ts: &[u64],
-    ) {
+    fn roundtrip_with_format(byte_order: PcapByteOrder, ts_unit: PcapTimestampUnit, expected_ts: &[u64]) {
         let p1 = [0xaa; 60];
         let p2 = [0xbb; 128];
-        let input = [
-            (1_700_000_000_123_456_789u64, &p1[..]),
-            (1_700_000_005_000_042_000u64, &p2[..]),
-        ];
+        let input = [(1_700_000_000_123_456_789u64, &p1[..]), (1_700_000_005_000_042_000u64, &p2[..])];
 
         let mut raw = Vec::new();
         let mut writer = PcapWriter::with_format(&mut raw, byte_order, ts_unit).unwrap();
@@ -458,10 +414,7 @@ mod tests {
     #[test]
     fn open_file_roundtrip() {
         let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "thunderwall-io-test-{}-{id}.pcap",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("thunderwall-io-test-{}-{id}.pcap", std::process::id()));
         let frame = [0x5au8; 74];
         {
             let mut file = File::create(&path).unwrap();
@@ -477,28 +430,15 @@ mod tests {
 
     #[test]
     fn eof_on_empty_pcap() {
-        let hdr = make_global_header(
-            0xa1b2_c3d4,
-            PcapByteOrder::LittleEndian,
-            2,
-            4,
-            MAX_PACKET_LEN,
-            LINKTYPE_ETHERNET,
-        );
+        let hdr = make_global_header(0xa1b2_c3d4, PcapByteOrder::LittleEndian, 2, 4, MAX_PACKET_LEN, LINKTYPE_ETHERNET);
         let mut io = PcapIo::from_reader(hdr.as_slice()).unwrap();
         assert!(io.next_packet().unwrap().is_none());
     }
 
     #[test]
     fn rejects_empty_and_truncated_global_header() {
-        let full = make_global_header(
-            0xa1b2_c3d4,
-            PcapByteOrder::LittleEndian,
-            2,
-            4,
-            MAX_PACKET_LEN,
-            LINKTYPE_ETHERNET,
-        );
+        let full =
+            make_global_header(0xa1b2_c3d4, PcapByteOrder::LittleEndian, 2, 4, MAX_PACKET_LEN, LINKTYPE_ETHERNET);
         for len in [0usize, 1, 4, 23] {
             let err = PcapIo::from_reader(&full[..len]).unwrap_err();
             assert_eq!(err, IoError::Truncated, "len={len}");
@@ -507,30 +447,13 @@ mod tests {
 
     #[test]
     fn rejects_invalid_magic() {
-        let hdr = make_global_header(
-            0xdead_beef,
-            PcapByteOrder::BigEndian,
-            2,
-            4,
-            MAX_PACKET_LEN,
-            LINKTYPE_ETHERNET,
-        );
-        assert_eq!(
-            PcapIo::from_reader(hdr.as_slice()).unwrap_err(),
-            IoError::InvalidMagic(0xdead_beef)
-        );
+        let hdr = make_global_header(0xdead_beef, PcapByteOrder::BigEndian, 2, 4, MAX_PACKET_LEN, LINKTYPE_ETHERNET);
+        assert_eq!(PcapIo::from_reader(hdr.as_slice()).unwrap_err(), IoError::InvalidMagic(0xdead_beef));
     }
 
     #[test]
     fn rejects_unsupported_version() {
-        let hdr = make_global_header(
-            0xa1b2_c3d4,
-            PcapByteOrder::LittleEndian,
-            2,
-            3,
-            MAX_PACKET_LEN,
-            LINKTYPE_ETHERNET,
-        );
+        let hdr = make_global_header(0xa1b2_c3d4, PcapByteOrder::LittleEndian, 2, 3, MAX_PACKET_LEN, LINKTYPE_ETHERNET);
         assert_eq!(
             PcapIo::from_reader(hdr.as_slice()).unwrap_err(),
             IoError::UnsupportedVersion { major: 2, minor: 3 }
@@ -540,31 +463,15 @@ mod tests {
     #[test]
     fn rejects_unsupported_linktype() {
         for linktype in [0u32, 101, 113] {
-            let hdr = make_global_header(
-                0xa1b2_c3d4,
-                PcapByteOrder::LittleEndian,
-                2,
-                4,
-                MAX_PACKET_LEN,
-                linktype,
-            );
-            assert_eq!(
-                PcapIo::from_reader(hdr.as_slice()).unwrap_err(),
-                IoError::UnsupportedLinkType(linktype)
-            );
+            let hdr = make_global_header(0xa1b2_c3d4, PcapByteOrder::LittleEndian, 2, 4, MAX_PACKET_LEN, linktype);
+            assert_eq!(PcapIo::from_reader(hdr.as_slice()).unwrap_err(), IoError::UnsupportedLinkType(linktype));
         }
     }
 
     #[test]
     fn rejects_truncated_record_header() {
-        let mut raw = make_global_header(
-            0xa1b2_c3d4,
-            PcapByteOrder::LittleEndian,
-            2,
-            4,
-            MAX_PACKET_LEN,
-            LINKTYPE_ETHERNET,
-        );
+        let mut raw =
+            make_global_header(0xa1b2_c3d4, PcapByteOrder::LittleEndian, 2, 4, MAX_PACKET_LEN, LINKTYPE_ETHERNET);
         raw.extend_from_slice(&[0u8; 5]);
         let mut io = PcapIo::from_reader(raw.as_slice()).unwrap();
         assert_eq!(io.next_packet().unwrap_err(), IoError::Truncated);
@@ -572,23 +479,9 @@ mod tests {
 
     #[test]
     fn rejects_truncated_packet_body() {
-        let mut raw = make_global_header(
-            0xa1b2_c3d4,
-            PcapByteOrder::LittleEndian,
-            2,
-            4,
-            MAX_PACKET_LEN,
-            LINKTYPE_ETHERNET,
-        );
-        append_record(
-            &mut raw,
-            PcapByteOrder::LittleEndian,
-            1,
-            0,
-            100,
-            100,
-            &[0u8; 40],
-        );
+        let mut raw =
+            make_global_header(0xa1b2_c3d4, PcapByteOrder::LittleEndian, 2, 4, MAX_PACKET_LEN, LINKTYPE_ETHERNET);
+        append_record(&mut raw, PcapByteOrder::LittleEndian, 1, 0, 100, 100, &[0u8; 40]);
         let mut io = PcapIo::from_reader(raw.as_slice()).unwrap();
         assert_eq!(io.next_packet().unwrap_err(), IoError::Truncated);
     }
@@ -596,44 +489,20 @@ mod tests {
     #[test]
     fn rejects_oversized_incl_len() {
         for bad_len in [MAX_PACKET_LEN + 1, u32::MAX] {
-            let mut raw = make_global_header(
-                0xa1b2_c3d4,
-                PcapByteOrder::LittleEndian,
-                2,
-                4,
-                MAX_PACKET_LEN,
-                LINKTYPE_ETHERNET,
-            );
-            append_record(
-                &mut raw,
-                PcapByteOrder::LittleEndian,
-                1,
-                0,
-                bad_len,
-                bad_len,
-                &[],
-            );
+            let mut raw =
+                make_global_header(0xa1b2_c3d4, PcapByteOrder::LittleEndian, 2, 4, MAX_PACKET_LEN, LINKTYPE_ETHERNET);
+            append_record(&mut raw, PcapByteOrder::LittleEndian, 1, 0, bad_len, bad_len, &[]);
             let mut io = PcapIo::from_reader(raw.as_slice()).unwrap();
-            assert_eq!(
-                io.next_packet().unwrap_err(),
-                IoError::InvalidPacketLen(bad_len)
-            );
+            assert_eq!(io.next_packet().unwrap_err(), IoError::InvalidPacketLen(bad_len));
         }
     }
 
     #[test]
     fn reuses_frame_buffer_across_packets_up_to_max_len() {
         let sizes = [60usize, 1514, 9000, MAX_PACKET_LEN as usize, 64];
-        let frames: Vec<Vec<u8>> = sizes
-            .iter()
-            .enumerate()
-            .map(|(i, &sz)| vec![i as u8; sz])
-            .collect();
-        let pairs: Vec<(u64, &[u8])> = frames
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (i as u64 * 1_000, f.as_slice()))
-            .collect();
+        let frames: Vec<Vec<u8>> = sizes.iter().enumerate().map(|(i, &sz)| vec![i as u8; sz]).collect();
+        let pairs: Vec<(u64, &[u8])> =
+            frames.iter().enumerate().map(|(i, f)| (i as u64 * 1_000, f.as_slice())).collect();
 
         let mut raw = Vec::new();
         write_pcap(&mut raw, &pairs).unwrap();
@@ -645,11 +514,7 @@ mod tests {
 
         for (i, expected) in frames.iter().enumerate() {
             let pkt = io.next_packet().unwrap().unwrap();
-            assert_eq!(
-                pkt.frame.as_ptr(),
-                base_ptr,
-                "packet {i} reallocated buffer"
-            );
+            assert_eq!(pkt.frame.as_ptr(), base_ptr, "packet {i} reallocated buffer");
             assert_eq!(pkt.frame.len(), expected.len());
             assert_eq!(pkt.frame, expected.as_slice());
             assert_eq!(io.buf.capacity(), base_cap);
@@ -662,18 +527,9 @@ mod tests {
         let mut raw = Vec::new();
         let mut writer = PcapWriter::new(&mut raw).unwrap();
         let oversized = vec![0u8; MAX_PACKET_LEN as usize + 1];
-        assert_eq!(
-            writer.write_packet(0, &oversized).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert_eq!(writer.write_packet(0, &oversized).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         let overflow_ts = (u64::from(u32::MAX) + 1) * 1_000_000_000;
-        assert_eq!(
-            writer
-                .write_packet(overflow_ts, &[0u8; 60])
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert_eq!(writer.write_packet(overflow_ts, &[0u8; 60]).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

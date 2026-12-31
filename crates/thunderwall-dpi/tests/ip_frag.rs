@@ -15,13 +15,7 @@ fn v6_key(ident: u32) -> FragKey {
 }
 
 fn frag(key: FragKey, offset: u16, mf: bool, payload: &[u8], now_ms: u64) -> FragInput<'_> {
-    FragInput {
-        key,
-        frag_offset_bytes: offset,
-        more_fragments: mf,
-        payload,
-        now_ms,
-    }
+    FragInput { key, frag_offset_bytes: offset, more_fragments: mf, payload, now_ms }
 }
 
 #[test]
@@ -39,16 +33,10 @@ fn ipv4_in_order_two_fragments() {
     let mut out = [0u8; 64];
     let key = v4_key(0x1111);
 
-    assert_eq!(
-        reasm.push(frag(key, 0, true, b"ABCDEFGH", 10), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(key, 0, true, b"ABCDEFGH", 10), &mut out), FragStatus::Pending);
     assert_eq!(reasm.active_datagrams(), 1);
 
-    assert_eq!(
-        reasm.push(frag(key, 8, false, b"ijklm", 12), &mut out),
-        FragStatus::Complete { key, len: 13 }
-    );
+    assert_eq!(reasm.push(frag(key, 8, false, b"ijklm", 12), &mut out), FragStatus::Complete { key, len: 13 });
     assert_eq!(&out[..13], b"ABCDEFGHijklm");
     assert_eq!(reasm.active_datagrams(), 0);
 }
@@ -59,20 +47,11 @@ fn ipv4_out_of_order_three_fragments() {
     let mut out = [0u8; 64];
     let key = v4_key(0x2222);
 
-    assert_eq!(
-        reasm.push(frag(key, 16, false, b"qrstu", 100), &mut out),
-        FragStatus::Pending
-    );
-    assert_eq!(
-        reasm.push(frag(key, 0, true, b"abcdefgh", 101), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(key, 16, false, b"qrstu", 100), &mut out), FragStatus::Pending);
+    assert_eq!(reasm.push(frag(key, 0, true, b"abcdefgh", 101), &mut out), FragStatus::Pending);
     assert_eq!(reasm.active_datagrams(), 1);
 
-    assert_eq!(
-        reasm.push(frag(key, 8, true, b"ijklmnop", 102), &mut out),
-        FragStatus::Complete { key, len: 21 }
-    );
+    assert_eq!(reasm.push(frag(key, 8, true, b"ijklmnop", 102), &mut out), FragStatus::Complete { key, len: 21 });
     assert_eq!(&out[..21], b"abcdefghijklmnopqrstu");
     assert_eq!(reasm.active_datagrams(), 0);
 }
@@ -84,20 +63,14 @@ fn atomic_fragment_completes_without_consuming_slot() {
 
     // Occupy the single slot with an incomplete datagram.
     let active_key = v4_key(0x01);
-    assert_eq!(
-        reasm.push(frag(active_key, 0, true, b"12345678", 10), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(active_key, 0, true, b"12345678", 10), &mut out), FragStatus::Pending);
     assert_eq!(reasm.active_datagrams(), 1);
 
     // An atomic fragment (offset=0, MF=false) completes cleanly even when the table is full.
     let atomic_key = v4_key(0x02);
     assert_eq!(
         reasm.push(frag(atomic_key, 0, false, b"solo!", 11), &mut out),
-        FragStatus::Complete {
-            key: atomic_key,
-            len: 5,
-        }
+        FragStatus::Complete { key: atomic_key, len: 5 }
     );
     assert_eq!(&out[..5], b"solo!");
     assert_eq!(reasm.active_datagrams(), 1);
@@ -110,33 +83,15 @@ fn ipv6_32bit_ident_distinguishes_upper_16_bits() {
     let key_a = v6_key(0x0001_ABCD);
     let key_b = v6_key(0x0002_ABCD);
 
-    assert_eq!(
-        reasm.push(frag(key_a, 0, true, b"AAAAAAAA", 10), &mut out),
-        FragStatus::Pending
-    );
-    assert_eq!(
-        reasm.push(frag(key_b, 0, true, b"BBBBBBBB", 10), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(key_a, 0, true, b"AAAAAAAA", 10), &mut out), FragStatus::Pending);
+    assert_eq!(reasm.push(frag(key_b, 0, true, b"BBBBBBBB", 10), &mut out), FragStatus::Pending);
     assert_eq!(reasm.active_datagrams(), 2);
 
-    assert_eq!(
-        reasm.push(frag(key_b, 8, false, b"bbbbb", 11), &mut out),
-        FragStatus::Complete {
-            key: key_b,
-            len: 13,
-        }
-    );
+    assert_eq!(reasm.push(frag(key_b, 8, false, b"bbbbb", 11), &mut out), FragStatus::Complete { key: key_b, len: 13 });
     assert_eq!(&out[..13], b"BBBBBBBBbbbbb");
     assert_eq!(reasm.active_datagrams(), 1);
 
-    assert_eq!(
-        reasm.push(frag(key_a, 8, false, b"aaaaa", 12), &mut out),
-        FragStatus::Complete {
-            key: key_a,
-            len: 13,
-        }
-    );
+    assert_eq!(reasm.push(frag(key_a, 8, false, b"aaaaa", 12), &mut out), FragStatus::Complete { key: key_a, len: 13 });
     assert_eq!(&out[..13], b"AAAAAAAAaaaaa");
     assert_eq!(reasm.active_datagrams(), 0);
 }
@@ -147,20 +102,11 @@ fn benign_duplicate_identical_fragment_does_not_double_count() {
     let mut out = [0u8; 64];
     let key = v4_key(0x3333);
 
-    assert_eq!(
-        reasm.push(frag(key, 0, true, b"01234567", 10), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(key, 0, true, b"01234567", 10), &mut out), FragStatus::Pending);
     // Exact duplicate must not advance byte coverage.
-    assert_eq!(
-        reasm.push(frag(key, 0, true, b"01234567", 11), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(key, 0, true, b"01234567", 11), &mut out), FragStatus::Pending);
     // Terminal fragment leaves [8..16] missing; must still be Pending.
-    assert_eq!(
-        reasm.push(frag(key, 16, false, b"ABCDEFGH", 12), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(key, 16, false, b"ABCDEFGH", 12), &mut out), FragStatus::Pending);
     // Partially overlapping identical fragment fills [8..16] and overlaps [0..8] + [16..24].
     assert_eq!(
         reasm.push(frag(key, 0, true, b"0123456789abcdef", 13), &mut out),
@@ -176,10 +122,7 @@ fn conflicting_byte_overlap_drops_slot_and_rejects() {
     let mut out = [0u8; 64];
     let key = v4_key(0x4444);
 
-    assert_eq!(
-        reasm.push(frag(key, 0, true, b"0123456789abcdef", 10), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(key, 0, true, b"0123456789abcdef", 10), &mut out), FragStatus::Pending);
     assert_eq!(reasm.active_datagrams(), 1);
 
     // One-byte difference at offset 15.
@@ -197,10 +140,7 @@ fn conflicting_terminal_length_and_past_end_fragment_rejected() {
 
     // Case 1: two MF=false fragments with different total lengths.
     let key_a = v4_key(0x5001);
-    assert_eq!(
-        reasm.push(frag(key_a, 16, false, b"1234", 10), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(key_a, 16, false, b"1234", 10), &mut out), FragStatus::Pending);
     assert_eq!(
         reasm.push(frag(key_a, 24, false, b"5678", 11), &mut out),
         FragStatus::Rejected(FragError::OverlapDetected)
@@ -209,10 +149,7 @@ fn conflicting_terminal_length_and_past_end_fragment_rejected() {
 
     // Case 2: fragment extending past previously recorded total_len.
     let key_b = v4_key(0x5002);
-    assert_eq!(
-        reasm.push(frag(key_b, 8, false, b"1234", 10), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(key_b, 8, false, b"1234", 10), &mut out), FragStatus::Pending);
     assert_eq!(
         reasm.push(frag(key_b, 16, true, b"abcdefgh", 11), &mut out),
         FragStatus::Rejected(FragError::OverlapDetected)
@@ -221,10 +158,7 @@ fn conflicting_terminal_length_and_past_end_fragment_rejected() {
 
     // Case 3: MF=false declaring total_len shorter than an already buffered fragment.
     let key_c = v4_key(0x5003);
-    assert_eq!(
-        reasm.push(frag(key_c, 16, true, b"abcdefgh", 10), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(key_c, 16, true, b"abcdefgh", 10), &mut out), FragStatus::Pending);
     assert_eq!(
         reasm.push(frag(key_c, 0, false, b"12345678", 11), &mut out),
         FragStatus::Rejected(FragError::OverlapDetected)
@@ -249,35 +183,16 @@ fn alignment_empty_and_size_bounds_rejected() {
         FragStatus::Rejected(FragError::InvalidOffset)
     );
     // Empty payload.
-    assert_eq!(
-        reasm.push(frag(key, 0, false, b"", 10), &mut out),
-        FragStatus::Rejected(FragError::Malformed)
-    );
+    assert_eq!(reasm.push(frag(key, 0, false, b"", 10), &mut out), FragStatus::Rejected(FragError::Malformed));
     // Typed FragAddrs keeps IPv4 and IPv6 shapes distinct and prevents mismatched versions.
     assert_eq!(key.ip_version(), thunderwall_common::IpVersion::V4);
-    assert_eq!(
-        key.addrs,
-        FragAddrs::V4 {
-            src: [10, 0, 0, 1].into(),
-            dst: [10, 0, 0, 2].into(),
-            ident: 0x6666,
-        }
-    );
+    assert_eq!(key.addrs, FragAddrs::V4 { src: [10, 0, 0, 1].into(), dst: [10, 0, 0, 2].into(), ident: 0x6666 });
     let k6 = v6_key(0x0001_6666);
     assert_eq!(k6.ip_version(), thunderwall_common::IpVersion::V6);
-    assert!(matches!(
-        k6.addrs,
-        FragAddrs::V6 {
-            ident: 0x0001_6666,
-            ..
-        }
-    ));
+    assert!(matches!(k6.addrs, FragAddrs::V6 { ident: 0x0001_6666, .. }));
     assert_ne!(key, k6);
     // Exceeds configured max_datagram_bytes (32).
-    assert_eq!(
-        reasm.push(frag(key, 32, false, b"1", 10), &mut out),
-        FragStatus::Rejected(FragError::TooLarge)
-    );
+    assert_eq!(reasm.push(frag(key, 32, false, b"1", 10), &mut out), FragStatus::Rejected(FragError::TooLarge));
     // Exceeds IPv4/IPv6 maximum (65_535).
     let mut max_reasm = IpFragReasm::with_config(2, 65_535, 50);
     assert_eq!(
@@ -294,46 +209,25 @@ fn timeout_expiry_and_reap_expired() {
     let mut out = [0u8; 64];
     let key = v4_key(0x7001);
 
-    assert_eq!(
-        reasm.push(frag(key, 0, true, b"12345678", 100), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(key, 0, true, b"12345678", 100), &mut out), FragStatus::Pending);
     // At exactly +50ms the slot is still live.
     assert_eq!(reasm.reap_expired(150), 0);
     assert_eq!(reasm.active_datagrams(), 1);
 
     // At +51ms the matching slot expires and push returns TimedOut.
-    assert_eq!(
-        reasm.push(frag(key, 8, false, b"90", 151), &mut out),
-        FragStatus::Rejected(FragError::TimedOut)
-    );
+    assert_eq!(reasm.push(frag(key, 8, false, b"90", 151), &mut out), FragStatus::Rejected(FragError::TimedOut));
     assert_eq!(reasm.active_datagrams(), 0);
 
     // Periodic reap_expired reclaims stale slots and leaves live ones intact.
     let stale_a = v4_key(0x7002);
     let stale_b = v4_key(0x7003);
     let fresh = v4_key(0x7004);
-    assert_eq!(
-        reasm.push(frag(stale_a, 0, true, b"aaaaaaaa", 200), &mut out),
-        FragStatus::Pending
-    );
-    assert_eq!(
-        reasm.push(frag(stale_b, 0, true, b"bbbbbbbb", 210), &mut out),
-        FragStatus::Pending
-    );
-    assert_eq!(
-        reasm.push(frag(fresh, 0, true, b"cccccccc", 250), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(stale_a, 0, true, b"aaaaaaaa", 200), &mut out), FragStatus::Pending);
+    assert_eq!(reasm.push(frag(stale_b, 0, true, b"bbbbbbbb", 210), &mut out), FragStatus::Pending);
+    assert_eq!(reasm.push(frag(fresh, 0, true, b"cccccccc", 250), &mut out), FragStatus::Pending);
     assert_eq!(reasm.reap_expired(261), 2);
     assert_eq!(reasm.active_datagrams(), 1);
-    assert_eq!(
-        reasm.push(frag(fresh, 8, false, b"dd", 262), &mut out),
-        FragStatus::Complete {
-            key: fresh,
-            len: 10,
-        }
-    );
+    assert_eq!(reasm.push(frag(fresh, 8, false, b"dd", 262), &mut out), FragStatus::Complete { key: fresh, len: 10 });
     assert_eq!(&out[..10], b"ccccccccdd");
 }
 
@@ -345,32 +239,17 @@ fn table_full_rejects_third_flow_without_evicting_live_flows() {
     let k2 = v4_key(0x8002);
     let k3 = v4_key(0x8003);
 
-    assert_eq!(
-        reasm.push(frag(k1, 0, true, b"11111111", 10), &mut out),
-        FragStatus::Pending
-    );
-    assert_eq!(
-        reasm.push(frag(k2, 0, true, b"22222222", 11), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(k1, 0, true, b"11111111", 10), &mut out), FragStatus::Pending);
+    assert_eq!(reasm.push(frag(k2, 0, true, b"22222222", 11), &mut out), FragStatus::Pending);
     assert_eq!(reasm.active_datagrams(), 2);
 
-    assert_eq!(
-        reasm.push(frag(k3, 0, true, b"33333333", 12), &mut out),
-        FragStatus::Rejected(FragError::TableFull)
-    );
+    assert_eq!(reasm.push(frag(k3, 0, true, b"33333333", 12), &mut out), FragStatus::Rejected(FragError::TableFull));
     assert_eq!(reasm.active_datagrams(), 2);
 
     // First two live flows remain intact and complete cleanly.
-    assert_eq!(
-        reasm.push(frag(k1, 8, false, b"AA", 13), &mut out),
-        FragStatus::Complete { key: k1, len: 10 }
-    );
+    assert_eq!(reasm.push(frag(k1, 8, false, b"AA", 13), &mut out), FragStatus::Complete { key: k1, len: 10 });
     assert_eq!(&out[..10], b"11111111AA");
-    assert_eq!(
-        reasm.push(frag(k2, 8, false, b"BB", 14), &mut out),
-        FragStatus::Complete { key: k2, len: 10 }
-    );
+    assert_eq!(reasm.push(frag(k2, 8, false, b"BB", 14), &mut out), FragStatus::Complete { key: k2, len: 10 });
     assert_eq!(&out[..10], b"22222222BB");
     assert_eq!(reasm.active_datagrams(), 0);
 }
@@ -382,21 +261,12 @@ fn expired_slot_is_reclaimed_before_table_full_check() {
     let old_key = v4_key(0x8101);
     let new_key = v4_key(0x8102);
 
-    assert_eq!(
-        reasm.push(frag(old_key, 0, true, b"oooooooo", 10), &mut out),
-        FragStatus::Pending
-    );
-    assert_eq!(
-        reasm.push(frag(new_key, 0, true, b"nnnnnnnn", 61), &mut out),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(old_key, 0, true, b"oooooooo", 10), &mut out), FragStatus::Pending);
+    assert_eq!(reasm.push(frag(new_key, 0, true, b"nnnnnnnn", 61), &mut out), FragStatus::Pending);
     assert_eq!(reasm.active_datagrams(), 1);
     assert_eq!(
         reasm.push(frag(new_key, 8, false, b"!!", 62), &mut out),
-        FragStatus::Complete {
-            key: new_key,
-            len: 10,
-        }
+        FragStatus::Complete { key: new_key, len: 10 }
     );
     assert_eq!(&out[..10], b"nnnnnnnn!!");
 }
@@ -408,10 +278,7 @@ fn out_buf_too_small_keeps_slot_for_retry() {
     let mut big = [0u8; 32];
     let key = v4_key(0x9001);
 
-    assert_eq!(
-        reasm.push(frag(key, 0, true, b"ABCDEFGH", 10), &mut small),
-        FragStatus::Pending
-    );
+    assert_eq!(reasm.push(frag(key, 0, true, b"ABCDEFGH", 10), &mut small), FragStatus::Pending);
     assert_eq!(
         reasm.push(frag(key, 8, false, b"ijkl", 11), &mut small),
         FragStatus::Rejected(FragError::OutBufTooSmall)
@@ -419,10 +286,7 @@ fn out_buf_too_small_keeps_slot_for_retry() {
     assert_eq!(reasm.active_datagrams(), 1);
 
     // Retry with a sufficient buffer succeeds without losing buffered bytes.
-    assert_eq!(
-        reasm.push(frag(key, 8, false, b"ijkl", 12), &mut big),
-        FragStatus::Complete { key, len: 12 }
-    );
+    assert_eq!(reasm.push(frag(key, 8, false, b"ijkl", 12), &mut big), FragStatus::Complete { key, len: 12 });
     assert_eq!(&big[..12], b"ABCDEFGHijkl");
     assert_eq!(reasm.active_datagrams(), 0);
 

@@ -67,10 +67,8 @@ impl FlowSlab {
         let entries = vec![FlowEntry::default(); capacity].into_boxed_slice();
         let in_use = vec![false; capacity].into_boxed_slice();
         let index_slots = vec![None; index_len].into_boxed_slice();
-        let free_list: Box<[FlowIdx]> = (0..count)
-            .rev()
-            .map(|idx| FlowIdx::new(idx).expect("validated slot count"))
-            .collect();
+        let free_list: Box<[FlowIdx]> =
+            (0..count).rev().map(|idx| FlowIdx::new(idx).expect("validated slot count")).collect();
 
         Self {
             entries,
@@ -164,11 +162,7 @@ impl FlowSlab {
     /// # Panics
     /// Panics if the internal index invariant was violated (for example, if a caller mutated
     /// `hot.key` through [`FlowSlab::get_mut`] or [`FlowSlab::get_by_idx_mut`]).
-    pub fn insert_or_evict(
-        &mut self,
-        key: CanonicalFlowKey,
-        now_tick: MonotonicSec,
-    ) -> (FlowIdx, Option<EvictedFlow>) {
+    pub fn insert_or_evict(&mut self, key: CanonicalFlowKey, now_tick: MonotonicSec) -> (FlowIdx, Option<EvictedFlow>) {
         if let Some(pos) = self.find_index_pos(&key) {
             let idx = self.index_slots[pos].expect("matched FlowSlab index slot must be occupied");
             self.touch(idx, now_tick);
@@ -179,9 +173,7 @@ impl FlowSlab {
             self.free_top -= 1;
             (self.free_list[self.free_top], None)
         } else {
-            let victim_idx = self
-                .lru_tail
-                .expect("full FlowSlab must have a non-empty LRU tail");
+            let victim_idx = self.lru_tail.expect("full FlowSlab must have a non-empty LRU tail");
             let victim_pos = self
                 .find_index_pos(&self.entries[victim_idx.as_usize()].hot.key)
                 .expect("evicted LRU slot missing from FlowSlab index");
@@ -213,10 +205,7 @@ impl FlowSlab {
     fn unlink(&mut self, idx: FlowIdx, pos: usize) -> EvictedFlow {
         debug_assert_eq!(self.index_slots[pos], Some(idx));
         let hot = &self.entries[idx.as_usize()].hot;
-        let evicted = EvictedFlow {
-            key: hot.key,
-            stage2_idx: hot.stage2_idx,
-        };
+        let evicted = EvictedFlow { key: hot.key, stage2_idx: hot.stage2_idx };
         self.remove_from_index(pos);
         self.lru_unlink(idx);
         self.in_use[idx.as_usize()] = false;
@@ -242,20 +231,14 @@ impl FlowSlab {
     ///
     /// # Panics
     /// Panics only if the internal open-addressing index invariant is violated.
-    pub fn pop_expired_tail(
-        &mut self,
-        now_sec: MonotonicSec,
-        idle_ttl_sec: u32,
-    ) -> Option<(FlowIdx, EvictedFlow)> {
+    pub fn pop_expired_tail(&mut self, now_sec: MonotonicSec, idle_ttl_sec: u32) -> Option<(FlowIdx, EvictedFlow)> {
         let victim_idx = self.lru_tail?;
         let victim = &self.entries[victim_idx.as_usize()];
         if now_sec.elapsed_since(victim.hot.last_seen_tick) <= idle_ttl_sec {
             return None;
         }
         let key = victim.hot.key;
-        let removed = self
-            .remove(&key)
-            .expect("expired LRU tail slot missing from FlowSlab index");
+        let removed = self.remove(&key).expect("expired LRU tail slot missing from FlowSlab index");
         debug_assert_eq!(removed.0, victim_idx);
         Some(removed)
     }
@@ -369,11 +352,7 @@ impl Stage2Slab {
     pub fn new(capacity: usize) -> Self {
         let free_list: Box<[u32]> = (0..slot_count(capacity)).rev().collect();
         let allocated = vec![0u64; capacity.div_ceil(64)].into_boxed_slice();
-        Self {
-            free_list,
-            free_top: capacity,
-            allocated,
-        }
+        Self { free_list, free_top: capacity, allocated }
     }
 
     /// Returns the total number of slots in this pool.
@@ -436,14 +415,7 @@ mod tests {
         let port = 1024 + (id & 0x7fff) as u16;
         let octet2 = ((id >> 8) & 0xff) as u8;
         let octet3 = (id & 0xff) as u8;
-        let (k, _) = CanonicalFlowKey::from_ipv4(
-            [10, 0, octet2, octet3].into(),
-            [1, 1, 1, 1].into(),
-            port,
-            443,
-            6,
-            0,
-        );
+        let (k, _) = CanonicalFlowKey::from_ipv4([10, 0, octet2, octet3].into(), [1, 1, 1, 1].into(), port, 443, 6, 0);
         k
     }
 
@@ -521,30 +493,18 @@ mod tests {
 
         // Touch k1 so LRU order becomes [MRU: k1, k3, LRU: k2].
         slab.touch(i1, MonotonicSec::new(20));
-        assert_eq!(
-            slab.get(&k1).unwrap().hot.last_seen_tick,
-            MonotonicSec::new(20)
-        );
+        assert_eq!(slab.get(&k1).unwrap().hot.last_seen_tick, MonotonicSec::new(20));
 
         // Re-inserting existing k3 promotes it to MRU without evicting anyone.
         let (i3_again, ev_dup) = slab.insert_or_evict(k3, MonotonicSec::new(25));
         assert_eq!(i3_again, i3);
         assert!(ev_dup.is_none());
-        assert_eq!(
-            slab.get(&k3).unwrap().hot.last_seen_tick,
-            MonotonicSec::new(25)
-        );
+        assert_eq!(slab.get(&k3).unwrap().hot.last_seen_tick, MonotonicSec::new(25));
 
         // Inserting k4 at exact capacity must evict k2 (the oldest untouched slot).
         let (i4, evicted) = slab.insert_or_evict(k4, MonotonicSec::new(30));
         assert_eq!(i4, i2);
-        assert_eq!(
-            evicted,
-            Some(EvictedFlow {
-                key: k2,
-                stage2_idx: Stage2Idx::new(12),
-            })
-        );
+        assert_eq!(evicted, Some(EvictedFlow { key: k2, stage2_idx: Stage2Idx::new(12) }));
         assert!(slab.get(&k2).is_none());
         assert_eq!(slab.get(&k4).unwrap().hot.stage2_idx, None);
         assert_eq!(slab.get(&k1).unwrap().hot.stage2_idx, Stage2Idx::new(11));
@@ -571,13 +531,7 @@ mod tests {
         single.get_mut(&k1).unwrap().hot.stage2_idx = Stage2Idx::new(7);
         let (s2, ev2) = single.insert_or_evict(k2, MonotonicSec::new(2));
         assert_eq!(s2, FlowIdx::new(0).unwrap());
-        assert_eq!(
-            ev2,
-            Some(EvictedFlow {
-                key: k1,
-                stage2_idx: Stage2Idx::new(7),
-            })
-        );
+        assert_eq!(ev2, Some(EvictedFlow { key: k1, stage2_idx: Stage2Idx::new(7) }));
         assert!(single.remove(&k2).is_some());
         assert!(single.remove(&k2).is_none());
         assert!(single.is_empty());
@@ -599,10 +553,7 @@ mod tests {
             assert!(slab.remove(&key(id)).is_none());
         }
         for id in (1..8).step_by(2) {
-            assert_eq!(
-                slab.get(&key(id)).unwrap().hot.last_seen_tick,
-                MonotonicSec::new(id)
-            );
+            assert_eq!(slab.get(&key(id)).unwrap().hot.last_seen_tick, MonotonicSec::new(id));
         }
         assert_slab_invariants(&slab);
     }
@@ -613,8 +564,7 @@ mod tests {
         const KEY_SPACE: u32 = 160;
 
         let mut slab = FlowSlab::new(CAPACITY);
-        let mut model: HashMap<CanonicalFlowKey, (MonotonicSec, Option<Stage2Idx>)> =
-            HashMap::new();
+        let mut model: HashMap<CanonicalFlowKey, (MonotonicSec, Option<Stage2Idx>)> = HashMap::new();
         let mut order: Vec<CanonicalFlowKey> = Vec::new(); // front = LRU, back = MRU
         let mut rng: u64 = 0x517c_c1b7_2722_0a95;
         let mut next_rand = || {
@@ -639,13 +589,7 @@ mod tests {
                         if order.len() == CAPACITY {
                             let expected_key = order.remove(0);
                             let (_, exp_s2) = model.remove(&expected_key).unwrap();
-                            assert_eq!(
-                                evicted,
-                                Some(EvictedFlow {
-                                    key: expected_key,
-                                    stage2_idx: exp_s2,
-                                })
-                            );
+                            assert_eq!(evicted, Some(EvictedFlow { key: expected_key, stage2_idx: exp_s2 }));
                         } else {
                             assert!(evicted.is_none());
                         }
@@ -678,8 +622,7 @@ mod tests {
                     let idx = slab.index_of(&k);
                     let removed = slab.remove(&k);
                     if let Some((exp_tick, exp_s2)) = model.remove(&k) {
-                        let (slot, entry) =
-                            removed.expect("key present in model must remove cleanly");
+                        let (slot, entry) = removed.expect("key present in model must remove cleanly");
                         assert_eq!(before, Some(exp_tick));
                         assert_eq!(Some(slot), idx);
                         assert_eq!(entry.key, k);
@@ -781,36 +724,18 @@ mod tests {
         assert_eq!(slab.pop_expired_tail(MonotonicSec::new(140), 30), None);
 
         // At t=160 with ttl=30: only k2 (elapsed 50) is expired; k3 (10) and k1 (5) survive.
-        let (popped_idx, evicted) = slab
-            .pop_expired_tail(MonotonicSec::new(160), 30)
-            .expect("k2 must expire");
+        let (popped_idx, evicted) = slab.pop_expired_tail(MonotonicSec::new(160), 30).expect("k2 must expire");
         assert_eq!(popped_idx, i2);
-        assert_eq!(
-            evicted,
-            EvictedFlow {
-                key: k2,
-                stage2_idx: None,
-            }
-        );
+        assert_eq!(evicted, EvictedFlow { key: k2, stage2_idx: None });
         assert_eq!(slab.pop_expired_tail(MonotonicSec::new(160), 30), None);
         assert_eq!(slab.len(), 2);
         assert_slab_invariants(&slab);
 
         // At t=200 with ttl=30: k3 expires before touched k1, returning k1's stage2_idx next.
-        assert_eq!(
-            slab.pop_expired_tail(MonotonicSec::new(200), 30)
-                .map(|(_, e)| e.key),
-            Some(k3)
-        );
+        assert_eq!(slab.pop_expired_tail(MonotonicSec::new(200), 30).map(|(_, e)| e.key), Some(k3));
         assert_eq!(
             slab.pop_expired_tail(MonotonicSec::new(200), 30),
-            Some((
-                i1,
-                EvictedFlow {
-                    key: k1,
-                    stage2_idx: Stage2Idx::new(7),
-                }
-            ))
+            Some((i1, EvictedFlow { key: k1, stage2_idx: Stage2Idx::new(7) }))
         );
         assert!(slab.is_empty());
         assert_slab_invariants(&slab);

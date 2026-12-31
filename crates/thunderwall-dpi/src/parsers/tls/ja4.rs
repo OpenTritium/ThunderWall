@@ -143,12 +143,7 @@ impl Ja4Collector {
         }
     }
 
-    pub fn build_ja4(
-        &mut self,
-        transport: Ja4Transport,
-        tls_version: u16,
-        has_domain_sni: bool,
-    ) -> Ja4Fingerprint {
+    pub fn build_ja4(&mut self, transport: Ja4Transport, tls_version: u16, has_domain_sni: bool) -> Ja4Fingerprint {
         let mut out = [0u8; 36];
         out[0] = transport.prefix_byte();
         let ver_bytes = match tls_version {
@@ -232,9 +227,6 @@ fn format_hex_csv(values: &[u16], out: &mut [u8]) -> usize {
 }
 
 pub fn is_ip_literal(host: &str) -> bool {
-    let stripped = host
-        .strip_prefix('[')
-        .and_then(|inner| inner.strip_suffix(']'))
-        .unwrap_or(host);
+    let stripped = host.strip_prefix('[').and_then(|inner| inner.strip_suffix(']')).unwrap_or(host);
     stripped.parse::<Ipv4Addr>().is_ok() || stripped.parse::<Ipv6Addr>().is_ok()
 }

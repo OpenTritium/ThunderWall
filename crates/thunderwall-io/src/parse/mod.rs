@@ -3,12 +3,11 @@
 use std::fmt;
 
 use thunderwall_common::wire::{
-    ARP_IPV4_LEN, ETH_HDR_LEN, FRAG_UNIT, IPV4_FRAG_OFFSET_MASK, IPV4_MF, MAX_IPV6_EXT_HEADERS,
-    MAX_VLAN_TAGS, VLAN_HDR_LEN,
+    ARP_IPV4_LEN, ETH_HDR_LEN, FRAG_UNIT, IPV4_FRAG_OFFSET_MASK, IPV4_MF, MAX_IPV6_EXT_HEADERS, MAX_VLAN_TAGS,
+    VLAN_HDR_LEN,
 };
 use thunderwall_common::{
-    ArpInfo, CanonicalFlowKey, EtherType, IpAddrPair, IpProto, IpVersion, NormFlags, TcpFlags,
-    VlanId,
+    ArpInfo, CanonicalFlowKey, EtherType, IpAddrPair, IpProto, IpVersion, NormFlags, TcpFlags, VlanId,
 };
 
 /// Maximum nested L3 tunnel encapsulations (`GRE` / `IPIP` / `IPv6-in-IP`) allowed per frame.
@@ -30,10 +29,7 @@ impl IpFragInfo {
         if field & (IPV4_MF | IPV4_FRAG_OFFSET_MASK) == 0 {
             return None;
         }
-        Some(Self {
-            offset: (field & IPV4_FRAG_OFFSET_MASK) * FRAG_UNIT,
-            more_fragments: field & IPV4_MF != 0,
-        })
+        Some(Self { offset: (field & IPV4_FRAG_OFFSET_MASK) * FRAG_UNIT, more_fragments: field & IPV4_MF != 0 })
     }
 }
 
@@ -165,13 +161,7 @@ impl ParsedIp<'_> {
     /// Returns `true` when `TCP` `SYN` is set and the segment carries non-empty payload.
     #[inline]
     pub const fn syn_with_payload(&self) -> bool {
-        matches!(
-            self.l4,
-            L4Header::Tcp {
-                syn_with_payload: true,
-                ..
-            }
-        )
+        matches!(self.l4, L4Header::Tcp { syn_with_payload: true, .. })
     }
 }
 
@@ -186,26 +176,16 @@ pub enum ParseError {
     TruncatedIpv4,
     InvalidIpv4Version(u8),
     InvalidIpv4Ihl(u8),
-    InvalidIpv4TotalLen {
-        total_len: u16,
-        ihl: u8,
-        available: usize,
-    },
+    InvalidIpv4TotalLen { total_len: u16, ihl: u8, available: usize },
     TruncatedIpv6,
     InvalidIpv6Version(u8),
-    InvalidIpv6PayloadLen {
-        payload_len: u16,
-        available: usize,
-    },
+    InvalidIpv6PayloadLen { payload_len: u16, available: usize },
     TooManyExtHeaders,
     TruncatedExtHeader,
     TruncatedTcp,
     InvalidTcpDataOffset(u8),
     TruncatedUdp,
-    InvalidUdpLen {
-        udp_len: u16,
-        available: usize,
-    },
+    InvalidUdpLen { udp_len: u16, available: usize },
     TooManyTunnels,
     TruncatedGre,
     MalformedGre,
@@ -223,23 +203,14 @@ impl fmt::Display for ParseError {
             Self::TruncatedIpv4 => f.write_str("truncated IPv4 header"),
             Self::InvalidIpv4Version(v) => write!(f, "invalid IPv4 version: {v}"),
             Self::InvalidIpv4Ihl(ihl) => write!(f, "invalid IPv4 IHL bytes: {ihl}"),
-            Self::InvalidIpv4TotalLen {
-                total_len,
-                ihl,
-                available,
-            } => write!(
-                f,
-                "invalid IPv4 total_len {total_len} (ihl={ihl}, available={available})"
-            ),
+            Self::InvalidIpv4TotalLen { total_len, ihl, available } => {
+                write!(f, "invalid IPv4 total_len {total_len} (ihl={ihl}, available={available})")
+            }
             Self::TruncatedIpv6 => f.write_str("truncated IPv6 header"),
             Self::InvalidIpv6Version(v) => write!(f, "invalid IPv6 version: {v}"),
-            Self::InvalidIpv6PayloadLen {
-                payload_len,
-                available,
-            } => write!(
-                f,
-                "invalid IPv6 payload_len {payload_len} (available={available})"
-            ),
+            Self::InvalidIpv6PayloadLen { payload_len, available } => {
+                write!(f, "invalid IPv6 payload_len {payload_len} (available={available})")
+            }
             Self::TooManyExtHeaders => {
                 write!(f, "more than {MAX_IPV6_EXT_HEADERS} IPv6 extension headers")
             }
@@ -277,8 +248,7 @@ pub fn parse_frame(frame: &[u8]) -> Result<ParsedFrame<'_>, ParseError> {
     let eth = parse_eth_header(frame)?;
     match eth.ethertype {
         EtherType::IPV4 | EtherType::IPV6 => {
-            parse_ip_bounded(eth.src_mac, eth.vlan_id, eth.ethertype, eth.payload, false)
-                .map(ParsedFrame::Ip)
+            parse_ip_bounded(eth.src_mac, eth.vlan_id, eth.ethertype, eth.payload, false).map(ParsedFrame::Ip)
         }
         EtherType::ARP => parse_arp(eth.payload, eth.vlan_id.raw()).map(ParsedFrame::Arp),
         other => Err(ParseError::UnsupportedEtherType(other.raw())),
@@ -303,10 +273,7 @@ pub fn parse_ip_packet(ip: &[u8]) -> Result<ParsedIp<'_>, ParseError> {
 /// # Errors
 /// Returns [`ParseError`] for empty buffers, unsupported IP versions, truncated headers,
 /// more than [`MAX_IPV6_EXT_HEADERS`] `IPv6` extension headers, or malformed L3/L4 lengths.
-pub fn parse_ip_packet_with_l4_csum(
-    ip: &[u8],
-    trust_l4_csum: bool,
-) -> Result<ParsedIp<'_>, ParseError> {
+pub fn parse_ip_packet_with_l4_csum(ip: &[u8], trust_l4_csum: bool) -> Result<ParsedIp<'_>, ParseError> {
     let Some(&first) = ip.first() else {
         return Err(ParseError::TruncatedIpv4);
     };
@@ -369,18 +336,11 @@ pub fn parse_eth_header(frame: &[u8]) -> Result<EthHeader<'_>, ParseError> {
         vlan_count += 1;
     }
 
-    Ok(EthHeader {
-        src_mac,
-        vlan_id,
-        ethertype,
-        payload: &frame[offset..],
-    })
+    Ok(EthHeader { src_mac, vlan_id, ethertype, payload: &frame[offset..] })
 }
 
 fn parse_arp(payload: &[u8], vlan_id: u16) -> Result<ArpInfo, ParseError> {
-    let header = payload
-        .first_chunk::<ARP_IPV4_LEN>()
-        .ok_or(ParseError::MalformedArp)?;
+    let header = payload.first_chunk::<ARP_IPV4_LEN>().ok_or(ParseError::MalformedArp)?;
     ArpInfo::from_header(header, vlan_id).ok_or(ParseError::MalformedArp)
 }
 

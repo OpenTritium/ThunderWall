@@ -17,14 +17,7 @@ fn build_eth_header(vlans: &[(u16, u16)], ethertype: u16) -> Vec<u8> {
     frame
 }
 
-fn build_ipv4_header(
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
-    proto: u8,
-    options: &[u8],
-    flags_frag: u16,
-    l4_len: u16,
-) -> Vec<u8> {
+fn build_ipv4_header(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, options: &[u8], flags_frag: u16, l4_len: u16) -> Vec<u8> {
     assert_eq!(options.len() % 4, 0);
     let ihl = 20 + options.len();
     let total_len = ihl as u16 + l4_len;
@@ -46,13 +39,7 @@ fn build_ipv4_header(
 }
 
 fn build_tcp_segment(
-    pseudo_sum: u64,
-    src_port: u16,
-    dst_port: u16,
-    seq_ack: (u32, u32),
-    flags: TcpFlags,
-    options: &[u8],
-    payload: &[u8],
+    pseudo_sum: u64, src_port: u16, dst_port: u16, seq_ack: (u32, u32), flags: TcpFlags, options: &[u8], payload: &[u8],
 ) -> Vec<u8> {
     let (seq, ack) = seq_ack;
     assert_eq!(options.len() % 4, 0);
@@ -74,13 +61,7 @@ fn build_tcp_segment(
     seg
 }
 
-fn build_udp_datagram(
-    pseudo_sum: u64,
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
-    zero_csum: bool,
-) -> Vec<u8> {
+fn build_udp_datagram(pseudo_sum: u64, src_port: u16, dst_port: u16, payload: &[u8], zero_csum: bool) -> Vec<u8> {
     let udp_len = (8 + payload.len()) as u16;
     let mut dgram = Vec::with_capacity(usize::from(udp_len));
     dgram.extend_from_slice(&src_port.to_be_bytes());
@@ -99,13 +80,8 @@ fn build_udp_datagram(
 }
 
 fn build_ipv4_tcp_frame(
-    vlans: &[(u16, u16)],
-    addrs: (Ipv4Addr, Ipv4Addr),
-    ports: (u16, u16),
-    flags: TcpFlags,
-    ip_opts: &[u8],
-    flags_frag: u16,
-    payload: &[u8],
+    vlans: &[(u16, u16)], addrs: (Ipv4Addr, Ipv4Addr), ports: (u16, u16), flags: TcpFlags, ip_opts: &[u8],
+    flags_frag: u16, payload: &[u8],
 ) -> Vec<u8> {
     let (src, dst) = addrs;
     let (src_port, dst_port) = ports;
@@ -134,17 +110,9 @@ fn build_ipv6_header(src: Ipv6Addr, dst: Ipv6Addr, next_header: u8, payload_len:
 fn ipv4_tcp_valid_checksum_and_canonical_key() {
     let c = Ipv4Addr::new(10, 0, 0, 1);
     let s = Ipv4Addr::new(1, 1, 1, 1);
-    let fwd_frame = build_ipv4_tcp_frame(
-        &[],
-        (c, s),
-        (50000, 443),
-        TcpFlags::PSH.with(TcpFlags::ACK),
-        &[],
-        0,
-        b"hello",
-    );
-    let rev_frame =
-        build_ipv4_tcp_frame(&[], (s, c), (443, 50000), TcpFlags::ACK, &[], 0, b"world");
+    let fwd_frame =
+        build_ipv4_tcp_frame(&[], (c, s), (50000, 443), TcpFlags::PSH.with(TcpFlags::ACK), &[], 0, b"hello");
+    let rev_frame = build_ipv4_tcp_frame(&[], (s, c), (443, 50000), TcpFlags::ACK, &[], 0, b"world");
 
     let ParsedFrame::Ip(p1) = parse_frame(&fwd_frame).unwrap() else {
         panic!("expected IP frame");
@@ -211,15 +179,8 @@ fn ipv4_tcp_zero_checksum_flagged_invalid() {
 
 #[test]
 fn ipv4_bad_header_checksum_flagged() {
-    let mut frame = build_ipv4_tcp_frame(
-        &[],
-        ([10, 0, 0, 1].into(), [10, 0, 0, 2].into()),
-        (1234, 80),
-        TcpFlags::SYN,
-        &[],
-        0,
-        &[],
-    );
+    let mut frame =
+        build_ipv4_tcp_frame(&[], ([10, 0, 0, 1].into(), [10, 0, 0, 2].into()), (1234, 80), TcpFlags::SYN, &[], 0, &[]);
     // Mutate TTL without updating IPv4 header checksum.
     frame[14 + 8] ^= 0x01;
     let ParsedFrame::Ip(p) = parse_frame(&frame).unwrap() else {
@@ -263,10 +224,7 @@ fn ipv4_tcp_variable_ihl_and_invalid_ihl() {
 
     let mut bad_ihl = frame_24;
     bad_ihl[14] = (4 << 4) | 4; // IHL = 16 bytes
-    assert_eq!(
-        parse_frame(&bad_ihl).unwrap_err(),
-        ParseError::InvalidIpv4Ihl(16)
-    );
+    assert_eq!(parse_frame(&bad_ihl).unwrap_err(), ParseError::InvalidIpv4Ihl(16));
 }
 
 #[test]
@@ -328,13 +286,7 @@ fn ipv4_udp_valid_zero_and_bad_checksum() {
         panic!("expected IP");
     };
     assert!(pv.csum_valid);
-    assert!(matches!(
-        pv.l4,
-        L4Header::Udp {
-            src_port: 54321,
-            dst_port: 53
-        }
-    ));
+    assert!(matches!(pv.l4, L4Header::Udp { src_port: 54321, dst_port: 53 }));
     assert_eq!(pv.src_port(), 54321);
     assert_eq!(pv.dst_port(), 53);
     assert_eq!(pv.l4_payload, payload);
@@ -387,36 +339,18 @@ fn ipv4_udp_invalid_lengths_rejected() {
     let mut short_udp = build_eth_header(&[], EtherType::IPV4.raw());
     short_udp.extend_from_slice(&ip);
     short_udp.extend_from_slice(&udp);
-    assert_eq!(
-        parse_frame(&short_udp).unwrap_err(),
-        ParseError::InvalidUdpLen {
-            udp_len: 7,
-            available: 8,
-        }
-    );
+    assert_eq!(parse_frame(&short_udp).unwrap_err(), ParseError::InvalidUdpLen { udp_len: 7, available: 8 });
 
     let mut big_udp = short_udp;
     big_udp[14 + 20 + 4..14 + 20 + 6].copy_from_slice(&9u16.to_be_bytes());
-    assert_eq!(
-        parse_frame(&big_udp).unwrap_err(),
-        ParseError::InvalidUdpLen {
-            udp_len: 9,
-            available: 8,
-        }
-    );
+    assert_eq!(parse_frame(&big_udp).unwrap_err(), ParseError::InvalidUdpLen { udp_len: 9, available: 8 });
 }
 
 #[test]
 fn ipv4_icmp_sets_zero_ports_and_payload() {
     let icmp = [8u8, 0, 0, 0, 0, 1, 0, 2, b'p', b'i', b'n', b'g'];
-    let ip = build_ipv4_header(
-        [10, 0, 0, 1].into(),
-        [10, 0, 0, 2].into(),
-        IpProto::ICMP.raw(),
-        &[],
-        0,
-        icmp.len() as u16,
-    );
+    let ip =
+        build_ipv4_header([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), IpProto::ICMP.raw(), &[], 0, icmp.len() as u16);
     let mut f = build_eth_header(&[], EtherType::IPV4.raw());
     f.extend_from_slice(&ip);
     f.extend_from_slice(&icmp);
@@ -457,14 +391,8 @@ fn ipv4_fragments_first_and_non_first() {
 
     // Non-first fragment: MF=0, offset=185 (1480 bytes).
     let body = [0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4];
-    let ip = build_ipv4_header(
-        [10, 0, 0, 1].into(),
-        [10, 0, 0, 2].into(),
-        IpProto::TCP.raw(),
-        &[],
-        185,
-        body.len() as u16,
-    );
+    let ip =
+        build_ipv4_header([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), IpProto::TCP.raw(), &[], 185, body.len() as u16);
     let mut second = build_eth_header(&[], EtherType::IPV4.raw());
     second.extend_from_slice(&ip);
     second.extend_from_slice(&body);
@@ -482,14 +410,7 @@ fn ipv4_fragments_first_and_non_first() {
 
 #[test]
 fn ipv4_first_fragment_too_short_for_tcp_rejected() {
-    let ip = build_ipv4_header(
-        [10, 0, 0, 1].into(),
-        [10, 0, 0, 2].into(),
-        IpProto::TCP.raw(),
-        &[],
-        0x2000,
-        8,
-    );
+    let ip = build_ipv4_header([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), IpProto::TCP.raw(), &[], 0x2000, 8);
     let mut frame = build_eth_header(&[], EtherType::IPV4.raw());
     frame.extend_from_slice(&ip);
     frame.extend_from_slice(&[0u8; 8]);
@@ -498,33 +419,18 @@ fn ipv4_first_fragment_too_short_for_tcp_rejected() {
 
 #[test]
 fn ipv4_total_len_bounds_rejected() {
-    let mut frame = build_ipv4_tcp_frame(
-        &[],
-        ([10, 0, 0, 1].into(), [10, 0, 0, 2].into()),
-        (1, 2),
-        TcpFlags::SYN,
-        &[],
-        0,
-        &[],
-    );
+    let mut frame =
+        build_ipv4_tcp_frame(&[], ([10, 0, 0, 1].into(), [10, 0, 0, 2].into()), (1, 2), TcpFlags::SYN, &[], 0, &[]);
     frame[14 + 2..14 + 4].copy_from_slice(&19u16.to_be_bytes());
     assert_eq!(
         parse_frame(&frame).unwrap_err(),
-        ParseError::InvalidIpv4TotalLen {
-            total_len: 19,
-            ihl: 20,
-            available: 40,
-        }
+        ParseError::InvalidIpv4TotalLen { total_len: 19, ihl: 20, available: 40 }
     );
 
     frame[14 + 2..14 + 4].copy_from_slice(&41u16.to_be_bytes());
     assert_eq!(
         parse_frame(&frame).unwrap_err(),
-        ParseError::InvalidIpv4TotalLen {
-            total_len: 41,
-            ihl: 20,
-            available: 40,
-        }
+        ParseError::InvalidIpv4TotalLen { total_len: 41, ihl: 20, available: 40 }
     );
 }
 
@@ -532,10 +438,7 @@ fn ipv4_total_len_bounds_rejected() {
 fn ethernet_view_keeps_outer_vid_and_borrows_the_exact_payload() {
     let mut frame = build_eth_header(&[(0x88a8, 0xf123), (0x8100, 42)], 0x86dd);
     let payload_start = frame.len();
-    assert_eq!(
-        parse_eth_header(&frame[..payload_start - 1]).unwrap_err(),
-        ParseError::TruncatedVlan
-    );
+    assert_eq!(parse_eth_header(&frame[..payload_start - 1]).unwrap_err(), ParseError::TruncatedVlan);
     frame.extend_from_slice(b"short L3");
     let header = parse_eth_header(&frame).unwrap();
     assert_eq!(header.src_mac, [0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb]);
@@ -563,10 +466,7 @@ fn single_vlan_qinq_and_three_vlans_rejected() {
     assert_eq!(ps.flow_key.vlan_id(), 42);
 
     let qinq = build_ipv4_tcp_frame(
-        &[
-            (EtherType::QINQ.raw(), 0x2064),
-            (EtherType::VLAN.raw(), 0x00C8),
-        ], // outer=100, inner=200
+        &[(EtherType::QINQ.raw(), 0x2064), (EtherType::VLAN.raw(), 0x00C8)], // outer=100, inner=200
         ([10, 0, 0, 1].into(), [10, 0, 0, 2].into()),
         (1234, 443),
         TcpFlags::SYN,
@@ -581,11 +481,7 @@ fn single_vlan_qinq_and_three_vlans_rejected() {
     assert_eq!(pq.flow_key.vlan_id(), 100);
 
     let three = build_ipv4_tcp_frame(
-        &[
-            (EtherType::QINQ.raw(), 10),
-            (EtherType::VLAN.raw(), 20),
-            (EtherType::VLAN.raw(), 30),
-        ],
+        &[(EtherType::QINQ.raw(), 10), (EtherType::VLAN.raw(), 20), (EtherType::VLAN.raw(), 30)],
         ([10, 0, 0, 1].into(), [10, 0, 0, 2].into()),
         (1234, 443),
         TcpFlags::SYN,
@@ -598,21 +494,12 @@ fn single_vlan_qinq_and_three_vlans_rejected() {
 
 #[test]
 fn unknown_ethertype_and_truncations_rejected() {
-    assert_eq!(
-        parse_frame(&[0u8; 13]).unwrap_err(),
-        ParseError::TruncatedEthernet
-    );
+    assert_eq!(parse_frame(&[0u8; 13]).unwrap_err(), ParseError::TruncatedEthernet);
     let trunc_vlan = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x81, 0x00, 0x00, 0x0a];
-    assert_eq!(
-        parse_frame(&trunc_vlan).unwrap_err(),
-        ParseError::TruncatedVlan
-    );
+    assert_eq!(parse_frame(&trunc_vlan).unwrap_err(), ParseError::TruncatedVlan);
     for et in [0x88CCu16, 0x9999] {
         let f = build_eth_header(&[], et);
-        assert_eq!(
-            parse_frame(&f).unwrap_err(),
-            ParseError::UnsupportedEtherType(et)
-        );
+        assert_eq!(parse_frame(&f).unwrap_err(), ParseError::UnsupportedEtherType(et));
     }
 }
 
@@ -644,10 +531,7 @@ fn arp_parsing_with_padding_and_malformed() {
 
     let mut bad_ptype = f;
     bad_ptype[14 + 4 + 2..14 + 4 + 4].copy_from_slice(&EtherType::IPV6.to_be_bytes());
-    assert_eq!(
-        parse_frame(&bad_ptype).unwrap_err(),
-        ParseError::MalformedArp
-    );
+    assert_eq!(parse_frame(&bad_ptype).unwrap_err(), ParseError::MalformedArp);
 }
 
 #[test]
@@ -782,10 +666,7 @@ fn ipv6_ext_headers_four_accepted_five_rejected() {
     let mut f5f = build_eth_header(&[], EtherType::IPV6.raw());
     f5f.extend_from_slice(&ip5f);
     f5f.extend_from_slice(&body5_frag);
-    assert_eq!(
-        parse_frame(&f5f).unwrap_err(),
-        ParseError::TooManyExtHeaders
-    );
+    assert_eq!(parse_frame(&f5f).unwrap_err(), ParseError::TooManyExtHeaders);
 }
 
 #[test]
@@ -798,21 +679,12 @@ fn fragment_lookup_stops_before_fragmentable_options_but_l4_resumes() {
     body.extend_from_slice(b"01234567");
 
     for len in 0..28 {
-        assert_eq!(
-            find_ipv6_fragment(IpProto::HOPOPT, &body[..len]),
-            Err(ParseError::TruncatedExtHeader)
-        );
+        assert_eq!(find_ipv6_fragment(IpProto::HOPOPT, &body[..len]), Err(ParseError::TruncatedExtHeader));
     }
     let frag = find_ipv6_fragment(IpProto::HOPOPT, &body).unwrap().unwrap();
     assert_eq!(frag.ident, 0xdead_beef);
     assert_eq!(frag.next_header, IpProto::DSTOPT);
-    assert_eq!(
-        frag.info,
-        IpFragInfo {
-            offset: 0,
-            more_fragments: true
-        }
-    );
+    assert_eq!(frag.info, IpFragInfo { offset: 0, more_fragments: true });
     assert_eq!(frag.payload, &body[28..]);
     assert_eq!(frag.payload.as_ptr(), body[28..].as_ptr());
 
@@ -825,22 +697,13 @@ fn fragment_lookup_stops_before_fragmentable_options_but_l4_resumes() {
     // Resuming after the Fragment header must not reset the four-header budget.
     body[28] = IpProto::ROUTING.raw();
     let pkt = build_ipv6_pkt([1; 16].into(), [2; 16].into(), IpProto::HOPOPT.raw(), &body);
-    assert_eq!(
-        parse_ip_packet(&pkt).unwrap_err(),
-        ParseError::TooManyExtHeaders
-    );
+    assert_eq!(parse_ip_packet(&pkt).unwrap_err(), ParseError::TooManyExtHeaders);
 
     // Non-initial fragments contain arbitrary bytes, not the next extension header.
     body[23] = 8;
     let pkt = build_ipv6_pkt([1; 16].into(), [2; 16].into(), IpProto::HOPOPT.raw(), &body);
     let parsed = parse_ip_packet(&pkt).unwrap();
-    assert_eq!(
-        parsed.fragment,
-        Some(IpFragInfo {
-            offset: 8,
-            more_fragments: false
-        })
-    );
+    assert_eq!(parsed.fragment, Some(IpFragInfo { offset: 8, more_fragments: false }));
     assert_eq!(parsed.ip_proto, IpProto::DSTOPT);
     assert_eq!(parsed.l4_payload, &body[28..]);
     assert_eq!(find_ipv6_fragment(IpProto::ESP, &body), Ok(None));
@@ -898,22 +761,13 @@ fn ipv6_payload_len_and_truncations_rejected() {
     let mut f = build_eth_header(&[], EtherType::IPV6.raw());
     f.extend_from_slice(&ip);
     f.extend_from_slice(&[0u8; 10]);
-    assert_eq!(
-        parse_frame(&f).unwrap_err(),
-        ParseError::InvalidIpv6PayloadLen {
-            payload_len: 20,
-            available: 10,
-        }
-    );
+    assert_eq!(parse_frame(&f).unwrap_err(), ParseError::InvalidIpv6PayloadLen { payload_len: 20, available: 10 });
 
     let ip_ext = build_ipv6_header(src, dst, IpProto::HOPOPT.raw(), 4);
     let mut fe = build_eth_header(&[], EtherType::IPV6.raw());
     fe.extend_from_slice(&ip_ext);
     fe.extend_from_slice(&[IpProto::TCP.raw(), 0, 0, 0]);
-    assert_eq!(
-        parse_frame(&fe).unwrap_err(),
-        ParseError::TruncatedExtHeader
-    );
+    assert_eq!(parse_frame(&fe).unwrap_err(), ParseError::TruncatedExtHeader);
 }
 
 #[test]
@@ -927,14 +781,7 @@ fn ipv4_udp_first_fragment_accepts_datagram_len_exceeding_fragment() {
     // Full reassembled UDP datagram length exceeds this first fragment's payload.
     udp_hdr[4..6].copy_from_slice(&2008u16.to_be_bytes());
 
-    let ip = build_ipv4_header(
-        src,
-        dst,
-        IpProto::UDP.raw(),
-        &[],
-        0x2000,
-        (udp_hdr.len() + frag_body.len()) as u16,
-    );
+    let ip = build_ipv4_header(src, dst, IpProto::UDP.raw(), &[], 0x2000, (udp_hdr.len() + frag_body.len()) as u16);
     let mut frame = build_eth_header(&[], EtherType::IPV4.raw());
     frame.extend_from_slice(&ip);
     frame.extend_from_slice(&udp_hdr);
@@ -954,20 +801,10 @@ fn ipv4_udp_first_fragment_accepts_datagram_len_exceeding_fragment() {
 
 #[test]
 fn ipv4_tcp_bad_data_offset_and_truncated_options_rejected() {
-    let mut frame = build_ipv4_tcp_frame(
-        &[],
-        ([10, 0, 0, 1].into(), [10, 0, 0, 2].into()),
-        (1, 2),
-        TcpFlags::SYN,
-        &[],
-        0,
-        &[],
-    );
+    let mut frame =
+        build_ipv4_tcp_frame(&[], ([10, 0, 0, 1].into(), [10, 0, 0, 2].into()), (1, 2), TcpFlags::SYN, &[], 0, &[]);
     frame[14 + 20 + 12] = 4 << 4; // 16B
-    assert_eq!(
-        parse_frame(&frame).unwrap_err(),
-        ParseError::InvalidTcpDataOffset(4)
-    );
+    assert_eq!(parse_frame(&frame).unwrap_err(), ParseError::InvalidTcpDataOffset(4));
     frame[14 + 20 + 12] = 6 << 4; // 24B, only 20B available
     assert_eq!(parse_frame(&frame).unwrap_err(), ParseError::TruncatedTcp);
 }
@@ -990,13 +827,7 @@ fn build_ipv6_pkt(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, payload: &[u8]) -> Ve
 
 #[expect(clippy::too_many_arguments)]
 fn build_gre_packet(
-    flags0: u8,
-    flags1: u8,
-    proto: u16,
-    key: Option<u32>,
-    seq: Option<u32>,
-    include_csum: bool,
-    bad_csum: bool,
+    flags0: u8, flags1: u8, proto: u16, key: Option<u32>, seq: Option<u32>, include_csum: bool, bad_csum: bool,
     inner: &[u8],
 ) -> Vec<u8> {
     let mut b0 = flags0;
@@ -1047,12 +878,7 @@ fn wrap_eth(src_mac: [u8; 6], vlans: &[(u16, u16)], ethertype: u16, payload: &[u
 }
 
 fn ipv4_tcp_bytes(
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
-    ports: (u16, u16),
-    flags: TcpFlags,
-    opts: &[u8],
-    payload: &[u8],
+    src: Ipv4Addr, dst: Ipv4Addr, ports: (u16, u16), flags: TcpFlags, opts: &[u8], payload: &[u8],
 ) -> Vec<u8> {
     let tcp_len = (20 + opts.len() + payload.len()) as u16;
     let pseudo = ipv4_pseudo_sum(src, dst, IpProto::TCP.raw(), u32::from(tcp_len));
@@ -1061,12 +887,7 @@ fn ipv4_tcp_bytes(
 }
 
 fn ipv6_tcp_bytes(
-    src: Ipv6Addr,
-    dst: Ipv6Addr,
-    ports: (u16, u16),
-    flags: TcpFlags,
-    opts: &[u8],
-    payload: &[u8],
+    src: Ipv6Addr, dst: Ipv6Addr, ports: (u16, u16), flags: TcpFlags, opts: &[u8], payload: &[u8],
 ) -> Vec<u8> {
     let tcp_len = (20 + opts.len() + payload.len()) as u32;
     let pseudo = ipv6_pseudo_sum(src, dst, IpProto::TCP.raw(), tcp_len);
@@ -1077,29 +898,14 @@ fn ipv6_tcp_bytes(
 #[test]
 fn parses_src_mac_hop_limit_tcp_window_and_options() {
     let opts = [2, 4, 0x05, 0xb4, 4, 2, 1, 3, 3, 7, 0, 0];
-    let v4_pkt = ipv4_tcp_bytes(
-        [10, 0, 0, 1].into(),
-        [10, 0, 0, 2].into(),
-        (55555, 443),
-        TcpFlags::SYN,
-        &opts,
-        &[],
-    );
-    let f4 = wrap_eth(
-        [0x52, 0x54, 0x00, 0x00, 0x00, 0x01],
-        &[],
-        EtherType::IPV4.raw(),
-        &v4_pkt,
-    );
+    let v4_pkt = ipv4_tcp_bytes([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), (55555, 443), TcpFlags::SYN, &opts, &[]);
+    let f4 = wrap_eth([0x52, 0x54, 0x00, 0x00, 0x00, 0x01], &[], EtherType::IPV4.raw(), &v4_pkt);
     let ParsedFrame::Ip(p4) = parse_frame(&f4).unwrap() else {
         panic!("expected IPv4");
     };
     assert_eq!(p4.src_mac, [0x52, 0x54, 0x00, 0x00, 0x00, 0x01]);
     assert_eq!(p4.hop_limit, 64);
-    let L4Header::Tcp {
-        window, options, ..
-    } = p4.l4
-    else {
+    let L4Header::Tcp { window, options, .. } = p4.l4 else {
         panic!("expected TCP header");
     };
     assert_eq!(window, 65535);
@@ -1109,22 +915,14 @@ fn parses_src_mac_hop_limit_tcp_window_and_options() {
     let src6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     let dst6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
     let v6_pkt = ipv6_tcp_bytes(src6, dst6, (44444, 80), TcpFlags::SYN, &opts, &[]);
-    let mut f6 = wrap_eth(
-        [0x52, 0x54, 0x00, 0x00, 0x00, 0x02],
-        &[],
-        EtherType::IPV6.raw(),
-        &v6_pkt,
-    );
+    let mut f6 = wrap_eth([0x52, 0x54, 0x00, 0x00, 0x00, 0x02], &[], EtherType::IPV6.raw(), &v6_pkt);
     f6[14 + 7] = 255;
     let ParsedFrame::Ip(p6) = parse_frame(&f6).unwrap() else {
         panic!("expected IPv6");
     };
     assert_eq!(p6.src_mac, [0x52, 0x54, 0x00, 0x00, 0x00, 0x02]);
     assert_eq!(p6.hop_limit, 255);
-    let L4Header::Tcp {
-        window, options, ..
-    } = p6.l4
-    else {
+    let L4Header::Tcp { window, options, .. } = p6.l4 else {
         panic!("expected TCP header");
     };
     assert_eq!(window, 65535);
@@ -1135,28 +933,13 @@ fn parses_src_mac_hop_limit_tcp_window_and_options() {
 #[test]
 #[expect(clippy::too_many_lines)]
 fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
-    let inner_v4 = ipv4_tcp_bytes(
-        [192, 168, 10, 1].into(),
-        [192, 168, 20, 2].into(),
-        (40000, 443),
-        TcpFlags::ACK,
-        &[],
-        b"inner",
-    );
+    let inner_v4 =
+        ipv4_tcp_bytes([192, 168, 10, 1].into(), [192, 168, 20, 2].into(), (40000, 443), TcpFlags::ACK, &[], b"inner");
     let outer_src = Ipv4Addr::new(10, 1, 1, 1);
     let outer_dst = Ipv4Addr::new(10, 1, 1, 2);
 
     // Plain GRE
-    let gre_plain = build_gre_packet(
-        0,
-        0,
-        EtherType::IPV4.raw(),
-        None,
-        None,
-        false,
-        false,
-        &inner_v4,
-    );
+    let gre_plain = build_gre_packet(0, 0, EtherType::IPV4.raw(), None, None, false, false, &inner_v4);
     let outer = build_ipv4_pkt(outer_src, outer_dst, IpProto::GRE.raw(), &gre_plain);
     let frame = wrap_eth([0xaa, 0, 0, 0, 0, 1], &[], EtherType::IPV4.raw(), &outer);
     let ParsedFrame::Ip(p) = parse_frame(&frame).unwrap() else {
@@ -1174,16 +957,7 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
     assert_eq!(p.l4_payload, b"inner");
 
     // GRE with C+K+S (valid checksum) and bad checksum
-    let gre_cks = build_gre_packet(
-        0,
-        0,
-        EtherType::IPV4.raw(),
-        Some(42),
-        Some(7),
-        true,
-        false,
-        &inner_v4,
-    );
+    let gre_cks = build_gre_packet(0, 0, EtherType::IPV4.raw(), Some(42), Some(7), true, false, &inner_v4);
     let f_cks = wrap_eth(
         [0xaa, 0, 0, 0, 0, 1],
         &[],
@@ -1196,16 +970,7 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
     assert!(p_cks.csum_valid);
     assert_eq!(p_cks.tunnel.unwrap().gre_key, Some(42));
 
-    let gre_bad = build_gre_packet(
-        0,
-        0,
-        EtherType::IPV4.raw(),
-        Some(42),
-        Some(7),
-        true,
-        true,
-        &inner_v4,
-    );
+    let gre_bad = build_gre_packet(0, 0, EtherType::IPV4.raw(), Some(42), Some(7), true, true, &inner_v4);
     let f_bad = wrap_eth(
         [0xaa, 0, 0, 0, 0, 1],
         &[],
@@ -1224,16 +989,7 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
         EtherType::IPV4.raw(),
         &inner_v4,
     );
-    let gre_teb = build_gre_packet(
-        0,
-        0,
-        EtherType::TEB.raw(),
-        Some(9),
-        None,
-        false,
-        false,
-        &inner_eth,
-    );
+    let gre_teb = build_gre_packet(0, 0, EtherType::TEB.raw(), Some(9), None, false, false, &inner_eth);
     let f_teb = wrap_eth(
         [0xaa, 0, 0, 0, 0, 1],
         &[],
@@ -1312,37 +1068,11 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
 
 #[test]
 fn two_nested_tunnel_layers_preserve_outer_metadata() {
-    let inner = ipv4_tcp_bytes(
-        [172, 16, 0, 1].into(),
-        [172, 16, 0, 2].into(),
-        (1111, 80),
-        TcpFlags::ACK,
-        &[],
-        b"deep",
-    );
+    let inner = ipv4_tcp_bytes([172, 16, 0, 1].into(), [172, 16, 0, 2].into(), (1111, 80), TcpFlags::ACK, &[], b"deep");
     // Layer 2: GRE(key=77), Layer 1: IPIP
-    let gre = build_gre_packet(
-        0,
-        0,
-        EtherType::IPV4.raw(),
-        Some(77),
-        None,
-        false,
-        false,
-        &inner,
-    );
-    let mid_ip = build_ipv4_pkt(
-        [10, 2, 0, 1].into(),
-        [10, 2, 0, 2].into(),
-        IpProto::GRE.raw(),
-        &gre,
-    );
-    let outer_ip = build_ipv4_pkt(
-        [10, 1, 0, 1].into(),
-        [10, 1, 0, 2].into(),
-        IpProto::IPIP.raw(),
-        &mid_ip,
-    );
+    let gre = build_gre_packet(0, 0, EtherType::IPV4.raw(), Some(77), None, false, false, &inner);
+    let mid_ip = build_ipv4_pkt([10, 2, 0, 1].into(), [10, 2, 0, 2].into(), IpProto::GRE.raw(), &gre);
+    let outer_ip = build_ipv4_pkt([10, 1, 0, 1].into(), [10, 1, 0, 2].into(), IpProto::IPIP.raw(), &mid_ip);
     let f2 = wrap_eth([0; 6], &[], EtherType::IPV4.raw(), &outer_ip);
     let ParsedFrame::Ip(p2) = parse_frame(&f2).unwrap() else {
         panic!("expected 2-layer tunnel");
@@ -1355,32 +1085,13 @@ fn two_nested_tunnel_layers_preserve_outer_metadata() {
     assert_eq!(p2.l4_payload, b"deep");
 
     // Layer 2: IPIP, Layer 1: GRE(key=88)
-    let mid_ipip = build_ipv4_pkt(
-        [10, 2, 0, 1].into(),
-        [10, 2, 0, 2].into(),
-        IpProto::IPIP.raw(),
-        &inner,
-    );
-    let outer_gre = build_gre_packet(
-        0,
-        0,
-        EtherType::IPV4.raw(),
-        Some(88),
-        None,
-        false,
-        false,
-        &mid_ipip,
-    );
+    let mid_ipip = build_ipv4_pkt([10, 2, 0, 1].into(), [10, 2, 0, 2].into(), IpProto::IPIP.raw(), &inner);
+    let outer_gre = build_gre_packet(0, 0, EtherType::IPV4.raw(), Some(88), None, false, false, &mid_ipip);
     let f2b = wrap_eth(
         [0; 6],
         &[],
         EtherType::IPV4.raw(),
-        &build_ipv4_pkt(
-            [10, 1, 0, 1].into(),
-            [10, 1, 0, 2].into(),
-            IpProto::GRE.raw(),
-            &outer_gre,
-        ),
+        &build_ipv4_pkt([10, 1, 0, 1].into(), [10, 1, 0, 2].into(), IpProto::GRE.raw(), &outer_gre),
     );
     let ParsedFrame::Ip(p2b) = parse_frame(&f2b).unwrap() else {
         panic!("expected IPIP-in-GRE");
@@ -1393,49 +1104,18 @@ fn two_nested_tunnel_layers_preserve_outer_metadata() {
 
 #[test]
 fn three_nested_tunnel_layers_are_rejected() {
-    let inner = ipv4_tcp_bytes(
-        [172, 16, 0, 1].into(),
-        [172, 16, 0, 2].into(),
-        (1111, 80),
-        TcpFlags::ACK,
-        &[],
-        b"deep",
-    );
+    let inner = ipv4_tcp_bytes([172, 16, 0, 1].into(), [172, 16, 0, 2].into(), (1111, 80), TcpFlags::ACK, &[], b"deep");
     // 3-layer IPIP-in-IPIP-in-IPIP rejected fail-closed
-    let layer3 = build_ipv4_pkt(
-        [10, 3, 0, 1].into(),
-        [10, 3, 0, 2].into(),
-        IpProto::IPIP.raw(),
-        &inner,
-    );
-    let layer2 = build_ipv4_pkt(
-        [10, 2, 0, 1].into(),
-        [10, 2, 0, 2].into(),
-        IpProto::IPIP.raw(),
-        &layer3,
-    );
-    let layer1 = build_ipv4_pkt(
-        [10, 1, 0, 1].into(),
-        [10, 1, 0, 2].into(),
-        IpProto::IPIP.raw(),
-        &layer2,
-    );
+    let layer3 = build_ipv4_pkt([10, 3, 0, 1].into(), [10, 3, 0, 2].into(), IpProto::IPIP.raw(), &inner);
+    let layer2 = build_ipv4_pkt([10, 2, 0, 1].into(), [10, 2, 0, 2].into(), IpProto::IPIP.raw(), &layer3);
+    let layer1 = build_ipv4_pkt([10, 1, 0, 1].into(), [10, 1, 0, 2].into(), IpProto::IPIP.raw(), &layer2);
     assert_eq!(
         parse_frame(&wrap_eth([0; 6], &[], EtherType::IPV4.raw(), &layer1)).unwrap_err(),
         ParseError::TooManyTunnels
     );
 
     // 3-layer GRE-in-GRE-in-GRE rejected fail-closed
-    let g3 = build_gre_packet(
-        0,
-        0,
-        EtherType::IPV4.raw(),
-        None,
-        None,
-        false,
-        false,
-        &inner,
-    );
+    let g3 = build_gre_packet(0, 0, EtherType::IPV4.raw(), None, None, false, false, &inner);
     let g2 = build_gre_packet(
         0,
         0,
@@ -1444,12 +1124,7 @@ fn three_nested_tunnel_layers_are_rejected() {
         None,
         false,
         false,
-        &build_ipv4_pkt(
-            [10, 3, 0, 1].into(),
-            [10, 3, 0, 2].into(),
-            IpProto::GRE.raw(),
-            &g3,
-        ),
+        &build_ipv4_pkt([10, 3, 0, 1].into(), [10, 3, 0, 2].into(), IpProto::GRE.raw(), &g3),
     );
     let g1 = build_gre_packet(
         0,
@@ -1459,28 +1134,15 @@ fn three_nested_tunnel_layers_are_rejected() {
         None,
         false,
         false,
-        &build_ipv4_pkt(
-            [10, 2, 0, 1].into(),
-            [10, 2, 0, 2].into(),
-            IpProto::GRE.raw(),
-            &g2,
-        ),
+        &build_ipv4_pkt([10, 2, 0, 1].into(), [10, 2, 0, 2].into(), IpProto::GRE.raw(), &g2),
     );
     let g_frame = wrap_eth(
         [0; 6],
         &[],
         EtherType::IPV4.raw(),
-        &build_ipv4_pkt(
-            [10, 1, 0, 1].into(),
-            [10, 1, 0, 2].into(),
-            IpProto::GRE.raw(),
-            &g1,
-        ),
+        &build_ipv4_pkt([10, 1, 0, 1].into(), [10, 1, 0, 2].into(), IpProto::GRE.raw(), &g1),
     );
-    assert_eq!(
-        parse_frame(&g_frame).unwrap_err(),
-        ParseError::TooManyTunnels
-    );
+    assert_eq!(parse_frame(&g_frame).unwrap_err(), ParseError::TooManyTunnels);
 }
 
 #[test]
@@ -1490,12 +1152,7 @@ fn malformed_gre_and_fragmented_outer_tunnel_handled() {
         [0; 6],
         &[],
         EtherType::IPV4.raw(),
-        &build_ipv4_pkt(
-            [10, 0, 0, 1].into(),
-            [10, 0, 0, 2].into(),
-            IpProto::GRE.raw(),
-            &[0, 0, 0x08],
-        ),
+        &build_ipv4_pkt([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), IpProto::GRE.raw(), &[0, 0, 0x08]),
     );
     assert_eq!(parse_frame(&f_trunc).unwrap_err(), ParseError::TruncatedGre);
 
@@ -1504,12 +1161,7 @@ fn malformed_gre_and_fragmented_outer_tunnel_handled() {
         [0; 6],
         &[],
         EtherType::IPV4.raw(),
-        &build_ipv4_pkt(
-            [10, 0, 0, 1].into(),
-            [10, 0, 0, 2].into(),
-            IpProto::GRE.raw(),
-            &[0, 1, 0x08, 0x00],
-        ),
+        &build_ipv4_pkt([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), IpProto::GRE.raw(), &[0, 1, 0x08, 0x00]),
     );
     assert_eq!(parse_frame(&f_ver).unwrap_err(), ParseError::MalformedGre);
 
@@ -1518,12 +1170,7 @@ fn malformed_gre_and_fragmented_outer_tunnel_handled() {
         [0; 6],
         &[],
         EtherType::IPV4.raw(),
-        &build_ipv4_pkt(
-            [10, 0, 0, 1].into(),
-            [10, 0, 0, 2].into(),
-            IpProto::GRE.raw(),
-            &[0x40, 0, 0x08, 0x00],
-        ),
+        &build_ipv4_pkt([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), IpProto::GRE.raw(), &[0x40, 0, 0x08, 0x00]),
     );
     assert_eq!(parse_frame(&f_r).unwrap_err(), ParseError::MalformedGre);
 
@@ -1532,55 +1179,23 @@ fn malformed_gre_and_fragmented_outer_tunnel_handled() {
         [0; 6],
         &[],
         EtherType::IPV4.raw(),
-        &build_ipv4_pkt(
-            [10, 0, 0, 1].into(),
-            [10, 0, 0, 2].into(),
-            IpProto::GRE.raw(),
-            &[0, 0, 0x88, 0x47],
-        ),
+        &build_ipv4_pkt([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), IpProto::GRE.raw(), &[0, 0, 0x88, 0x47]),
     );
-    assert_eq!(
-        parse_frame(&f_unsup).unwrap_err(),
-        ParseError::UnsupportedGreProtocol(0x8847)
-    );
+    assert_eq!(parse_frame(&f_unsup).unwrap_err(), ParseError::UnsupportedGreProtocol(0x8847));
 
     // GRETAP carrying non-IP (ARP) rejected fail-closed
     let inner_arp = wrap_eth([0; 6], &[], EtherType::ARP.raw(), &[0u8; 28]);
-    let gre_arp = build_gre_packet(
-        0,
-        0,
-        EtherType::TEB.raw(),
-        None,
-        None,
-        false,
-        false,
-        &inner_arp,
-    );
+    let gre_arp = build_gre_packet(0, 0, EtherType::TEB.raw(), None, None, false, false, &inner_arp);
     let f_gre_arp = wrap_eth(
         [0; 6],
         &[],
         EtherType::IPV4.raw(),
-        &build_ipv4_pkt(
-            [10, 0, 0, 1].into(),
-            [10, 0, 0, 2].into(),
-            IpProto::GRE.raw(),
-            &gre_arp,
-        ),
+        &build_ipv4_pkt([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), IpProto::GRE.raw(), &gre_arp),
     );
-    assert_eq!(
-        parse_frame(&f_gre_arp).unwrap_err(),
-        ParseError::UnsupportedGreProtocol(EtherType::ARP.raw())
-    );
+    assert_eq!(parse_frame(&f_gre_arp).unwrap_err(), ParseError::UnsupportedGreProtocol(EtherType::ARP.raw()));
 
     // Fragmented outer GRE packet is NOT decapsulated yet (so tw-frag reassembles first)
-    let ip_frag = build_ipv4_header(
-        [10, 0, 0, 1].into(),
-        [10, 0, 0, 2].into(),
-        IpProto::GRE.raw(),
-        &[],
-        0x2000,
-        8,
-    );
+    let ip_frag = build_ipv4_header([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), IpProto::GRE.raw(), &[], 0x2000, 8);
     let mut f_frag = build_eth_header(&[], EtherType::IPV4.raw());
     f_frag.extend_from_slice(&ip_frag);
     f_frag.extend_from_slice(&[0u8; 8]);
@@ -1595,22 +1210,14 @@ fn malformed_gre_and_fragmented_outer_tunnel_handled() {
 #[test]
 fn parse_ip_packet_handles_v4_v6_partial_l4_csum_and_errors() {
     assert_eq!(parse_ip_packet(&[]).unwrap_err(), ParseError::TruncatedIpv4);
-    assert_eq!(
-        parse_ip_packet(&[0x50u8; 20]).unwrap_err(),
-        ParseError::InvalidIpv4Version(5)
-    );
+    assert_eq!(parse_ip_packet(&[0x50u8; 20]).unwrap_err(), ParseError::InvalidIpv4Version(5));
 
     let mut tcp = vec![0u8; 20];
     tcp[0..2].copy_from_slice(&51234u16.to_be_bytes());
     tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
     tcp[12] = 0x50;
     tcp[13] = TcpFlags::SYN.bits();
-    let mut ipv4 = build_ipv4_pkt(
-        [192, 0, 2, 1].into(),
-        [198, 51, 100, 2].into(),
-        IpProto::TCP.raw(),
-        &tcp,
-    );
+    let mut ipv4 = build_ipv4_pkt([192, 0, 2, 1].into(), [198, 51, 100, 2].into(), IpProto::TCP.raw(), &tcp);
     // Corrupt TCP checksum while keeping IPv4 header checksum valid.
     assert!(!parse_ip_packet(&ipv4).unwrap().csum_valid);
     let partial = parse_ip_packet_with_l4_csum(&ipv4, true).unwrap();
@@ -1623,11 +1230,7 @@ fn parse_ip_packet_handles_v4_v6_partial_l4_csum_and_errors() {
 
     // Corrupt IPv4 header checksum: MUST remain invalid even with trust_l4_csum = true.
     ipv4[10] ^= 0xff;
-    assert!(
-        !parse_ip_packet_with_l4_csum(&ipv4, true)
-            .unwrap()
-            .csum_valid
-    );
+    assert!(!parse_ip_packet_with_l4_csum(&ipv4, true).unwrap().csum_valid);
 
     // IPv6 raw packet.
     let mut ipv6 = vec![0u8; 40 + 8];
@@ -1646,13 +1249,7 @@ fn parse_ip_packet_handles_v4_v6_partial_l4_csum_and_errors() {
     assert_eq!(parsed_v6.dst_port(), 53);
 }
 
-fn build_ipv4_tcp_raw(
-    ip_opts: &[u8],
-    data_offset_lo: u8,
-    tcp_flags: u8,
-    tcp_opts: &[u8],
-    payload: &[u8],
-) -> Vec<u8> {
+fn build_ipv4_tcp_raw(ip_opts: &[u8], data_offset_lo: u8, tcp_flags: u8, tcp_opts: &[u8], payload: &[u8]) -> Vec<u8> {
     assert_eq!(ip_opts.len() % 4, 0);
     assert_eq!(tcp_opts.len() % 4, 0);
     let src = Ipv4Addr::new(10, 0, 0, 1);
@@ -1674,14 +1271,7 @@ fn build_ipv4_tcp_raw(
     seg[16..18].copy_from_slice(&csum.to_be_bytes());
 
     let mut frame = build_eth_header(&[], EtherType::IPV4.raw());
-    frame.extend_from_slice(&build_ipv4_header(
-        src,
-        dst,
-        IpProto::TCP.raw(),
-        ip_opts,
-        0,
-        seg.len() as u16,
-    ));
+    frame.extend_from_slice(&build_ipv4_header(src, dst, IpProto::TCP.raw(), ip_opts, 0, seg.len() as u16));
     frame.extend_from_slice(&seg);
     frame
 }
@@ -1696,26 +1286,14 @@ fn normalization_ipv4_options_source_route_and_malformed() {
     assert!(p_ok.norm_flags.is_empty());
 
     // LSRR (0x83, len=7) and SSRR (0x89, len=7) with trailing EOOL.
-    let f_lsrr = build_ipv4_tcp_raw(
-        &[0x83, 7, 4, 1, 2, 3, 4, 0],
-        0,
-        TcpFlags::SYN.bits(),
-        &[],
-        &[],
-    );
+    let f_lsrr = build_ipv4_tcp_raw(&[0x83, 7, 4, 1, 2, 3, 4, 0], 0, TcpFlags::SYN.bits(), &[], &[]);
     let ParsedFrame::Ip(p_lsrr) = parse_frame(&f_lsrr).unwrap() else {
         panic!("expected ip");
     };
     assert!(p_lsrr.norm_flags.contains(NormFlags::IPV4_SOURCE_ROUTE));
     assert!(p_lsrr.norm_flags.has_strict_violation());
 
-    let f_strict = build_ipv4_tcp_raw(
-        &[0x89, 7, 4, 1, 2, 3, 4, 0],
-        0,
-        TcpFlags::SYN.bits(),
-        &[],
-        &[],
-    );
+    let f_strict = build_ipv4_tcp_raw(&[0x89, 7, 4, 1, 2, 3, 4, 0], 0, TcpFlags::SYN.bits(), &[], &[]);
     let ParsedFrame::Ip(p_strict) = parse_frame(&f_strict).unwrap() else {
         panic!("expected ip");
     };
@@ -1743,10 +1321,7 @@ fn normalization_tcp_reserved_bits_flags_and_options() {
         let ParsedFrame::Ip(p) = parse_frame(&f).unwrap() else {
             panic!("expected ip");
         };
-        assert!(
-            p.norm_flags.contains(NormFlags::TCP_RESERVED_BITS),
-            "bit=0x{bit:02x}"
-        );
+        assert!(p.norm_flags.contains(NormFlags::TCP_RESERVED_BITS), "bit=0x{bit:02x}");
     }
     let f_acc = build_ipv4_tcp_raw(&[], 0x01, 0xC2, &[], &[]);
     let ParsedFrame::Ip(p_acc) = parse_frame(&f_acc).unwrap() else {
@@ -1768,10 +1343,7 @@ fn normalization_tcp_reserved_bits_flags_and_options() {
         let ParsedFrame::Ip(p) = parse_frame(&f).unwrap() else {
             panic!("expected ip");
         };
-        assert!(
-            p.norm_flags.contains(NormFlags::TCP_INVALID_FLAGS),
-            "flags=0x{flags:02x}"
-        );
+        assert!(p.norm_flags.contains(NormFlags::TCP_INVALID_FLAGS), "flags=0x{flags:02x}");
     }
 
     // Valid control combos stay clean.
@@ -1794,9 +1366,7 @@ fn normalization_tcp_reserved_bits_flags_and_options() {
     }
 
     // Valid TCP options: MSS(4) + SACKPerm(2) + NOP + WScale(3) + NOP + NOP + Timestamp(10) + EOL.
-    let valid_opts = [
-        2, 4, 0x05, 0xb4, 4, 2, 1, 3, 3, 7, 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0,
-    ];
+    let valid_opts = [2, 4, 0x05, 0xb4, 4, 2, 1, 3, 3, 7, 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0];
     let f_opts_ok = build_ipv4_tcp_raw(&[], 0, TcpFlags::SYN.bits(), &valid_opts, &[]);
     let ParsedFrame::Ip(p_opts_ok) = parse_frame(&f_opts_ok).unwrap() else {
         panic!("expected ip");
@@ -1804,31 +1374,19 @@ fn normalization_tcp_reserved_bits_flags_and_options() {
     assert!(p_opts_ok.norm_flags.is_empty());
 
     // Malformed TCP options: len=0, len overflow, and wrong MSS length (6).
-    for bad_opts in [
-        [2, 0, 0, 0].as_slice(),
-        [2, 8, 0, 0].as_slice(),
-        [2, 6, 0x05, 0xb4, 0, 0, 0, 0].as_slice(),
-    ] {
+    for bad_opts in [[2, 0, 0, 0].as_slice(), [2, 8, 0, 0].as_slice(), [2, 6, 0x05, 0xb4, 0, 0, 0, 0].as_slice()] {
         let f = build_ipv4_tcp_raw(&[], 0, TcpFlags::SYN.bits(), bad_opts, &[]);
         let ParsedFrame::Ip(p) = parse_frame(&f).unwrap() else {
             panic!("expected ip");
         };
-        assert!(
-            p.norm_flags.contains(NormFlags::TCP_MALFORMED_OPTS),
-            "opts={bad_opts:?}"
-        );
+        assert!(p.norm_flags.contains(NormFlags::TCP_MALFORMED_OPTS), "opts={bad_opts:?}");
     }
 }
 
 #[test]
 fn normalization_propagates_outer_tunnel_ipv4_lsrr() {
     let inner_tcp = build_tcp_segment(
-        ipv4_pseudo_sum(
-            [10, 1, 0, 1].into(),
-            [10, 2, 0, 2].into(),
-            IpProto::TCP.raw(),
-            20,
-        ),
+        ipv4_pseudo_sum([10, 1, 0, 1].into(), [10, 2, 0, 2].into(), IpProto::TCP.raw(), 20),
         12345,
         80,
         (1, 1),
@@ -1836,12 +1394,7 @@ fn normalization_propagates_outer_tunnel_ipv4_lsrr() {
         &[],
         &[],
     );
-    let inner_ip = build_ipv4_pkt(
-        [10, 1, 0, 1].into(),
-        [10, 2, 0, 2].into(),
-        IpProto::TCP.raw(),
-        &inner_tcp,
-    );
+    let inner_ip = build_ipv4_pkt([10, 1, 0, 1].into(), [10, 2, 0, 2].into(), IpProto::TCP.raw(), &inner_tcp);
     let outer_hdr = build_ipv4_header(
         [192, 0, 2, 1].into(),
         [192, 0, 2, 2].into(),
@@ -1872,11 +1425,7 @@ fn parse_ip_packet_with_l4_csum_true_accepts_bad_csum_but_rejects_bad_udp_len() 
     udp[6] ^= 0xFF;
     let pkt = build_ipv4_pkt(src, dst, IpProto::UDP.raw(), &udp);
 
-    assert!(
-        !parse_ip_packet_with_l4_csum(&pkt, false)
-            .unwrap()
-            .csum_valid
-    );
+    assert!(!parse_ip_packet_with_l4_csum(&pkt, false).unwrap().csum_valid);
     let trusted = parse_ip_packet_with_l4_csum(&pkt, true).unwrap();
     assert!(trusted.csum_valid);
     assert_eq!(trusted.src_port(), 40000);
@@ -1889,10 +1438,7 @@ fn parse_ip_packet_with_l4_csum_true_accepts_bad_csum_but_rejects_bad_udp_len() 
     let bad_len_pkt = build_ipv4_pkt(src, dst, IpProto::UDP.raw(), &bad_len_udp);
     assert_eq!(
         parse_ip_packet_with_l4_csum(&bad_len_pkt, true).unwrap_err(),
-        ParseError::InvalidUdpLen {
-            udp_len: udp_len + 1,
-            available: usize::from(udp_len),
-        }
+        ParseError::InvalidUdpLen { udp_len: udp_len + 1, available: usize::from(udp_len) }
     );
 }
 

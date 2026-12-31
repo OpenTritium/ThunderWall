@@ -165,10 +165,7 @@ enum EvalFrame<V> {
 /// chains. Returns [`BoolLogic::OVERFLOW`] if the fixed frame stack fills.
 #[inline]
 pub fn eval_bool_tree<N, V: BoolLogic>(
-    nodes: &[N],
-    root: u32,
-    classify: impl Fn(&N) -> BoolStep<'_, N>,
-    mut eval_leaf: impl FnMut(&N) -> V,
+    nodes: &[N], root: u32, classify: impl Fn(&N) -> BoolStep<'_, N>, mut eval_leaf: impl FnMut(&N) -> V,
 ) -> V {
     let mut stack = [EvalFrame::Invert; EVAL_STACK_CAP];
     let mut sp = 0usize;
@@ -283,23 +280,14 @@ mod tests {
         (out, leaf_evals)
     }
 
-    fn build_right_chain<V: Copy>(
-        depth: usize,
-        lhs_val: V,
-        tail_val: V,
-        is_and: bool,
-    ) -> (Vec<TestNode<V>>, u32) {
+    fn build_right_chain<V: Copy>(depth: usize, lhs_val: V, tail_val: V, is_and: bool) -> (Vec<TestNode<V>>, u32) {
         let mut nodes = vec![TestNode::Leaf(tail_val)];
         let mut curr = 0u32;
         for _ in 0..depth {
             let lhs = u32::try_from(nodes.len()).expect("idx");
             nodes.push(TestNode::Leaf(lhs_val));
             let op = u32::try_from(nodes.len()).expect("idx");
-            nodes.push(if is_and {
-                TestNode::And(lhs, curr)
-            } else {
-                TestNode::Or(lhs, curr)
-            });
+            nodes.push(if is_and { TestNode::And(lhs, curr) } else { TestNode::Or(lhs, curr) });
             curr = op;
         }
         (nodes, curr)
@@ -312,11 +300,7 @@ mod tests {
             let rhs = u32::try_from(nodes.len()).expect("idx");
             nodes.push(TestNode::Leaf(val));
             let op = u32::try_from(nodes.len()).expect("idx");
-            nodes.push(if is_and {
-                TestNode::And(curr, rhs)
-            } else {
-                TestNode::Or(curr, rhs)
-            });
+            nodes.push(if is_and { TestNode::And(curr, rhs) } else { TestNode::Or(curr, rhs) });
             curr = op;
         }
         (nodes, curr)
@@ -353,14 +337,8 @@ mod tests {
                     _ => TriBool::Unknown,
                 };
                 assert_eq!(tri_and(lhs, rhs), expected_and);
-                let (out_and, evals_and) = eval_test(
-                    &[
-                        TestNode::Leaf(lhs),
-                        TestNode::Leaf(rhs),
-                        TestNode::And(0, 1),
-                    ],
-                    2,
-                );
+                let (out_and, evals_and) =
+                    eval_test(&[TestNode::Leaf(lhs), TestNode::Leaf(rhs), TestNode::And(0, 1)], 2);
                 assert_eq!(out_and, expected_and);
                 assert_eq!(evals_and, if lhs == TriBool::False { 1 } else { 2 });
 
@@ -370,10 +348,7 @@ mod tests {
                     _ => TriBool::Unknown,
                 };
                 assert_eq!(tri_or(lhs, rhs), expected_or);
-                let (out_or, evals_or) = eval_test(
-                    &[TestNode::Leaf(lhs), TestNode::Leaf(rhs), TestNode::Or(0, 1)],
-                    2,
-                );
+                let (out_or, evals_or) = eval_test(&[TestNode::Leaf(lhs), TestNode::Leaf(rhs), TestNode::Or(0, 1)], 2);
                 assert_eq!(out_or, expected_or);
                 assert_eq!(evals_or, if lhs == TriBool::True { 1 } else { 2 });
             }
@@ -384,21 +359,12 @@ mod tests {
     fn bool_truth_tables_and_short_circuit() {
         for lhs in [false, true] {
             for rhs in [false, true] {
-                let (out_and, evals_and) = eval_test(
-                    &[
-                        TestNode::Leaf(lhs),
-                        TestNode::Leaf(rhs),
-                        TestNode::And(0, 1),
-                    ],
-                    2,
-                );
+                let (out_and, evals_and) =
+                    eval_test(&[TestNode::Leaf(lhs), TestNode::Leaf(rhs), TestNode::And(0, 1)], 2);
                 assert_eq!(out_and, lhs && rhs);
                 assert_eq!(evals_and, if lhs { 2 } else { 1 });
 
-                let (out_or, evals_or) = eval_test(
-                    &[TestNode::Leaf(lhs), TestNode::Leaf(rhs), TestNode::Or(0, 1)],
-                    2,
-                );
+                let (out_or, evals_or) = eval_test(&[TestNode::Leaf(lhs), TestNode::Leaf(rhs), TestNode::Or(0, 1)], 2);
                 assert_eq!(out_or, lhs || rhs);
                 assert_eq!(evals_or, if lhs { 1 } else { 2 });
             }
@@ -451,29 +417,23 @@ mod tests {
         let (overflow_left_bool, root) = build_left_chain(EVAL_STACK_CAP + 1, true, true);
         assert_eq!(eval_test(&overflow_left_bool, root).0, bool::OVERFLOW);
 
-        let (overflow_left_tri_and, root) =
-            build_left_chain(EVAL_STACK_CAP + 1, TriBool::True, true);
+        let (overflow_left_tri_and, root) = build_left_chain(EVAL_STACK_CAP + 1, TriBool::True, true);
         assert_eq!(eval_test(&overflow_left_tri_and, root).0, TriBool::OVERFLOW);
 
-        let (overflow_left_tri_or, root) =
-            build_left_chain(EVAL_STACK_CAP + 1, TriBool::False, false);
+        let (overflow_left_tri_or, root) = build_left_chain(EVAL_STACK_CAP + 1, TriBool::False, false);
         assert_eq!(eval_test(&overflow_left_tri_or, root).0, TriBool::OVERFLOW);
 
         // Right-nested Unknown chains retain AndCombine/OrCombine frames and overflow at +1.
-        let (bound_unk_and, root) =
-            build_right_chain(EVAL_STACK_CAP, TriBool::Unknown, TriBool::False, true);
+        let (bound_unk_and, root) = build_right_chain(EVAL_STACK_CAP, TriBool::Unknown, TriBool::False, true);
         assert_eq!(eval_test(&bound_unk_and, root).0, TriBool::False);
 
-        let (overflow_unk_and, root) =
-            build_right_chain(EVAL_STACK_CAP + 1, TriBool::Unknown, TriBool::False, true);
+        let (overflow_unk_and, root) = build_right_chain(EVAL_STACK_CAP + 1, TriBool::Unknown, TriBool::False, true);
         assert_eq!(eval_test(&overflow_unk_and, root).0, TriBool::OVERFLOW);
 
-        let (bound_unk_or, root) =
-            build_right_chain(EVAL_STACK_CAP, TriBool::Unknown, TriBool::True, false);
+        let (bound_unk_or, root) = build_right_chain(EVAL_STACK_CAP, TriBool::Unknown, TriBool::True, false);
         assert_eq!(eval_test(&bound_unk_or, root).0, TriBool::True);
 
-        let (overflow_unk_or, root) =
-            build_right_chain(EVAL_STACK_CAP + 1, TriBool::Unknown, TriBool::True, false);
+        let (overflow_unk_or, root) = build_right_chain(EVAL_STACK_CAP + 1, TriBool::Unknown, TriBool::True, false);
         assert_eq!(eval_test(&overflow_unk_or, root).0, TriBool::OVERFLOW);
     }
 }

@@ -7,11 +7,7 @@ use thunderwall_policy::{RuleAction, RuleMode};
 use super::now_unix_ms;
 
 /// Emits a compact `FlowEventKind::Verdict` event onto `ring` without blocking L1.
-pub fn emit_decision_verdict(
-    ring: &DualTelemetryRing,
-    decision: &FlowDecision,
-    snapshot: &InspectionSnapshot,
-) {
+pub fn emit_decision_verdict(ring: &DualTelemetryRing, decision: &FlowDecision, snapshot: &InspectionSnapshot) {
     let action = if decision.mode == RuleMode::Shadow {
         ApiAction::ShadowLog
     } else {
@@ -31,11 +27,7 @@ pub fn emit_decision_verdict(
             rule_index: decision.matched_rule_index,
             app_proto_id: decision.app_proto_id,
             sni_hash: decision.sni_hash,
-            etld1_hash: if decision.dns_etld1_hash != 0 {
-                decision.dns_etld1_hash
-            } else {
-                decision.etld1_hash
-            },
+            etld1_hash: if decision.dns_etld1_hash != 0 { decision.dns_etld1_hash } else { decision.etld1_hash },
             dns_qname_hash: decision.dns_qname_hash,
             ja4_hash: decision.ja4_hash,
             tls_has_ech: decision.flags.tls_has_ech(),

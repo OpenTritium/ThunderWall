@@ -6,21 +6,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use buffa::EnumValue;
 use thunderwall_api::{
-    Action as ApiAction, OverrideOp, OverrideTarget, OverrideTtl, Scope, TokenAuthorizer,
-    TokenEntry, ValidatedOverride,
+    Action as ApiAction, OverrideOp, OverrideTarget, OverrideTtl, Scope, TokenAuthorizer, TokenEntry, ValidatedOverride,
 };
 use thunderwall_common::{EvasionSignals, IpCidr, PacketMeta};
 use thunderwall_l2::webhook::serve_webhook_listener;
 use thunderwall_l2::{
-    AutoEscalator, ConnectRpcClient, ControlClient, EscalatorConfig, IpAllowlist, RpcClientConfig,
-    RpcEndpoint, VerdictSignal, WebhookConfig, run_telemetry_loop,
+    AutoEscalator, ConnectRpcClient, ControlClient, EscalatorConfig, IpAllowlist, RpcClientConfig, RpcEndpoint,
+    VerdictSignal, WebhookConfig, run_telemetry_loop,
 };
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::{
-    Action, ApplyHookResult, ControlPlaneHook, DataSetPatch, EngineState, FlowEvent,
-    FlowEventBatch, FlowKey, FlowVerdict, HookError, PatchHookResult, ThunderwallRpcService,
-    build_router_for_service, serve_uds,
+    Action, ApplyHookResult, ControlPlaneHook, DataSetPatch, EngineState, FlowEvent, FlowEventBatch, FlowKey,
+    FlowVerdict, HookError, PatchHookResult, ThunderwallRpcService, build_router_for_service, serve_uds,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -39,37 +37,24 @@ impl RecordingHook {
 
 impl ControlPlaneHook for RecordingHook {
     fn on_apply_policy(
-        &self,
-        _version: &str,
-        _generation: u32,
-        _snapshot: &PolicySnapshot,
-        _evict_existing: bool,
+        &self, _version: &str, _generation: u32, _snapshot: &PolicySnapshot, _evict_existing: bool,
     ) -> Result<ApplyHookResult, HookError> {
         Ok(ApplyHookResult::default())
     }
 
-    fn on_upsert_override(
-        &self,
-        _override_id: u64,
-        req: &ValidatedOverride,
-    ) -> Result<(), HookError> {
+    fn on_upsert_override(&self, _override_id: u64, req: &ValidatedOverride) -> Result<(), HookError> {
         self.overrides.lock().expect("lock").push(req.clone());
         Ok(())
     }
 
-    fn on_patch_dataset(
-        &self,
-        _req: DataSetPatch,
-        _next_revision: u64,
-    ) -> Result<PatchHookResult, HookError> {
+    fn on_patch_dataset(&self, _req: DataSetPatch, _next_revision: u64) -> Result<PatchHookResult, HookError> {
         Ok(PatchHookResult::default())
     }
 }
 
 #[test]
 fn allowlist_protects_cidrs_bare_ips_unspecified_and_multicast() {
-    let al = IpAllowlist::from_strings(["10.1.0.0/24", "192.0.2.5", "2001:db8::/32"])
-        .expect("allowlist parses");
+    let al = IpAllowlist::from_strings(["10.1.0.0/24", "192.0.2.5", "2001:db8::/32"]).expect("allowlist parses");
 
     assert!(al.is_protected_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 99))));
     assert!(al.is_protected_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5))));
@@ -139,8 +124,7 @@ fn escalator_scores_window_decay_cooldown_shadow_port_scan_and_capacity() {
                     src_ip: safe,
                     dst_port: Some(80),
                     action: ApiAction::Drop,
-                    evasion_signals: EvasionSignals::HTTP_CL_TE_CONFLICT
-                        | EvasionSignals::HTTP_HOST_CONFLICT,
+                    evasion_signals: EvasionSignals::HTTP_CL_TE_CONFLICT | EvasionSignals::HTTP_HOST_CONFLICT,
                 },
                 100
             )
@@ -248,24 +232,12 @@ async fn send_raw_http(addr: std::net::SocketAddr, req: &str) -> (u16, String) {
 #[expect(clippy::too_many_lines)]
 async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
     let hook = Arc::new(RecordingHook::default());
-    let state =
-        Arc::new(EngineState::default().with_hook(Arc::clone(&hook) as Arc<dyn ControlPlaneHook>));
-    let auth = TokenAuthorizer::new(vec![TokenEntry {
-        token: "l2-tok".to_owned(),
-        scope: Scope::Admin,
-    }]);
-    let router = build_router_for_service(
-        ThunderwallRpcService::new(Arc::clone(&state)).with_authorizer(auth),
-    );
+    let state = Arc::new(EngineState::default().with_hook(Arc::clone(&hook) as Arc<dyn ControlPlaneHook>));
+    let auth = TokenAuthorizer::new(vec![TokenEntry { token: "l2-tok".to_owned(), scope: Scope::Admin }]);
+    let router = build_router_for_service(ThunderwallRpcService::new(Arc::clone(&state)).with_authorizer(auth));
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("epoch")
-        .as_nanos();
-    let sock_path = std::env::temp_dir().join(format!(
-        "thunderwall-l2-e2e-{}-{nonce}.sock",
-        std::process::id()
-    ));
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).expect("epoch").as_nanos();
+    let sock_path = std::env::temp_dir().join(format!("thunderwall-l2-e2e-{}-{nonce}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sock_path);
 
     let (rpc_sd_tx, rpc_sd_rx) = oneshot::channel::<()>();
@@ -296,19 +268,10 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
     // 1. Start telemetry auto-escalation loop.
     let (l2_sd_tx, l2_sd_rx) = watch::channel(false);
     let esc = AutoEscalator::new(
-        EscalatorConfig {
-            threshold: 6,
-            ban_ttl_sec: 120,
-            ..EscalatorConfig::default()
-        },
+        EscalatorConfig { threshold: 6, ban_ttl_sec: 120, ..EscalatorConfig::default() },
         (*allowlist).clone(),
     );
-    let tel_task = tokio::spawn(run_telemetry_loop(
-        Arc::clone(&client),
-        esc,
-        None,
-        l2_sd_rx.clone(),
-    ));
+    let tel_task = tokio::spawn(run_telemetry_loop(Arc::clone(&client), esc, None, l2_sd_rx.clone()));
 
     tokio::time::timeout(Duration::from_secs(2), async {
         while state.subscriber_count() < 1 {
@@ -324,27 +287,14 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
             evasion_signals: sig,
             ..FlowVerdict::default()
         };
-        *v.key.get_or_insert_default() = FlowKey::from(PacketMeta::from_ipv4(
-            ip,
-            Ipv4Addr::new(10, 1, 0, 2),
-            50_000,
-            80,
-            6,
-            0,
-        ));
-        FlowEvent {
-            flow_id: 1,
-            payload: Some(EventPayload::Verdict(Box::new(v))),
-            ..FlowEvent::default()
-        }
+        *v.key.get_or_insert_default() =
+            FlowKey::from(PacketMeta::from_ipv4(ip, Ipv4Addr::new(10, 1, 0, 2), 50_000, 80, 6, 0));
+        FlowEvent { flow_id: 1, payload: Some(EventPayload::Verdict(Box::new(v))), ..FlowEvent::default() }
     };
 
     state.publish_event_batch(FlowEventBatch {
         sequence: 1,
-        events: vec![
-            mk_verdict([10, 1, 0, 99].into(), 0x20),
-            mk_verdict([198, 51, 100, 20].into(), 0x20),
-        ],
+        events: vec![mk_verdict([10, 1, 0, 99].into(), 0x20), mk_verdict([198, 51, 100, 20].into(), 0x20)],
         ..FlowEventBatch::default()
     });
 
@@ -358,22 +308,11 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
 
     let captured = hook.captured();
     assert_eq!(captured.len(), 1);
-    assert_eq!(
-        captured[0].target,
-        OverrideTarget::Ip("198.51.100.20".parse().unwrap())
-    );
-    assert_eq!(
-        captured[0].op,
-        OverrideOp::Drop {
-            ttl: OverrideTtl::new(120).unwrap(),
-            send_rst: false,
-        }
-    );
+    assert_eq!(captured[0].target, OverrideTarget::Ip("198.51.100.20".parse().unwrap()));
+    assert_eq!(captured[0].op, OverrideOp::Drop { ttl: OverrideTtl::new(120).unwrap(), send_rst: false });
 
     // 2. Start HTTP/1.1 webhook bridge on ephemeral loopback port.
-    let wh_listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind webhook");
+    let wh_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind webhook");
     let wh_addr = wh_listener.local_addr().expect("webhook local_addr");
     let mut wh_rx = l2_sd_rx;
     let wh_client: Arc<dyn ControlClient> = client;
@@ -394,8 +333,7 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
     });
 
     // Health check
-    let (code, body) =
-        send_raw_http(wh_addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (code, body) = send_raw_http(wh_addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     assert_eq!(code, 200);
     assert!(body.contains("ok"));
 
@@ -416,7 +354,9 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
     let (code, _) = send_raw_http(
         wh_addr,
         &format!(
-            "POST /v1/ban HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wh-secret\r\nContent-Length: {}\r\n\r\n{safe_body}",
+            "POST /v1/ban HTTP/1.1\r\nHost: localhost\r\n\
+             Authorization: Bearer wh-secret\r\n\
+             Content-Length: {}\r\n\r\n{safe_body}",
             safe_body.len()
         ),
     )
@@ -432,7 +372,9 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
         let (code, _) = send_raw_http(
             wh_addr,
             &format!(
-                "POST /v1/ban HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wh-secret\r\nContent-Length: {}\r\n\r\n{bad}",
+                "POST /v1/ban HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: Bearer wh-secret\r\n\
+                 Content-Length: {}\r\n\r\n{bad}",
                 bad.len()
             ),
         )
@@ -445,7 +387,9 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
     let (code, body) = send_raw_http(
         wh_addr,
         &format!(
-            "POST /v1/ban HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wh-secret\r\nContent-Length: {}\r\n\r\n{sl_body}",
+            "POST /v1/ban HTTP/1.1\r\nHost: localhost\r\n\
+             Authorization: Bearer wh-secret\r\n\
+             Content-Length: {}\r\n\r\n{sl_body}",
             sl_body.len()
         ),
     )
@@ -458,7 +402,9 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
     let (code, _) = send_raw_http(
         wh_addr,
         &format!(
-            "POST /v1/ban HTTP/1.1\r\nHost: localhost\r\nX-ThunderWall-Token: wh-secret\r\nContent-Length: {}\r\n\r\n{v6_body}",
+            "POST /v1/ban HTTP/1.1\r\nHost: localhost\r\n\
+             X-ThunderWall-Token: wh-secret\r\n\
+             Content-Length: {}\r\n\r\n{v6_body}",
             v6_body.len()
         ),
     )
@@ -467,16 +413,10 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
 
     let all = hook.captured();
     assert_eq!(all.len(), 3);
-    assert_eq!(
-        all[1].target,
-        OverrideTarget::Ip("198.51.100.21".parse().unwrap())
-    );
+    assert_eq!(all[1].target, OverrideTarget::Ip("198.51.100.21".parse().unwrap()));
     assert_eq!(all[1].op.ttl_sec(), 600);
     assert_eq!(all[1].reason, "tw-l2:webhook:safeline:sqli");
-    assert_eq!(
-        all[2].target,
-        OverrideTarget::Ip("2001:db8::99".parse().unwrap())
-    );
+    assert_eq!(all[2].target, OverrideTarget::Ip("2001:db8::99".parse().unwrap()));
     assert_eq!(all[2].op.ttl_sec(), 120);
 
     let _ = l2_sd_tx.send(true);

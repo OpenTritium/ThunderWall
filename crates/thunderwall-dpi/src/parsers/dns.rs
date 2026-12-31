@@ -71,11 +71,7 @@ impl DnssecFlags {
     #[inline]
     #[must_use]
     pub const fn with_flag(self, other: Self, enabled: bool) -> Self {
-        if enabled {
-            Self(self.0 | other.0)
-        } else {
-            Self(self.0 & !other.0)
-        }
+        if enabled { Self(self.0 | other.0) } else { Self(self.0 & !other.0) }
     }
 
     /// Returns `true` when the header `AD` bit is set.
@@ -131,10 +127,7 @@ pub struct DnsFacts {
 
 impl DnsFacts {
     const fn empty_answers() -> InlineVec<DnsAnswer, MAX_ANSWERS> {
-        InlineVec::new_with(DnsAnswer {
-            ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            ttl: 0,
-        })
+        InlineVec::new_with(DnsAnswer { ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED), ttl: 0 })
     }
 
     /// Returns `true` when this message is a `DNS` response.
@@ -200,15 +193,9 @@ pub fn parse_dns(payload: &[u8]) -> Option<DnsFacts> {
         return None;
     }
 
-    let dnssec = DnssecFlags::EMPTY
-        .with_flag(DnssecFlags::AD, ad)
-        .with_flag(DnssecFlags::CD, cd);
+    let dnssec = DnssecFlags::EMPTY.with_flag(DnssecFlags::AD, ad).with_flag(DnssecFlags::CD, cd);
     let mut facts = DnsFacts {
-        kind: if is_response {
-            DnsKind::Response
-        } else {
-            DnsKind::Query
-        },
+        kind: if is_response { DnsKind::Response } else { DnsKind::Query },
         dnssec,
         txid,
         rcode,
@@ -238,18 +225,10 @@ pub fn parse_dns(payload: &[u8]) -> Option<DnsFacts> {
         offset = after_q;
     }
 
-    let mut cursor = RrCursor {
-        payload,
-        offset,
-        is_response,
-        truncated,
-        scanned: 0,
-    };
-    for (count, section) in [
-        (ans_count, RrSection::Answer),
-        (auth_count, RrSection::Authority),
-        (add_count, RrSection::Additional),
-    ] {
+    let mut cursor = RrCursor { payload, offset, is_response, truncated, scanned: 0 };
+    for (count, section) in
+        [(ans_count, RrSection::Answer), (auth_count, RrSection::Authority), (add_count, RrSection::Additional)]
+    {
         match cursor.scan_section(count, section, &mut facts) {
             SectionStatus::Complete => {}
             SectionStatus::StoppedEarly => break,
@@ -283,56 +262,35 @@ struct RrCursor<'a> {
 }
 
 impl RrCursor<'_> {
-    fn scan_section(
-        &mut self,
-        count: u16,
-        section: RrSection,
-        facts: &mut DnsFacts,
-    ) -> SectionStatus {
+    fn scan_section(&mut self, count: u16, section: RrSection, facts: &mut DnsFacts) -> SectionStatus {
         for _ in 0..count {
             if self.scanned >= MAX_SCAN_RRS {
                 return SectionStatus::StoppedEarly;
             }
             let rr_start = self.offset;
             let Some((name_end, _, _)) = decode_name(self.payload, rr_start, None, false) else {
-                return if self.truncated {
-                    SectionStatus::StoppedEarly
-                } else {
-                    SectionStatus::Malformed
-                };
+                return if self.truncated { SectionStatus::StoppedEarly } else { SectionStatus::Malformed };
             };
             let Some(rdata_start) = name_end.checked_add(10) else {
                 return SectionStatus::Malformed;
             };
             if rdata_start > self.payload.len() {
-                return if self.truncated {
-                    SectionStatus::StoppedEarly
-                } else {
-                    SectionStatus::Malformed
-                };
+                return if self.truncated { SectionStatus::StoppedEarly } else { SectionStatus::Malformed };
             }
             let rtype = u16::from_be_bytes([self.payload[name_end], self.payload[name_end + 1]]);
-            let rclass =
-                u16::from_be_bytes([self.payload[name_end + 2], self.payload[name_end + 3]]);
+            let rclass = u16::from_be_bytes([self.payload[name_end + 2], self.payload[name_end + 3]]);
             let ttl = u32::from_be_bytes([
                 self.payload[name_end + 4],
                 self.payload[name_end + 5],
                 self.payload[name_end + 6],
                 self.payload[name_end + 7],
             ]);
-            let rdlength = usize::from(u16::from_be_bytes([
-                self.payload[name_end + 8],
-                self.payload[name_end + 9],
-            ]));
+            let rdlength = usize::from(u16::from_be_bytes([self.payload[name_end + 8], self.payload[name_end + 9]]));
             let Some(rdata_end) = rdata_start.checked_add(rdlength) else {
                 return SectionStatus::Malformed;
             };
             if rdata_end > self.payload.len() {
-                return if self.truncated {
-                    SectionStatus::StoppedEarly
-                } else {
-                    SectionStatus::Malformed
-                };
+                return if self.truncated { SectionStatus::StoppedEarly } else { SectionStatus::Malformed };
             }
 
             match section {
@@ -342,8 +300,7 @@ impl RrCursor<'_> {
                     }
                     if facts.answers.len() < MAX_ANSWERS
                         && rclass == 1
-                        && let Some(ip) =
-                            decode_answer_ip(rtype, &self.payload[rdata_start..rdata_end])
+                        && let Some(ip) = decode_answer_ip(rtype, &self.payload[rdata_start..rdata_end])
                     {
                         let _ = facts.answers.push(DnsAnswer { ip, ttl });
                     }
@@ -384,10 +341,7 @@ fn decode_answer_ip(rtype: u16, rdata: &[u8]) -> Option<IpAddr> {
 }
 
 fn decode_name(
-    msg: &[u8],
-    start: usize,
-    mut out: Option<&mut [u8; MAX_WIRE_NAME_LEN]>,
-    validate_ascii: bool,
+    msg: &[u8], start: usize, mut out: Option<&mut [u8; MAX_WIRE_NAME_LEN]>, validate_ascii: bool,
 ) -> Option<(usize, usize, u8)> {
     let mut offset = start;
     let mut next_offset: Option<usize> = None;
@@ -474,14 +428,8 @@ mod tests {
         let v6 = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
         assert_eq!(decode_answer_ip(RTYPE_A, &v6.octets()), None);
         assert_eq!(decode_answer_ip(RTYPE_AAAA, &v4), None);
-        assert_eq!(
-            decode_answer_ip(RTYPE_AAAA, &v6.octets()),
-            Some(IpAddr::V6(v6))
-        );
-        assert_eq!(
-            decode_answer_ip(RTYPE_A, &v4),
-            Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-        );
+        assert_eq!(decode_answer_ip(RTYPE_AAAA, &v6.octets()), Some(IpAddr::V6(v6)));
+        assert_eq!(decode_answer_ip(RTYPE_A, &v4), Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
     }
 
     fn push_name(buf: &mut Vec<u8>, name: &str) {
@@ -620,9 +568,7 @@ mod tests {
         assert!(parse_dns(&q[..8]).is_none());
         assert!(parse_dns(&q[..q.len() - 2]).is_none());
         // Non-DNS binary ciphertext.
-        let garbage = [
-            0x1f, 0x8b, 0x08, 0x99, 0xab, 0xcd, 0xef, 0x01, 0x02, 0x03, 0x04, 0x05, 0xfe, 0xff,
-        ];
+        let garbage = [0x1f, 0x8b, 0x08, 0x99, 0xab, 0xcd, 0xef, 0x01, 0x02, 0x03, 0x04, 0x05, 0xfe, 0xff];
         assert!(parse_dns(&garbage).is_none());
     }
 
@@ -645,13 +591,7 @@ mod tests {
     }
 
     fn build_dns_msg(
-        txid: u16,
-        flags: u16,
-        ans_count: u16,
-        auth_count: u16,
-        add_count: u16,
-        qname: &str,
-        qtype: u16,
+        txid: u16, flags: u16, ans_count: u16, auth_count: u16, add_count: u16, qname: &str, qtype: u16,
     ) -> Vec<u8> {
         let mut msg = Vec::new();
         msg.extend_from_slice(&txid.to_be_bytes());
@@ -691,13 +631,7 @@ mod tests {
     fn parses_signed_a_signed_nxdomain_unsigned_and_tcp_dnssec_responses() {
         // Signed A response: AD=1, Answer has A + RRSIG, Additional has OPT DO=1.
         let mut signed = build_dns_msg(0x3333, 0x81a0, 2, 0, 1, "sec.example.com", 1); // QR|RD|RA|AD
-        push_rr(
-            &mut signed,
-            &[0xc0, 0x0c],
-            RTYPE_A,
-            300,
-            &[93, 184, 216, 34],
-        );
+        push_rr(&mut signed, &[0xc0, 0x0c], RTYPE_A, 300, &[93, 184, 216, 34]);
         push_rr(&mut signed, &[0xc0, 0x0c], RTYPE_RRSIG, 300, &[0xaa; 18]);
         push_opt_rr(&mut signed, &[0], 4096, 0, true);
         let sf = parse_dns(&signed).expect("valid signed response");
@@ -707,10 +641,7 @@ mod tests {
         assert!(sf.dnssec.has_do());
         assert!(sf.dnssec.has_rrsig());
         assert_eq!(sf.answers.len(), 1);
-        assert_eq!(
-            sf.answers.as_slice()[0].ip,
-            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))
-        );
+        assert_eq!(sf.answers.as_slice()[0].ip, IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
 
         // DNS-over-TCP signed A response.
         let mut tcp = Vec::with_capacity(2 + signed.len());
@@ -736,13 +667,7 @@ mod tests {
 
         // Unsigned A response with OPT DO=1: ad=false, edns_do=true, has_rrsig=false.
         let mut unsigned = build_dns_msg(0x5555, 0x8180, 1, 0, 1, "plain.example.com", 1);
-        push_rr(
-            &mut unsigned,
-            &[0xc0, 0x0c],
-            RTYPE_A,
-            120,
-            &[198, 51, 100, 7],
-        );
+        push_rr(&mut unsigned, &[0xc0, 0x0c], RTYPE_A, 120, &[198, 51, 100, 7]);
         push_opt_rr(&mut unsigned, &[0], 1232, 0, true);
         let uf = parse_dns(&unsigned).expect("valid unsigned response");
         assert!(!uf.dnssec.is_ad());
@@ -802,13 +727,7 @@ mod tests {
     #[test]
     fn enforces_invalid_none_and_max_qname_bounds() {
         // Max legal wire name (255 bytes -> 253-character dotted name).
-        let max_name = format!(
-            "{}.{}.{}.{}",
-            "a".repeat(63),
-            "b".repeat(63),
-            "c".repeat(63),
-            "d".repeat(61)
-        );
+        let max_name = format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61));
         assert_eq!(max_name.len(), 253);
         let ok_msg = build_query(0x7001, &max_name, 1);
         let facts = parse_dns(&ok_msg).expect("max-length qname is valid");

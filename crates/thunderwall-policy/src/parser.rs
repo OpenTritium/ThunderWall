@@ -34,10 +34,7 @@ pub struct ParseError {
 
 impl ParseError {
     fn new(kind: ParseErrorKind, detail: impl Into<String>) -> Self {
-        Self {
-            kind,
-            detail: detail.into(),
-        }
+        Self { kind, detail: detail.into() }
     }
 }
 
@@ -65,11 +62,7 @@ pub struct ParsedExpr {
 pub fn parse_expr(input: &str) -> Result<ParsedExpr, ParseError> {
     let mut arena = ExprArena::default();
     let (root, needed_facts) = parse_into_arena(input, &mut arena)?;
-    Ok(ParsedExpr {
-        root,
-        needed_facts,
-        arena,
-    })
+    Ok(ParsedExpr { root, needed_facts, arena })
 }
 
 /// Parses a CEL-subset expression directly into an existing [`ExprArena`].
@@ -81,28 +74,15 @@ pub fn parse_expr(input: &str) -> Result<ParsedExpr, ParseError> {
 /// Returns [`ParseError`] on invalid syntax, unknown fields, type errors, or `DoS` limit breaches.
 pub fn parse_into_arena(input: &str, arena: &mut ExprArena) -> Result<(u32, FactMask), ParseError> {
     if input.trim().is_empty() {
-        return Err(ParseError::new(
-            ParseErrorKind::SyntaxError,
-            "expression is empty",
-        ));
+        return Err(ParseError::new(ParseErrorKind::SyntaxError, "expression is empty"));
     }
     let tokens = tokenize(input)?;
     let checkpoint = ir::checkpoint(arena);
-    let mut parser = Parser {
-        tokens: &tokens,
-        pos: 0,
-        depth: 0,
-        nodes_added: 0,
-        needed_facts: FactMask::EMPTY,
-        arena,
-    };
+    let mut parser = Parser { tokens: &tokens, pos: 0, depth: 0, nodes_added: 0, needed_facts: FactMask::EMPTY, arena };
     let result = (|| {
         let root = parser.parse_or()?;
         if let Some(tok) = parser.peek() {
-            return Err(ParseError::new(
-                ParseErrorKind::SyntaxError,
-                format!("unexpected trailing token {tok:?}"),
-            ));
+            return Err(ParseError::new(ParseErrorKind::SyntaxError, format!("unexpected trailing token {tok:?}")));
         }
         Ok((root, parser.needed_facts))
     })();
@@ -166,10 +146,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
         } else {
             return Err(ParseError::new(
                 ParseErrorKind::SyntaxError,
-                format!(
-                    "unexpected character {:?} at byte {i}",
-                    input[i..].chars().next()
-                ),
+                format!("unexpected character {:?} at byte {i}", input[i..].chars().next()),
             ));
         }
     }
@@ -224,9 +201,9 @@ fn lex_string(input: &str, start: usize, quote: char) -> Result<(String, usize),
             return Ok((out, next));
         }
         if ch == '\\' {
-            let (_, escaped) = chars.next().ok_or_else(|| {
-                ParseError::new(ParseErrorKind::SyntaxError, "unterminated escape sequence")
-            })?;
+            let (_, escaped) = chars
+                .next()
+                .ok_or_else(|| ParseError::new(ParseErrorKind::SyntaxError, "unterminated escape sequence"))?;
             match escaped {
                 '\\' => out.push('\\'),
                 '\'' => out.push('\''),
@@ -245,10 +222,7 @@ fn lex_string(input: &str, start: usize, quote: char) -> Result<(String, usize),
             out.push(ch);
         }
     }
-    Err(ParseError::new(
-        ParseErrorKind::SyntaxError,
-        "unterminated string literal",
-    ))
+    Err(ParseError::new(ParseErrorKind::SyntaxError, "unterminated string literal"))
 }
 
 fn lex_u64(input: &str, start: usize) -> Result<(u64, usize), ParseError> {
@@ -265,10 +239,7 @@ fn lex_u64(input: &str, start: usize) -> Result<(u64, usize), ParseError> {
     }
     let slice = &input[start..i];
     let val = slice.parse::<u64>().map_err(|_| {
-        ParseError::new(
-            ParseErrorKind::InvalidLiteral,
-            format!("integer literal out of u64 range: {slice}"),
-        )
+        ParseError::new(ParseErrorKind::InvalidLiteral, format!("integer literal out of u64 range: {slice}"))
     })?;
     Ok((val, i))
 }
@@ -306,10 +277,9 @@ impl Parser<'_> {
     fn expect(&mut self, expected: &Token) -> Result<(), ParseError> {
         match self.next() {
             Some(tok) if tok == expected => Ok(()),
-            Some(tok) => Err(ParseError::new(
-                ParseErrorKind::SyntaxError,
-                format!("expected {expected:?}, found {tok:?}"),
-            )),
+            Some(tok) => {
+                Err(ParseError::new(ParseErrorKind::SyntaxError, format!("expected {expected:?}, found {tok:?}")))
+            }
             None => Err(ParseError::new(
                 ParseErrorKind::SyntaxError,
                 format!("expected {expected:?}, found end of expression"),
@@ -406,18 +376,13 @@ impl Parser<'_> {
                 }
                 Operand::Field(field) => Err(ParseError::new(
                     ParseErrorKind::TypeMismatch,
-                    format!(
-                        "field '{}' has type {:?} and requires a comparison",
-                        field.name(),
-                        field.field_type()
-                    ),
+                    format!("field '{}' has type {:?} and requires a comparison", field.name(), field.field_type()),
                 )),
                 Operand::BoolLit(b) => self.push_node(ExprNode::BoolLit(b)),
                 Operand::Expr(idx) => Ok(idx),
-                Operand::U64Lit(_) | Operand::StrLit(_) => Err(ParseError::new(
-                    ParseErrorKind::TypeMismatch,
-                    "expected boolean expression",
-                )),
+                Operand::U64Lit(_) | Operand::StrLit(_) => {
+                    Err(ParseError::new(ParseErrorKind::TypeMismatch, "expected boolean expression"))
+                }
             },
         }
     }
@@ -440,10 +405,7 @@ impl Parser<'_> {
             "contains" => Some(StrOp::Contains),
             "inDataSet" => None,
             other => {
-                return Err(ParseError::new(
-                    ParseErrorKind::SyntaxError,
-                    format!("unsupported method '{other}'"),
-                ));
+                return Err(ParseError::new(ParseErrorKind::SyntaxError, format!("unsupported method '{other}'")));
             }
         };
         let Operand::Field(field) = *lhs else {
@@ -472,10 +434,7 @@ impl Parser<'_> {
                 ));
             }
             None => {
-                return Err(ParseError::new(
-                    ParseErrorKind::SyntaxError,
-                    "unterminated method call",
-                ));
+                return Err(ParseError::new(ParseErrorKind::SyntaxError, "unterminated method call"));
             }
         };
         self.expect(&Token::RParen)?;
@@ -483,14 +442,10 @@ impl Parser<'_> {
             let kind = field.dataset_kind().ok_or_else(|| {
                 ParseError::new(
                     ParseErrorKind::TypeMismatch,
-                    format!(
-                        "method '{method}' is not supported on field '{}'",
-                        field.name()
-                    ),
+                    format!("method '{method}' is not supported on field '{}'", field.name()),
                 )
             })?;
-            kind.validate_id(&arg)
-                .map_err(|detail| ParseError::new(ParseErrorKind::InvalidLiteral, detail))?;
+            kind.validate_id(&arg).map_err(|detail| ParseError::new(ParseErrorKind::InvalidLiteral, detail))?;
             self.needed_facts |= field.required_fact_bit();
             let set_range = ir::push_str(self.arena, &arg);
             return self.push_node(ExprNode::InDataSet { field, set_range });
@@ -508,18 +463,12 @@ impl Parser<'_> {
     fn parse_in_expr(&mut self, lhs: &Operand) -> Result<u32, ParseError> {
         self.expect(&Token::In)?;
         let Operand::Field(field) = *lhs else {
-            return Err(ParseError::new(
-                ParseErrorKind::TypeMismatch,
-                "'in' requires a field on the left-hand side",
-            ));
+            return Err(ParseError::new(ParseErrorKind::TypeMismatch, "'in' requires a field on the left-hand side"));
         };
         self.expect(&Token::LBracket)?;
         if matches!(self.peek(), Some(Token::RBracket)) {
             if field.field_type() == FieldType::Bool {
-                return Err(ParseError::new(
-                    ParseErrorKind::TypeMismatch,
-                    "'in' is not supported for boolean fields",
-                ));
+                return Err(ParseError::new(ParseErrorKind::TypeMismatch, "'in' is not supported for boolean fields"));
             }
             self.pos += 1;
             return self.push_node(ExprNode::BoolLit(false));
@@ -536,16 +485,12 @@ impl Parser<'_> {
     }
 
     fn parse_bracketed_list<T>(
-        &mut self,
-        mut elem: impl FnMut(&mut Self) -> Result<T, ParseError>,
+        &mut self, mut elem: impl FnMut(&mut Self) -> Result<T, ParseError>,
     ) -> Result<Vec<T>, ParseError> {
         let mut values = Vec::new();
         loop {
             if self.peek().is_none() {
-                return Err(ParseError::new(
-                    ParseErrorKind::SyntaxError,
-                    "unterminated list literal",
-                ));
+                return Err(ParseError::new(ParseErrorKind::SyntaxError, "unterminated list literal"));
             }
             values.push(elem(self)?);
             if matches!(self.peek(), Some(Token::Comma)) {
@@ -564,10 +509,7 @@ impl Parser<'_> {
             Some(Token::Str(s)) if is_symbolic_u64_field(field) => parse_symbolic_u64(field, s),
             Some(tok) => Err(ParseError::new(
                 ParseErrorKind::TypeMismatch,
-                format!(
-                    "expected integer literal in list for '{}', found {tok:?}",
-                    field.name()
-                ),
+                format!("expected integer literal in list for '{}', found {tok:?}", field.name()),
             )),
             None => unreachable!("checked before calling elem"),
         })?;
@@ -581,32 +523,23 @@ impl Parser<'_> {
             Some(Token::Str(s)) => Ok(s.clone()),
             Some(tok) => Err(ParseError::new(
                 ParseErrorKind::TypeMismatch,
-                format!(
-                    "expected string literal in list for '{}', found {tok:?}",
-                    field.name()
-                ),
+                format!("expected string literal in list for '{}', found {tok:?}", field.name()),
             )),
             None => unreachable!("checked before calling elem"),
         })?;
         self.needed_facts |= field.required_fact_bit();
         let range = ir::push_str_list(self.arena, &values);
-        self.push_node(ExprNode::InStrList {
-            field,
-            range,
-            ignore_case: field.is_case_insensitive_str(),
-        })
+        self.push_node(ExprNode::InStrList { field, range, ignore_case: field.is_case_insensitive_str() })
     }
 
     fn parse_in_cidr_list(&mut self, field: FieldId) -> Result<u32, ParseError> {
         let values = self.parse_bracketed_list(|this| match this.next() {
-            Some(Token::Str(s)) => IpCidr::parse_ip_or_cidr(s)
-                .map_err(|err| ParseError::new(ParseErrorKind::InvalidCidr, err.to_string())),
+            Some(Token::Str(s)) => {
+                IpCidr::parse_ip_or_cidr(s).map_err(|err| ParseError::new(ParseErrorKind::InvalidCidr, err.to_string()))
+            }
             Some(tok) => Err(ParseError::new(
                 ParseErrorKind::TypeMismatch,
-                format!(
-                    "expected IP/CIDR string literal for '{}', found {tok:?}",
-                    field.name()
-                ),
+                format!("expected IP/CIDR string literal for '{}', found {tok:?}", field.name()),
             )),
             None => unreachable!("checked before calling elem"),
         })?;
@@ -615,12 +548,7 @@ impl Parser<'_> {
         self.push_node(ExprNode::InCidrList { field, range })
     }
 
-    fn compile_binary_cmp(
-        &mut self,
-        lhs: Operand,
-        op: CmpOp,
-        rhs: Operand,
-    ) -> Result<u32, ParseError> {
+    fn compile_binary_cmp(&mut self, lhs: Operand, op: CmpOp, rhs: Operand) -> Result<u32, ParseError> {
         match (lhs, rhs) {
             (Operand::Field(field), other) => self.compile_field_cmp(field, op, other),
             (other, Operand::Field(field)) => self.compile_field_cmp(field, flip_cmp(op), other),
@@ -632,9 +560,7 @@ impl Parser<'_> {
                     "ordering operators are not supported for booleans",
                 )),
             },
-            (Operand::U64Lit(a), Operand::U64Lit(b)) => {
-                self.push_node(ExprNode::BoolLit(op.eval_u64(a, b)))
-            }
+            (Operand::U64Lit(a), Operand::U64Lit(b)) => self.push_node(ExprNode::BoolLit(op.eval_u64(a, b))),
             (Operand::StrLit(a), Operand::StrLit(b)) => match op {
                 CmpOp::Eq => self.push_node(ExprNode::BoolLit(a == b)),
                 CmpOp::Ne => self.push_node(ExprNode::BoolLit(a != b)),
@@ -643,19 +569,11 @@ impl Parser<'_> {
                     "ordering operators are not supported for strings",
                 )),
             },
-            _ => Err(ParseError::new(
-                ParseErrorKind::TypeMismatch,
-                "incompatible operands in comparison",
-            )),
+            _ => Err(ParseError::new(ParseErrorKind::TypeMismatch, "incompatible operands in comparison")),
         }
     }
 
-    fn compile_field_cmp(
-        &mut self,
-        field: FieldId,
-        op: CmpOp,
-        rhs: Operand,
-    ) -> Result<u32, ParseError> {
+    fn compile_field_cmp(&mut self, field: FieldId, op: CmpOp, rhs: Operand) -> Result<u32, ParseError> {
         let node = match (field.field_type(), rhs) {
             (FieldType::Bool, Operand::BoolLit(value)) => match op {
                 CmpOp::Eq => ExprNode::CmpBool { field, eq: value },
@@ -663,10 +581,7 @@ impl Parser<'_> {
                 _ => {
                     return Err(ParseError::new(
                         ParseErrorKind::TypeMismatch,
-                        format!(
-                            "ordering operator {op:?} invalid for boolean field '{}'",
-                            field.name()
-                        ),
+                        format!("ordering operator {op:?} invalid for boolean field '{}'", field.name()),
                     ));
                 }
             },
@@ -681,20 +596,12 @@ impl Parser<'_> {
                     _ => {
                         return Err(ParseError::new(
                             ParseErrorKind::TypeMismatch,
-                            format!(
-                                "ordering operator {op:?} invalid for string field '{}'",
-                                field.name()
-                            ),
+                            format!("ordering operator {op:?} invalid for string field '{}'", field.name()),
                         ));
                     }
                 };
                 let range = ir::push_str(self.arena, &value);
-                ExprNode::CmpStr {
-                    field,
-                    op: str_op,
-                    range,
-                    ignore_case: field.is_case_insensitive_str(),
-                }
+                ExprNode::CmpStr { field, op: str_op, range, ignore_case: field.is_case_insensitive_str() }
             }
             (FieldType::Ip, Operand::StrLit(value)) => {
                 let eq = match op {
@@ -703,10 +610,7 @@ impl Parser<'_> {
                     _ => {
                         return Err(ParseError::new(
                             ParseErrorKind::TypeMismatch,
-                            format!(
-                                "ordering operator {op:?} invalid for IP field '{}'",
-                                field.name()
-                            ),
+                            format!("ordering operator {op:?} invalid for IP field '{}'", field.name()),
                         ));
                     }
                 };
@@ -716,20 +620,12 @@ impl Parser<'_> {
                         format!("invalid IP literal {value:?} for field '{}'", field.name()),
                     )
                 })?;
-                ExprNode::CmpIp {
-                    field,
-                    eq,
-                    addr: ip,
-                }
+                ExprNode::CmpIp { field, eq, addr: ip }
             }
             _ => {
                 return Err(ParseError::new(
                     ParseErrorKind::TypeMismatch,
-                    format!(
-                        "type mismatch comparing field '{}' ({:?})",
-                        field.name(),
-                        field.field_type()
-                    ),
+                    format!("type mismatch comparing field '{}' ({:?})", field.name(), field.field_type()),
                 ));
             }
         };
@@ -738,9 +634,10 @@ impl Parser<'_> {
     }
 
     fn parse_primary(&mut self) -> Result<Operand, ParseError> {
-        let tok = self.next().cloned().ok_or_else(|| {
-            ParseError::new(ParseErrorKind::SyntaxError, "unexpected end of expression")
-        })?;
+        let tok = self
+            .next()
+            .cloned()
+            .ok_or_else(|| ParseError::new(ParseErrorKind::SyntaxError, "unexpected end of expression"))?;
         match tok {
             Token::LParen => {
                 self.enter_depth()?;
@@ -760,22 +657,13 @@ impl Parser<'_> {
                     let path = format!("{first}.{second}");
                     self.pos += 2;
                     let field = FieldId::from_name(&path).ok_or_else(|| {
-                        ParseError::new(
-                            ParseErrorKind::UnknownField,
-                            format!("unknown field '{path}'"),
-                        )
+                        ParseError::new(ParseErrorKind::UnknownField, format!("unknown field '{path}'"))
                     })?;
                     return Ok(Operand::Field(field));
                 }
-                Err(ParseError::new(
-                    ParseErrorKind::UnknownField,
-                    format!("unknown field '{first}'"),
-                ))
+                Err(ParseError::new(ParseErrorKind::UnknownField, format!("unknown field '{first}'")))
             }
-            other => Err(ParseError::new(
-                ParseErrorKind::SyntaxError,
-                format!("unexpected token {other:?}"),
-            )),
+            other => Err(ParseError::new(ParseErrorKind::SyntaxError, format!("unexpected token {other:?}"))),
         }
     }
 }
@@ -792,32 +680,18 @@ const fn flip_cmp(op: CmpOp) -> CmpOp {
 }
 
 const fn is_symbolic_u64_field(field: FieldId) -> bool {
-    matches!(
-        field,
-        FieldId::DnsQtype | FieldId::DnsRcode | FieldId::NdpType | FieldId::TunnelProto
-    )
+    matches!(field, FieldId::DnsQtype | FieldId::DnsRcode | FieldId::NdpType | FieldId::TunnelProto)
 }
 
-fn compile_symbolic_u64_cmp(
-    field: FieldId,
-    op: CmpOp,
-    value: &str,
-) -> Result<ExprNode, ParseError> {
+fn compile_symbolic_u64_cmp(field: FieldId, op: CmpOp, value: &str) -> Result<ExprNode, ParseError> {
     if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
         return Err(ParseError::new(
             ParseErrorKind::TypeMismatch,
-            format!(
-                "ordering operator {op:?} invalid for symbolic '{}' value {value:?}",
-                field.name()
-            ),
+            format!("ordering operator {op:?} invalid for symbolic '{}' value {value:?}", field.name()),
         ));
     }
     let code = parse_symbolic_u64(field, value)?;
-    Ok(ExprNode::CmpU64 {
-        field,
-        op,
-        value: code,
-    })
+    Ok(ExprNode::CmpU64 { field, op, value: code })
 }
 
 fn parse_symbolic_u64(field: FieldId, symbol: &str) -> Result<u64, ParseError> {
@@ -870,10 +744,7 @@ fn parse_symbolic_u64(field: FieldId, symbol: &str) -> Result<u64, ParseError> {
         _ => None,
     };
     code.ok_or_else(|| {
-        ParseError::new(
-            ParseErrorKind::InvalidLiteral,
-            format!("unknown symbolic {} value {symbol:?}", field.name()),
-        )
+        ParseError::new(ParseErrorKind::InvalidLiteral, format!("unknown symbolic {} value {symbol:?}", field.name()))
     })
 }
 
@@ -883,15 +754,7 @@ mod tests {
 
     #[test]
     fn in_dataset_rejects_unsupported_string_fields_and_accepts_supported_fields() {
-        let supported = [
-            "tls.sni",
-            "tls.etld1",
-            "tls.ja4",
-            "http.host",
-            "dns.qname",
-            "dns.etld1",
-            "tcp.ja4t",
-        ];
+        let supported = ["tls.sni", "tls.etld1", "tls.ja4", "http.host", "dns.qname", "dns.etld1", "tcp.ja4t"];
         for field in supported {
             let expr = format!(r#"{field}.inDataSet("x")"#);
             parse_expr(&expr).unwrap_or_else(|err| {
@@ -912,11 +775,7 @@ mod tests {
         for field in unsupported {
             let expr = format!(r#"{field}.inDataSet("x")"#);
             let err = parse_expr(&expr).unwrap_err();
-            assert_eq!(
-                err.kind,
-                ParseErrorKind::TypeMismatch,
-                "expected TypeMismatch for '{expr}', got {err}"
-            );
+            assert_eq!(err.kind, ParseErrorKind::TypeMismatch, "expected TypeMismatch for '{expr}', got {err}");
         }
     }
 
@@ -933,13 +792,7 @@ mod tests {
             let error = parse_expr(&format!("{field}.inDataSet('{id}')")).unwrap_err();
             assert_eq!(error.kind, ParseErrorKind::InvalidLiteral);
         }
-        for field in [
-            "tls.sni",
-            "tls.etld1",
-            "http.host",
-            "dns.qname",
-            "dns.etld1",
-        ] {
+        for field in ["tls.sni", "tls.etld1", "http.host", "dns.qname", "dns.etld1"] {
             parse_expr(&format!("{field}.inDataSet('domain_deny')")).unwrap();
         }
         for field in ["tls.ja4", "tcp.ja4t"] {

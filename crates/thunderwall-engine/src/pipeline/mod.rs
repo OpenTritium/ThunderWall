@@ -12,9 +12,7 @@ use thunderwall_dpi::parsers::ja4t::parse_ja4t;
 use thunderwall_dpi::parsers::quic::QuicCryptoReasm;
 use thunderwall_dpi::reasm::ReasmStream;
 use thunderwall_dpi::{AppPluginDispatcher, DnsCache, FlowIdx, parsers::tls::TlsScratch};
-use thunderwall_io::parse::{
-    L4Header, ParsedFrame, ParsedIp, parse_frame, parse_ip_packet_with_l4_csum,
-};
+use thunderwall_io::parse::{L4Header, ParsedFrame, ParsedIp, parse_frame, parse_ip_packet_with_l4_csum};
 use thunderwall_io::{IoError, PacketIo};
 use thunderwall_policy::{LiveDataSetStore, PolicySnapshot, RuleAction, RuleMode};
 
@@ -53,8 +51,8 @@ use track::{track_other, track_tcp, track_udp};
 use types::{EvalResult, FlowFlags};
 
 pub use types::{
-    DecisionFlags, FlowDecision, FlowOffload, NormalizationConfig, PacketOutcome, PacketVerdict,
-    PipelineConfig, PipelineReport,
+    DecisionFlags, FlowDecision, FlowOffload, NormalizationConfig, PacketOutcome, PacketVerdict, PipelineConfig,
+    PipelineReport,
 };
 
 /// The complete immutable input to a worker. Both fields are shared handles:
@@ -69,11 +67,7 @@ pub struct InspectionSnapshot {
 
 impl InspectionSnapshot {
     pub fn new(policy: PolicySnapshot, datasets: LiveDataSetStore) -> Self {
-        Self {
-            policy,
-            datasets,
-            policy_version: None,
-        }
+        Self { policy, datasets, policy_version: None }
     }
 
     #[must_use]
@@ -91,11 +85,7 @@ impl InspectionSnapshot {
     /// Build a candidate without recompiling or copying the active indexes.
     #[must_use]
     pub fn with_datasets(&self, datasets: LiveDataSetStore) -> Self {
-        Self {
-            policy: self.policy.clone(),
-            datasets,
-            policy_version: self.policy_version.clone(),
-        }
+        Self { policy: self.policy.clone(), datasets, policy_version: self.policy_version.clone() }
     }
 }
 
@@ -181,11 +171,7 @@ impl InspectionPipeline {
     }
 
     fn track_flow(
-        &mut self,
-        key: CanonicalFlowKey,
-        now: MonotonicSec,
-        tunnel_hash: u64,
-        report: &mut PipelineReport,
+        &mut self, key: CanonicalFlowKey, now: MonotonicSec, tunnel_hash: u64, report: &mut PipelineReport,
     ) -> TrackedFlow {
         let flow = self.store.track(key, now, tunnel_hash, report);
         if flow.evicted {
@@ -216,17 +202,11 @@ impl InspectionPipeline {
     /// Also opportunistically reaps up to `max_steps` expired tail entries from
     /// `PendingDnsTable` and `QuicCidTable`. Returns the number of expired flows removed from
     /// `FlowSlab`. Independently budget pending reassembly via [`Self::reap_stale_stage2`].
-    pub fn reap_expired_flows(
-        &mut self,
-        now_sec: u32,
-        idle_ttl_sec: u32,
-        max_steps: usize,
-    ) -> usize {
+    pub fn reap_expired_flows(&mut self, now_sec: u32, idle_ttl_sec: u32, max_steps: usize) -> usize {
         let now = MonotonicSec::new(now_sec);
         let mut reaped = 0usize;
         while reaped < max_steps {
-            let Some((flow_idx, evicted)) = self.store.flows.pop_expired_tail(now, idle_ttl_sec)
-            else {
+            let Some((flow_idx, evicted)) = self.store.flows.pop_expired_tail(now, idle_ttl_sec) else {
                 break;
             };
             self.cleanup_evicted_flow(flow_idx, evicted);
@@ -244,8 +224,7 @@ impl InspectionPipeline {
     /// mark the owning undecided flow fail-closed (`FLOW_DECIDED | FLOW_ACTION_DROP`) so a slow
     /// sender cannot bypass DPI after timeout. Returns the number of slots reaped.
     pub fn reap_stale_stage2(&mut self, now_sec: u32, max_steps: usize) -> usize {
-        self.store
-            .reap_stale_stage2(MonotonicSec::new(now_sec), max_steps)
+        self.store.reap_stale_stage2(MonotonicSec::new(now_sec), max_steps)
     }
 
     /// Returns the exact pair of rule and dataset handles used by this worker.
@@ -320,10 +299,7 @@ impl InspectionPipeline {
         if outcome.verdict() != PacketVerdict::Forward {
             return;
         }
-        let decision = outcome
-            .offload()
-            .map(FlowOffload::decision)
-            .or_else(|| outcome.decision());
+        let decision = outcome.offload().map(FlowOffload::decision).or_else(|| outcome.decision());
         if let Some(decision) = decision
             && decision.mode == RuleMode::Enforce
             && decision.action == RuleAction::Allow
@@ -370,14 +346,8 @@ impl InspectionPipeline {
     pub fn inspection_pressure(&self) -> [Occupancy; 2] {
         let pages = self.store.reasm.total_pages();
         [
-            Occupancy {
-                used: self.active_stage2_slots(),
-                capacity: self.store.stage2.capacity(),
-            },
-            Occupancy {
-                used: pages - self.store.reasm.free_pages(),
-                capacity: pages,
-            },
+            Occupancy { used: self.active_stage2_slots(), capacity: self.store.stage2.capacity() },
+            Occupancy { used: pages - self.store.reasm.free_pages(), capacity: pages },
         ]
     }
 
@@ -396,10 +366,7 @@ impl InspectionPipeline {
     /// Returns `true` when `key` currently holds a deferred `PendingAllow` awaiting peer confirmation.
     #[inline]
     pub fn is_flow_allow_pending(&self, key: &CanonicalFlowKey) -> bool {
-        self.store
-            .flows
-            .get(key)
-            .is_some_and(|e| FlowFlags::from_raw(e.hot.flags).is_allow_pending())
+        self.store.flows.get(key).is_some_and(|e| FlowFlags::from_raw(e.hot.flags).is_allow_pending())
     }
 
     /// Returns the number of in-flight DNS queries currently tracked in `PendingDnsTable`.
@@ -417,10 +384,7 @@ impl InspectionPipeline {
     /// Returns the number of currently allocated `Stage2Slab` slots.
     #[inline]
     pub fn active_stage2_slots(&self) -> usize {
-        self.store
-            .stage2_slots
-            .len()
-            .saturating_sub(self.store.stage2.free_count())
+        self.store.stage2_slots.len().saturating_sub(self.store.stage2.free_count())
     }
 
     /// Returns the number of free 1 KiB pages available in `ReasmSlab`.
@@ -448,24 +412,14 @@ impl InspectionPipeline {
     ///
     /// [`PacketOutcome::decision`] is independent of history collection.
     /// Pass [`PipelineReport::default`] for constant-space live counters.
-    pub fn inspect_frame(
-        &mut self,
-        frame: &[u8],
-        now_sec: u32,
-        report: &mut PipelineReport,
-    ) -> PacketOutcome {
+    pub fn inspect_frame(&mut self, frame: &[u8], now_sec: u32, report: &mut PipelineReport) -> PacketOutcome {
         report.total_packets += 1;
         self.process_frame(frame, MonotonicSec::new(now_sec), report)
     }
 
     /// Inspects an already-parsed L3 packet and returns its forwarding verdict, optional L0
     /// offload hint, and any newly emitted [`FlowDecision`].
-    pub fn inspect_parsed(
-        &mut self,
-        pkt: ParsedIp<'_>,
-        now_sec: u32,
-        report: &mut PipelineReport,
-    ) -> PacketOutcome {
+    pub fn inspect_parsed(&mut self, pkt: ParsedIp<'_>, now_sec: u32, report: &mut PipelineReport) -> PacketOutcome {
         report.total_packets += 1;
         self.process_parsed_ip(pkt, MonotonicSec::new(now_sec), report)
     }
@@ -477,11 +431,7 @@ impl InspectionPipeline {
     /// (`CHECKSUM_PARTIAL` on locally originated packets); `IPv4` header checksum validation
     /// remains enforced.
     pub fn inspect_ip_packet(
-        &mut self,
-        ip_packet: &[u8],
-        trust_l4_csum: bool,
-        now_sec: u32,
-        report: &mut PipelineReport,
+        &mut self, ip_packet: &[u8], trust_l4_csum: bool, now_sec: u32, report: &mut PipelineReport,
     ) -> PacketOutcome {
         report.total_packets += 1;
         let Ok(pkt) = parse_ip_packet_with_l4_csum(ip_packet, trust_l4_csum) else {
@@ -491,12 +441,7 @@ impl InspectionPipeline {
         self.process_parsed_ip(pkt, MonotonicSec::new(now_sec), report)
     }
 
-    fn process_frame(
-        &mut self,
-        frame: &[u8],
-        now_sec: MonotonicSec,
-        report: &mut PipelineReport,
-    ) -> PacketOutcome {
+    fn process_frame(&mut self, frame: &[u8], now_sec: MonotonicSec, report: &mut PipelineReport) -> PacketOutcome {
         let Ok(parsed) = parse_frame(frame) else {
             report.dropped_malformed += 1;
             return PacketOutcome::Drop;
@@ -523,10 +468,7 @@ impl InspectionPipeline {
     }
 
     fn process_parsed_ip(
-        &mut self,
-        pkt: ParsedIp<'_>,
-        now: MonotonicSec,
-        report: &mut PipelineReport,
+        &mut self, pkt: ParsedIp<'_>, now: MonotonicSec, report: &mut PipelineReport,
     ) -> PacketOutcome {
         // Drop desync / bad-checksum decoys before any DPI or AllowFlowMap insertion.
         if !pkt.csum_valid {
@@ -547,28 +489,16 @@ impl InspectionPipeline {
         outcome
     }
 
-    fn inspect_flow(
-        &mut self,
-        pkt: &ParsedIp<'_>,
-        now: MonotonicSec,
-        report: &mut PipelineReport,
-    ) -> PacketOutcome {
+    fn inspect_flow(&mut self, pkt: &ParsedIp<'_>, now: MonotonicSec, report: &mut PipelineReport) -> PacketOutcome {
         let is_dns = pkt.ip_proto == IpProto::UDP && (pkt.dst_port() == 53 || pkt.src_port() == 53);
         let tracked = pkt.ip_proto == IpProto::TCP || (pkt.ip_proto == IpProto::UDP && !is_dns);
         let cur_tunnel_hash = tunnel_identity_hash(pkt.tunnel.as_ref());
 
-        let flow = if tracked {
-            self.store.flows.index_of(&pkt.flow_key)
-        } else {
-            None
-        };
+        let flow = if tracked { self.store.flows.index_of(&pkt.flow_key) } else { None };
         let flags_before = flow
             .and_then(|idx| self.store.flows.get_by_idx(idx))
-            .map_or(FlowFlags::EMPTY, |entry| {
-                FlowFlags::from_raw(entry.hot.flags)
-            });
-        let tunnel_collision =
-            flow.is_some_and(|idx| self.store.flow_tunnel_hash[idx.as_usize()] != cur_tunnel_hash);
+            .map_or(FlowFlags::EMPTY, |entry| FlowFlags::from_raw(entry.hot.flags));
+        let tunnel_collision = flow.is_some_and(|idx| self.store.flow_tunnel_hash[idx.as_usize()] != cur_tunnel_hash);
         let bypass = tunnel_collision || flags_before.is_reverse_during_recheck(pkt.is_forward);
         // The first lookup is authoritative for a resolved flow. Reuse the
         // slot for the LRU and peer confirmation without probing again.
@@ -587,20 +517,11 @@ impl InspectionPipeline {
             // A different tunnel or the peer of an invalidated allow must
             // not seed reassembly, decide the flow, or populate the L0 maps.
             let is_tcp = pkt.ip_proto == IpProto::TCP;
-            let pre_ja4t = if let L4Header::Tcp {
-                flags,
-                window,
-                options,
-                ..
-            } = pkt.l4
+            let pre_ja4t = if let L4Header::Tcp { flags, window, options, .. } = pkt.l4
                 && flags.is_syn()
                 && !flags.is_ack()
                 && !flags.is_rst()
-                && self
-                    .snapshot
-                    .policy
-                    .all_needed_facts()
-                    .intersects(FactMask::JA4T)
+                && self.snapshot.policy.all_needed_facts().intersects(FactMask::JA4T)
             {
                 parse_ja4t(flags, window, options)
             } else {
@@ -608,10 +529,7 @@ impl InspectionPipeline {
             };
             let input = if is_tcp {
                 if pkt.l4_payload.is_empty() {
-                    EvalInput::TcpNoPayload {
-                        flow_slot: None,
-                        ja4t: pre_ja4t,
-                    }
+                    EvalInput::TcpNoPayload { flow_slot: None, ja4t: pre_ja4t }
                 } else {
                     EvalInput::TcpStream {
                         payload: pkt.l4_payload,
@@ -622,9 +540,7 @@ impl InspectionPipeline {
                     }
                 }
             } else {
-                EvalInput::OtherL3 {
-                    payload: pkt.l4_payload,
-                }
+                EvalInput::OtherL3 { payload: pkt.l4_payload }
             };
             let mut ctx = eval_ctx!(self, now);
             let decision = match evaluate_packet(&mut ctx, pkt, &meta, input, report) {
@@ -642,9 +558,7 @@ impl InspectionPipeline {
         // Decapsulated traffic stays in L1. Its key cannot identify a
         // tunnel in the kernel maps.
         match outcome {
-            PacketOutcome::Offload(off) if pkt.tunnel.is_some() => {
-                PacketOutcome::Decided(*off.decision())
-            }
+            PacketOutcome::Offload(off) if pkt.tunnel.is_some() => PacketOutcome::Decided(*off.decision()),
             _ => outcome,
         }
     }

@@ -19,15 +19,9 @@ pub enum BindMode {
     /// Local Unix domain socket with owner-only filesystem permissions.
     Uds { socket_path: PathBuf },
     /// Plaintext TCP HTTP/1.1 + HTTP/2 (loopback only unless explicitly overridden).
-    TcpPlaintext {
-        bind: SocketAddr,
-        unsafe_allow_plaintext_bind: bool,
-    },
+    TcpPlaintext { bind: SocketAddr, unsafe_allow_plaintext_bind: bool },
     /// TLS / optional mTLS TCP HTTP/2 + HTTP/1.1 with hot certificate rotation.
-    TcpTls {
-        bind: SocketAddr,
-        tls: tls::TlsServerConfig,
-    },
+    TcpTls { bind: SocketAddr, tls: tls::TlsServerConfig },
 }
 
 /// Bind safety validation error.
@@ -57,14 +51,8 @@ impl BindMode {
     /// # Errors
     /// Returns [`BindValidationError::NonLoopbackPlaintextRefused`] when `bind` is non-loopback
     /// and `unsafe_allow_plaintext_bind` is `false`.
-    pub fn tcp_plaintext(
-        bind: SocketAddr,
-        unsafe_allow_plaintext_bind: bool,
-    ) -> Result<Self, BindValidationError> {
-        let mode = Self::TcpPlaintext {
-            bind,
-            unsafe_allow_plaintext_bind,
-        };
+    pub fn tcp_plaintext(bind: SocketAddr, unsafe_allow_plaintext_bind: bool) -> Result<Self, BindValidationError> {
+        let mode = Self::TcpPlaintext { bind, unsafe_allow_plaintext_bind };
         mode.validate_bind()?;
         Ok(mode)
     }
@@ -75,10 +63,7 @@ impl BindMode {
     /// Returns [`BindValidationError::NonLoopbackPlaintextRefused`] when `TcpPlaintext`
     /// targets a non-loopback IP without `unsafe_allow_plaintext_bind = true`.
     pub fn validate_bind(&self) -> Result<(), BindValidationError> {
-        if let Self::TcpPlaintext {
-            bind,
-            unsafe_allow_plaintext_bind: false,
-        } = self
+        if let Self::TcpPlaintext { bind, unsafe_allow_plaintext_bind: false } = self
             && !bind.ip().is_loopback()
         {
             return Err(BindValidationError::NonLoopbackPlaintextRefused { bind: *bind });
@@ -142,10 +127,7 @@ pub struct HookError {
 impl HookError {
     /// Creates a new hook error from a machine-readable code and detail message.
     pub fn new(code: HookErrorCode, detail: impl Into<String>) -> Self {
-        Self {
-            code,
-            detail: detail.into(),
-        }
+        Self { code, detail: detail.into() }
     }
 }
 
@@ -196,22 +178,14 @@ pub trait ControlPlaneHook: Send + Sync + fmt::Debug {
     /// # Errors
     /// Returns [`HookError`] to reject the update and keep the last-known-good snapshot active.
     fn on_apply_policy(
-        &self,
-        version: &str,
-        generation: u32,
-        snapshot: &PolicySnapshot,
-        evict_existing: bool,
+        &self, version: &str, generation: u32, snapshot: &PolicySnapshot, evict_existing: bool,
     ) -> Result<ApplyHookResult, HookError>;
 
     /// Propagates a validated emergency flow override to the backing data plane.
     ///
     /// # Errors
     /// Returns [`HookError`] to reject the override without modifying stored overrides.
-    fn on_upsert_override(
-        &self,
-        override_id: u64,
-        req: &ValidatedOverride,
-    ) -> Result<(), HookError>;
+    fn on_upsert_override(&self, override_id: u64, req: &ValidatedOverride) -> Result<(), HookError>;
 
     /// Transfers a validated update to the backing data plane, including its owned keys.
     ///
@@ -220,9 +194,5 @@ pub trait ControlPlaneHook: Send + Sync + fmt::Debug {
     /// # Errors
     /// Returns [`HookError`] without advancing the revision. Individual Stage 0
     /// map writes may have succeeded before a backend error.
-    fn on_patch_dataset(
-        &self,
-        patch: DataSetPatch,
-        next_revision: u64,
-    ) -> Result<PatchHookResult, HookError>;
+    fn on_patch_dataset(&self, patch: DataSetPatch, next_revision: u64) -> Result<PatchHookResult, HookError>;
 }

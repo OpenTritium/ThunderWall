@@ -18,10 +18,7 @@ impl<const N: usize> InlineStr<N> {
     /// Empty string constant (compile-time asserts `N <= 255`).
     pub const EMPTY: Self = {
         const { assert!(N <= u8::MAX as usize, "InlineStr capacity must be <= 255") };
-        Self {
-            buf: [0; N],
-            len: 0,
-        }
+        Self { buf: [0; N], len: 0 }
     };
 
     /// Validates that `bytes.len() <= N` and `bytes` is valid UTF-8.
@@ -33,10 +30,7 @@ impl<const N: usize> InlineStr<N> {
         let _ = core::str::from_utf8(bytes).ok()?;
         let mut buf = [0u8; N];
         buf[..bytes.len()].copy_from_slice(bytes);
-        Some(Self {
-            buf,
-            len: bytes.len() as u8,
-        })
+        Some(Self { buf, len: bytes.len() as u8 })
     }
 
     /// Validates that `s.len() <= N`.
@@ -52,10 +46,7 @@ impl<const N: usize> InlineStr<N> {
         }
         let mut buf = [0u8; N];
         buf[..bytes.len()].copy_from_slice(bytes);
-        Some(Self {
-            buf,
-            len: bytes.len() as u8,
-        })
+        Some(Self { buf, len: bytes.len() as u8 })
     }
 
     /// Copies up to `min(raw_len, src.len(), N)` bytes if all copied bytes are printable ASCII
@@ -69,10 +60,7 @@ impl<const N: usize> InlineStr<N> {
         }
         let mut buf = [0u8; N];
         buf[..take].copy_from_slice(slice);
-        Self {
-            buf,
-            len: take as u8,
-        }
+        Self { buf, len: take as u8 }
     }
 
     /// Returns the stored UTF-8 string slice.
@@ -84,11 +72,7 @@ impl<const N: usize> InlineStr<N> {
     /// Returns `Some(self.as_str())` when non-empty, or `None` when empty.
     #[inline]
     pub fn non_empty(&self) -> Option<&str> {
-        if self.len == 0 {
-            None
-        } else {
-            Some(self.as_str())
-        }
+        if self.len == 0 { None } else { Some(self.as_str()) }
     }
 
     /// Returns the stored byte slice.
@@ -171,10 +155,7 @@ impl<T: Copy + Default, const N: usize> InlineVec<T, N> {
     /// Creates an empty [`InlineVec`].
     pub fn new() -> Self {
         const { assert!(N <= u8::MAX as usize, "InlineVec capacity must be <= 255") };
-        Self {
-            items: [T::default(); N],
-            len: 0,
-        }
+        Self { items: [T::default(); N], len: 0 }
     }
 }
 
@@ -182,10 +163,7 @@ impl<T: Copy, const N: usize> InlineVec<T, N> {
     /// Creates an empty [`InlineVec`] with an explicit fill element (usable in `const` context).
     pub const fn new_with(fill: T) -> Self {
         const { assert!(N <= u8::MAX as usize, "InlineVec capacity must be <= 255") };
-        Self {
-            items: [fill; N],
-            len: 0,
-        }
+        Self { items: [fill; N], len: 0 }
     }
 
     /// Appends `item` if capacity allows; returns `false` when already full.
@@ -275,10 +253,7 @@ mod tests {
         assert!(InlineStr::<4>::try_from_str("hello").is_none());
         assert!(InlineStr::<4>::try_from_bytes(&[0xff, 0xfe]).is_none());
         assert!(InlineStr::<8>::try_from_printable_ascii(b"a\nb").is_none());
-        assert_eq!(
-            InlineStr::<5>::from_printable_ascii_clamped(b"abcdef", 99).as_str(),
-            "abcde"
-        );
+        assert_eq!(InlineStr::<5>::from_printable_ascii_clamped(b"abcdef", 99).as_str(), "abcde");
         assert!(InlineStr::<5>::from_printable_ascii_clamped(b"ab\x01cd", 5).is_empty());
     }
 

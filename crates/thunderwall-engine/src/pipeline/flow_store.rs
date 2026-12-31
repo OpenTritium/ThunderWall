@@ -45,11 +45,7 @@ impl FlowStore {
             quic_cids: QuicCidTable::new(config.quic_cid_capacity, config.quic_cid_ttl_sec),
             stage2: Stage2Slab::new(config.stage2_capacity),
             stage2_slots: vec![Stage2Slot::new(); config.stage2_capacity].into_boxed_slice(),
-            reasm: ReasmSlab::with_limits(
-                config.reasm_pages,
-                ReasmStream::MAX_BYTES,
-                config.max_pages_per_source,
-            ),
+            reasm: ReasmSlab::with_limits(config.reasm_pages, ReasmStream::MAX_BYTES, config.max_pages_per_source),
             stage2_reasm_timeout_sec: config.stage2_reasm_timeout_sec,
             stage2_reap_cursor: 0,
         }
@@ -57,31 +53,19 @@ impl FlowStore {
 
     #[inline]
     pub(super) fn track(
-        &mut self,
-        key: CanonicalFlowKey,
-        now: MonotonicSec,
-        tunnel_hash: u64,
-        report: &mut PipelineReport,
+        &mut self, key: CanonicalFlowKey, now: MonotonicSec, tunnel_hash: u64, report: &mut PipelineReport,
     ) -> TrackedFlow {
         let (idx, evicted) = self.flows.insert_or_evict(key, now);
         if let Some(old) = evicted {
             report.flow_evictions += 1;
             self.retire(idx, old);
         }
-        let entry = self
-            .flows
-            .get_by_idx(idx)
-            .expect("inserted slot must be live");
+        let entry = self.flows.get_by_idx(idx).expect("inserted slot must be live");
         let flags = FlowFlags::from_raw(entry.hot.flags);
         if flags.is_empty() && self.flow_tunnel_hash[idx.as_usize()] == 0 {
             self.flow_tunnel_hash[idx.as_usize()] = tunnel_hash;
         }
-        TrackedFlow {
-            idx,
-            flags,
-            stage2_idx: entry.hot.stage2_idx,
-            evicted: evicted.is_some(),
-        }
+        TrackedFlow { idx, flags, stage2_idx: entry.hot.stage2_idx, evicted: evicted.is_some() }
     }
 
     pub(super) fn retire(&mut self, idx: FlowIdx, old: EvictedFlow) {
@@ -94,10 +78,7 @@ impl FlowStore {
     }
 
     fn attach(&mut self, idx: FlowIdx, owner: Stage2Owner) -> Option<Stage2Idx> {
-        let entry = self
-            .flows
-            .get_by_idx_mut(idx)
-            .expect("stage 2 requires a live flow");
+        let entry = self.flows.get_by_idx_mut(idx).expect("stage 2 requires a live flow");
         debug_assert!(entry.hot.stage2_idx.is_none());
         let s2 = self.stage2.alloc()?;
         self.stage2_slots[s2.as_usize()].state = owner;
@@ -106,44 +87,21 @@ impl FlowStore {
     }
 
     pub(super) fn alloc_tcp(
-        &mut self,
-        flow_idx: FlowIdx,
-        alloc_sec: MonotonicSec,
-        source: IpAddr,
+        &mut self, flow_idx: FlowIdx, alloc_sec: MonotonicSec, source: IpAddr,
     ) -> Option<Stage2Idx> {
-        let idx = self.attach(
-            flow_idx,
-            Stage2Owner::Tcp {
-                flow_idx,
-                alloc_sec,
-            },
-        )?;
+        let idx = self.attach(flow_idx, Stage2Owner::Tcp { flow_idx, alloc_sec })?;
         self.stage2_slots[idx.as_usize()].reasm_stream = ReasmStream::for_source(source);
         Some(idx)
     }
 
-    pub(super) fn alloc_quic(
-        &mut self,
-        flow_idx: FlowIdx,
-        alloc_sec: MonotonicSec,
-    ) -> Option<Stage2Idx> {
-        let idx = self.attach(
-            flow_idx,
-            Stage2Owner::Quic {
-                flow_idx,
-                alloc_sec,
-            },
-        )?;
+    pub(super) fn alloc_quic(&mut self, flow_idx: FlowIdx, alloc_sec: MonotonicSec) -> Option<Stage2Idx> {
+        let idx = self.attach(flow_idx, Stage2Owner::Quic { flow_idx, alloc_sec })?;
         self.stage2_slots[idx.as_usize()].quic_reasm.reset();
         Some(idx)
     }
 
     pub(super) fn finish_reassembly(&mut self, owner: FlowIdx) {
-        if let Some(idx) = self
-            .flows
-            .get_by_idx(owner)
-            .and_then(|entry| entry.hot.stage2_idx)
-        {
+        if let Some(idx) = self.flows.get_by_idx(owner).and_then(|entry| entry.hot.stage2_idx) {
             self.release_stage2_slot(idx);
         }
     }
@@ -184,14 +142,9 @@ impl FlowStore {
             self.stage2_reap_cursor = if slot + 1 == cap { 0 } else { slot + 1 };
             let (owner, alloc_sec) = match self.stage2_slots[slot].state {
                 Stage2Owner::Free => continue,
-                Stage2Owner::Tcp {
-                    flow_idx,
-                    alloc_sec,
+                Stage2Owner::Tcp { flow_idx, alloc_sec } | Stage2Owner::Quic { flow_idx, alloc_sec } => {
+                    (flow_idx, alloc_sec)
                 }
-                | Stage2Owner::Quic {
-                    flow_idx,
-                    alloc_sec,
-                } => (flow_idx, alloc_sec),
             };
             if now.elapsed_since(alloc_sec) <= timeout {
                 continue;
@@ -217,22 +170,10 @@ mod tests {
 
     #[test]
     fn retiring_a_former_owner_cannot_release_a_reused_slot() {
-        let mut store = FlowStore::new(&PipelineConfig {
-            flow_capacity: 2,
-            stage2_capacity: 1,
-            ..PipelineConfig::default()
-        });
-        let key = |proto| {
-            CanonicalFlowKey::from_ipv4(
-                [10, 0, 0, 1].into(),
-                [1, 1, 1, 1].into(),
-                50000,
-                443,
-                proto,
-                0,
-            )
-            .0
-        };
+        let mut store =
+            FlowStore::new(&PipelineConfig { flow_capacity: 2, stage2_capacity: 1, ..PipelineConfig::default() });
+        let key =
+            |proto| CanonicalFlowKey::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 50000, 443, proto, 0).0;
         let mut report = PipelineReport::default();
         let now = MonotonicSec::new(1);
         let udp = store.track(key(17), now, 3, &mut report);
@@ -241,10 +182,7 @@ mod tests {
         store.release_stage2_slot(idx);
         assert!(store.flows.get(&key(17)).unwrap().hot.stage2_idx.is_none());
         let tcp = store.track(key(6), now, 4, &mut report);
-        assert_eq!(
-            store.alloc_tcp(tcp.idx, now, "10.0.0.1".parse().unwrap()),
-            Some(idx)
-        );
+        assert_eq!(store.alloc_tcp(tcp.idx, now, "10.0.0.1".parse().unwrap()), Some(idx));
         let (slot, old) = store.flows.remove(&key(17)).unwrap();
         store.retire(slot, old);
         assert_eq!(store.stage2.free_count(), 0);

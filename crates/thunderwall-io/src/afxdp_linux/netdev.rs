@@ -13,8 +13,8 @@ use thunderwall_common::MonotonicNs;
 /// # Errors
 /// Returns [`io::Error`] if `ifname` contains an interior NUL byte or does not exist.
 pub fn if_nametoindex(ifname: &str) -> io::Result<u32> {
-    let c_name = CString::new(ifname)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
+    let c_name =
+        CString::new(ifname).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
     // SAFETY: `c_name` is a valid NUL-terminated string.
     let idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
     if idx == 0 {
@@ -32,11 +32,7 @@ pub fn promisc_transition(orig_flags: libc::c_short, enable: bool) -> (libc::c_s
     let promisc_bit = libc::IFF_PROMISC as libc::c_short;
     let is_set = (orig_flags & promisc_bit) != 0;
     if enable {
-        if is_set {
-            (orig_flags, false)
-        } else {
-            (orig_flags | promisc_bit, true)
-        }
+        if is_set { (orig_flags, false) } else { (orig_flags | promisc_bit, true) }
     } else if is_set {
         (orig_flags & !promisc_bit, true)
     } else {
@@ -46,27 +42,16 @@ pub fn promisc_transition(orig_flags: libc::c_short, enable: bool) -> (libc::c_s
 
 pub fn validate_iface_name(iface: &str) -> io::Result<CString> {
     if iface.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "interface name must not be empty",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "interface name must not be empty"));
     }
     if iface.len() >= libc::IFNAMSIZ {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "interface name length {} must be less than IFNAMSIZ ({})",
-                iface.len(),
-                libc::IFNAMSIZ
-            ),
+            format!("interface name length {} must be less than IFNAMSIZ ({})", iface.len(), libc::IFNAMSIZ),
         ));
     }
-    CString::new(iface).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "interface name contains interior NUL byte",
-        )
-    })
+    CString::new(iface)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name contains interior NUL byte"))
 }
 
 fn open_ioctl_socket() -> io::Result<OwnedFd> {
@@ -87,11 +72,7 @@ fn make_ifreq(c_iface: &CString) -> libc::ifreq {
     // SAFETY: `validate_iface_name` ensures `bytes.len() <= libc::IFNAMSIZ`, and `req.ifr_name`
     // is a freshly zeroed non-overlapping byte buffer of length `libc::IFNAMSIZ`.
     unsafe {
-        ptr::copy_nonoverlapping(
-            bytes.as_ptr(),
-            req.ifr_name.as_mut_ptr().cast::<u8>(),
-            bytes.len(),
-        );
+        ptr::copy_nonoverlapping(bytes.as_ptr(), req.ifr_name.as_mut_ptr().cast::<u8>(), bytes.len());
     }
     req
 }
@@ -177,11 +158,7 @@ impl PromiscGuard {
         if changed {
             set_iface_flags(fd.as_raw_fd(), &c_iface, new_flags)?;
         }
-        Ok(Self {
-            iface: c_iface,
-            changed,
-            disarmed: false,
-        })
+        Ok(Self { iface: c_iface, changed, disarmed: false })
     }
 
     /// Returns `true` if `IFF_PROMISC` was already enabled before [`Self::enable`] ran.
@@ -231,17 +208,10 @@ impl Drop for PromiscGuard {
 
 /// Always wait for RX. A writable peer must not wake a worker waiting for space
 /// on a different full TX ring. Build exactly one pollfd per socket, on the stack.
-pub(super) fn poll_rings<const N: usize>(
-    rings: [(RawFd, bool); N],
-    timeout_ms: i32,
-) -> io::Result<usize> {
+pub(super) fn poll_rings<const N: usize>(rings: [(RawFd, bool); N], timeout_ms: i32) -> io::Result<usize> {
     let mut pfds = rings.map(|(fd, tx_full)| libc::pollfd {
         fd,
-        events: if tx_full {
-            libc::POLLIN | libc::POLLOUT
-        } else {
-            libc::POLLIN
-        },
+        events: if tx_full { libc::POLLIN | libc::POLLOUT } else { libc::POLLIN },
         revents: 0,
     });
     // SAFETY: `pfds` is a valid contiguous buffer of `pollfd` entries matching `pfds.len()`.
@@ -267,11 +237,7 @@ pub fn clock_monotonic_ns() -> io::Result<MonotonicNs> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    let sec = u64::try_from(ts.tv_sec)
-        .map_err(|_| io::Error::other("negative CLOCK_MONOTONIC seconds"))?;
-    let nsec = u64::try_from(ts.tv_nsec)
-        .map_err(|_| io::Error::other("negative CLOCK_MONOTONIC nanoseconds"))?;
-    Ok(MonotonicNs::new(
-        sec.saturating_mul(1_000_000_000).saturating_add(nsec),
-    ))
+    let sec = u64::try_from(ts.tv_sec).map_err(|_| io::Error::other("negative CLOCK_MONOTONIC seconds"))?;
+    let nsec = u64::try_from(ts.tv_nsec).map_err(|_| io::Error::other("negative CLOCK_MONOTONIC nanoseconds"))?;
+    Ok(MonotonicNs::new(sec.saturating_mul(1_000_000_000).saturating_add(nsec)))
 }

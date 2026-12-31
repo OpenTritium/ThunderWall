@@ -62,14 +62,10 @@ impl WorkerCounters {
     pub(crate) fn record_pipeline(&self, pipeline: &thunderwall_engine::InspectionPipeline) {
         use std::sync::atomic::Ordering;
         let [stage2, pages] = pipeline.inspection_pressure();
-        self.active_flows
-            .store(pipeline.active_flows() as u64, Ordering::Relaxed);
-        self.pending_allows
-            .store(pipeline.pending_allow_count() as u64, Ordering::Relaxed);
-        self.stage2_flows
-            .store(stage2.used as u64, Ordering::Relaxed);
-        self.reassembly_pages
-            .store(pages.used as u64, Ordering::Relaxed);
+        self.active_flows.store(pipeline.active_flows() as u64, Ordering::Relaxed);
+        self.pending_allows.store(pipeline.pending_allow_count() as u64, Ordering::Relaxed);
+        self.stage2_flows.store(stage2.used as u64, Ordering::Relaxed);
+        self.reassembly_pages.store(pages.used as u64, Ordering::Relaxed);
     }
 }
 
@@ -90,7 +86,8 @@ impl std::fmt::Display for WorkerTotals {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "rx={} tx={} drop={} verdict_errors={} tx_errors={} offload_errors={} fragments_buffered={} fragment_drops={}",
+            "rx={} tx={} drop={} verdict_errors={} tx_errors={} \
+             offload_errors={} fragments_buffered={} fragment_drops={}",
             self.rx,
             self.tx,
             self.dropped,
@@ -149,8 +146,7 @@ unsafe impl Pod for PodWorkerState {}
 /// Returns an error if the pin path cannot be opened or does not match an `Array` map.
 pub fn open_pinned_array<T: Pod>(path: &Path) -> Result<Array<MapData, T>, String> {
     let data = MapData::from_pin(path).map_err(|e| format!("from_pin {}: {e}", path.display()))?;
-    let map =
-        Map::from_map_data(data).map_err(|e| format!("from_map_data {}: {e}", path.display()))?;
+    let map = Map::from_map_data(data).map_err(|e| format!("from_map_data {}: {e}", path.display()))?;
     Array::try_from(map).map_err(|e| format!("Array {}: {e}", path.display()))
 }
 
@@ -160,8 +156,7 @@ pub fn open_pinned_array<T: Pod>(path: &Path) -> Result<Array<MapData, T>, Strin
 /// Returns an error if the pin path cannot be opened or does not match a hash/LRU-hash map.
 pub fn open_pinned_hash_map<K: Pod, V: Pod>(path: &Path) -> Result<HashMap<MapData, K, V>, String> {
     let data = MapData::from_pin(path).map_err(|e| format!("from_pin {}: {e}", path.display()))?;
-    let map =
-        Map::from_map_data(data).map_err(|e| format!("from_map_data {}: {e}", path.display()))?;
+    let map = Map::from_map_data(data).map_err(|e| format!("from_map_data {}: {e}", path.display()))?;
     HashMap::try_from(map).map_err(|e| format!("HashMap {}: {e}", path.display()))
 }
 
@@ -215,22 +210,16 @@ impl std::fmt::Debug for L1WorkerParams {
 ///
 /// # Errors
 /// Returns an error if the OS refuses to spawn the worker thread.
-pub fn spawn_l1_worker(
-    params: L1WorkerParams,
-    initial: InspectionSnapshot,
-) -> Result<StartingWorker, String> {
+pub fn spawn_l1_worker(params: L1WorkerParams, initial: InspectionSnapshot) -> Result<StartingWorker, String> {
     let worker_id = params.common.worker_id;
-    StartingWorker::spawn(
-        &format!("tw-w{worker_id}"),
-        worker_id,
-        move |inbox, counters, ready| l1::run_l1_worker(params, initial, inbox, counters, ready),
-    )
+    StartingWorker::spawn(&format!("tw-w{worker_id}"), worker_id, move |inbox, counters, ready| {
+        l1::run_l1_worker(params, initial, inbox, counters, ready)
+    })
 }
 
 #[cfg(test)]
 pub(crate) fn test_worker(
-    worker_id: u32,
-    run: impl FnOnce(WorkerInbox, Arc<WorkerCounters>) + Send + 'static,
+    worker_id: u32, run: impl FnOnce(WorkerInbox, Arc<WorkerCounters>) + Send + 'static,
 ) -> WorkerHandle {
     let (ctrl_tx, rx) = mpsc::sync_channel(1);
     let counters = Arc::new(WorkerCounters::default());
@@ -239,10 +228,5 @@ pub(crate) fn test_worker(
         run(WorkerInbox::new(rx), worker_counters);
         Ok(())
     });
-    WorkerHandle {
-        worker_id,
-        ctrl_tx,
-        counters,
-        join,
-    }
+    WorkerHandle { worker_id, ctrl_tx, counters, join }
 }

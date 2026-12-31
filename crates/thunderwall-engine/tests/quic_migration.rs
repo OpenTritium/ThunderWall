@@ -15,25 +15,15 @@ use support::quic::{crypto_frame, seal_initial_packet};
 use thunderwall_common::hash::{extract_etld1, fnv1a_64_ascii_lower};
 use thunderwall_common::{CanonicalFlowKey, PortRange};
 use thunderwall_dpi::QuicVersion;
-use thunderwall_engine::{
-    FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport,
-};
-use thunderwall_policy::{
-    LiveDataSetKind, LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec,
-};
+use thunderwall_engine::{FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
+use thunderwall_policy::{LiveDataSetKind, LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
 const CLIENT_A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 10);
 const CLIENT_NAT: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 99);
 const SERVER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 const OTHER_SERVER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 3);
 
-fn udp_frame(
-    src_ip: Ipv4Addr,
-    dst_ip: Ipv4Addr,
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
-) -> Vec<u8> {
+fn udp_frame(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
     let udp_len = (8 + payload.len()) as u16;
     let total_len = 20 + udp_len;
     let mut frame = vec![0u8; 14 + usize::from(total_len)];
@@ -143,82 +133,47 @@ fn pipeline(rules: &[RuleSpec], cfg: &PipelineConfig) -> InspectionPipeline {
 
 #[test]
 fn quic_bidirectional_confirm_and_nat_rebinding_preserves_hashes() {
-    let mut p = pipeline(
-        &[rule(
-            "deny-sni",
-            "tls.sni == 'blocked.example'",
-            RuleAction::Drop,
-        )],
-        &PipelineConfig::default(),
-    );
+    let mut p =
+        pipeline(&[rule("deny-sni", "tls.sni == 'blocked.example'", RuleAction::Drop)], &PipelineConfig::default());
     let mut rep = PipelineReport::default();
     let odcid = [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17];
     let cscid = [0x01, 0x02, 0x03, 0x04];
     let sscid = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02];
 
     let init = seal_client_initial(QuicVersion::V1, &odcid, &cscid, "cdn.example.com");
-    let o1 = p.inspect_frame(
-        &udp_frame(CLIENT_A, SERVER, 50_001, 443, &init),
-        10,
-        &mut rep,
-    );
+    let o1 = p.inspect_frame(&udp_frame(CLIENT_A, SERVER, 50_001, 443, &init), 10, &mut rep);
     assert_eq!(o1.verdict(), PacketVerdict::Forward);
     assert!(o1.offload().is_none());
 
     let srv_hs = server_long_hdr(QuicVersion::V1, true, &cscid, &sscid);
-    let o2 = p.inspect_frame(
-        &udp_frame(SERVER, CLIENT_A, 443, 50_001, &srv_hs),
-        10,
-        &mut rep,
-    );
+    let o2 = p.inspect_frame(&udp_frame(SERVER, CLIENT_A, 443, 50_001, &srv_hs), 10, &mut rep);
     assert_eq!(o2.verdict(), PacketVerdict::Forward);
     let orig_off = o2.offload().expect("server Handshake confirms QUIC allow");
     assert_eq!(orig_off.decision().action, RuleAction::Allow);
-    assert_eq!(
-        orig_off.decision().sni_hash,
-        fnv1a_64_ascii_lower(b"cdn.example.com")
-    );
-    assert_eq!(
-        orig_off.decision().etld1_hash,
-        fnv1a_64_ascii_lower(extract_etld1("cdn.example.com").as_bytes())
-    );
+    assert_eq!(orig_off.decision().sni_hash, fnv1a_64_ascii_lower(b"cdn.example.com"));
+    assert_eq!(orig_off.decision().etld1_hash, fnv1a_64_ascii_lower(extract_etld1("cdn.example.com").as_bytes()));
     assert_ne!(orig_off.decision().ja4_hash, 0);
 
     // Client migrates to new NAT IP and port using the confirmed server SCID.
     let mig_pkt = short_hdr(&sscid, b"after-nat-rebind");
-    let o3 = p.inspect_frame(
-        &udp_frame(CLIENT_NAT, SERVER, 61_234, 443, &mig_pkt),
-        12,
-        &mut rep,
-    );
+    let o3 = p.inspect_frame(&udp_frame(CLIENT_NAT, SERVER, 61_234, 443, &mig_pkt), 12, &mut rep);
     assert_eq!(o3.verdict(), PacketVerdict::Forward);
     let mig_off = o3.offload().expect("migrated short header offloads allow");
     assert_eq!(mig_off.decision().action, RuleAction::Allow);
     assert_eq!(mig_off.decision().sni_hash, orig_off.decision().sni_hash);
-    assert_eq!(
-        mig_off.decision().etld1_hash,
-        orig_off.decision().etld1_hash
-    );
+    assert_eq!(mig_off.decision().etld1_hash, orig_off.decision().etld1_hash);
     assert_eq!(mig_off.decision().ja4_hash, orig_off.decision().ja4_hash);
 
     // Same CID toward a different server IP or port must NOT match.
-    let wrong_srv = p.inspect_frame(
-        &udp_frame(CLIENT_NAT, OTHER_SERVER, 61_235, 443, &mig_pkt),
-        12,
-        &mut rep,
-    );
+    let wrong_srv = p.inspect_frame(&udp_frame(CLIENT_NAT, OTHER_SERVER, 61_235, 443, &mig_pkt), 12, &mut rep);
     assert_eq!(wrong_srv.verdict(), PacketVerdict::Forward);
     assert!(wrong_srv.offload().is_none());
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn quic_hotswap_policy_and_domain_deny_block_migrated_short_header() {
     // Part A: eager_tls_fingerprints on an empty allow-all policy + install_snapshot blocking migrated flow.
-    let cfg = PipelineConfig {
-        eager_tls_fingerprints: true,
-        ..PipelineConfig::default()
-    };
+    let cfg = PipelineConfig { eager_tls_fingerprints: true, ..PipelineConfig::default() };
     let mut p = pipeline(&[], &cfg);
     let mut rep = PipelineReport::default();
 
@@ -226,55 +181,27 @@ fn quic_hotswap_policy_and_domain_deny_block_migrated_short_header() {
     let cscid = [0x22; 4];
     let sscid = [0x23; 8];
     let init = seal_client_initial(QuicVersion::V1, &odcid, &cscid, "retro-q.example");
-    let o1 = p.inspect_frame(
-        &udp_frame(CLIENT_A, SERVER, 51_001, 443, &init),
-        20,
-        &mut rep,
-    );
+    let o1 = p.inspect_frame(&udp_frame(CLIENT_A, SERVER, 51_001, 443, &init), 20, &mut rep);
     assert_eq!(o1.verdict(), PacketVerdict::Forward);
-    assert!(
-        o1.offload().is_none(),
-        "eager QUIC initial still confirms bidirectionally"
-    );
+    assert!(o1.offload().is_none(), "eager QUIC initial still confirms bidirectionally");
 
     let srv = server_long_hdr(QuicVersion::V1, false, &cscid, &sscid);
-    let o2 = p.inspect_frame(
-        &udp_frame(SERVER, CLIENT_A, 443, 51_001, &srv),
-        20,
-        &mut rep,
-    );
-    assert_eq!(
-        o2.offload().expect("confirm").decision().action,
-        RuleAction::Allow
-    );
+    let o2 = p.inspect_frame(&udp_frame(SERVER, CLIENT_A, 443, 51_001, &srv), 20, &mut rep);
+    assert_eq!(o2.offload().expect("confirm").decision().action, RuleAction::Allow);
 
     let new_policy = PolicyCompiler::compile(
-        &[rule(
-            "block-migrated-sni",
-            "tls.sni == 'retro-q.example' && quic.migrated",
-            RuleAction::Drop,
-        )],
+        &[rule("block-migrated-sni", "tls.sni == 'retro-q.example' && quic.migrated", RuleAction::Drop)],
         RuleAction::Allow,
     )
     .expect("new policy");
-    p.install_snapshot(
-        p.snapshot().with_policy(new_policy),
-        FlowInvalidation::PendingAllows,
-    );
+    p.install_snapshot(p.snapshot().with_policy(new_policy), FlowInvalidation::PendingAllows);
 
     let mig = short_hdr(&sscid, b"hotswap-blocked");
-    let o3 = p.inspect_frame(
-        &udp_frame(CLIENT_NAT, SERVER, 61_001, 443, &mig),
-        21,
-        &mut rep,
-    );
+    let o3 = p.inspect_frame(&udp_frame(CLIENT_NAT, SERVER, 61_001, 443, &mig), 21, &mut rep);
     assert_eq!(o3.verdict(), PacketVerdict::Drop);
     let drop_off = o3.offload().expect("hot-swap block offload");
     assert_eq!(drop_off.decision().action, RuleAction::Drop);
-    assert_eq!(
-        drop_off.decision().sni_hash,
-        fnv1a_64_ascii_lower(b"retro-q.example")
-    );
+    assert_eq!(drop_off.decision().sni_hash, fnv1a_64_ascii_lower(b"retro-q.example"));
 
     // Part B: Stage 1 domain_deny dataset blocks migrated short header without recompiling rules.
     let mut p2 = pipeline(&[], &cfg);
@@ -283,72 +210,31 @@ fn quic_hotswap_policy_and_domain_deny_block_migrated_short_header() {
     let cscid2 = [0x32; 4];
     let sscid2 = [0x33; 8];
     let init2 = seal_client_initial(QuicVersion::V1, &odcid2, &cscid2, "ds-blocked.example");
-    assert!(
-        p2.inspect_frame(
-            &udp_frame(CLIENT_A, SERVER, 51_002, 443, &init2),
-            20,
-            &mut rep2
-        )
-        .offload()
-        .is_none()
-    );
+    assert!(p2.inspect_frame(&udp_frame(CLIENT_A, SERVER, 51_002, 443, &init2), 20, &mut rep2).offload().is_none());
     let srv2 = server_long_hdr(QuicVersion::V1, true, &cscid2, &sscid2);
     assert_eq!(
-        p2.inspect_frame(
-            &udp_frame(SERVER, CLIENT_A, 443, 51_002, &srv2),
-            20,
-            &mut rep2
-        )
-        .offload()
-        .expect("confirm ds flow")
-        .decision()
-        .action,
+        p2.inspect_frame(&udp_frame(SERVER, CLIENT_A, 443, 51_002, &srv2), 20, &mut rep2)
+            .offload()
+            .expect("confirm ds flow")
+            .decision()
+            .action,
         RuleAction::Allow
     );
     let mut ds = LiveDataSetStore::new();
-    ds.apply_patch(
-        "domain_deny",
-        LiveDataSetKind::Domain,
-        &["ds-blocked.example".to_owned()],
-        &[],
-        true,
-    )
-    .expect("patch");
-    p2.install_snapshot(
-        p2.snapshot().with_datasets(ds),
-        FlowInvalidation::PendingAllows,
-    );
-    let o_ds = p2.inspect_frame(
-        &udp_frame(
-            CLIENT_NAT,
-            SERVER,
-            61_002,
-            443,
-            &short_hdr(&sscid2, b"ds-mig"),
-        ),
-        22,
-        &mut rep2,
-    );
+    ds.apply_patch("domain_deny", LiveDataSetKind::Domain, &["ds-blocked.example".to_owned()], &[], true)
+        .expect("patch");
+    p2.install_snapshot(p2.snapshot().with_datasets(ds), FlowInvalidation::PendingAllows);
+    let o_ds =
+        p2.inspect_frame(&udp_frame(CLIENT_NAT, SERVER, 61_002, 443, &short_hdr(&sscid2, b"ds-mig")), 22, &mut rep2);
     assert_eq!(o_ds.verdict(), PacketVerdict::Drop);
-    assert_eq!(
-        o_ds.offload().expect("ds block offload").decision().action,
-        RuleAction::Drop
-    );
+    assert_eq!(o_ds.offload().expect("ds block offload").decision().action, RuleAction::Drop);
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn install_snapshot_reset_flow_and_lru_eviction_clear_pending_quic_allow() {
     let mut p = pipeline(
-        &[rule(
-            "deny-bad",
-            "tls.sni == 'blocked.example'",
-            RuleAction::Drop,
-        )],
-        &PipelineConfig {
-            flow_capacity: 2,
-            ..PipelineConfig::default()
-        },
+        &[rule("deny-bad", "tls.sni == 'blocked.example'", RuleAction::Drop)],
+        &PipelineConfig { flow_capacity: 2, ..PipelineConfig::default() },
     );
     let mut rep = PipelineReport::default();
 
@@ -356,198 +242,72 @@ fn install_snapshot_reset_flow_and_lru_eviction_clear_pending_quic_allow() {
     let cscid = [0x42; 4];
     let sscid = [0x43; 8];
     let init = seal_client_initial(QuicVersion::V1, &odcid, &cscid, "switch.example");
-    assert!(
-        p.inspect_frame(
-            &udp_frame(CLIENT_A, SERVER, 52_001, 443, &init),
-            30,
-            &mut rep
-        )
-        .offload()
-        .is_none()
-    );
+    assert!(p.inspect_frame(&udp_frame(CLIENT_A, SERVER, 52_001, 443, &init), 30, &mut rep).offload().is_none());
 
     // Hot-swap clears PendingAllow::Quic so stale Server Initial never emits Allow.
     let stricter = PolicyCompiler::compile(
-        &[rule(
-            "deny-switch",
-            "tls.sni == 'switch.example'",
-            RuleAction::Drop,
-        )],
+        &[rule("deny-switch", "tls.sni == 'switch.example'", RuleAction::Drop)],
         RuleAction::Allow,
     )
     .expect("stricter");
-    p.install_snapshot(
-        p.snapshot().with_policy(stricter),
-        FlowInvalidation::PendingAllows,
-    );
+    p.install_snapshot(p.snapshot().with_policy(stricter), FlowInvalidation::PendingAllows);
     let srv = server_long_hdr(QuicVersion::V1, false, &cscid, &sscid);
-    assert!(
-        p.inspect_frame(
-            &udp_frame(SERVER, CLIENT_A, 443, 52_001, &srv),
-            30,
-            &mut rep
-        )
-        .offload()
-        .is_none()
-    );
-    let retry_init = p.inspect_frame(
-        &udp_frame(CLIENT_A, SERVER, 52_001, 443, &init),
-        31,
-        &mut rep,
-    );
+    assert!(p.inspect_frame(&udp_frame(SERVER, CLIENT_A, 443, 52_001, &srv), 30, &mut rep).offload().is_none());
+    let retry_init = p.inspect_frame(&udp_frame(CLIENT_A, SERVER, 52_001, 443, &init), 31, &mut rep);
     assert_eq!(retry_init.verdict(), PacketVerdict::Drop);
-    assert_eq!(
-        retry_init
-            .offload()
-            .expect("re-eval drop")
-            .decision()
-            .action,
-        RuleAction::Drop
-    );
+    assert_eq!(retry_init.offload().expect("re-eval drop").decision().action, RuleAction::Drop);
 
     // reset_flow clears pending QUIC allow.
     let mut p2 = pipeline(
-        &[rule(
-            "deny-bad",
-            "tls.sni == 'blocked.example'",
-            RuleAction::Drop,
-        )],
-        &PipelineConfig {
-            flow_capacity: 2,
-            ..PipelineConfig::default()
-        },
+        &[rule("deny-bad", "tls.sni == 'blocked.example'", RuleAction::Drop)],
+        &PipelineConfig { flow_capacity: 2, ..PipelineConfig::default() },
     );
     let mut rep2 = PipelineReport::default();
     let key_a = CanonicalFlowKey::from_ipv4(CLIENT_A, SERVER, 52_010, 443, 17, 0).0;
-    assert!(
-        p2.inspect_frame(
-            &udp_frame(CLIENT_A, SERVER, 52_010, 443, &init),
-            40,
-            &mut rep2
-        )
-        .offload()
-        .is_none()
-    );
+    assert!(p2.inspect_frame(&udp_frame(CLIENT_A, SERVER, 52_010, 443, &init), 40, &mut rep2).offload().is_none());
     assert!(p2.reset_flow(&key_a));
-    assert!(
-        p2.inspect_frame(
-            &udp_frame(SERVER, CLIENT_A, 443, 52_010, &srv),
-            40,
-            &mut rep2
-        )
-        .offload()
-        .is_none()
-    );
+    assert!(p2.inspect_frame(&udp_frame(SERVER, CLIENT_A, 443, 52_010, &srv), 40, &mut rep2).offload().is_none());
 
     // LRU eviction clears victim's pending QUIC allow while preserving live flow.
-    assert!(
-        p2.inspect_frame(
-            &udp_frame(CLIENT_A, SERVER, 52_011, 443, &init),
-            41,
-            &mut rep2
-        )
-        .offload()
-        .is_none()
-    );
-    assert!(
-        p2.inspect_frame(
-            &udp_frame(CLIENT_A, SERVER, 52_012, 443, &init),
-            42,
-            &mut rep2
-        )
-        .offload()
-        .is_none()
-    );
-    assert!(
-        p2.inspect_frame(
-            &udp_frame(CLIENT_A, SERVER, 52_013, 443, &init),
-            43,
-            &mut rep2
-        )
-        .offload()
-        .is_none()
-    );
-    assert!(
-        p2.inspect_frame(
-            &udp_frame(SERVER, CLIENT_A, 443, 52_011, &srv),
-            43,
-            &mut rep2
-        )
-        .offload()
-        .is_none()
-    );
+    assert!(p2.inspect_frame(&udp_frame(CLIENT_A, SERVER, 52_011, 443, &init), 41, &mut rep2).offload().is_none());
+    assert!(p2.inspect_frame(&udp_frame(CLIENT_A, SERVER, 52_012, 443, &init), 42, &mut rep2).offload().is_none());
+    assert!(p2.inspect_frame(&udp_frame(CLIENT_A, SERVER, 52_013, 443, &init), 43, &mut rep2).offload().is_none());
+    assert!(p2.inspect_frame(&udp_frame(SERVER, CLIENT_A, 443, 52_011, &srv), 43, &mut rep2).offload().is_none());
     assert_eq!(
-        p2.inspect_frame(
-            &udp_frame(SERVER, CLIENT_A, 443, 52_012, &srv),
-            43,
-            &mut rep2
-        )
-        .offload()
-        .expect("live flow confirms")
-        .decision()
-        .action,
+        p2.inspect_frame(&udp_frame(SERVER, CLIENT_A, 443, 52_012, &srv), 43, &mut rep2)
+            .offload()
+            .expect("live flow confirms")
+            .decision()
+            .action,
         RuleAction::Allow
     );
 }
 
 #[test]
 fn blocked_client_initial_caches_odcid_and_drops_port_hopped_short_header() {
-    let mut p = pipeline(
-        &[rule(
-            "deny-bad",
-            "tls.sni == 'blocked.example'",
-            RuleAction::Drop,
-        )],
-        &PipelineConfig::default(),
-    );
+    let mut p =
+        pipeline(&[rule("deny-bad", "tls.sni == 'blocked.example'", RuleAction::Drop)], &PipelineConfig::default());
     let mut rep = PipelineReport::default();
     let odcid = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04];
     let cscid = [0x55; 4];
     let init = seal_client_initial(QuicVersion::V1, &odcid, &cscid, "blocked.example");
 
-    let o1 = p.inspect_frame(
-        &udp_frame(CLIENT_A, SERVER, 53_001, 443, &init),
-        50,
-        &mut rep,
-    );
+    let o1 = p.inspect_frame(&udp_frame(CLIENT_A, SERVER, 53_001, 443, &init), 50, &mut rep);
     assert_eq!(o1.verdict(), PacketVerdict::Drop);
-    assert_eq!(
-        o1.offload()
-            .expect("initial drop offload")
-            .decision()
-            .action,
-        RuleAction::Drop
-    );
+    assert_eq!(o1.offload().expect("initial drop offload").decision().action, RuleAction::Drop);
 
     // Port-hopped 1-RTT short header carrying the blocked ODCID is caught and blocked.
     let hop = short_hdr(&odcid, b"port-hop-bypass");
-    let o2 = p.inspect_frame(
-        &udp_frame(CLIENT_NAT, SERVER, 63_001, 443, &hop),
-        51,
-        &mut rep,
-    );
+    let o2 = p.inspect_frame(&udp_frame(CLIENT_NAT, SERVER, 63_001, 443, &hop), 51, &mut rep);
     assert_eq!(o2.verdict(), PacketVerdict::Drop);
-    assert_eq!(
-        o2.offload()
-            .expect("port-hop block offload")
-            .decision()
-            .action,
-        RuleAction::Drop
-    );
+    assert_eq!(o2.offload().expect("port-hop block offload").decision().action, RuleAction::Drop);
 
     // A subsequent shadow rule cannot downgrade the enforced CID block.
     let mut shadow = rule("shadow", "tls.sni == 'blocked.example'", RuleAction::Drop);
     shadow.mode = RuleMode::Shadow;
     let next = PolicyCompiler::compile(&[shadow], RuleAction::Allow).unwrap();
-    p.install_snapshot(
-        p.snapshot().with_policy(next),
-        FlowInvalidation::PendingAllows,
-    );
-    let again = p.inspect_frame(
-        &udp_frame(CLIENT_NAT, SERVER, 63_002, 443, &hop),
-        52,
-        &mut rep,
-    );
+    p.install_snapshot(p.snapshot().with_policy(next), FlowInvalidation::PendingAllows);
+    let again = p.inspect_frame(&udp_frame(CLIENT_NAT, SERVER, 63_002, 443, &hop), 52, &mut rep);
     assert_eq!(again.verdict(), PacketVerdict::Drop);
     assert_eq!(again.decision().unwrap().mode, RuleMode::Enforce);
 }
@@ -555,11 +315,7 @@ fn blocked_client_initial_caches_odcid_and_drops_port_hopped_short_header() {
 #[test]
 fn orphan_short_header_drops_statelessly_and_allows_same_port_rehandshake() {
     let mut p = pipeline(
-        &[rule(
-            "drop-orphan-1rtt",
-            "quic.is_short_header && !quic.migrated",
-            RuleAction::Drop,
-        )],
+        &[rule("drop-orphan-1rtt", "quic.is_short_header && !quic.migrated", RuleAction::Drop)],
         &PipelineConfig::default(),
     );
     let mut rep = PipelineReport::default();
@@ -569,121 +325,60 @@ fn orphan_short_header_drops_statelessly_and_allows_same_port_rehandshake() {
 
     // 1. Unknown orphan 1-RTT short header drops statelessly without polluting FlowSlab/BLOCK_FLOW_MAP.
     let orphan = short_hdr(&[0x77; 8], b"unknown-1rtt-payload");
-    let o_orphan = p.inspect_frame(
-        &udp_frame(CLIENT_A, SERVER, 54_321, 443, &orphan),
-        60,
-        &mut rep,
-    );
+    let o_orphan = p.inspect_frame(&udp_frame(CLIENT_A, SERVER, 54_321, 443, &orphan), 60, &mut rep);
     assert_eq!(o_orphan.verdict(), PacketVerdict::Drop);
-    assert!(
-        o_orphan.offload().is_none(),
-        "orphan drop must NOT poison BLOCK_FLOW_MAP"
-    );
+    assert!(o_orphan.offload().is_none(), "orphan drop must NOT poison BLOCK_FLOW_MAP");
     assert_eq!(p.active_flows(), 0);
 
     // 2. Negative cases: <21B UDP and non-QUIC fixed-bit=0 UDP pass untouched.
     let too_short = vec![0x42u8; 20];
     assert_eq!(
-        p.inspect_frame(
-            &udp_frame(CLIENT_A, SERVER, 54_321, 443, &too_short),
-            60,
-            &mut rep
-        )
-        .verdict(),
+        p.inspect_frame(&udp_frame(CLIENT_A, SERVER, 54_321, 443, &too_short), 60, &mut rep).verdict(),
         PacketVerdict::Forward
     );
     let non_quic = vec![0x00u8; 32];
     assert_eq!(
-        p.inspect_frame(
-            &udp_frame(CLIENT_A, SERVER, 54_321, 443, &non_quic),
-            60,
-            &mut rep
-        )
-        .verdict(),
+        p.inspect_frame(&udp_frame(CLIENT_A, SERVER, 54_321, 443, &non_quic), 60, &mut rep).verdict(),
         PacketVerdict::Forward
     );
 
     // 3. Same-port re-handshake Initial succeeds and confirms bidirectionally.
     let init = seal_client_initial(QuicVersion::V1, &odcid, &cscid, "rehandshake.example");
-    let o_init = p.inspect_frame(
-        &udp_frame(CLIENT_A, SERVER, 54_321, 443, &init),
-        61,
-        &mut rep,
-    );
+    let o_init = p.inspect_frame(&udp_frame(CLIENT_A, SERVER, 54_321, 443, &init), 61, &mut rep);
     assert_eq!(o_init.verdict(), PacketVerdict::Forward);
     assert!(o_init.offload().is_none());
 
     let srv = server_long_hdr(QuicVersion::V1, false, &cscid, &sscid);
-    let o_srv = p.inspect_frame(
-        &udp_frame(SERVER, CLIENT_A, 443, 54_321, &srv),
-        61,
-        &mut rep,
-    );
+    let o_srv = p.inspect_frame(&udp_frame(SERVER, CLIENT_A, 443, 54_321, &srv), 61, &mut rep);
     assert_eq!(o_srv.verdict(), PacketVerdict::Forward);
-    assert_eq!(
-        o_srv
-            .offload()
-            .expect("re-handshake allow")
-            .decision()
-            .action,
-        RuleAction::Allow
-    );
+    assert_eq!(o_srv.offload().expect("re-handshake allow").decision().action, RuleAction::Allow);
 
     // 4. Migrated 1-RTT short header on a new NAT IP/port passes because quic.migrated == true.
     let mig = short_hdr(&sscid, b"migrated-legit-1rtt");
-    let o_mig = p.inspect_frame(
-        &udp_frame(CLIENT_NAT, SERVER, 64_321, 443, &mig),
-        62,
-        &mut rep,
-    );
+    let o_mig = p.inspect_frame(&udp_frame(CLIENT_NAT, SERVER, 64_321, 443, &mig), 62, &mut rep);
     assert_eq!(o_mig.verdict(), PacketVerdict::Forward);
-    assert_eq!(
-        o_mig.offload().expect("migrated allow").decision().action,
-        RuleAction::Allow
-    );
+    assert_eq!(o_mig.offload().expect("migrated allow").decision().action, RuleAction::Allow);
 }
 
 #[test]
 fn quic_v2_bidirectional_confirm_and_migration() {
-    let mut p = pipeline(
-        &[rule(
-            "deny-bad",
-            "tls.sni == 'blocked.example'",
-            RuleAction::Drop,
-        )],
-        &PipelineConfig::default(),
-    );
+    let mut p =
+        pipeline(&[rule("deny-bad", "tls.sni == 'blocked.example'", RuleAction::Drop)], &PipelineConfig::default());
     let mut rep = PipelineReport::default();
     let odcid = [0x81; 8];
     let cscid = [0x82; 4];
     let sscid = [0x83; 8];
 
     let init = seal_client_initial(QuicVersion::V2, &odcid, &cscid, "v2.example.org");
-    assert!(
-        p.inspect_frame(
-            &udp_frame(CLIENT_A, SERVER, 55_001, 443, &init),
-            70,
-            &mut rep
-        )
-        .offload()
-        .is_none()
-    );
+    assert!(p.inspect_frame(&udp_frame(CLIENT_A, SERVER, 55_001, 443, &init), 70, &mut rep).offload().is_none());
     // v2 Handshake uses long-header type 3.
     let srv_hs = server_long_hdr(QuicVersion::V2, true, &cscid, &sscid);
-    let o_srv = p.inspect_frame(
-        &udp_frame(SERVER, CLIENT_A, 443, 55_001, &srv_hs),
-        70,
-        &mut rep,
-    );
+    let o_srv = p.inspect_frame(&udp_frame(SERVER, CLIENT_A, 443, 55_001, &srv_hs), 70, &mut rep);
     let orig = o_srv.offload().expect("v2 Handshake confirm");
     assert_eq!(orig.decision().action, RuleAction::Allow);
 
     let mig = short_hdr(&sscid, b"v2-migrated-1rtt");
-    let o_mig = p.inspect_frame(
-        &udp_frame(CLIENT_NAT, SERVER, 65_001, 443, &mig),
-        71,
-        &mut rep,
-    );
+    let o_mig = p.inspect_frame(&udp_frame(CLIENT_NAT, SERVER, 65_001, 443, &mig), 71, &mut rep);
     assert_eq!(o_mig.verdict(), PacketVerdict::Forward);
     let mig_off = o_mig.offload().expect("v2 migrated allow");
     assert_eq!(mig_off.decision().sni_hash, orig.decision().sni_hash);
@@ -692,14 +387,8 @@ fn quic_v2_bidirectional_confirm_and_migration() {
 
 #[test]
 fn dataset_only_refresh_prevents_pending_quic_confirmation() {
-    let mut p = pipeline(
-        &[rule(
-            "deny-bad",
-            "tls.sni == 'blocked.example'",
-            RuleAction::Drop,
-        )],
-        &PipelineConfig::default(),
-    );
+    let mut p =
+        pipeline(&[rule("deny-bad", "tls.sni == 'blocked.example'", RuleAction::Drop)], &PipelineConfig::default());
     let mut report = PipelineReport::default();
     let scid = [0x42; 4];
     let client = udp_frame(
@@ -714,31 +403,16 @@ fn dataset_only_refresh_prevents_pending_quic_confirmation() {
     assert!(first.offload().is_none());
     let mut next = p.snapshot().clone();
     next.datasets
-        .apply_patch(
-            "domain_deny",
-            LiveDataSetKind::Domain,
-            &["switch.example".to_string()],
-            &[],
-            false,
-        )
+        .apply_patch("domain_deny", LiveDataSetKind::Domain, &["switch.example".to_string()], &[], false)
         .unwrap();
     p.install_snapshot(next, FlowInvalidation::PendingAllows);
-    let peer = udp_frame(
-        SERVER,
-        CLIENT_A,
-        443,
-        52001,
-        &server_long_hdr(QuicVersion::V1, false, &scid, &[0x43; 8]),
-    );
+    let peer = udp_frame(SERVER, CLIENT_A, 443, 52001, &server_long_hdr(QuicVersion::V1, false, &scid, &[0x43; 8]));
     let response = p.inspect_frame(&peer, 31, &mut report);
     assert!(response.offload().is_none(), "{response:?}");
     let mut fresh = InspectionPipeline::new(p.snapshot().clone(), &PipelineConfig::default());
     let peer_first = fresh.inspect_frame(&peer, 31, &mut report);
     assert!(peer_first.offload().is_none());
-    assert_eq!(
-        fresh.inspect_frame(&client, 32, &mut report).verdict(),
-        PacketVerdict::Drop
-    );
+    assert_eq!(fresh.inspect_frame(&client, 32, &mut report).verdict(), PacketVerdict::Drop);
     let retry = p.inspect_frame(&client, 32, &mut report);
     assert_eq!(retry.verdict(), PacketVerdict::Drop);
     assert_eq!(retry.offload().unwrap().decision().action, RuleAction::Drop);

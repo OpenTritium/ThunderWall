@@ -13,14 +13,12 @@ mod window;
 
 pub use allowlist::IpAllowlist;
 pub use client::{
-    ConnectRpcClient, ControlClient, OverrideResult, OverrideTargetKind, RpcClientConfig,
-    RpcEndpoint, run_telemetry_loop,
+    ConnectRpcClient, ControlClient, OverrideResult, OverrideTargetKind, RpcClientConfig, RpcEndpoint,
+    run_telemetry_loop,
 };
-pub use escalator::{
-    AutoEscalator, EscalationAction, EscalatorConfig, VerdictSignal, extract_verdict_signal,
-};
+pub use escalator::{AutoEscalator, EscalationAction, EscalatorConfig, VerdictSignal, extract_verdict_signal};
 pub use heuristics::{
-    DnsMessageKind, ExactSetThreshold, HeuristicAction, HeuristicConfig, HeuristicEngine,
-    HeuristicKind, HeuristicMode, HeuristicSignal, Hll64, extract_heuristic_signal,
+    DnsMessageKind, ExactSetThreshold, HeuristicAction, HeuristicConfig, HeuristicEngine, HeuristicKind, HeuristicMode,
+    HeuristicSignal, Hll64, extract_heuristic_signal,
 };
 pub use webhook::{WebhookConfig, serve_webhook};

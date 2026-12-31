@@ -70,14 +70,8 @@ pub fn decode_output_facts(raw: &[u8; OUTPUT_FACTS_LEN]) -> PluginFacts {
         done: raw[1] != 0,
         tag_id: u16::from_le_bytes([raw[2], raw[3]]),
         aux_u32: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
-        proto_name: InlineStr::from_printable_ascii_clamped(
-            &raw[9..9 + PluginFacts::MAX_PROTO_NAME_LEN],
-            raw[8],
-        ),
-        detail: InlineStr::from_printable_ascii_clamped(
-            &raw[33..33 + PluginFacts::MAX_DETAIL_LEN],
-            raw[32],
-        ),
+        proto_name: InlineStr::from_printable_ascii_clamped(&raw[9..9 + PluginFacts::MAX_PROTO_NAME_LEN], raw[8]),
+        detail: InlineStr::from_printable_ascii_clamped(&raw[33..33 + PluginFacts::MAX_DETAIL_LEN], raw[32]),
     }
 }
 
@@ -114,14 +108,8 @@ mod tests {
         clamped[32] = u8::MAX;
         clamped[33..33 + PluginFacts::MAX_DETAIL_LEN].fill(b'd');
         let clamped_facts = decode_output_facts(&clamped);
-        assert_eq!(
-            clamped_facts.proto_name().as_bytes(),
-            &[b'p'; PluginFacts::MAX_PROTO_NAME_LEN]
-        );
-        assert_eq!(
-            clamped_facts.detail().as_bytes(),
-            &[b'd'; PluginFacts::MAX_DETAIL_LEN]
-        );
+        assert_eq!(clamped_facts.proto_name().as_bytes(), &[b'p'; PluginFacts::MAX_PROTO_NAME_LEN]);
+        assert_eq!(clamped_facts.detail().as_bytes(), &[b'd'; PluginFacts::MAX_DETAIL_LEN]);
 
         // Non-printable bytes inside the clamped length clear only that field.
         for bad in [0x00u8, 0x1f, 0x7f, 0x80] {

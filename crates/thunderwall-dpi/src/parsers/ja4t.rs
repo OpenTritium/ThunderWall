@@ -112,13 +112,7 @@ pub fn parse_ja4t(tcp_flags: TcpFlags, tcp_window: u16, tcp_options: &[u8]) -> O
 
     let fingerprint = InlineStr::try_from_printable_ascii(&buf[..pos])?;
     let hash = fnv1a_32(fingerprint.as_bytes());
-    Some(Ja4tFacts {
-        window: tcp_window,
-        mss,
-        wscale,
-        fingerprint,
-        hash,
-    })
+    Some(Ja4tFacts { window: tcp_window, mss, wscale, fingerprint, hash })
 }
 
 #[inline]
@@ -165,9 +159,7 @@ mod tests {
     #[test]
     fn parses_linux_macos_windows_and_empty_syn_fingerprints() {
         // Linux: MSS(1460), SACK(4), TS(8), NOP(1), WS(7)
-        let linux_opts = [
-            2, 4, 0x05, 0xb4, 4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 7,
-        ];
+        let linux_opts = [2, 4, 0x05, 0xb4, 4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 7];
         let linux = parse_ja4t(TcpFlags::SYN, 64240, &linux_opts).expect("linux syn");
         assert_eq!(linux.fingerprint(), "64240_2-4-8-1-3_1460_7");
         assert_eq!(linux.window, 64240);
@@ -176,9 +168,7 @@ mod tests {
         assert_eq!(linux.hash, fnv1a_32(b"64240_2-4-8-1-3_1460_7"));
 
         // macOS with EOL padding: MSS(1460), NOP, WS(6), NOP, NOP, TS, SACK, EOL, trailing junk
-        let mac_opts = [
-            2, 4, 0x05, 0xb4, 1, 3, 3, 6, 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 4, 2, 0, 99,
-        ];
+        let mac_opts = [2, 4, 0x05, 0xb4, 1, 3, 3, 6, 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 4, 2, 0, 99];
         let mac = parse_ja4t(TcpFlags::SYN, 65535, &mac_opts).expect("macos syn");
         assert_eq!(mac.fingerprint(), "65535_2-1-3-1-1-8-4_1460_6");
 

@@ -4,9 +4,7 @@ use std::ops::{Deref, DerefMut};
 
 use aya::Pod;
 use thunderwall_api::{DualTelemetryRing, StatsDeltaTracker};
-use thunderwall_common::{
-    AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FlowStats, GlobalCfg, WireFlowKey,
-};
+use thunderwall_common::{AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FlowStats, GlobalCfg, WireFlowKey};
 
 /// `Pod` wrapper around shared [`thunderwall_common::GlobalCfg`] (exact 32 bytes).
 #[repr(transparent)]
@@ -44,9 +42,7 @@ impl PodKey {
     /// # Errors
     /// Returns an error for malformed or noncanonical data in an existing map.
     pub fn decode(self) -> Result<CanonicalFlowKey, &'static str> {
-        self.0
-            .decode()
-            .ok_or("invalid canonical flow key in BPF map")
+        self.0.decode().ok_or("invalid canonical flow key in BPF map")
     }
 
     pub fn flow_id(&self) -> u64 {
@@ -96,11 +92,7 @@ pub fn sum_per_cpu_stats(vals: &[PodFlowStats]) -> FlowStats {
 ///
 /// Returns `true` only when an `InterimUpdate` was emitted and accepted by `ring`.
 pub fn record_stats_sample(
-    flow_id: u64,
-    stats: FlowStats,
-    tracker: &mut StatsDeltaTracker,
-    ring: &DualTelemetryRing,
-    now_sec: u64,
+    flow_id: u64, stats: FlowStats, tracker: &mut StatsDeltaTracker, ring: &DualTelemetryRing, now_sec: u64,
     now_unix_ms: u64,
 ) -> bool {
     let Some(mut evt) = tracker.observe(flow_id, stats.packets, stats.bytes, now_sec) else {
@@ -118,14 +110,7 @@ mod tests {
     #[test]
     fn pod_keys_validate_map_bytes_before_exposing_flows() {
         assert!(PodKey::default().decode().is_err());
-        let (key, _) = CanonicalFlowKey::from_ipv6(
-            Ipv6Addr::LOCALHOST,
-            Ipv6Addr::UNSPECIFIED,
-            1234,
-            443,
-            6,
-            7,
-        );
+        let (key, _) = CanonicalFlowKey::from_ipv6(Ipv6Addr::LOCALHOST, Ipv6Addr::UNSPECIFIED, 1234, 443, 6, 7);
         let stored = PodKey::from(key);
         assert_eq!(stored.decode(), Ok(key));
         assert_eq!(stored.flow_id(), key.flow_id());

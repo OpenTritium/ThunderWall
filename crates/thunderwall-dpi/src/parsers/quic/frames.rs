@@ -1,11 +1,7 @@
 use super::QuicInitialOutcome;
 use super::header::decode_varint;
 
-pub fn skip_ack_frame<'a>(
-    payload: &[u8],
-    mut pos: usize,
-    has_ecn: bool,
-) -> Result<usize, QuicInitialOutcome<'a>> {
+pub fn skip_ack_frame<'a>(payload: &[u8], mut pos: usize, has_ecn: bool) -> Result<usize, QuicInitialOutcome<'a>> {
     // largest_acknowledged, ack_delay, ack_range_count, first_ack_range
     for _ in 0..2 {
         let Some((_, n)) = decode_varint(&payload[pos..]) else {
@@ -49,8 +45,7 @@ pub fn skip_ack_frame<'a>(
 }
 
 pub fn parse_crypto_frame_bounds<'a>(
-    payload: &[u8],
-    mut pos: usize,
+    payload: &[u8], mut pos: usize,
 ) -> Result<(u64, usize, usize), QuicInitialOutcome<'a>> {
     let Some((crypto_off_u64, off_len)) = decode_varint(&payload[pos..]) else {
         return Err(QuicInitialOutcome::DecryptFailed);
@@ -72,10 +67,7 @@ pub fn parse_crypto_frame_bounds<'a>(
     Ok((crypto_off_u64, pos, frame_end))
 }
 
-pub fn skip_connection_close_frame<'a>(
-    payload: &[u8],
-    mut pos: usize,
-) -> Result<usize, QuicInitialOutcome<'a>> {
+pub fn skip_connection_close_frame<'a>(payload: &[u8], mut pos: usize) -> Result<usize, QuicInitialOutcome<'a>> {
     // RFC 9000 §19.19: Error Code (i), Frame Type (i), Reason Phrase Length (i), Reason Phrase (..).
     let Some((_, err_len)) = decode_varint(&payload[pos..]) else {
         return Err(QuicInitialOutcome::DecryptFailed);

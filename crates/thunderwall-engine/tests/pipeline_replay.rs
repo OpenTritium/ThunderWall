@@ -14,13 +14,7 @@ use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
 #[expect(clippy::too_many_arguments)]
 fn build_eth_ipv4_tcp(
-    src_ip: Ipv4Addr,
-    dst_ip: Ipv4Addr,
-    src_port: u16,
-    dst_port: u16,
-    seq: u32,
-    flags: u8,
-    payload: &[u8],
+    src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16, seq: u32, flags: u8, payload: &[u8],
     corrupt_tcp_csum: bool,
 ) -> Vec<u8> {
     let ip_len = 20 + 20 + payload.len();
@@ -66,13 +60,7 @@ fn build_eth_ipv4_tcp(
     frame
 }
 
-fn build_eth_ipv4_udp(
-    src_ip: Ipv4Addr,
-    dst_ip: Ipv4Addr,
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
-) -> Vec<u8> {
+fn build_eth_ipv4_udp(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
     let udp_len = 8 + payload.len();
     let ip_len = 20 + udp_len;
     let mut frame = Vec::with_capacity(14 + ip_len);
@@ -214,12 +202,7 @@ fn pseudo_random(len: usize) -> Vec<u8> {
 }
 
 fn rule(
-    priority: u32,
-    id: &str,
-    dst_ports: Vec<PortRange>,
-    ip_protos: Vec<u8>,
-    cel: &str,
-    action: RuleAction,
+    priority: u32, id: &str, dst_ports: Vec<PortRange>, ip_protos: Vec<u8>, cel: &str, action: RuleAction,
 ) -> RuleSpec {
     RuleSpec {
         priority,
@@ -250,22 +233,8 @@ fn replay(rules: &[RuleSpec], packets: &[(u64, Vec<u8>)]) -> thunderwall_engine:
 #[expect(clippy::too_many_lines)]
 fn end_to_end_phase0_security_and_evasion_scenarios() {
     let rules = vec![
-        rule(
-            10,
-            "drop-overlap",
-            vec![],
-            vec![6],
-            "evasion.tcp_overlap",
-            RuleAction::Drop,
-        ),
-        rule(
-            20,
-            "drop-truncated",
-            vec![],
-            vec![6],
-            "dpi.truncated",
-            RuleAction::Drop,
-        ),
+        rule(10, "drop-overlap", vec![], vec![6], "evasion.tcp_overlap", RuleAction::Drop),
+        rule(20, "drop-truncated", vec![], vec![6], "dpi.truncated", RuleAction::Drop),
         rule(
             30,
             "drop-port53-non-dns",
@@ -298,14 +267,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
             "http.host == 'blocked.local'",
             RuleAction::Drop,
         ),
-        rule(
-            70,
-            "drop-admin-port",
-            vec![PortRange::single(2222)],
-            vec![6],
-            "",
-            RuleAction::Drop,
-        ),
+        rule(70, "drop-admin-port", vec![PortRange::single(2222)], vec![6], "", RuleAction::Drop),
     ];
 
     // 1. Bad-checksum TLS decoy targeting evil.com must be rejected before DPI.
@@ -335,35 +297,13 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
     // 3. Oversized post-quantum-style TLS ClientHello (>1800B) split across two TCP segments.
     let pq_ch = build_tls_client_hello("sub.evil.com", 1900, false);
     assert!(pq_ch.len() > 1900);
-    let pq_seg1 = build_eth_ipv4_tcp(
-        [10, 0, 0, 2].into(),
-        [1, 2, 3, 4].into(),
-        50003,
-        443,
-        100,
-        0x10,
-        &pq_ch[..900],
-        false,
-    );
-    let pq_seg2 = build_eth_ipv4_tcp(
-        [10, 0, 0, 2].into(),
-        [1, 2, 3, 4].into(),
-        50003,
-        443,
-        1000,
-        0x18,
-        &pq_ch[900..],
-        false,
-    );
+    let pq_seg1 =
+        build_eth_ipv4_tcp([10, 0, 0, 2].into(), [1, 2, 3, 4].into(), 50003, 443, 100, 0x10, &pq_ch[..900], false);
+    let pq_seg2 =
+        build_eth_ipv4_tcp([10, 0, 0, 2].into(), [1, 2, 3, 4].into(), 50003, 443, 1000, 0x18, &pq_ch[900..], false);
 
     // 4. Port-53 non-DNS encrypted tunnel packet -> DROP.
-    let port53_fet = build_eth_ipv4_udp(
-        [10, 0, 0, 3].into(),
-        [8, 8, 8, 8].into(),
-        51000,
-        53,
-        &pseudo_random(180),
-    );
+    let port53_fet = build_eth_ipv4_udp([10, 0, 0, 3].into(), [8, 8, 8, 8].into(), 51000, 53, &pseudo_random(180));
 
     // 5. Normal DNS query + response -> populates DnsCache; subsequent mismatched SNI -> DROP.
     let dns_q = build_eth_ipv4_udp(
@@ -395,26 +335,10 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
     let ov_ch = build_tls_client_hello("safe.example.com", 0, false);
     let mut ov_conflict = ov_ch[10..40].to_vec();
     ov_conflict[4] ^= 0xff;
-    let ov_seg1 = build_eth_ipv4_tcp(
-        [10, 0, 0, 5].into(),
-        [1, 1, 1, 1].into(),
-        53000,
-        443,
-        1,
-        0x10,
-        &ov_ch[..24],
-        false,
-    );
-    let ov_seg2 = build_eth_ipv4_tcp(
-        [10, 0, 0, 5].into(),
-        [1, 1, 1, 1].into(),
-        53000,
-        443,
-        11,
-        0x18,
-        &ov_conflict,
-        false,
-    );
+    let ov_seg1 =
+        build_eth_ipv4_tcp([10, 0, 0, 5].into(), [1, 1, 1, 1].into(), 53000, 443, 1, 0x10, &ov_ch[..24], false);
+    let ov_seg2 =
+        build_eth_ipv4_tcp([10, 0, 0, 5].into(), [1, 1, 1, 1].into(), 53000, 443, 11, 0x18, &ov_conflict, false);
 
     // 7. HTTP/1.1 blocked Host -> DROP.
     let http_req = build_eth_ipv4_tcp(
@@ -447,41 +371,20 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
     for (idx, chunk) in huge_ch.chunks(1400).enumerate() {
         packets.push((
             8_000_000_000 + (idx as u64) * 1_000,
-            build_eth_ipv4_tcp(
-                [10, 0, 0, 7].into(),
-                [1, 2, 3, 5].into(),
-                55000,
-                443,
-                seq,
-                0x10,
-                chunk,
-                false,
-            ),
+            build_eth_ipv4_tcp([10, 0, 0, 7].into(), [1, 2, 3, 5].into(), 55000, 443, seq, 0x10, chunk, false),
         ));
         seq = seq.wrapping_add(chunk.len() as u32);
     }
     // 9. Pure L3/L4 blocked port 2222 -> DROP with zero DPI facts requested.
     packets.push((
         9_000_000_000,
-        build_eth_ipv4_tcp(
-            [10, 0, 0, 8].into(),
-            [1, 2, 3, 6].into(),
-            56000,
-            2222,
-            1,
-            0x18,
-            b"hello",
-            false,
-        ),
+        build_eth_ipv4_tcp([10, 0, 0, 8].into(), [1, 2, 3, 6].into(), 56000, 2222, 1, 0x18, b"hello", false),
     ));
 
     let report = replay(&rules, &packets);
     assert_eq!(report.dropped_bad_csum, 1);
     assert_eq!(report.dns_cache_inserts, 1);
-    assert!(
-        report.pending_segments >= 2,
-        "first PQ and overlap TLS segments should wait for continuation"
-    );
+    assert!(report.pending_segments >= 2, "first PQ and overlap TLS segments should wait for continuation");
 
     let by_port = |port: u16| {
         report
@@ -526,21 +429,11 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
     let d_l4 = by_port(56000);
     assert_eq!(d_l4.action, RuleAction::Drop);
     assert_eq!(d_l4.matched_rule_index, Some(6));
-    assert!(
-        d_l4.facts_requested.is_empty(),
-        "pure L3/L4 rule must skip all DPI"
-    );
+    assert!(d_l4.facts_requested.is_empty(), "pure L3/L4 rule must skip all DPI");
 }
 
 #[test]
 fn invalid_policy_triggers_compile_nack() {
-    let bad = vec![rule(
-        1,
-        "bad",
-        vec![PortRange::single(443)],
-        vec![6],
-        "tls.sni > 123",
-        RuleAction::Drop,
-    )];
+    let bad = vec![rule(1, "bad", vec![PortRange::single(443)], vec![6], "tls.sni > 123", RuleAction::Drop)];
     assert!(PolicyCompiler::compile(&bad, RuleAction::Allow).is_err());
 }

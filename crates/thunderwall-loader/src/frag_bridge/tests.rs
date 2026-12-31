@@ -19,12 +19,7 @@ fn build_tcp_segment_v4(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8>
     tcp[12] = 0x50;
     tcp[13] = 0x18; // PSH+ACK
     tcp[TCP_MIN_HDR_LEN..].copy_from_slice(payload);
-    let pseudo = ipv4_pseudo_sum(
-        src,
-        dst,
-        IpProto::TCP.raw(),
-        u32::try_from(tcp.len()).expect("tcp len fits u32"),
-    );
+    let pseudo = ipv4_pseudo_sum(src, dst, IpProto::TCP.raw(), u32::try_from(tcp.len()).expect("tcp len fits u32"));
     let csum = ones_complement_checksum(pseudo, &tcp);
     tcp[16..18].copy_from_slice(&csum.to_be_bytes());
     tcp
@@ -55,12 +50,7 @@ fn push_eth_hdr(buf: &mut Vec<u8>, vlan_id: Option<u16>, ethertype: u16) {
 }
 
 fn build_ipv4_frame(
-    vlan_id: Option<u16>,
-    ident: u16,
-    frag_offset_bytes: u16,
-    more_fragments: bool,
-    ip_proto: u8,
-    payload: &[u8],
+    vlan_id: Option<u16>, ident: u16, frag_offset_bytes: u16, more_fragments: bool, ip_proto: u8, payload: &[u8],
 ) -> Vec<u8> {
     let mut frame = Vec::new();
     push_eth_hdr(&mut frame, vlan_id, EtherType::IPV4.raw());
@@ -83,27 +73,16 @@ fn build_ipv4_frame(
 }
 
 fn build_ipv6_frame(
-    vlan_id: Option<u16>,
-    next_header: u8,
-    frag_hdr: Option<(u8, u16, bool, u32)>,
-    payload: &[u8],
+    vlan_id: Option<u16>, next_header: u8, frag_hdr: Option<(u8, u16, bool, u32)>, payload: &[u8],
 ) -> Vec<u8> {
     let mut frame = Vec::new();
     push_eth_hdr(&mut frame, vlan_id, EtherType::IPV6.raw());
-    let ext_len = if frag_hdr.is_some() {
-        IPV6_FRAG_HDR_LEN
-    } else {
-        0
-    };
+    let ext_len = if frag_hdr.is_some() { IPV6_FRAG_HDR_LEN } else { 0 };
     let ip_payload_len = u16::try_from(ext_len + payload.len()).expect("fits u16");
     let mut hdr = [0u8; IPV6_HDR_LEN];
     hdr[0] = 0x60;
     hdr[4..6].copy_from_slice(&ip_payload_len.to_be_bytes());
-    hdr[6] = if frag_hdr.is_some() {
-        IpProto::FRAGMENT.raw()
-    } else {
-        next_header
-    };
+    hdr[6] = if frag_hdr.is_some() { IpProto::FRAGMENT.raw() } else { next_header };
     hdr[7] = 64;
     hdr[8..24].copy_from_slice(&SRC_V6.octets());
     hdr[24..40].copy_from_slice(&DST_V6.octets());
@@ -128,17 +107,11 @@ fn non_fragmented_ipv4_and_ipv6_return_not_fragment() {
     let mut bridge = FragBridge::new();
     let tcp4 = build_tcp_segment_v4(SRC_V4, DST_V4, b"hello");
     let v4 = build_ipv4_frame(None, 0x1234, 0, false, IpProto::TCP.raw(), &tcp4);
-    assert_eq!(
-        bridge.process_frame(&v4, at_ms(1)),
-        FragBridgeResult::NotFragment
-    );
+    assert_eq!(bridge.process_frame(&v4, at_ms(1)), FragBridgeResult::NotFragment);
 
     let tcp6 = build_tcp_segment_v6(SRC_V6, DST_V6, b"hello");
     let v6 = build_ipv6_frame(None, IpProto::TCP.raw(), None, &tcp6);
-    assert_eq!(
-        bridge.process_frame(&v6, at_ms(2)),
-        FragBridgeResult::NotFragment
-    );
+    assert_eq!(bridge.process_frame(&v6, at_ms(2)), FragBridgeResult::NotFragment);
 }
 
 #[test]
@@ -149,10 +122,7 @@ fn out_of_order_ipv4_fragments_reassemble_with_valid_checksum_and_zero_flags() {
     let frag1 = build_ipv4_frame(None, 0x4242, 0, true, IpProto::TCP.raw(), &tcp[..24]);
     let frag2 = build_ipv4_frame(None, 0x4242, 24, false, IpProto::TCP.raw(), &tcp[24..]);
 
-    assert_eq!(
-        bridge.process_frame(&frag2, at_ms(10)),
-        FragBridgeResult::Pending
-    );
+    assert_eq!(bridge.process_frame(&frag2, at_ms(10)), FragBridgeResult::Pending);
     assert_eq!(bridge.active_datagrams(), 1);
 
     let res = bridge.process_frame(&frag1, at_ms(12));
@@ -182,32 +152,17 @@ fn ipv6_fragments_with_32bit_ident_reassemble_cleanly() {
     let payload = b"thunderwall-ipv6-32bit-ident!!";
     let tcp = build_tcp_segment_v6(SRC_V6, DST_V6, payload);
     let ident = 0xDEAD_BEEFu32;
-    let frag1 = build_ipv6_frame(
-        None,
-        IpProto::TCP.raw(),
-        Some((IpProto::TCP.raw(), 0, true, ident)),
-        &tcp[..24],
-    );
-    let frag2 = build_ipv6_frame(
-        None,
-        IpProto::TCP.raw(),
-        Some((IpProto::TCP.raw(), 24, false, ident)),
-        &tcp[24..],
-    );
+    let frag1 = build_ipv6_frame(None, IpProto::TCP.raw(), Some((IpProto::TCP.raw(), 0, true, ident)), &tcp[..24]);
+    let frag2 = build_ipv6_frame(None, IpProto::TCP.raw(), Some((IpProto::TCP.raw(), 24, false, ident)), &tcp[24..]);
 
-    assert_eq!(
-        bridge.process_frame(&frag1, at_ms(20)),
-        FragBridgeResult::Pending
-    );
+    assert_eq!(bridge.process_frame(&frag1, at_ms(20)), FragBridgeResult::Pending);
     let res = bridge.process_frame(&frag2, at_ms(21));
     let FragBridgeResult::Reassembled { len } = res else {
         panic!("expected Reassembled, got {res:?}");
     };
     assert_eq!(len, ETH_HDR_LEN + IPV6_HDR_LEN + tcp.len());
 
-    let ParsedFrame::Ip(parsed) =
-        parse_frame(&bridge.out_frame()[..len]).expect("parse rebuilt IPv6 frame")
-    else {
+    let ParsedFrame::Ip(parsed) = parse_frame(&bridge.out_frame()[..len]).expect("parse rebuilt IPv6 frame") else {
         panic!("expected IP frame");
     };
     assert_eq!(parsed.ip_version(), IpVersion::V6);
@@ -224,14 +179,8 @@ fn conflicting_one_byte_ipv4_overlap_returns_drop_overlap() {
     bad_payload[7] = 0xBB; // conflicts at byte offset 15 inside [8..16)
     let frag2 = build_ipv4_frame(None, 0x7777, 8, false, IpProto::TCP.raw(), &bad_payload);
 
-    assert_eq!(
-        bridge.process_frame(&frag1, at_ms(30)),
-        FragBridgeResult::Pending
-    );
-    assert_eq!(
-        bridge.process_frame(&frag2, at_ms(31)),
-        FragBridgeResult::Dropped(FragDropReason::Overlap)
-    );
+    assert_eq!(bridge.process_frame(&frag1, at_ms(30)), FragBridgeResult::Pending);
+    assert_eq!(bridge.process_frame(&frag2, at_ms(31)), FragBridgeResult::Dropped(FragDropReason::Overlap));
     assert_eq!(bridge.active_datagrams(), 0);
 }
 
@@ -241,22 +190,13 @@ fn timeout_over_50ms_returns_drop_timeout_and_frees_slot() {
     let frag1 = build_ipv4_frame(None, 0x8888, 0, true, IpProto::TCP.raw(), &[0x11; 16]);
     let frag2 = build_ipv4_frame(None, 0x8888, 16, false, IpProto::TCP.raw(), &[0x22; 16]);
 
-    assert_eq!(
-        bridge.process_frame(&frag1, at_ms(100)),
-        FragBridgeResult::Pending
-    );
+    assert_eq!(bridge.process_frame(&frag1, at_ms(100)), FragBridgeResult::Pending);
     assert_eq!(bridge.active_datagrams(), 1);
-    assert_eq!(
-        bridge.process_frame(&frag2, at_ms(151)),
-        FragBridgeResult::Dropped(FragDropReason::Timeout)
-    );
+    assert_eq!(bridge.process_frame(&frag2, at_ms(151)), FragBridgeResult::Dropped(FragDropReason::Timeout));
     assert_eq!(bridge.active_datagrams(), 0);
 
     // Also confirm periodic reaping clears an idle slot after >50 ms.
-    assert_eq!(
-        bridge.process_frame(&frag1, at_ms(200)),
-        FragBridgeResult::Pending
-    );
+    assert_eq!(bridge.process_frame(&frag1, at_ms(200)), FragBridgeResult::Pending);
     assert_eq!(bridge.reap_expired(at_ms(250)), 0);
     assert_eq!(bridge.reap_expired(at_ms(251)), 1);
     assert_eq!(bridge.active_datagrams(), 0);
@@ -270,17 +210,11 @@ fn vlan_tagged_ipv4_fragments_preserve_vlan_header() {
     let frag1 = build_ipv4_frame(Some(42), 0x9999, 0, true, IpProto::TCP.raw(), &tcp[..24]);
     let frag2 = build_ipv4_frame(Some(42), 0x9999, 24, false, IpProto::TCP.raw(), &tcp[24..]);
 
-    assert_eq!(
-        bridge.process_frame(&frag1, at_ms(40)),
-        FragBridgeResult::Pending
-    );
+    assert_eq!(bridge.process_frame(&frag1, at_ms(40)), FragBridgeResult::Pending);
     let FragBridgeResult::Reassembled { len } = bridge.process_frame(&frag2, at_ms(41)) else {
         panic!("expected Reassembled");
     };
-    assert_eq!(
-        len,
-        ETH_HDR_LEN + VLAN_HDR_LEN + IPV4_MIN_HDR_LEN + tcp.len()
-    );
+    assert_eq!(len, ETH_HDR_LEN + VLAN_HDR_LEN + IPV4_MIN_HDR_LEN + tcp.len());
 
     let out = &bridge.out_frame()[..len];
     assert_eq!(&out[12..18], &frag1[12..18]);
@@ -294,9 +228,7 @@ fn vlan_tagged_ipv4_fragments_preserve_vlan_header() {
 }
 
 fn build_pattern(len: usize) -> Vec<u8> {
-    (0..len)
-        .map(|i| (i.wrapping_mul(37) & 0xFF) as u8)
-        .collect()
+    (0..len).map(|i| (i.wrapping_mul(37) & 0xFF) as u8).collect()
 }
 
 #[test]
@@ -304,10 +236,7 @@ fn fragment_egress_frame_emits_under_mtu_frames_unchanged() {
     let tcp4 = build_tcp_segment_v4(SRC_V4, DST_V4, b"small-v4");
     let v4 = build_ipv4_frame(None, 0x1111, 0, false, IpProto::TCP.raw(), &tcp4);
     let mut out4 = Vec::new();
-    assert_eq!(
-        fragment_egress_frame(&v4, L3Mtu::DEFAULT_ETHERNET, 0, |f| out4.push(f.to_vec())),
-        Ok(1)
-    );
+    assert_eq!(fragment_egress_frame(&v4, L3Mtu::DEFAULT_ETHERNET, 0, |f| out4.push(f.to_vec())), Ok(1));
     assert_eq!(out4, vec![v4]);
 
     let tcp6 = build_tcp_segment_v6(SRC_V6, DST_V6, b"small-v6");
@@ -346,8 +275,7 @@ fn fragment_egress_ipv4_roundtrips_oversize_untagged_and_vlan() {
         let mut completed = None;
         for (idx, frag) in frags.iter().enumerate() {
             assert!(frag.len() <= l3_off + usize::from(L3Mtu::DEFAULT_ETHERNET.get()));
-            let hdr: [u8; IPV4_MIN_HDR_LEN] =
-                frag[l3_off..l3_off + IPV4_MIN_HDR_LEN].try_into().unwrap();
+            let hdr: [u8; IPV4_MIN_HDR_LEN] = frag[l3_off..l3_off + IPV4_MIN_HDR_LEN].try_into().unwrap();
             assert_eq!(ipv4_header_checksum(&hdr), 0);
             let res = reasm.process_frame(frag, at_ms(idx as u64 + 1));
             if idx + 1 < frags.len() {
@@ -389,11 +317,8 @@ fn fragment_egress_ipv6_roundtrips_oversize_untagged_and_vlan_preserving_id() {
             assert!(frag.len() <= l3_off + usize::from(L3Mtu::DEFAULT_ETHERNET.get()));
             assert_eq!(frag[l3_off + 6], IpProto::FRAGMENT.raw());
             assert_eq!(frag[l3_off + IPV6_HDR_LEN], IpProto::TCP.raw());
-            let frag_id = u32::from_be_bytes(
-                frag[l3_off + IPV6_HDR_LEN + 4..l3_off + IPV6_HDR_LEN + 8]
-                    .try_into()
-                    .unwrap(),
-            );
+            let frag_id =
+                u32::from_be_bytes(frag[l3_off + IPV6_HDR_LEN + 4..l3_off + IPV6_HDR_LEN + 8].try_into().unwrap());
             assert_eq!(frag_id, ident);
             let res = reasm.process_frame(frag, at_ms(idx as u64 + 1));
             if idx + 1 < frags.len() {
@@ -422,20 +347,11 @@ fn fragment_egress_frame_rejects_invalid_inputs_and_excess_fragments() {
         fragment_egress_frame(&v4, L3Mtu::new(L3Mtu::MIN).unwrap(), 0, |_| {}),
         Err(FragDropReason::TooManyFrags)
     );
-    assert_eq!(
-        fragment_egress_frame(&v4, L3Mtu::new(150).unwrap(), 0, |_| {}),
-        Ok(16)
-    );
-    assert_eq!(
-        fragment_egress_frame(&v4, L3Mtu::new(120).unwrap(), 0, |_| {}),
-        Err(FragDropReason::TooManyFrags)
-    );
+    assert_eq!(fragment_egress_frame(&v4, L3Mtu::new(150).unwrap(), 0, |_| {}), Ok(16));
+    assert_eq!(fragment_egress_frame(&v4, L3Mtu::new(120).unwrap(), 0, |_| {}), Err(FragDropReason::TooManyFrags));
     let tcp4_big = build_tcp_segment_v4(SRC_V4, DST_V4, &build_pattern(2500));
     let v4_big = build_ipv4_frame(None, 0x1011, 0, false, IpProto::TCP.raw(), &tcp4_big);
-    assert_eq!(
-        fragment_egress_frame(&v4_big, L3Mtu::new(2040).unwrap(), 0, |_| {}),
-        Err(FragDropReason::MtuTooLarge)
-    );
+    assert_eq!(fragment_egress_frame(&v4_big, L3Mtu::new(2040).unwrap(), 0, |_| {}), Err(FragDropReason::MtuTooLarge));
     let mut malformed_v4 = v4.clone();
     malformed_v4[ETH_HDR_LEN + 2..ETH_HDR_LEN + 4].copy_from_slice(&0xFFFFu16.to_be_bytes());
     assert_eq!(
@@ -445,10 +361,7 @@ fn fragment_egress_frame_rejects_invalid_inputs_and_excess_fragments() {
 
     let tcp6 = build_tcp_segment_v6(SRC_V6, DST_V6, &build_pattern(2000));
     let v6 = build_ipv6_frame(None, IpProto::TCP.raw(), None, &tcp6);
-    assert_eq!(
-        fragment_egress_frame(&v6, L3Mtu::new(150).unwrap(), 1, |_| {}),
-        Err(FragDropReason::TooManyFrags)
-    );
+    assert_eq!(fragment_egress_frame(&v6, L3Mtu::new(150).unwrap(), 1, |_| {}), Err(FragDropReason::TooManyFrags));
 
     let mut arp = vec![0u8; 1600];
     arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
@@ -456,8 +369,5 @@ fn fragment_egress_frame_rejects_invalid_inputs_and_excess_fragments() {
         fragment_egress_frame(&arp, L3Mtu::DEFAULT_ETHERNET, 0, |_| {}),
         Err(FragDropReason::UnsupportedEthertype)
     );
-    assert_eq!(
-        fragment_egress_frame(&[0u8; 10], L3Mtu::DEFAULT_ETHERNET, 0, |_| {}),
-        Err(FragDropReason::Malformed)
-    );
+    assert_eq!(fragment_egress_frame(&[0u8; 10], L3Mtu::DEFAULT_ETHERNET, 0, |_| {}), Err(FragDropReason::Malformed));
 }

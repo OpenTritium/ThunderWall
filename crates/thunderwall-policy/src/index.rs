@@ -33,15 +33,10 @@ impl CidrIndex {
                 IpCidr::V4(v4) => {
                     let prefix_len = v4.prefix_len();
                     let key = v4.network();
-                    let map = if let Some((_, map)) = self
-                        .v4_groups
-                        .iter_mut()
-                        .find(|(len, _)| *len == prefix_len)
-                    {
+                    let map = if let Some((_, map)) = self.v4_groups.iter_mut().find(|(len, _)| *len == prefix_len) {
                         map
                     } else {
-                        self.v4_groups
-                            .push((prefix_len, HashMap::with_hasher(RandomState::default())));
+                        self.v4_groups.push((prefix_len, HashMap::with_hasher(RandomState::default())));
                         &mut self.v4_groups.last_mut().expect("just pushed").1
                     };
                     map.entry(key).or_default().set(rule_idx);
@@ -49,15 +44,10 @@ impl CidrIndex {
                 IpCidr::V6(v6) => {
                     let prefix_len = v6.prefix_len();
                     let key = v6.network();
-                    let map = if let Some((_, map)) = self
-                        .v6_groups
-                        .iter_mut()
-                        .find(|(len, _)| *len == prefix_len)
-                    {
+                    let map = if let Some((_, map)) = self.v6_groups.iter_mut().find(|(len, _)| *len == prefix_len) {
                         map
                     } else {
-                        self.v6_groups
-                            .push((prefix_len, HashMap::with_hasher(RandomState::default())));
+                        self.v6_groups.push((prefix_len, HashMap::with_hasher(RandomState::default())));
                         &mut self.v6_groups.last_mut().expect("just pushed").1
                     };
                     map.entry(key).or_default().set(rule_idx);
@@ -146,11 +136,7 @@ impl BitVectorIndex {
     /// Rules with multiple values in a dimension are placed in every matching bucket
     /// (OR within a dimension, AND across dimensions) so zero candidates are ever dropped.
     pub fn insert(
-        &mut self,
-        rule_idx: usize,
-        src_cidrs: &[IpCidr],
-        dst_cidrs: &[IpCidr],
-        ip_protos: &[u8],
+        &mut self, rule_idx: usize, src_cidrs: &[IpCidr], dst_cidrs: &[IpCidr], ip_protos: &[u8],
         dst_ports: &[PortRange],
     ) {
         if ip_protos.is_empty() {
@@ -177,10 +163,7 @@ impl BitVectorIndex {
                 if range.is_any() {
                     self.port_any.set(rule_idx);
                 } else if range.start() == range.end() {
-                    self.port_exact
-                        .entry(range.start())
-                        .or_default()
-                        .set(rule_idx);
+                    self.port_exact.entry(range.start()).or_default().set(rule_idx);
                 } else if let Some(&idx) = self.port_range_lookup.get(&range) {
                     self.port_ranges[idx].1.set(rule_idx);
                 } else {
@@ -239,9 +222,7 @@ impl BitVectorIndex {
         }
         // All earlier ranges ended before this port, even when ranges overlap.
         // An unfinalized index or a short table has an empty prefix, so skip none.
-        let first = self
-            .port_prefix_ends
-            .partition_point(|&end| end < meta.dst_port);
+        let first = self.port_prefix_ends.partition_point(|&end| end < meta.dst_port);
         for &(range, ref range_mask) in &self.port_ranges[first..] {
             if self.port_ranges_sorted && range.start() > meta.dst_port {
                 break;

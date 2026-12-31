@@ -31,15 +31,11 @@ impl Scope {
                 | ControlMethod::GetEngineStatus
                 | ControlMethod::StreamFlowEvents,
             )
-            | (Self::ReadOnly, ControlMethod::GetEngineStatus | ControlMethod::StreamFlowEvents) => {
-                true
-            }
+            | (Self::ReadOnly, ControlMethod::GetEngineStatus | ControlMethod::StreamFlowEvents) => true,
             (Self::Intel, ControlMethod::ApplyRuleSet)
             | (
                 Self::ReadOnly,
-                ControlMethod::ApplyRuleSet
-                | ControlMethod::PatchDataSet
-                | ControlMethod::UpsertFlowOverride,
+                ControlMethod::ApplyRuleSet | ControlMethod::PatchDataSet | ControlMethod::UpsertFlowOverride,
             ) => false,
         }
     }
@@ -201,10 +197,7 @@ pub struct TokenEntry {
 impl TokenEntry {
     /// Creates a token entry from a pre-validated [`BearerSecret`].
     pub fn from_secret(token: BearerSecret, scope: Scope) -> Self {
-        Self {
-            token: token.0,
-            scope,
-        }
+        Self { token: token.0, scope }
     }
 
     /// Attempts to validate the configured token string as a [`BearerSecret`].
@@ -219,10 +212,7 @@ impl TokenEntry {
 
 impl fmt::Debug for TokenEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TokenEntry")
-            .field("token", &"[REDACTED]")
-            .field("scope", &self.scope)
-            .finish()
+        f.debug_struct("TokenEntry").field("token", &"[REDACTED]").field("scope", &self.scope).finish()
     }
 }
 
@@ -235,9 +225,7 @@ pub struct TokenAuthorizer {
 impl TokenAuthorizer {
     /// Builds an authorizer from the given token entries.
     pub fn new(entries: impl IntoIterator<Item = TokenEntry>) -> Self {
-        Self {
-            entries: entries.into_iter().collect(),
-        }
+        Self { entries: entries.into_iter().collect() }
     }
 
     /// Parses an `Authorization` header (`Bearer <token>`), authenticates the token,
@@ -253,11 +241,7 @@ impl TokenAuthorizer {
     /// [`AuthError::MalformedHeader`] when the header does not match `Bearer <token>`,
     /// [`AuthError::InvalidToken`] when no configured token matches, or
     /// [`AuthError::InsufficientScope`] when the matched scope cannot invoke `method`.
-    pub fn authorize_bearer(
-        &self,
-        header_value: Option<&str>,
-        method: ControlMethod,
-    ) -> Result<Scope, AuthError> {
+    pub fn authorize_bearer(&self, header_value: Option<&str>, method: ControlMethod) -> Result<Scope, AuthError> {
         let token = parse_bearer_header(header_value)?;
         let token_bytes = token.as_bytes();
 
@@ -269,9 +253,7 @@ impl TokenAuthorizer {
             if constant_time_eq(entry.token.as_bytes(), token_bytes) {
                 matched_scope = match matched_scope {
                     None => Some(entry.scope),
-                    Some(prev) if entry.scope.privilege_rank() < prev.privilege_rank() => {
-                        Some(entry.scope)
-                    }
+                    Some(prev) if entry.scope.privilege_rank() < prev.privilege_rank() => Some(entry.scope),
                     Some(prev) => Some(prev),
                 };
             }
@@ -318,18 +300,9 @@ mod tests {
 
     fn sample_authorizer() -> TokenAuthorizer {
         TokenAuthorizer::new([
-            TokenEntry {
-                token: "tok-admin-secret-999".to_string(),
-                scope: Scope::Admin,
-            },
-            TokenEntry {
-                token: "tok-intel-secret-888".to_string(),
-                scope: Scope::Intel,
-            },
-            TokenEntry {
-                token: "tok-readonly-secret-777".to_string(),
-                scope: Scope::ReadOnly,
-            },
+            TokenEntry { token: "tok-admin-secret-999".to_string(), scope: Scope::Admin },
+            TokenEntry { token: "tok-intel-secret-888".to_string(), scope: Scope::Intel },
+            TokenEntry { token: "tok-readonly-secret-777".to_string(), scope: Scope::ReadOnly },
         ])
     }
 
@@ -337,30 +310,14 @@ mod tests {
     fn scope_matrix_enforces_all_15_role_method_combinations() {
         let auth = sample_authorizer();
         let cases: [(Scope, &str, [bool; 5]); 3] = [
-            (
-                Scope::Admin,
-                "Bearer tok-admin-secret-999",
-                [true, true, true, true, true],
-            ),
-            (
-                Scope::Intel,
-                "Bearer tok-intel-secret-888",
-                [false, true, true, true, true],
-            ),
-            (
-                Scope::ReadOnly,
-                "Bearer tok-readonly-secret-777",
-                [false, false, false, true, true],
-            ),
+            (Scope::Admin, "Bearer tok-admin-secret-999", [true, true, true, true, true]),
+            (Scope::Intel, "Bearer tok-intel-secret-888", [false, true, true, true, true]),
+            (Scope::ReadOnly, "Bearer tok-readonly-secret-777", [false, false, false, true, true]),
         ];
 
         for (scope, header, expected_allowed) in cases {
             for (method, allowed) in ALL_METHODS.into_iter().zip(expected_allowed) {
-                assert_eq!(
-                    scope.allows(method),
-                    allowed,
-                    "Scope::allows mismatch for {scope} on {method}"
-                );
+                assert_eq!(scope.allows(method), allowed, "Scope::allows mismatch for {scope} on {method}");
                 let result = auth.authorize_bearer(Some(header), method);
                 if allowed {
                     assert_eq!(result, Ok(scope), "expected Ok for {scope} on {method}");
@@ -380,16 +337,10 @@ mod tests {
         let auth = sample_authorizer();
 
         assert_eq!(
-            auth.authorize_bearer(
-                Some("Bearer tok-admin-secret-999"),
-                ControlMethod::ApplyRuleSet
-            ),
+            auth.authorize_bearer(Some("Bearer tok-admin-secret-999"), ControlMethod::ApplyRuleSet),
             Ok(Scope::Admin)
         );
-        assert_eq!(
-            auth.authorize_bearer(None, ControlMethod::GetEngineStatus),
-            Err(AuthError::MissingToken)
-        );
+        assert_eq!(auth.authorize_bearer(None, ControlMethod::GetEngineStatus), Err(AuthError::MissingToken));
 
         let malformed = [
             "",
@@ -423,18 +374,9 @@ mod tests {
     #[test]
     fn empty_configured_token_never_authenticates_and_duplicates_fail_closed() {
         let auth = TokenAuthorizer::new([
-            TokenEntry {
-                token: String::new(),
-                scope: Scope::Admin,
-            },
-            TokenEntry {
-                token: "shared-tok".to_string(),
-                scope: Scope::Admin,
-            },
-            TokenEntry {
-                token: "shared-tok".to_string(),
-                scope: Scope::ReadOnly,
-            },
+            TokenEntry { token: String::new(), scope: Scope::Admin },
+            TokenEntry { token: "shared-tok".to_string(), scope: Scope::Admin },
+            TokenEntry { token: "shared-tok".to_string(), scope: Scope::ReadOnly },
         ]);
 
         assert_eq!(
@@ -447,10 +389,7 @@ mod tests {
         );
         assert_eq!(
             auth.authorize_bearer(Some("Bearer shared-tok"), ControlMethod::ApplyRuleSet),
-            Err(AuthError::InsufficientScope {
-                scope: Scope::ReadOnly,
-                method: ControlMethod::ApplyRuleSet,
-            })
+            Err(AuthError::InsufficientScope { scope: Scope::ReadOnly, method: ControlMethod::ApplyRuleSet })
         );
     }
 
@@ -468,15 +407,7 @@ mod tests {
         assert_eq!(secret, same);
         assert_ne!(secret, diff);
 
-        for invalid in [
-            "",
-            " leading",
-            "trailing ",
-            "with space",
-            "with\ttab",
-            "with\nnewline",
-            "non\u{00a0}ascii",
-        ] {
+        for invalid in ["", " leading", "trailing ", "with space", "with\ttab", "with\nnewline", "non\u{00a0}ascii"] {
             assert_eq!(
                 BearerSecret::try_new(invalid),
                 Err(AuthError::MalformedHeader),
@@ -487,20 +418,14 @@ mod tests {
         let entry = TokenEntry::from_secret(secret.clone(), Scope::Intel);
         assert_eq!(entry.scope, Scope::Intel);
         assert_eq!(entry.secret(), Ok(secret));
-        let empty = TokenEntry {
-            token: String::new(),
-            scope: Scope::ReadOnly,
-        };
+        let empty = TokenEntry { token: String::new(), scope: Scope::ReadOnly };
         assert_eq!(empty.secret(), Err(AuthError::MalformedHeader));
     }
 
     #[test]
     fn token_entry_and_authorizer_debug_redact_secret_bytes() {
         let secret = "super-sensitive-bearer-value-42";
-        let entry = TokenEntry {
-            token: secret.to_string(),
-            scope: Scope::Intel,
-        };
+        let entry = TokenEntry { token: secret.to_string(), scope: Scope::Intel };
         let entry_dbg = format!("{entry:?}");
         assert!(!entry_dbg.contains(secret));
         assert!(entry_dbg.contains("[REDACTED]"));
@@ -530,22 +455,13 @@ mod tests {
 
     #[test]
     fn control_method_paths_match_engine_proto() {
-        assert_eq!(
-            ControlMethod::ApplyRuleSet.rpc_path(),
-            "/thunderwall.engine.v1.FirewallControl/ApplyRuleSet"
-        );
-        assert_eq!(
-            ControlMethod::PatchDataSet.rpc_path(),
-            "/thunderwall.engine.v1.FirewallControl/PatchDataSet"
-        );
+        assert_eq!(ControlMethod::ApplyRuleSet.rpc_path(), "/thunderwall.engine.v1.FirewallControl/ApplyRuleSet");
+        assert_eq!(ControlMethod::PatchDataSet.rpc_path(), "/thunderwall.engine.v1.FirewallControl/PatchDataSet");
         assert_eq!(
             ControlMethod::UpsertFlowOverride.rpc_path(),
             "/thunderwall.engine.v1.FirewallControl/UpsertFlowOverride"
         );
-        assert_eq!(
-            ControlMethod::GetEngineStatus.rpc_path(),
-            "/thunderwall.engine.v1.FirewallControl/GetEngineStatus"
-        );
+        assert_eq!(ControlMethod::GetEngineStatus.rpc_path(), "/thunderwall.engine.v1.FirewallControl/GetEngineStatus");
         assert_eq!(
             ControlMethod::StreamFlowEvents.rpc_path(),
             "/thunderwall.engine.v1.FirewallTelemetry/StreamFlowEvents"

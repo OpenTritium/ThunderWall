@@ -5,9 +5,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
-use thunderwall_engine::{
-    FlowOffload, InspectionPipeline, InspectionSnapshot, PacketOutcome, PipelineConfig,
-};
+use thunderwall_engine::{FlowOffload, InspectionPipeline, InspectionSnapshot, PacketOutcome, PipelineConfig};
 use thunderwall_io::afxdp_linux::pin_current_thread;
 #[cfg(feature = "rpc")]
 use thunderwall_policy::{RuleAction, RuleMode};
@@ -24,21 +22,14 @@ const FLOW_REAP_MAX_STEPS: usize = 32;
 const STAGE2_REAP_MAX_STEPS: usize = 320;
 
 fn pipeline_config(eager_tls_fingerprints: bool, eager_fet_telemetry: bool) -> PipelineConfig {
-    PipelineConfig {
-        eager_tls_fingerprints,
-        eager_fet_telemetry,
-        ..PipelineConfig::default()
-    }
+    PipelineConfig { eager_tls_fingerprints, eager_fet_telemetry, ..PipelineConfig::default() }
 }
 
 pub fn init_worker_pipeline(
-    common: &CommonWorkerConfig,
-    initial: InspectionSnapshot,
-    pin_err_prefix: &str,
+    common: &CommonWorkerConfig, initial: InspectionSnapshot, pin_err_prefix: &str,
 ) -> Result<InspectionPipeline, String> {
     if let Some(cpu_id) = common.cpu_id {
-        pin_current_thread(cpu_id)
-            .map_err(|e| format!("{pin_err_prefix} {}: {e}", common.worker_id))?;
+        pin_current_thread(cpu_id).map_err(|e| format!("{pin_err_prefix} {}: {e}", common.worker_id))?;
         println!("CPU_PIN worker={} cpu={cpu_id}", common.worker_id);
         let _ = std::io::stdout().flush();
     }
@@ -62,11 +53,7 @@ pub fn init_worker_pipeline(
     Ok(pipeline)
 }
 
-pub fn reap_worker_pipeline(
-    pipeline: &mut InspectionPipeline,
-    last_reap: &mut Instant,
-    now_sec: u32,
-) {
+pub fn reap_worker_pipeline(pipeline: &mut InspectionPipeline, last_reap: &mut Instant, now_sec: u32) {
     if last_reap.elapsed() >= FLOW_REAP_INTERVAL {
         let _ = pipeline.reap_expired_flows(now_sec, FLOW_TIMEOUT_SEC, FLOW_REAP_MAX_STEPS);
         let _ = pipeline.reap_stale_stage2(now_sec, STAGE2_REAP_MAX_STEPS);
@@ -75,8 +62,7 @@ pub fn reap_worker_pipeline(
 }
 
 pub fn emit_verdict_if_enabled(
-    pipeline: &InspectionPipeline,
-    outcome: &PacketOutcome,
+    pipeline: &InspectionPipeline, outcome: &PacketOutcome,
     #[cfg(feature = "rpc")] telemetry_ring: Option<&DualTelemetryRing>,
 ) {
     #[cfg(feature = "rpc")]
@@ -94,8 +80,7 @@ pub fn emit_verdict_if_enabled(
 }
 
 pub fn emit_allow_verdict_if_enabled(
-    pipeline: &InspectionPipeline,
-    off: &FlowOffload,
+    pipeline: &InspectionPipeline, off: &FlowOffload,
     #[cfg(feature = "rpc")] telemetry_ring: Option<&DualTelemetryRing>,
 ) {
     #[cfg(feature = "rpc")]

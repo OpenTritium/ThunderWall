@@ -9,12 +9,9 @@ pub mod support;
 use std::net::Ipv4Addr;
 use support::internet_checksum;
 use thunderwall_common::PortRange;
-use thunderwall_engine::{
-    FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport,
-};
+use thunderwall_engine::{FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{
-    LiveDataSetKind, LiveDataSetStore, PolicyCompiler, PolicySnapshot, RuleAction, RuleMode,
-    RuleSpec,
+    LiveDataSetKind, LiveDataSetStore, PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec,
 };
 
 const DEFAULT_SEEDS: [u64; 8] = [
@@ -61,13 +58,7 @@ impl SplitMix64 {
 }
 
 fn build_tcp_frame(
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
-    ports: (u16, u16),
-    seq: u32,
-    ack: u32,
-    flags: u8,
-    payload: &[u8],
+    src: Ipv4Addr, dst: Ipv4Addr, ports: (u16, u16), seq: u32, ack: u32, flags: u8, payload: &[u8],
 ) -> Vec<u8> {
     let (sp, dp) = ports;
     let ip_len = 20 + 20 + payload.len();
@@ -137,11 +128,7 @@ fn build_udp_frame(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, payload: &[u8
     pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
     pseudo.extend_from_slice(&udp);
     let udp_csum = internet_checksum(&pseudo);
-    udp[6..8].copy_from_slice(&if udp_csum == 0 {
-        0xffffu16.to_be_bytes()
-    } else {
-        udp_csum.to_be_bytes()
-    });
+    udp[6..8].copy_from_slice(&if udp_csum == 0 { 0xffffu16.to_be_bytes() } else { udp_csum.to_be_bytes() });
     f.extend_from_slice(&udp);
     f
 }
@@ -170,12 +157,7 @@ fn client_hello_record(sni: &str) -> Vec<u8> {
     body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
     body.extend_from_slice(&exts);
 
-    let mut hs = vec![
-        1,
-        0,
-        ((body.len() >> 8) & 0xff) as u8,
-        (body.len() & 0xff) as u8,
-    ];
+    let mut hs = vec![1, 0, ((body.len() >> 8) & 0xff) as u8, (body.len() & 0xff) as u8];
     hs.extend_from_slice(&body);
 
     let mut rec = vec![22, 0x03, 0x01];
@@ -223,14 +205,7 @@ fn dns_response_bytes(txid: u16, qname: &str, ip: Ipv4Addr) -> Vec<u8> {
     b
 }
 
-fn rule(
-    priority: u32,
-    id: &str,
-    proto: u8,
-    port: Option<u16>,
-    cel: &str,
-    action: RuleAction,
-) -> RuleSpec {
+fn rule(priority: u32, id: &str, proto: u8, port: Option<u16>, cel: &str, action: RuleAction) -> RuleSpec {
     RuleSpec {
         priority,
         id: id.to_owned(),
@@ -249,30 +224,9 @@ fn rule(
 fn dst_policies() -> [PolicySnapshot; 3] {
     let p0 = PolicyCompiler::compile(
         &[
-            rule(
-                10,
-                "deny-sni",
-                6,
-                Some(443),
-                r#"tls.sni == "blocked.example""#,
-                RuleAction::Drop,
-            ),
-            rule(
-                20,
-                "deny-ds",
-                6,
-                Some(443),
-                r#"tls.sni.inDataSet("c2")"#,
-                RuleAction::Drop,
-            ),
-            rule(
-                30,
-                "deny-http",
-                6,
-                Some(80),
-                r#"http.host == "evil.example""#,
-                RuleAction::Drop,
-            ),
+            rule(10, "deny-sni", 6, Some(443), r#"tls.sni == "blocked.example""#, RuleAction::Drop),
+            rule(20, "deny-ds", 6, Some(443), r#"tls.sni.inDataSet("c2")"#, RuleAction::Drop),
+            rule(30, "deny-http", 6, Some(80), r#"http.host == "evil.example""#, RuleAction::Drop),
             rule(40, "deny-ssh", 6, None, "ssh.present", RuleAction::Drop),
         ],
         RuleAction::Allow,
@@ -280,52 +234,17 @@ fn dst_policies() -> [PolicySnapshot; 3] {
     .expect("p0");
     let p1 = PolicyCompiler::compile(
         &[
-            rule(
-                10,
-                "deny-ja4t",
-                6,
-                Some(443),
-                "tcp.ja4t == '64240__0_0'",
-                RuleAction::Drop,
-            ),
-            rule(
-                20,
-                "allow-tls",
-                6,
-                Some(443),
-                r#"tls.sni == "allowed.example""#,
-                RuleAction::Allow,
-            ),
+            rule(10, "deny-ja4t", 6, Some(443), "tcp.ja4t == '64240__0_0'", RuleAction::Drop),
+            rule(20, "allow-tls", 6, Some(443), r#"tls.sni == "allowed.example""#, RuleAction::Allow),
         ],
         RuleAction::Drop,
     )
     .expect("p1");
     let p2 = PolicyCompiler::compile(
         &[
-            rule(
-                10,
-                "deny-sni",
-                6,
-                Some(443),
-                r#"tls.sni == "blocked.example""#,
-                RuleAction::Drop,
-            ),
-            rule(
-                20,
-                "deny-ds",
-                6,
-                Some(443),
-                r#"tls.sni.inDataSet("c2")"#,
-                RuleAction::Drop,
-            ),
-            rule(
-                30,
-                "deny-dns",
-                17,
-                Some(53),
-                r#"dns.qname == "bad.test""#,
-                RuleAction::Drop,
-            ),
+            rule(10, "deny-sni", 6, Some(443), r#"tls.sni == "blocked.example""#, RuleAction::Drop),
+            rule(20, "deny-ds", 6, Some(443), r#"tls.sni.inDataSet("c2")"#, RuleAction::Drop),
+            rule(30, "deny-dns", 17, Some(53), r#"dns.qname == "bad.test""#, RuleAction::Drop),
         ],
         RuleAction::Allow,
     )
@@ -338,10 +257,7 @@ fn active_seeds() -> Vec<u64> {
         let trimmed = raw.trim();
         let parsed = trimmed
             .strip_prefix("0x")
-            .map_or_else(
-                || trimmed.parse::<u64>(),
-                |hex| u64::from_str_radix(hex, 16),
-            )
+            .map_or_else(|| trimmed.parse::<u64>(), |hex| u64::from_str_radix(hex, 16))
             .expect("valid TW_DST_SEED");
         vec![parsed]
     } else {
@@ -382,12 +298,7 @@ fn assert_slab_invariants(p: &InspectionPipeline, cfg: &PipelineConfig, seed: u6
 }
 
 fn inject_tls_chaos(
-    rng: &mut SplitMix64,
-    p: &mut InspectionPipeline,
-    client: Ipv4Addr,
-    server: Ipv4Addr,
-    sport: u16,
-    now_sec: u32,
+    rng: &mut SplitMix64, p: &mut InspectionPipeline, client: Ipv4Addr, server: Ipv4Addr, sport: u16, now_sec: u32,
     report: &mut PipelineReport,
 ) {
     let sni = match rng.range(3) {
@@ -412,39 +323,18 @@ fn inject_tls_chaos(
             let fo = build_tcp_frame(client, server, (sport, 443), seq, 1, 0x18, &overlap);
             let _ = p.inspect_frame(&fo, now_sec, report);
         } else {
-            let f2 = build_tcp_frame(
-                client,
-                server,
-                (sport, 443),
-                seq + first.len() as u32,
-                1,
-                0x18,
-                second,
-            );
+            let f2 = build_tcp_frame(client, server, (sport, 443), seq + first.len() as u32, 1, 0x18, second);
             let _ = p.inspect_frame(&f2, now_sec, report);
         }
     }
     if rng.range(2) == 0 {
-        let ack = build_tcp_frame(
-            server,
-            client,
-            (443, sport),
-            10,
-            seq + rec.len() as u32,
-            0x10,
-            &[],
-        );
+        let ack = build_tcp_frame(server, client, (443, sport), 10, seq + rec.len() as u32, 0x10, &[]);
         let _ = p.inspect_frame(&ack, now_sec, report);
     }
 }
 
 fn inject_normalization_decoy(
-    rng: &mut SplitMix64,
-    p: &mut InspectionPipeline,
-    client: Ipv4Addr,
-    server: Ipv4Addr,
-    sport: u16,
-    now_sec: u32,
+    rng: &mut SplitMix64, p: &mut InspectionPipeline, client: Ipv4Addr, server: Ipv4Addr, sport: u16, now_sec: u32,
     report: &mut PipelineReport,
 ) {
     // Inject invalid flags or TTL=1 desync decoys; strict normalization must drop
@@ -452,15 +342,7 @@ fn inject_normalization_decoy(
     let decoy = if rng.range(2) == 0 {
         build_tcp_frame(client, server, (sport, 443), 1, 0, 0x03, &[])
     } else {
-        let mut f = build_tcp_frame(
-            client,
-            server,
-            (sport, 443),
-            1,
-            1,
-            0x18,
-            &client_hello_record("allowed.example"),
-        );
+        let mut f = build_tcp_frame(client, server, (sport, 443), 1, 1, 0x18, &client_hello_record("allowed.example"));
         f[14 + 8] = 1;
         f[14 + 10] = 0;
         f[14 + 11] = 0;
@@ -473,10 +355,7 @@ fn inject_normalization_decoy(
 }
 
 fn inject_chaos_event(
-    rng: &mut SplitMix64,
-    p: &mut InspectionPipeline,
-    policies: &[PolicySnapshot; 3],
-    now_sec: &mut u32,
+    rng: &mut SplitMix64, p: &mut InspectionPipeline, policies: &[PolicySnapshot; 3], now_sec: &mut u32,
     report: &mut PipelineReport,
 ) {
     let client = Ipv4Addr::new(10, 0, 0, 1 + (rng.range(6) as u8));
@@ -491,15 +370,7 @@ fn inject_chaos_event(
             let f1 = build_tcp_frame(client, server, (sport, 2222), 1, 1, 0x18, &banner[..cut]);
             let _ = p.inspect_frame(&f1, *now_sec, report);
             if cut < banner.len() {
-                let f2 = build_tcp_frame(
-                    client,
-                    server,
-                    (sport, 2222),
-                    1 + cut as u32,
-                    1,
-                    0x18,
-                    &banner[cut..],
-                );
+                let f2 = build_tcp_frame(client, server, (sport, 2222), 1 + cut as u32, 1, 0x18, &banner[cut..]);
                 let _ = p.inspect_frame(&f2, *now_sec, report);
             }
         }
@@ -514,20 +385,11 @@ fn inject_chaos_event(
         }
         5 => {
             let txid = rng.next_u64() as u16;
-            let name = if rng.range(2) == 0 {
-                "good.test"
-            } else {
-                "bad.test"
-            };
+            let name = if rng.range(2) == 0 { "good.test" } else { "bad.test" };
             let q = build_udp_frame(client, server, sport, 53, &dns_query_bytes(txid, name));
             let _ = p.inspect_frame(&q, *now_sec, report);
-            let r = build_udp_frame(
-                server,
-                client,
-                53,
-                sport,
-                &dns_response_bytes(txid, name, [198, 51, 100, 9].into()),
-            );
+            let r =
+                build_udp_frame(server, client, 53, sport, &dns_response_bytes(txid, name, [198, 51, 100, 9].into()));
             let _ = p.inspect_frame(&r, *now_sec, report);
         }
         6 => {
@@ -541,24 +403,15 @@ fn inject_chaos_event(
         }
         7 => {
             p.install_snapshot(
-                p.snapshot()
-                    .with_policy(policies[rng.range(policies.len())].clone()),
+                p.snapshot().with_policy(policies[rng.range(policies.len())].clone()),
                 FlowInvalidation::PendingAllows,
             );
         }
         8 => {
             let mut ds = LiveDataSetStore::new();
-            let list = if rng.range(2) == 0 {
-                vec!["c2.evil.test".to_owned()]
-            } else {
-                vec!["other.test".to_owned()]
-            };
-            ds.apply_patch("c2", LiveDataSetKind::Domain, &list, &[], true)
-                .expect("patch dataset");
-            p.install_snapshot(
-                p.snapshot().with_datasets(ds),
-                FlowInvalidation::PendingAllows,
-            );
+            let list = if rng.range(2) == 0 { vec!["c2.evil.test".to_owned()] } else { vec!["other.test".to_owned()] };
+            ds.apply_patch("c2", LiveDataSetKind::Domain, &list, &[], true).expect("patch dataset");
+            p.install_snapshot(p.snapshot().with_datasets(ds), FlowInvalidation::PendingAllows);
         }
         9 => inject_normalization_decoy(rng, p, client, server, sport, *now_sec, report),
         _ => {
@@ -602,38 +455,19 @@ fn dst_chaos_invariants_under_slab_pressure_hot_swaps_and_reaping() {
         // Advance past all idle and pending-DNS TTLs and drain completely.
         now_sec = now_sec.saturating_add(1_000);
         for _ in 0..128 {
-            if p.reap_expired_flows(now_sec, 10, 64) == 0
-                && p.active_flows() == 0
-                && p.pending_dns_len() == 0
-            {
+            if p.reap_expired_flows(now_sec, 10, 64) == 0 && p.active_flows() == 0 && p.pending_dns_len() == 0 {
                 break;
             }
         }
-        assert_eq!(
-            p.active_flows(),
-            0,
-            "SEED=0x{seed:016x}: leaked FlowSlab entries after drain"
-        );
-        assert_eq!(
-            p.active_stage2_slots(),
-            0,
-            "SEED=0x{seed:016x}: leaked Stage2Slab entries after drain"
-        );
+        assert_eq!(p.active_flows(), 0, "SEED=0x{seed:016x}: leaked FlowSlab entries after drain");
+        assert_eq!(p.active_stage2_slots(), 0, "SEED=0x{seed:016x}: leaked Stage2Slab entries after drain");
         assert_eq!(
             p.free_stage2_slots(),
             cfg.stage2_capacity,
             "SEED=0x{seed:016x}: Stage2 free count mismatch after drain"
         );
-        assert_eq!(
-            p.free_reasm_pages(),
-            cfg.reasm_pages,
-            "SEED=0x{seed:016x}: leaked ReasmSlab pages after drain"
-        );
-        assert_eq!(
-            p.pending_dns_len(),
-            0,
-            "SEED=0x{seed:016x}: leaked PendingDnsTable entries after drain"
-        );
+        assert_eq!(p.free_reasm_pages(), cfg.reasm_pages, "SEED=0x{seed:016x}: leaked ReasmSlab pages after drain");
+        assert_eq!(p.pending_dns_len(), 0, "SEED=0x{seed:016x}: leaked PendingDnsTable entries after drain");
     }
 }
 
@@ -672,10 +506,7 @@ fn split_payload_random(rng: &mut SplitMix64, payload: &[u8]) -> Vec<(u32, Vec<u
 }
 
 fn check_differential_case(
-    rng: &mut SplitMix64,
-    policy: &PolicySnapshot,
-    cfg: &PipelineConfig,
-    iter: usize,
+    rng: &mut SplitMix64, policy: &PolicySnapshot, cfg: &PipelineConfig, iter: usize,
     scenario: &(u16, Vec<u8>, bool, bool),
 ) {
     let client = Ipv4Addr::new(10, 0, 0, 10);
@@ -685,21 +516,10 @@ fn check_differential_case(
 
     let mut ref_p = InspectionPipeline::new(policy.clone(), cfg);
     let mut ref_rep = PipelineReport::default();
-    let ref_out = ref_p.inspect_frame(
-        &build_tcp_frame(client, server, (sport, *dport), 1, 1, 0x18, payload),
-        100,
-        &mut ref_rep,
-    );
+    let ref_out =
+        ref_p.inspect_frame(&build_tcp_frame(client, server, (sport, *dport), 1, 1, 0x18, payload), 100, &mut ref_rep);
     let ref_ack = ref_p.inspect_frame(
-        &build_tcp_frame(
-            server,
-            client,
-            (*dport, sport),
-            10,
-            1 + payload.len() as u32,
-            0x10,
-            &[],
-        ),
+        &build_tcp_frame(server, client, (*dport, sport), 10, 1 + payload.len() as u32, 0x10, &[]),
         100,
         &mut ref_rep,
     );
@@ -708,11 +528,7 @@ fn check_differential_case(
     } else {
         assert_eq!(ref_out.verdict(), PacketVerdict::Forward, "iter={iter}");
         if *expect_allow_offload {
-            assert_eq!(
-                ref_ack.offload().map(|o| o.decision().action),
-                Some(RuleAction::Allow),
-                "iter={iter}"
-            );
+            assert_eq!(ref_ack.offload().map(|o| o.decision().action), Some(RuleAction::Allow), "iter={iter}");
         }
     }
 
@@ -727,49 +543,24 @@ fn check_differential_case(
             &mut test_rep,
         );
         saw_drop |= out.verdict() == PacketVerdict::Drop;
-        saw_allow_offload |= out
-            .offload()
-            .is_some_and(|o| o.decision().action == RuleAction::Allow);
+        saw_allow_offload |= out.offload().is_some_and(|o| o.decision().action == RuleAction::Allow);
     }
     let ack_out = test_p.inspect_frame(
-        &build_tcp_frame(
-            server,
-            client,
-            (*dport, sport),
-            10,
-            1 + payload.len() as u32,
-            0x10,
-            &[],
-        ),
+        &build_tcp_frame(server, client, (*dport, sport), 10, 1 + payload.len() as u32, 0x10, &[]),
         100,
         &mut test_rep,
     );
-    saw_allow_offload |= ack_out
-        .offload()
-        .is_some_and(|o| o.decision().action == RuleAction::Allow);
+    saw_allow_offload |= ack_out.offload().is_some_and(|o| o.decision().action == RuleAction::Allow);
 
-    assert_eq!(
-        saw_drop, *expect_drop,
-        "iter={iter} dport={dport}: differential drop mismatch"
-    );
+    assert_eq!(saw_drop, *expect_drop, "iter={iter} dport={dport}: differential drop mismatch");
     if *expect_drop {
-        assert!(
-            !saw_allow_offload,
-            "iter={iter} dport={dport}: dropped flow must never emit Allow offload"
-        );
+        assert!(!saw_allow_offload, "iter={iter} dport={dport}: dropped flow must never emit Allow offload");
     } else if *expect_allow_offload {
-        assert!(
-            saw_allow_offload,
-            "iter={iter} dport={dport}: expected Allow offload after reassembly + ACK"
-        );
+        assert!(saw_allow_offload, "iter={iter} dport={dport}: expected Allow offload after reassembly + ACK");
     }
     let _ = test_p.reap_expired_flows(2_000, 10, 64);
     assert_eq!(test_p.active_stage2_slots(), 0, "iter={iter}: Stage2 leak");
-    assert_eq!(
-        test_p.free_reasm_pages(),
-        cfg.reasm_pages,
-        "iter={iter}: Reasm leak"
-    );
+    assert_eq!(test_p.free_reasm_pages(), cfg.reasm_pages, "iter={iter}: Reasm leak");
 }
 
 #[test]
@@ -785,30 +576,14 @@ fn dst_differential_oracle_tcp_segmentation_and_reordering_equivalence() {
     let scenarios: [(u16, Vec<u8>, bool, bool); 5] = [
         (443, client_hello_record("blocked.example"), true, false),
         (443, client_hello_record("allowed.example"), false, true),
-        (
-            80,
-            b"GET /x HTTP/1.1\r\nHost: evil.example\r\n\r\n".to_vec(),
-            true,
-            false,
-        ),
-        (
-            80,
-            b"GET /ok HTTP/1.1\r\nHost: safe.example\r\n\r\n".to_vec(),
-            false,
-            false,
-        ),
+        (80, b"GET /x HTTP/1.1\r\nHost: evil.example\r\n\r\n".to_vec(), true, false),
+        (80, b"GET /ok HTTP/1.1\r\nHost: safe.example\r\n\r\n".to_vec(), false, false),
         (2222, b"SSH-2.0-OpenSSH_9.9\r\n".to_vec(), true, false),
     ];
 
     let mut rng = SplitMix64::new(0xda7a_0001_c0de_f00d);
     for iter in 0..128 {
-        check_differential_case(
-            &mut rng,
-            &policy,
-            &cfg,
-            iter,
-            &scenarios[iter % scenarios.len()],
-        );
+        check_differential_case(&mut rng, &policy, &cfg, iter, &scenarios[iter % scenarios.len()]);
     }
 }
 
@@ -831,29 +606,13 @@ fn split_ssh_banner_one_byte_prefix_is_dropped() {
         let mut rep = PipelineReport::default();
         let sport = 52_000 + idx as u16;
         let first = build_tcp_frame(client, server, (sport, 2222), 1, 1, 0x18, &banner[..cut]);
-        let second = build_tcp_frame(
-            client,
-            server,
-            (sport, 2222),
-            1 + cut as u32,
-            1,
-            0x18,
-            &banner[cut..],
-        );
+        let second = build_tcp_frame(client, server, (sport, 2222), 1 + cut as u32, 1, 0x18, &banner[cut..]);
         let out1 = p.inspect_frame(&first, 100, &mut rep);
         assert_eq!(out1.verdict(), PacketVerdict::Forward, "cut={cut}");
         let out2 = p.inspect_frame(&second, 100, &mut rep);
         assert_eq!(out2.verdict(), PacketVerdict::Drop, "cut={cut}");
-        assert_eq!(
-            out2.offload().map(|o| o.decision().action),
-            Some(RuleAction::Drop),
-            "cut={cut}"
-        );
+        assert_eq!(out2.offload().map(|o| o.decision().action), Some(RuleAction::Drop), "cut={cut}");
         assert_eq!(p.active_stage2_slots(), 0, "cut={cut}: Stage2 leak");
-        assert_eq!(
-            p.free_reasm_pages(),
-            cfg.reasm_pages,
-            "cut={cut}: Reasm leak"
-        );
+        assert_eq!(p.free_reasm_pages(), cfg.reasm_pages, "cut={cut}: Reasm leak");
     }
 }

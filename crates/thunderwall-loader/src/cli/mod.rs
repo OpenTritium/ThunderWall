@@ -84,16 +84,9 @@ pub struct XdpConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NfqTopology {
     /// Single-host local `INPUT`/`OUTPUT` protection.
-    Host {
-        iface: Option<NonLoopbackIface>,
-        mgmt_tcp_ports: Vec<NonZeroU16>,
-        allow_host_default_drop: bool,
-    },
+    Host { iface: Option<NonLoopbackIface>, mgmt_tcp_ports: Vec<NonZeroU16>, allow_host_default_drop: bool },
     /// Single-interface one-arm `FORWARD` side-router.
-    SideRouter {
-        iface: NonLoopbackIface,
-        snat_ipv4: bool,
-    },
+    SideRouter { iface: NonLoopbackIface, snat_ipv4: bool },
 }
 
 impl NfqTopology {
@@ -152,9 +145,7 @@ pub fn parse_deploy_mode(raw: &str) -> Result<DeployMode, String> {
         "span" => Ok(DeployMode::Span),
         "host" => Ok(DeployMode::Host),
         "side-router" => Ok(DeployMode::SideRouter),
-        other => Err(format!(
-            "invalid --mode: {other} (expected inline, span, host, or side-router)"
-        )),
+        other => Err(format!("invalid --mode: {other} (expected inline, span, host, or side-router)")),
     }
 }
 
@@ -187,11 +178,7 @@ pub struct Config {
 }
 
 #[derive(Parser, Debug)]
-#[command(
-    name = "thunderwall-loader",
-    version,
-    about = "ThunderWall data-plane loader daemon"
-)]
+#[command(name = "thunderwall-loader", version, about = "ThunderWall data-plane loader daemon")]
 struct RawCli {
     #[command(flatten)]
     core: RawCoreArgs,
@@ -207,36 +194,27 @@ impl RawCli {
     fn into_config(self) -> Result<Config, String> {
         let core = self.core;
         let mode = resolve_mode_config(&core)?;
-        let cpus_list = core
-            .cpus_raw
-            .as_deref()
-            .map(|s| parse_cpu_list(s).map_err(|e| format!("bad --cpus: {e}")))
-            .transpose()?;
+        let cpus_list =
+            core.cpus_raw.as_deref().map(|s| parse_cpu_list(s).map_err(|e| format!("bad --cpus: {e}"))).transpose()?;
         let cpus = parse_cpu_assignment(core.single_cpu, cpus_list, core.queues)?;
         #[cfg(feature = "rpc")]
         let rpc = self.rpc.build()?;
         #[cfg(feature = "rpc")]
         if core.watch_dir.is_some() && rpc.as_ref().is_some_and(|r| r.reverse.is_some()) {
-            return Err(
-                "--watch-dir and --reverse-connect are mutually exclusive (single source of truth for policy)"
-                    .to_owned(),
-            );
+            return Err("--watch-dir and --reverse-connect are mutually exclusive (single source of truth for policy)"
+                .to_owned());
         }
         #[cfg(feature = "wasm-aot")]
         let wasm_plugins = self
             .wasm
             .plugin_raws
             .iter()
-            .map(|raw| {
-                wasm_bridge::parse_wasm_plugin_arg(raw, self.wasm.fuel, self.wasm.max_memory)
-            })
+            .map(|raw| wasm_bridge::parse_wasm_plugin_arg(raw, self.wasm.fuel, self.wasm.max_memory))
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Config {
             mode,
-            pin_dir: core
-                .pin_dir
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_PIN_DIR)),
+            pin_dir: core.pin_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_PIN_DIR)),
             fail_mode: core.fail_mode,
             default_action: core.default_action,
             queues: core.queues,
@@ -354,8 +332,7 @@ struct RawWasmArgs {
 }
 
 fn parse_nonzero_port(raw: &str) -> Result<NonZeroU16, String> {
-    raw.parse::<NonZeroU16>()
-        .map_err(|_| format!("bad --allow-mgmt-port '{raw}': must be in 1..=65535"))
+    raw.parse::<NonZeroU16>().map_err(|_| format!("bad --allow-mgmt-port '{raw}': must be in 1..=65535"))
 }
 
 fn parse_deny_cidr(raw: &str) -> Result<IpCidr, String> {
@@ -371,9 +348,7 @@ fn parse_fail_mode(raw: &str) -> Result<FailMode, String> {
 }
 
 fn parse_queues(raw: &str) -> Result<QueueCount, String> {
-    let queues = raw
-        .parse::<u32>()
-        .map_err(|e| format!("bad --queues: {e}"))?;
+    let queues = raw.parse::<u32>().map_err(|e| format!("bad --queues: {e}"))?;
     QueueCount::new(queues)
 }
 
@@ -398,16 +373,12 @@ pub fn parse_default_action(raw: &str) -> Result<RuleAction, String> {
         "allow" => Ok(RuleAction::Allow),
         "drop" => Ok(RuleAction::Drop),
         "shadow" => Ok(RuleAction::ShadowLog),
-        other => Err(format!(
-            "invalid --default-action: {other} (expected allow, drop, or shadow)"
-        )),
+        other => Err(format!("invalid --default-action: {other} (expected allow, drop, or shadow)")),
     }
 }
 
 fn parse_cpu_assignment(
-    single_cpu: Option<usize>,
-    cpus_list: Option<Vec<usize>>,
-    queues: QueueCount,
+    single_cpu: Option<usize>, cpus_list: Option<Vec<usize>>, queues: QueueCount,
 ) -> Result<Option<Vec<usize>>, String> {
     let cpus = match (single_cpu, cpus_list) {
         (Some(_), Some(_)) => return Err("--cpu and --cpus are mutually exclusive".to_owned()),
@@ -418,10 +389,7 @@ fn parse_cpu_assignment(
     if let Some(list) = &cpus
         && list.len() < queues.get() as usize
     {
-        return Err(format!(
-            "--cpus supplies {} CPUs but --queues requires at least {queues}",
-            list.len()
-        ));
+        return Err(format!("--cpus supplies {} CPUs but --queues requires at least {queues}", list.len()));
     }
     Ok(cpus)
 }
@@ -438,21 +406,15 @@ fn resolve_xdp_config(mode: DeployMode, core: &RawCoreArgs) -> Result<ModeConfig
         || core.allow_host_default_drop
     {
         return Err(format!(
-            "--iface/--nfq-base/--nft-table/--manage-nft/--keep-nft-on-exit/--print-nft/--no-snat/--allow-mgmt-port/--allow-host-default-drop require --mode host or --mode side-router (got {})",
+            "--iface/--nfq-base/--nft-table/--manage-nft/--keep-nft-on-exit/--print-nft/\
+             --no-snat/--allow-mgmt-port/--allow-host-default-drop \
+             require --mode host or --mode side-router (got {})",
             mode.as_str()
         ));
     }
     let bpf_obj = core.bpf_obj.clone().ok_or("required: --bpf-obj <path>")?;
-    let iface_a = IfaceName::parse(
-        core.iface_a
-            .as_deref()
-            .ok_or("required: --iface-a <name>")?,
-    )?;
-    let iface_b = IfaceName::parse(
-        core.iface_b
-            .as_deref()
-            .ok_or("required: --iface-b <name>")?,
-    )?;
+    let iface_a = IfaceName::parse(core.iface_a.as_deref().ok_or("required: --iface-a <name>")?)?;
+    let iface_b = IfaceName::parse(core.iface_b.as_deref().ok_or("required: --iface-b <name>")?)?;
     let deploy_mode = match mode {
         DeployMode::Inline => XdpDeployMode::Inline,
         DeployMode::Span => XdpDeployMode::PassiveSpan,
@@ -484,7 +446,8 @@ fn resolve_nfqueue_config(mode: DeployMode, core: &RawCoreArgs) -> Result<ModeCo
         || core.no_promisc
     {
         return Err(format!(
-            "--bpf-obj/--iface-a/--iface-b/--pin-dir/--xdp-mode/--allow-stp/--allow-lldp/--unpin-on-exit/--no-promisc cannot be used with --mode {}",
+            "--bpf-obj/--iface-a/--iface-b/--pin-dir/--xdp-mode/--allow-stp/\
+             --allow-lldp/--unpin-on-exit/--no-promisc cannot be used with --mode {}",
             mode.as_str()
         ));
     }
@@ -495,11 +458,7 @@ fn resolve_nfqueue_config(mode: DeployMode, core: &RawCoreArgs) -> Result<ModeCo
         ));
     }
     let nft_table = NftTableName::parse(core.nft_table.as_deref().unwrap_or(DEFAULT_NFT_TABLE))?;
-    let iface = core
-        .iface
-        .as_deref()
-        .map(NonLoopbackIface::parse)
-        .transpose()?;
+    let iface = core.iface.as_deref().map(NonLoopbackIface::parse).transpose()?;
     let queue_range = NfqueueRange::new(core.nfq_base.unwrap_or(0), core.queues)?;
 
     let topology = match mode {
@@ -508,9 +467,9 @@ fn resolve_nfqueue_config(mode: DeployMode, core: &RawCoreArgs) -> Result<ModeCo
                 return Err("--no-snat is only valid with --mode side-router".to_owned());
             }
             if core.default_action == RuleAction::Drop && !core.allow_host_default_drop {
-                return Err(
-                    "--mode host with --default-action drop risks host lockout; pass --allow-host-default-drop to confirm".to_owned(),
-                );
+                return Err("--mode host with --default-action drop risks host lockout; \
+                     pass --allow-host-default-drop to confirm"
+                    .to_owned());
             }
             NfqTopology::Host {
                 iface,
@@ -519,17 +478,13 @@ fn resolve_nfqueue_config(mode: DeployMode, core: &RawCoreArgs) -> Result<ModeCo
             }
         }
         DeployMode::SideRouter => {
-            let iface =
-                iface.ok_or_else(|| "--mode side-router requires --iface <name>".to_owned())?;
+            let iface = iface.ok_or_else(|| "--mode side-router requires --iface <name>".to_owned())?;
             if !core.allow_mgmt_ports.is_empty() || core.allow_host_default_drop {
                 return Err(
-                    "--allow-mgmt-port and --allow-host-default-drop are only valid with --mode host".to_owned(),
+                    "--allow-mgmt-port and --allow-host-default-drop are only valid with --mode host".to_owned()
                 );
             }
-            NfqTopology::SideRouter {
-                iface,
-                snat_ipv4: !core.no_snat,
-            }
+            NfqTopology::SideRouter { iface, snat_ipv4: !core.no_snat }
         }
         DeployMode::Inline | DeployMode::Span => unreachable!(),
     };
@@ -546,21 +501,14 @@ fn resolve_nfqueue_config(mode: DeployMode, core: &RawCoreArgs) -> Result<ModeCo
 fn resolve_mode_config(core: &RawCoreArgs) -> Result<ModeConfig, String> {
     let mode = match (core.mode, core.span_flag) {
         (Some(m), true) if m != DeployMode::Span => {
-            return Err(format!(
-                "--span cannot be combined with --mode {}",
-                m.as_str()
-            ));
+            return Err(format!("--span cannot be combined with --mode {}", m.as_str()));
         }
         (Some(m), _) => m,
         (None, true) => DeployMode::Span,
         (None, false) => DeployMode::Inline,
     };
 
-    if mode.is_nfqueue() {
-        resolve_nfqueue_config(mode, core)
-    } else {
-        resolve_xdp_config(mode, core)
-    }
+    if mode.is_nfqueue() { resolve_nfqueue_config(mode, core) } else { resolve_xdp_config(mode, core) }
 }
 
 /// Parses process command-line arguments from `std::env::args()`.
@@ -571,10 +519,7 @@ pub fn parse_args() -> Result<Config, String> {
     let raw = match RawCli::try_parse() {
         Ok(raw) => raw,
         Err(err) => {
-            if matches!(
-                err.kind(),
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            ) {
+            if matches!(err.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
                 err.exit();
             }
             return Err(err.to_string());

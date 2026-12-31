@@ -76,38 +76,16 @@ enum EvictNode {
     Not(u32),
     And(u32, u32),
     Or(u32, u32),
-    CmpMetaU64 {
-        field: FieldId,
-        op: CmpOp,
-        value: u64,
-    },
-    InMetaU64List {
-        field: FieldId,
-        range: Range<usize>,
-    },
-    CmpIp {
-        field: FieldId,
-        eq: bool,
-        addr: IpAddr,
-    },
-    InCidrList {
-        field: FieldId,
-        range: Range<usize>,
-    },
-    HashCmp {
-        eq: bool,
-        hash: TypedHash,
-    },
+    CmpMetaU64 { field: FieldId, op: CmpOp, value: u64 },
+    InMetaU64List { field: FieldId, range: Range<usize> },
+    CmpIp { field: FieldId, eq: bool, addr: IpAddr },
+    InCidrList { field: FieldId, range: Range<usize> },
+    HashCmp { eq: bool, hash: TypedHash },
     InSniHashList(Range<usize>),
     InEtld1HashList(Range<usize>),
     InJa4HashList(Range<usize>),
-    SniEndsWithEtld1 {
-        hash: Etld1Hash,
-    },
-    InDataSet {
-        field: FieldId,
-        set_id_range: Range<usize>,
-    },
+    SniEndsWithEtld1 { hash: Etld1Hash },
+    InDataSet { field: FieldId, set_id_range: Range<usize> },
 }
 
 /// Pre-compiled compact index of rules eligible for established-flow eviction checks.
@@ -139,15 +117,10 @@ const ALWAYS_TRUE_ROOT: u32 = u32::MAX - 1;
 
 /// Builds an [`EvictionIndex`] from priority-sorted compiled rules and their source arena.
 pub fn build_eviction_index(rules: &[CompiledRule], arena: &ExprArena) -> EvictionIndex {
-    let mut idx = EvictionIndex {
-        roots: vec![NO_ROOT; rules.len()],
-        ..EvictionIndex::default()
-    };
+    let mut idx = EvictionIndex { roots: vec![NO_ROOT; rules.len()], ..EvictionIndex::default() };
 
     for rule in rules {
-        if rule.mode != RuleMode::Enforce
-            || !matches!(rule.action, RuleAction::Drop | RuleAction::Allow)
-        {
+        if rule.mode != RuleMode::Enforce || !matches!(rule.action, RuleAction::Drop | RuleAction::Allow) {
             continue;
         }
 
@@ -312,56 +285,29 @@ impl EvictionIndex {
         match node {
             ExprNode::BoolLit(b) => EvictNode::Bool(*b),
             ExprNode::CmpU64 { field, op, value } if is_meta_u64_field(*field) => {
-                EvictNode::CmpMetaU64 {
-                    field: *field,
-                    op: *op,
-                    value: *value,
-                }
+                EvictNode::CmpMetaU64 { field: *field, op: *op, value: *value }
             }
             ExprNode::InU64List { field, range } if is_meta_u64_field(*field) => {
                 let start = self.u64_pool.len();
-                self.u64_pool
-                    .extend_from_slice(&arena.u64_pool[range.clone()]);
-                EvictNode::InMetaU64List {
-                    field: *field,
-                    range: start..self.u64_pool.len(),
-                }
+                self.u64_pool.extend_from_slice(&arena.u64_pool[range.clone()]);
+                EvictNode::InMetaU64List { field: *field, range: start..self.u64_pool.len() }
             }
-            ExprNode::CmpIp { field, eq, addr }
-                if matches!(field, FieldId::SrcIp | FieldId::DstIp) =>
-            {
-                EvictNode::CmpIp {
-                    field: *field,
-                    eq: *eq,
-                    addr: *addr,
-                }
+            ExprNode::CmpIp { field, eq, addr } if matches!(field, FieldId::SrcIp | FieldId::DstIp) => {
+                EvictNode::CmpIp { field: *field, eq: *eq, addr: *addr }
             }
-            ExprNode::InCidrList { field, range }
-                if matches!(field, FieldId::SrcIp | FieldId::DstIp) =>
-            {
+            ExprNode::InCidrList { field, range } if matches!(field, FieldId::SrcIp | FieldId::DstIp) => {
                 let start = self.cidr_pool.len();
-                self.cidr_pool
-                    .extend_from_slice(&arena.cidr_pool[range.clone()]);
-                EvictNode::InCidrList {
-                    field: *field,
-                    range: start..self.cidr_pool.len(),
-                }
+                self.cidr_pool.extend_from_slice(&arena.cidr_pool[range.clone()]);
+                EvictNode::InCidrList { field: *field, range: start..self.cidr_pool.len() }
             }
-            ExprNode::CmpStr {
-                field, op, range, ..
-            } => lower_cmp_str(*field, *op, &arena.str_pool[range.clone()]),
-            ExprNode::InStrList { field, range, .. } => {
-                self.lower_in_str_list(*field, range, arena)
-            }
-            ExprNode::InDataSet {
-                field, set_range, ..
-            } if matches!(field, FieldId::TlsSni | FieldId::TlsEtld1 | FieldId::TlsJa4) => {
+            ExprNode::CmpStr { field, op, range, .. } => lower_cmp_str(*field, *op, &arena.str_pool[range.clone()]),
+            ExprNode::InStrList { field, range, .. } => self.lower_in_str_list(*field, range, arena),
+            ExprNode::InDataSet { field, set_range, .. }
+                if matches!(field, FieldId::TlsSni | FieldId::TlsEtld1 | FieldId::TlsJa4) =>
+            {
                 let start = self.str_pool.len();
                 self.str_pool.push_str(&arena.str_pool[set_range.clone()]);
-                EvictNode::InDataSet {
-                    field: *field,
-                    set_id_range: start..self.str_pool.len(),
-                }
+                EvictNode::InDataSet { field: *field, set_id_range: start..self.str_pool.len() }
             }
             ExprNode::CmpIp { .. }
             | ExprNode::InCidrList { .. }
@@ -375,12 +321,7 @@ impl EvictionIndex {
         }
     }
 
-    fn lower_in_str_list(
-        &mut self,
-        field: FieldId,
-        range: &Range<usize>,
-        arena: &ExprArena,
-    ) -> EvictNode {
+    fn lower_in_str_list(&mut self, field: FieldId, range: &Range<usize>, arena: &ExprArena) -> EvictNode {
         match field {
             FieldId::TlsSni => {
                 let start = self.sni_hash_pool.len();
@@ -415,8 +356,7 @@ impl EvictionIndex {
                 for item_range in &arena.str_items[range.clone()] {
                     let raw = &arena.str_pool[item_range.clone()];
                     if !raw.is_empty() {
-                        self.ja4_hash_pool
-                            .push(Ja4Hash::from_ja4_bytes(raw.as_bytes()));
+                        self.ja4_hash_pool.push(Ja4Hash::from_ja4_bytes(raw.as_bytes()));
                     }
                 }
                 if self.ja4_hash_pool.len() == start {
@@ -437,10 +377,7 @@ impl EvictionIndex {
             CombineOr,
         }
 
-        let mut tasks = vec![Task::Visit {
-            idx: root,
-            want_true: true,
-        }];
+        let mut tasks = vec![Task::Visit { idx: root, want_true: true }];
         let mut results: Vec<bool> = Vec::new();
 
         while let Some(task) = tasks.pop() {
@@ -448,24 +385,15 @@ impl EvictionIndex {
                 Task::Visit { idx, want_true } => match &self.nodes[idx as usize] {
                     EvictNode::Bool(b) => results.push(if want_true { *b } else { !*b }),
                     EvictNode::Unknown => results.push(false),
-                    EvictNode::Not(child) => tasks.push(Task::Visit {
-                        idx: *child,
-                        want_true: !want_true,
-                    }),
+                    EvictNode::Not(child) => tasks.push(Task::Visit { idx: *child, want_true: !want_true }),
                     EvictNode::And(lhs, rhs) => {
                         if want_true {
                             tasks.push(Task::CombineAnd);
                         } else {
                             tasks.push(Task::CombineOr);
                         }
-                        tasks.push(Task::Visit {
-                            idx: *rhs,
-                            want_true,
-                        });
-                        tasks.push(Task::Visit {
-                            idx: *lhs,
-                            want_true,
-                        });
+                        tasks.push(Task::Visit { idx: *rhs, want_true });
+                        tasks.push(Task::Visit { idx: *lhs, want_true });
                     }
                     EvictNode::Or(lhs, rhs) => {
                         if want_true {
@@ -473,14 +401,8 @@ impl EvictionIndex {
                         } else {
                             tasks.push(Task::CombineAnd);
                         }
-                        tasks.push(Task::Visit {
-                            idx: *rhs,
-                            want_true,
-                        });
-                        tasks.push(Task::Visit {
-                            idx: *lhs,
-                            want_true,
-                        });
+                        tasks.push(Task::Visit { idx: *rhs, want_true });
+                        tasks.push(Task::Visit { idx: *lhs, want_true });
                     }
                     _ => results.push(true),
                 },
@@ -505,11 +427,7 @@ impl EvictionIndex {
     /// Every recorded requirement is mathematically necessary for the rule to yield
     /// `TriBool::True`, so filtering candidates by these hash buckets is 100% sound.
     fn collect_required_hashes(
-        &self,
-        root: u32,
-        sni_out: &mut Vec<DomainHash>,
-        etld1_out: &mut Vec<Etld1Hash>,
-        ja4_out: &mut Vec<Ja4Hash>,
+        &self, root: u32, sni_out: &mut Vec<DomainHash>, etld1_out: &mut Vec<Etld1Hash>, ja4_out: &mut Vec<Ja4Hash>,
     ) {
         let mut stack = vec![root];
         while let Some(idx) = stack.pop() {
@@ -575,12 +493,7 @@ impl EvictionIndex {
     }
 
     #[inline]
-    fn eval_root(
-        &self,
-        root: u32,
-        fp: &EstablishedFingerprint,
-        datasets: Option<&LiveDataSetStore>,
-    ) -> TriBool {
+    fn eval_root(&self, root: u32, fp: &EstablishedFingerprint, datasets: Option<&LiveDataSetStore>) -> TriBool {
         if root == ALWAYS_TRUE_ROOT {
             return TriBool::True;
         }
@@ -602,18 +515,11 @@ impl EvictionIndex {
     }
 
     #[inline]
-    fn eval_leaf(
-        &self,
-        node: &EvictNode,
-        fp: &EstablishedFingerprint,
-        datasets: Option<&LiveDataSetStore>,
-    ) -> TriBool {
+    fn eval_leaf(&self, node: &EvictNode, fp: &EstablishedFingerprint, datasets: Option<&LiveDataSetStore>) -> TriBool {
         match node {
             EvictNode::Bool(b) => from_bool(*b),
             EvictNode::Unknown => TriBool::Unknown,
-            EvictNode::CmpMetaU64 { field, op, value } => {
-                from_bool(op.eval_u64(read_meta_u64(*field, fp), *value))
-            }
+            EvictNode::CmpMetaU64 { field, op, value } => from_bool(op.eval_u64(read_meta_u64(*field, fp), *value)),
             EvictNode::InMetaU64List { field, range } => {
                 let actual = read_meta_u64(*field, fp);
                 from_bool(self.u64_pool[range.clone()].contains(&actual))
@@ -625,25 +531,15 @@ impl EvictionIndex {
             }
             EvictNode::InCidrList { field, range } => {
                 let ip = read_ip(*field, fp);
-                from_bool(
-                    self.cidr_pool[range.clone()]
-                        .iter()
-                        .any(|cidr| cidr.contains(ip)),
-                )
+                from_bool(self.cidr_pool[range.clone()].iter().any(|cidr| cidr.contains(ip)))
             }
             EvictNode::HashCmp { eq, hash } => {
                 let (is_zero, matched) = match hash {
                     TypedHash::Sni(expected) => (fp.sni_hash.is_zero(), fp.sni_hash == *expected),
-                    TypedHash::Etld1(expected) => {
-                        (fp.etld1_hash.is_zero(), fp.etld1_hash == *expected)
-                    }
+                    TypedHash::Etld1(expected) => (fp.etld1_hash.is_zero(), fp.etld1_hash == *expected),
                     TypedHash::Ja4(expected) => (fp.ja4_hash.is_zero(), fp.ja4_hash == *expected),
                 };
-                if is_zero {
-                    TriBool::Unknown
-                } else {
-                    from_bool(matched == *eq)
-                }
+                if is_zero { TriBool::Unknown } else { from_bool(matched == *eq) }
             }
             EvictNode::InSniHashList(range) => {
                 if fp.sni_hash.is_zero() {
@@ -675,20 +571,14 @@ impl EvictionIndex {
                     TriBool::False
                 }
             }
-            EvictNode::InDataSet {
-                field,
-                set_id_range,
-            } => self.eval_in_dataset(*field, set_id_range, fp, datasets),
+            EvictNode::InDataSet { field, set_id_range } => self.eval_in_dataset(*field, set_id_range, fp, datasets),
             EvictNode::Not(_) | EvictNode::And(_, _) | EvictNode::Or(_, _) => unreachable!(),
         }
     }
 
     #[inline]
     fn eval_in_dataset(
-        &self,
-        field: FieldId,
-        set_id_range: &Range<usize>,
-        fp: &EstablishedFingerprint,
+        &self, field: FieldId, set_id_range: &Range<usize>, fp: &EstablishedFingerprint,
         datasets: Option<&LiveDataSetStore>,
     ) -> TriBool {
         let Some(ds) = datasets else {
@@ -742,9 +632,7 @@ impl PolicySnapshot {
     /// supplied.
     #[inline]
     pub fn should_evict_established_with_datasets(
-        &self,
-        fp: &EstablishedFingerprint,
-        datasets: Option<&LiveDataSetStore>,
+        &self, fp: &EstablishedFingerprint, datasets: Option<&LiveDataSetStore>,
     ) -> Option<usize> {
         let eviction = self.eviction_index();
         if eviction.is_empty() {
@@ -785,10 +673,7 @@ impl PolicySnapshot {
 
 #[inline]
 const fn is_meta_u64_field(field: FieldId) -> bool {
-    matches!(
-        field,
-        FieldId::IpProto | FieldId::DstPort | FieldId::SrcPort | FieldId::VlanId
-    )
+    matches!(field, FieldId::IpProto | FieldId::DstPort | FieldId::SrcPort | FieldId::VlanId)
 }
 
 fn lower_cmp_str(field: FieldId, op: StrOp, raw: &str) -> EvictNode {
@@ -797,9 +682,7 @@ fn lower_cmp_str(field: FieldId, op: StrOp, raw: &str) -> EvictNode {
             if let Some(suffix) = raw.strip_prefix('.') {
                 let trimmed = suffix.trim_end_matches('.');
                 if is_registrable_etld1(trimmed) {
-                    return EvictNode::SniEndsWithEtld1 {
-                        hash: Etld1Hash::from_etld1(trimmed),
-                    };
+                    return EvictNode::SniEndsWithEtld1 { hash: Etld1Hash::from_etld1(trimmed) };
                 }
             }
             EvictNode::Unknown
@@ -809,29 +692,20 @@ fn lower_cmp_str(field: FieldId, op: StrOp, raw: &str) -> EvictNode {
             if trimmed.is_empty() {
                 return EvictNode::Unknown;
             }
-            EvictNode::HashCmp {
-                eq: op == StrOp::Eq,
-                hash: TypedHash::Sni(DomainHash::from_domain(trimmed)),
-            }
+            EvictNode::HashCmp { eq: op == StrOp::Eq, hash: TypedHash::Sni(DomainHash::from_domain(trimmed)) }
         }
         (FieldId::TlsEtld1, StrOp::Eq | StrOp::Ne) => {
             let trimmed = raw.trim_end_matches('.');
             if trimmed.is_empty() {
                 return EvictNode::Unknown;
             }
-            EvictNode::HashCmp {
-                eq: op == StrOp::Eq,
-                hash: TypedHash::Etld1(Etld1Hash::from_etld1(trimmed)),
-            }
+            EvictNode::HashCmp { eq: op == StrOp::Eq, hash: TypedHash::Etld1(Etld1Hash::from_etld1(trimmed)) }
         }
         (FieldId::TlsJa4, StrOp::Eq | StrOp::Ne) => {
             if raw.is_empty() {
                 return EvictNode::Unknown;
             }
-            EvictNode::HashCmp {
-                eq: op == StrOp::Eq,
-                hash: TypedHash::Ja4(Ja4Hash::from_ja4_bytes(raw.as_bytes())),
-            }
+            EvictNode::HashCmp { eq: op == StrOp::Eq, hash: TypedHash::Ja4(Ja4Hash::from_ja4_bytes(raw.as_bytes())) }
         }
         _ => EvictNode::Unknown,
     }

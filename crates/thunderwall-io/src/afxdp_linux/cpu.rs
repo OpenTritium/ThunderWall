@@ -5,17 +5,14 @@ use std::io;
 use std::mem::{size_of, zeroed};
 
 pub fn cpu_set_capacity() -> Result<usize, String> {
-    usize::try_from(libc::CPU_SETSIZE)
-        .map_err(|_| format!("invalid libc::CPU_SETSIZE ({})", libc::CPU_SETSIZE))
+    usize::try_from(libc::CPU_SETSIZE).map_err(|_| format!("invalid libc::CPU_SETSIZE ({})", libc::CPU_SETSIZE))
 }
 
 fn parse_cpu_id(raw: &str, max_cpus: usize) -> Result<usize, String> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("invalid CPU ID '{raw}'"));
     }
-    let cpu = raw
-        .parse::<usize>()
-        .map_err(|_| format!("CPU ID '{raw}' overflows usize"))?;
+    let cpu = raw.parse::<usize>().map_err(|_| format!("CPU ID '{raw}' overflows usize"))?;
     if cpu >= max_cpus {
         return Err(format!("CPU {cpu} exceeds CPU_SETSIZE ({max_cpus})"));
     }
@@ -100,10 +97,7 @@ pub fn current_thread_allowed_cpus() -> io::Result<Vec<usize>> {
 pub fn pin_current_thread(cpu: usize) -> io::Result<()> {
     let max_cpus = cpu_set_capacity().map_err(io::Error::other)?;
     if cpu >= max_cpus {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("CPU {cpu} exceeds CPU_SETSIZE ({max_cpus})"),
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("CPU {cpu} exceeds CPU_SETSIZE ({max_cpus})")));
     }
     // SAFETY: `libc::cpu_set_t` is plain-old-data and zero-initialization produces an empty set.
     let mut set: libc::cpu_set_t = unsafe { zeroed() };

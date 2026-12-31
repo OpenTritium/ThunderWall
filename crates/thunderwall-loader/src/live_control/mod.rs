@@ -27,10 +27,7 @@ pub use xdp::XdpBackend;
 /// Returns current wall-clock time in Unix epoch milliseconds.
 #[cfg(feature = "rpc")]
 pub fn now_unix_ms() -> u64 {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
+    let millis = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
     u64::try_from(millis).unwrap_or(u64::MAX)
 }
 

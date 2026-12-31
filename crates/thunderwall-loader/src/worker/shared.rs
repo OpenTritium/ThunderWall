@@ -11,12 +11,9 @@ use aya::maps::{Array, HashMap, MapData};
 #[cfg(feature = "rpc")]
 use thunderwall_api::DualTelemetryRing;
 use thunderwall_common::{
-    AllowFlowState, AllowFlowVal, BlockFlowVal, BlockReason, IpProto, L3Mtu, WorkerState,
-    XdpDeployMode,
+    AllowFlowState, AllowFlowVal, BlockFlowVal, BlockReason, IpProto, L3Mtu, WorkerState, XdpDeployMode,
 };
-use thunderwall_engine::{
-    FlowOffload, InspectionPipeline, PacketOutcome, PacketVerdict, PipelineReport,
-};
+use thunderwall_engine::{FlowOffload, InspectionPipeline, PacketOutcome, PacketVerdict, PipelineReport};
 use thunderwall_io::afxdp_linux::{AfXdpSocket, clock_monotonic_ns};
 use thunderwall_io::parse::{ParsedFrame, ParsedIp, parse_frame};
 use thunderwall_io::umem::FramePool;
@@ -32,8 +29,8 @@ use crate::worker_common::{
 
 use super::l1::emit_rst_pair_direct;
 use super::{
-    L1WorkerParams, PodWorkerState, WorkerCounters, WorkerInbox, open_pinned_array,
-    open_pinned_hash_map, tx::Completions,
+    L1WorkerParams, PodWorkerState, WorkerCounters, WorkerInbox, open_pinned_array, open_pinned_hash_map,
+    tx::Completions,
 };
 
 const LIFECYCLE_CAPACITY: usize = 4_096;
@@ -65,16 +62,11 @@ impl FlowGenerations {
 }
 
 fn apply_offload(
-    off: &FlowOffload,
-    now_sec: u32,
-    flow_gen: u32,
-    allow_map: &mut HashMap<MapData, PodKey, PodAllow>,
+    off: &FlowOffload, now_sec: u32, flow_gen: u32, allow_map: &mut HashMap<MapData, PodKey, PodAllow>,
     block_map: &mut HashMap<MapData, PodKey, PodBlock>,
 ) -> Result<(), aya::maps::MapError> {
     let decision = off.decision();
-    let rule_id = decision
-        .matched_rule_index
-        .unwrap_or(thunderwall_common::NO_MATCHED_RULE);
+    let rule_id = decision.matched_rule_index.unwrap_or(thunderwall_common::NO_MATCHED_RULE);
     let key = PodKey::from(decision.flow_key);
     if decision.action == RuleAction::Drop {
         let val = BlockFlowVal {
@@ -106,13 +98,8 @@ fn apply_offload(
 }
 
 fn handle_lifecycle_ctrl(
-    pkt: &ParsedIp<'_>,
-    was_offloaded_before: bool,
-    tracker: &mut LifecycleTracker,
-    pipeline: &mut InspectionPipeline,
-    allow_map: &mut HashMap<MapData, PodKey, PodAllow>,
-    now_sec: u32,
-    trace_packets: bool,
+    pkt: &ParsedIp<'_>, was_offloaded_before: bool, tracker: &mut LifecycleTracker, pipeline: &mut InspectionPipeline,
+    allow_map: &mut HashMap<MapData, PodKey, PodAllow>, now_sec: u32, trace_packets: bool,
 ) {
     if !was_offloaded_before {
         return;
@@ -152,26 +139,17 @@ fn handle_lifecycle_ctrl(
 }
 
 fn update_heartbeat(
-    ws_map: &mut Array<MapData, PodWorkerState>,
-    worker_id: u32,
-    overloaded: bool,
-    counters: &WorkerCounters,
+    ws_map: &mut Array<MapData, PodWorkerState>, worker_id: u32, overloaded: bool, counters: &WorkerCounters,
 ) -> Result<(), String> {
     let hb = clock_monotonic_ns().map_err(|e| format!("clock_monotonic_ns: {e}"))?;
     ws_map
         .set(
             worker_id,
-            &PodWorkerState(WorkerState {
-                heartbeat_ns: hb.raw(),
-                overloaded: u32::from(overloaded),
-                reserved: 0,
-            }),
+            &PodWorkerState(WorkerState { heartbeat_ns: hb.raw(), overloaded: u32::from(overloaded), reserved: 0 }),
             0,
         )
         .map_err(|e| format!("update WORKER_STATE_MAP[{worker_id}]: {e}"))?;
-    counters
-        .last_heartbeat_ns
-        .store(hb.raw(), Ordering::Relaxed);
+    counters.last_heartbeat_ns.store(hb.raw(), Ordering::Relaxed);
     counters.overloaded.store(overloaded, Ordering::Relaxed);
     Ok(())
 }
@@ -218,27 +196,19 @@ pub struct WorkerCore {
 }
 
 impl WorkerCore {
-    pub fn init(
-        params: &L1WorkerParams,
-        initial: thunderwall_engine::InspectionSnapshot,
-    ) -> Result<Self, String> {
+    pub fn init(params: &L1WorkerParams, initial: thunderwall_engine::InspectionSnapshot) -> Result<Self, String> {
         let common = &params.common;
         let maps_dir = &params.maps_dir;
         let pipeline = init_worker_pipeline(common, initial, "pin worker")?;
-        let ws_map: Array<MapData, PodWorkerState> =
-            open_pinned_array(&maps_dir.join("WORKER_STATE_MAP"))?;
-        let allow_map: HashMap<MapData, PodKey, PodAllow> =
-            open_pinned_hash_map(&maps_dir.join("ALLOW_FLOW_MAP"))?;
-        let block_map: HashMap<MapData, PodKey, PodBlock> =
-            open_pinned_hash_map(&maps_dir.join("BLOCK_FLOW_MAP"))?;
+        let ws_map: Array<MapData, PodWorkerState> = open_pinned_array(&maps_dir.join("WORKER_STATE_MAP"))?;
+        let allow_map: HashMap<MapData, PodKey, PodAllow> = open_pinned_hash_map(&maps_dir.join("ALLOW_FLOW_MAP"))?;
+        let block_map: HashMap<MapData, PodKey, PodBlock> = open_pinned_hash_map(&maps_dir.join("BLOCK_FLOW_MAP"))?;
         let now = Instant::now();
         Ok(Self {
             worker_id: common.worker_id,
             deploy_mode: params.deploy_mode,
             send_rst: common.send_rst,
-            trace_packets: parse_trace_packets_flag(
-                std::env::var_os("THUNDERWALL_TRACE_PKT").as_deref(),
-            ),
+            trace_packets: parse_trace_packets_flag(std::env::var_os("THUNDERWALL_TRACE_PKT").as_deref()),
             egress_l3_mtu: params.egress_l3_mtu,
             ws_map,
             allow_map,
@@ -259,12 +229,7 @@ impl WorkerCore {
         })
     }
 
-    pub fn maybe_heartbeat(
-        &mut self,
-        overloaded: bool,
-        force: bool,
-        counters: &WorkerCounters,
-    ) -> Result<(), String> {
+    pub fn maybe_heartbeat(&mut self, overloaded: bool, force: bool, counters: &WorkerCounters) -> Result<(), String> {
         if force || self.last_hb.elapsed() >= WorkerState::HEARTBEAT_INTERVAL {
             update_heartbeat(&mut self.ws_map, self.worker_id, overloaded, counters)?;
             self.last_hb = Instant::now();
@@ -272,12 +237,7 @@ impl WorkerCore {
         Ok(())
     }
 
-    pub fn drain_control(
-        &mut self,
-        inbox: &mut WorkerInbox,
-        counters: &WorkerCounters,
-        emitter: &mut PortPair<'_>,
-    ) {
+    pub fn drain_control(&mut self, inbox: &mut WorkerInbox, counters: &WorkerCounters, emitter: &mut PortPair<'_>) {
         let rst_cache = &self.rst_cache;
         inbox.drain(&mut self.pipeline, counters, |target| {
             let matches = rst_cache.matching_target(&target, MAX_OVERRIDE_RST_MATCHES);
@@ -286,9 +246,7 @@ impl WorkerCore {
                 sent += emitter.emit_rst_pair(meta);
             }
             if sent > 0 {
-                counters
-                    .rst_submitted
-                    .fetch_add(sent as u64, Ordering::Relaxed);
+                counters.rst_submitted.fetch_add(sent as u64, Ordering::Relaxed);
                 println!("RST_INJECT sent={sent} reason=override");
                 let _ = std::io::stdout().flush();
             }
@@ -300,39 +258,23 @@ impl WorkerCore {
     }
 
     pub fn inspect(
-        &mut self,
-        frame: &[u8],
-        now_sec: u32,
-        ingress_is_a: bool,
-        counters: &WorkerCounters,
+        &mut self, frame: &[u8], now_sec: u32, ingress_is_a: bool, counters: &WorkerCounters,
     ) -> InspectedFrame {
         let pkt = match parse_frame(frame) {
             Ok(ParsedFrame::Ip(pkt)) => pkt,
             Ok(ParsedFrame::Arp(_)) => {
                 self.report.total_packets += 1;
                 self.report.arp_frames += 1;
-                return InspectedFrame {
-                    outcome: PacketOutcome::Forward,
-                    rst_meta: None,
-                };
+                return InspectedFrame { outcome: PacketOutcome::Forward, rst_meta: None };
             }
             Err(_) => {
                 self.report.total_packets += 1;
                 self.report.dropped_malformed += 1;
-                return InspectedFrame {
-                    outcome: PacketOutcome::Drop,
-                    rst_meta: None,
-                };
+                return InspectedFrame { outcome: PacketOutcome::Drop, rst_meta: None };
             }
         };
         let rst_meta = frame.first_chunk::<12>().and_then(|eth_addrs| {
-            observe_rst_parsed_if_enabled(
-                self.send_rst,
-                &mut self.rst_cache,
-                eth_addrs,
-                &pkt,
-                Some(ingress_is_a),
-            )
+            observe_rst_parsed_if_enabled(self.send_rst, &mut self.rst_cache, eth_addrs, &pkt, Some(ingress_is_a))
         });
         let outcome = self.pipeline.inspect_parsed(pkt, now_sec, &mut self.report);
         if let Some(off) = outcome.offload()
@@ -340,8 +282,7 @@ impl WorkerCore {
         {
             self.offload(off, now_sec, counters);
         }
-        let already_allowed =
-            outcome.verdict() == PacketVerdict::Forward && outcome.offload().is_none();
+        let already_allowed = outcome.verdict() == PacketVerdict::Forward && outcome.offload().is_none();
         handle_lifecycle_ctrl(
             &pkt,
             already_allowed,
@@ -356,13 +297,7 @@ impl WorkerCore {
 
     fn offload(&mut self, off: &FlowOffload, now_sec: u32, counters: &WorkerCounters) {
         let generation = self.generations.next();
-        if let Err(err) = apply_offload(
-            off,
-            now_sec,
-            generation,
-            &mut self.allow_map,
-            &mut self.block_map,
-        ) {
+        if let Err(err) = apply_offload(off, now_sec, generation, &mut self.allow_map, &mut self.block_map) {
             let previous = counters.offload_errors.fetch_add(1, Ordering::Relaxed);
             if previous == 0 || previous.is_power_of_two() {
                 tracing::warn!(worker = self.worker_id, %err, "offload map update failed");
@@ -370,11 +305,7 @@ impl WorkerCore {
         }
     }
 
-    pub fn submitted(
-        &mut self,
-        outcome: &PacketOutcome,
-        descs: &[thunderwall_io::afxdp_abi::XdpDesc],
-    ) {
+    pub fn submitted(&mut self, outcome: &PacketOutcome, descs: &[thunderwall_io::afxdp_abi::XdpDesc]) {
         self.tx_total += descs.len() as u64;
         if let Some(off) = outcome.offload() {
             self.completions.record(&mut self.pipeline, off, descs);
@@ -382,12 +313,7 @@ impl WorkerCore {
         self.emit_decision(outcome);
     }
 
-    pub fn complete(
-        &mut self,
-        addr: thunderwall_io::umem::CqFrameAddr,
-        now_sec: u32,
-        counters: &WorkerCounters,
-    ) {
+    pub fn complete(&mut self, addr: thunderwall_io::umem::CqFrameAddr, now_sec: u32, counters: &WorkerCounters) {
         if let Some(receipt) = self.completions.take(addr)
             && let Some(off) = self.pipeline.complete_delivery(receipt)
         {
@@ -422,10 +348,7 @@ impl WorkerCore {
     }
 
     pub fn maybe_emit_policy_rst(
-        &self,
-        outcome: &PacketOutcome,
-        rst_meta: Option<RstFlowMeta>,
-        emitter: &mut PortPair<'_>,
+        &self, outcome: &PacketOutcome, rst_meta: Option<RstFlowMeta>, emitter: &mut PortPair<'_>,
         counters: &WorkerCounters,
     ) {
         if self.send_rst
@@ -434,9 +357,7 @@ impl WorkerCore {
         {
             let sent = emitter.emit_rst_pair(&meta);
             if sent > 0 {
-                counters
-                    .rst_submitted
-                    .fetch_add(sent as u64, Ordering::Relaxed);
+                counters.rst_submitted.fetch_add(sent as u64, Ordering::Relaxed);
                 if self.trace_packets {
                     println!("RST_INJECT sent={sent} reason=policy");
                 }
@@ -447,9 +368,7 @@ impl WorkerCore {
     pub fn publish_counters(&self, counters: &WorkerCounters) {
         counters.rx_packets.store(self.rx_total, Ordering::Relaxed);
         counters.tx_packets.store(self.tx_total, Ordering::Relaxed);
-        counters
-            .drop_packets
-            .store(self.drop_total, Ordering::Relaxed);
+        counters.drop_packets.store(self.drop_total, Ordering::Relaxed);
         counters.record_pipeline(&self.pipeline);
     }
 }
@@ -459,37 +378,23 @@ pub fn parse_trace_packets_flag(val: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn observe_rst_parsed_if_enabled(
-    send_rst: bool,
-    rst_cache: &mut RstMetaCache,
-    eth_addrs: &[u8; 12],
-    pkt: &ParsedIp<'_>,
+    send_rst: bool, rst_cache: &mut RstMetaCache, eth_addrs: &[u8; 12], pkt: &ParsedIp<'_>,
     observe_rst_dir: Option<bool>,
 ) -> Option<RstFlowMeta> {
     if !(send_rst || cfg!(feature = "rpc")) {
         return None;
     }
-    observe_rst_dir.and_then(|is_a| {
-        rst_cache
-            .observe_parsed(eth_addrs, pkt, is_a)
-            .and_then(|k| rst_cache.get(&k))
-    })
+    observe_rst_dir.and_then(|is_a| rst_cache.observe_parsed(eth_addrs, pkt, is_a).and_then(|k| rst_cache.get(&k)))
 }
 
 #[cfg(test)]
 pub fn observe_rst_if_enabled(
-    send_rst: bool,
-    rst_cache: &mut RstMetaCache,
-    frame: &[u8],
-    observe_rst_dir: Option<bool>,
+    send_rst: bool, rst_cache: &mut RstMetaCache, frame: &[u8], observe_rst_dir: Option<bool>,
 ) -> Option<RstFlowMeta> {
     if !(send_rst || cfg!(feature = "rpc")) {
         return None;
     }
-    observe_rst_dir.and_then(|is_a| {
-        rst_cache
-            .observe_frame(frame, is_a)
-            .and_then(|k| rst_cache.get(&k))
-    })
+    observe_rst_dir.and_then(|is_a| rst_cache.observe_frame(frame, is_a).and_then(|k| rst_cache.get(&k)))
 }
 
 #[cfg(test)]

@@ -5,13 +5,10 @@ use thunderwall_dpi::parsers::dns::{parse_dns, parse_dns_tcp};
 use thunderwall_dpi::parsers::http::{HttpParseStatus, parse_http1_request};
 use thunderwall_dpi::parsers::ndp::parse_ndp;
 use thunderwall_dpi::parsers::quic::{
-    QuicInitialOutcome, QuicLongKind, QuicPacketClass, QuicVersion, classify_quic_packet,
-    parse_quic_long_header,
+    QuicInitialOutcome, QuicLongKind, QuicPacketClass, QuicVersion, classify_quic_packet, parse_quic_long_header,
 };
 use thunderwall_dpi::parsers::tls::{TlsParseStatus, parse_tls_client_hello_buffered};
-use thunderwall_dpi::parsers::tunnels::{
-    parse_openvpn_outer, parse_ssh_banner, parse_wireguard_outer,
-};
+use thunderwall_dpi::parsers::tunnels::{parse_openvpn_outer, parse_ssh_banner, parse_wireguard_outer};
 use thunderwall_dpi::{AppPluginInput, AppPluginStatus, DnsEntry, classify_fet};
 use thunderwall_policy::FactEnsureOutcome;
 
@@ -21,15 +18,9 @@ use crate::pipeline::quic::capture_client_initial_meta;
 
 impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
     pub fn provide_missing(
-        &mut self,
-        missing: FactMask,
-        initial_bits: FactMask,
-        v: &mut LiveFactView<'a, '_>,
-        pass: &mut PassFlags,
+        &mut self, missing: FactMask, initial_bits: FactMask, v: &mut LiveFactView<'a, '_>, pass: &mut PassFlags,
     ) -> FactEnsureOutcome {
-        const SYN_ALLOWED_FACTS: FactMask = FactMask::L3_L4
-            .union(FactMask::JA4T)
-            .union(FactMask::TUNNEL);
+        const SYN_ALLOWED_FACTS: FactMask = FactMask::L3_L4.union(FactMask::JA4T).union(FactMask::TUNNEL);
 
         let pending_before = pass.pending_facts;
         let mut provided = FactMask::EMPTY;
@@ -56,18 +47,12 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             provided |= FactMask::JA4T;
         }
         if missing.intersects(FactMask::NDP) {
-            v.ndp = parse_ndp(
-                self.meta.ips,
-                self.pkt.ip_proto,
-                self.pkt.hop_limit,
-                self.pkt.src_mac,
-                self.pkt.l4_payload,
-            );
+            v.ndp =
+                parse_ndp(self.meta.ips, self.pkt.ip_proto, self.pkt.hop_limit, self.pkt.src_mac, self.pkt.l4_payload);
             provided |= FactMask::NDP;
         }
         let dns_entry = if missing.intersects(FactMask::DNS_CACHE_HIT | FactMask::DNS_MISMATCH) {
-            self.dns_cache
-                .lookup(self.meta.ips.src(), self.meta.ips.dst(), self.now_sec)
+            self.dns_cache.lookup(self.meta.ips.src(), self.meta.ips.dst(), self.now_sec)
         } else {
             None
         };
@@ -78,8 +63,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             && v.http.is_none()
         {
             if self.spec.transport.is_tcp() {
-                want |=
-                    (FactMask::TLS | FactMask::HTTP).without(initial_bits | pass.pass_attempted);
+                want |= (FactMask::TLS | FactMask::HTTP).without(initial_bits | pass.pass_attempted);
             } else if self.state.quic_phase == QuicPhase::Uninspected {
                 want |= FactMask::TLS | FactMask::QUIC;
             }
@@ -94,17 +78,12 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         }
         if self.spec.transport.is_tcp() {
             provided |= self.provide_tcp_tls_quic(want, v, pass);
-        } else if want.intersects(FactMask::TLS | FactMask::QUIC)
-            && self.state.quic_phase == QuicPhase::Uninspected
-        {
+        } else if want.intersects(FactMask::TLS | FactMask::QUIC) && self.state.quic_phase == QuicPhase::Uninspected {
             provided |= self.provide_udp_quic(missing, v, pass);
         }
         provided |= self.provide_aux_facts(missing, want, dns_entry, v, pass);
-        pass.pass_attempted |= if pass.need_more {
-            missing.without(FactMask::DNS_MISMATCH) | provided
-        } else {
-            missing | provided
-        };
+        pass.pass_attempted |=
+            if pass.need_more { missing.without(FactMask::DNS_MISMATCH) | provided } else { missing | provided };
         let pending = if self.pending_suppressed(pass) {
             pass.pending_facts = FactMask::EMPTY;
             FactMask::EMPTY
@@ -114,24 +93,12 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         FactEnsureOutcome { provided, pending }
     }
 
-    fn provide_tcp_tls_quic(
-        &mut self,
-        want: FactMask,
-        v: &mut LiveFactView<'a, '_>,
-        pass: &mut PassFlags,
-    ) -> FactMask {
+    fn provide_tcp_tls_quic(&mut self, want: FactMask, v: &mut LiveFactView<'a, '_>, pass: &mut PassFlags) -> FactMask {
         let mut provided = FactMask::EMPTY;
         if want.intersects(FactMask::TLS) {
             match parse_tls_client_hello_buffered(self.spec.payload, self.tls_scratch) {
                 TlsParseStatus::Complete(tls) => {
-                    copy_tls_fields_to_view(
-                        v,
-                        tls.has_sni,
-                        tls.sni,
-                        tls.has_ech,
-                        tls.alpn,
-                        tls.ja4,
-                    );
+                    copy_tls_fields_to_view(v, tls.has_sni, tls.sni, tls.has_ech, tls.alpn, tls.ja4);
                     provided |= FactMask::TLS;
                 }
                 TlsParseStatus::NeedMore => self.mark_need_more(pass, FactMask::TLS),
@@ -150,12 +117,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         provided
     }
 
-    fn provide_udp_quic(
-        &mut self,
-        missing: FactMask,
-        v: &mut LiveFactView<'a, '_>,
-        pass: &mut PassFlags,
-    ) -> FactMask {
+    fn provide_udp_quic(&mut self, missing: FactMask, v: &mut LiveFactView<'a, '_>, pass: &mut PassFlags) -> FactMask {
         self.state.quic_phase = QuicPhase::Done;
         if self.quic_ctx.is_none() {
             if missing.intersects(FactMask::QUIC) {
@@ -166,24 +128,17 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         }
         let payload = self.spec.payload;
         match classify_quic_packet(payload) {
-            QuicPacketClass::Long {
-                kind: QuicLongKind::Initial,
-                version,
-            } => self.handle_quic_initial(version, v, pass),
-            QuicPacketClass::Long {
-                kind: QuicLongKind::ZeroRtt,
-                version,
-            } => {
+            QuicPacketClass::Long { kind: QuicLongKind::Initial, version } => {
+                self.handle_quic_initial(version, v, pass)
+            }
+            QuicPacketClass::Long { kind: QuicLongKind::ZeroRtt, version } => {
                 v.quic.set_quic(version.as_u32(), true);
                 self.state.quic_phase = QuicPhase::ZeroRtt;
                 pass.need_more = true;
                 self.report.quic_0rtt_held += 1;
                 FactMask::QUIC
             }
-            QuicPacketClass::Long {
-                kind: QuicLongKind::Handshake | QuicLongKind::Retry,
-                version,
-            } => {
+            QuicPacketClass::Long { kind: QuicLongKind::Handshake | QuicLongKind::Retry, version } => {
                 v.quic.set_quic(version.as_u32(), false);
                 FactMask::QUIC
             }
@@ -195,16 +150,10 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
     }
 
     fn handle_quic_initial(
-        &mut self,
-        version: QuicVersion,
-        v: &mut LiveFactView<'a, '_>,
-        pass: &mut PassFlags,
+        &mut self, version: QuicVersion, v: &mut LiveFactView<'a, '_>, pass: &mut PassFlags,
     ) -> FactMask {
         let payload = self.spec.payload;
-        let ctx = self
-            .quic_ctx
-            .as_deref_mut()
-            .expect("checked Some before handle_quic_initial");
+        let ctx = self.quic_ctx.as_deref_mut().expect("checked Some before handle_quic_initial");
         v.quic.set_quic(version.as_u32(), false);
         match ctx.ensure_quic_slot(self.pkt.flow_key, self.now_sec, self.report) {
             Ok((flow_idx, stage2_idx)) => {
@@ -213,14 +162,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                 match reasm.process_initial(payload, self.tls_scratch) {
                     QuicInitialOutcome::Complete(quic) => {
                         v.quic.version = quic.version.as_u32();
-                        copy_tls_fields_to_view(
-                            v,
-                            quic.has_sni,
-                            quic.sni,
-                            quic.has_ech,
-                            quic.alpn,
-                            quic.ja4,
-                        );
+                        copy_tls_fields_to_view(v, quic.has_sni, quic.sni, quic.has_ech, quic.alpn, quic.ja4);
                         if let Some(hdr) = parse_quic_long_header(payload) {
                             self.state.quic_meta = Some(capture_client_initial_meta(hdr, v));
                         }
@@ -279,19 +221,13 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
     }
 
     fn provide_aux_facts(
-        &mut self,
-        missing: FactMask,
-        want: FactMask,
-        dns_entry: Option<DnsEntry>,
-        v: &mut LiveFactView<'a, '_>,
+        &mut self, missing: FactMask, want: FactMask, dns_entry: Option<DnsEntry>, v: &mut LiveFactView<'a, '_>,
         pass: &mut PassFlags,
     ) -> FactMask {
         let mut provided = FactMask::EMPTY;
         let is_tcp = self.spec.transport.is_tcp();
         let payload = self.spec.payload;
-        if want.intersects(FactMask::HTTP)
-            && (v.tls_sni().is_none() || missing.intersects(FactMask::HTTP))
-        {
+        if want.intersects(FactMask::HTTP) && (v.tls_sni().is_none() || missing.intersects(FactMask::HTTP)) {
             match parse_http1_request(payload) {
                 HttpParseStatus::Complete(http) => {
                     v.http = Some(http);
@@ -307,10 +243,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             }
         }
         if missing.intersects(FactMask::FET) {
-            v.flags.set(
-                FactFlags::FET_YES,
-                classify_fet(payload).is_fully_encrypted(),
-            );
+            v.flags.set(FactFlags::FET_YES, classify_fet(payload).is_fully_encrypted());
             provided |= FactMask::FET;
         }
         if missing.intersects(FactMask::SSH) {
@@ -329,11 +262,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             }
         }
         if missing.intersects(FactMask::WIREGUARD) {
-            v.wg_kind = if is_tcp {
-                None
-            } else {
-                parse_wireguard_outer(payload)
-            };
+            v.wg_kind = if is_tcp { None } else { parse_wireguard_outer(payload) };
             provided |= FactMask::WIREGUARD;
         }
         if missing.intersects(FactMask::OPENVPN) {
@@ -351,10 +280,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                 if let Some(dom) = domain {
                     let d_hash = DomainHash::from_domain(dom);
                     let e_hash = Etld1Hash::from_domain(dom);
-                    v.flags.set(
-                        FactFlags::DNS_MISMATCH,
-                        d_hash != entry.domain_hash && e_hash != entry.etld1_hash,
-                    );
+                    v.flags.set(FactFlags::DNS_MISMATCH, d_hash != entry.domain_hash && e_hash != entry.etld1_hash);
                     provided |= FactMask::DNS_MISMATCH;
                 } else if !pass.need_more {
                     v.flags.set(FactFlags::DNS_MISMATCH, false);
@@ -372,11 +298,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
     }
 
     fn provide_plugin_fact(
-        &mut self,
-        is_tcp: bool,
-        payload: &[u8],
-        v: &mut LiveFactView<'a, '_>,
-        pass: &mut PassFlags,
+        &mut self, is_tcp: bool, payload: &[u8], v: &mut LiveFactView<'a, '_>, pass: &mut PassFlags,
     ) -> FactMask {
         let Some(dispatcher) = self.plugin_dispatcher.as_deref_mut() else {
             v.plugin = None;

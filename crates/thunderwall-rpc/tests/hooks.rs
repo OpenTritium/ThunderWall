@@ -11,10 +11,9 @@ use connectrpc::http::Uri;
 use thunderwall_api::{OverrideTarget as ApiOverrideTarget, ValidatedOverride};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
-    Action, ApplyHookResult, ControlPlaneHook, DataSetDelta, DataSetEntry, DataSetKind,
-    DataSetPatch, EngineState, FirewallControlClient, FlowOverrideRequest, HookError,
-    HookErrorCode, PatchHookResult, PortRange, Rule, RuleMode, RuleSetSnapshot, StatusRequest,
-    ThunderwallRpcService, build_router_for_service,
+    Action, ApplyHookResult, ControlPlaneHook, DataSetDelta, DataSetEntry, DataSetKind, DataSetPatch, EngineState,
+    FirewallControlClient, FlowOverrideRequest, HookError, HookErrorCode, PatchHookResult, PortRange, Rule, RuleMode,
+    RuleSetSnapshot, StatusRequest, ThunderwallRpcService, build_router_for_service,
 };
 use tokio::sync::oneshot;
 
@@ -30,9 +29,7 @@ struct RunningServer {
 impl RunningServer {
     async fn start(state: Arc<EngineState>) -> Self {
         let router = build_router_for_service(ThunderwallRpcService::new(Arc::clone(&state)));
-        let bound = connectrpc::Server::bind("127.0.0.1:0")
-            .await
-            .expect("bind ephemeral loopback port");
+        let bound = connectrpc::Server::bind("127.0.0.1:0").await.expect("bind ephemeral loopback port");
         let addr = bound.local_addr().expect("read bound local_addr");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -42,18 +39,11 @@ impl RunningServer {
                 })
                 .await
         });
-        Self {
-            addr,
-            state,
-            shutdown_tx: Some(shutdown_tx),
-            task,
-        }
+        Self { addr, state, shutdown_tx: Some(shutdown_tx), task }
     }
 
     async fn client(&self) -> SharedControlClient {
-        let uri: Uri = format!("http://{}", self.addr)
-            .parse()
-            .expect("valid base URI");
+        let uri: Uri = format!("http://{}", self.addr).parse().expect("valid base URI");
         let conn = Http2Connection::connect_plaintext(uri.clone())
             .await
             .expect("connect HTTP/2 plaintext to test server")
@@ -120,11 +110,7 @@ impl RecordingHook {
 
 impl ControlPlaneHook for RecordingHook {
     fn on_apply_policy(
-        &self,
-        version: &str,
-        generation: u32,
-        snapshot: &thunderwall_policy::PolicySnapshot,
-        evict_existing: bool,
+        &self, version: &str, generation: u32, snapshot: &thunderwall_policy::PolicySnapshot, evict_existing: bool,
     ) -> Result<ApplyHookResult, HookError> {
         self.policy_calls.lock().unwrap().push(PolicyCall {
             version: version.to_owned(),
@@ -137,47 +123,21 @@ impl ControlPlaneHook for RecordingHook {
             .unwrap()
             .clone()
             .unwrap_or(Ok(0))
-            .map(|evicted_flows| ApplyHookResult {
-                evicted_flows,
-                ..ApplyHookResult::default()
-            })
+            .map(|evicted_flows| ApplyHookResult { evicted_flows, ..ApplyHookResult::default() })
     }
 
-    fn on_upsert_override(
-        &self,
-        override_id: u64,
-        req: &ValidatedOverride,
-    ) -> Result<(), HookError> {
+    fn on_upsert_override(&self, override_id: u64, req: &ValidatedOverride) -> Result<(), HookError> {
         let target_ip = match req.target {
             ApiOverrideTarget::Ip(ip) => Some(ip.to_string()),
             ApiOverrideTarget::Flow(_) | ApiOverrideTarget::Cidr(_) => None,
         };
-        self.override_calls.lock().unwrap().push(OverrideCall {
-            override_id,
-            ttl_sec: req.op.ttl_sec(),
-            target_ip,
-        });
-        self.override_result
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or(Ok(()))
+        self.override_calls.lock().unwrap().push(OverrideCall { override_id, ttl_sec: req.op.ttl_sec(), target_ip });
+        self.override_result.lock().unwrap().clone().unwrap_or(Ok(()))
     }
 
-    fn on_patch_dataset(
-        &self,
-        req: DataSetPatch,
-        next_revision: u64,
-    ) -> Result<PatchHookResult, HookError> {
-        self.patch_calls.lock().unwrap().push(PatchCall {
-            patch: req,
-            next_revision,
-        });
-        self.patch_result
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| Ok(PatchHookResult::default()))
+    fn on_patch_dataset(&self, req: DataSetPatch, next_revision: u64) -> Result<PatchHookResult, HookError> {
+        self.patch_calls.lock().unwrap().push(PatchCall { patch: req, next_revision });
+        self.patch_result.lock().unwrap().clone().unwrap_or_else(|| Ok(PatchHookResult::default()))
     }
 }
 
@@ -185,11 +145,7 @@ fn sample_rule(id: &str, port: u32) -> Rule {
     Rule {
         priority: 10,
         id: id.to_owned(),
-        dst_ports: vec![PortRange {
-            start: port,
-            end: port,
-            ..PortRange::default()
-        }],
+        dst_ports: vec![PortRange { start: port, end: port, ..PortRange::default() }],
         action: EnumValue::Known(Action::ACTION_DROP),
         mode: EnumValue::Known(RuleMode::RULE_MODE_ENFORCE),
         ..Rule::default()
@@ -232,10 +188,7 @@ fn hook_error_display_and_error_trait() {
     assert_eq!(both.to_string(), "DATA_PLANE_ERROR: hash map exhausted");
     let _: &dyn std::error::Error = &both;
 
-    assert_eq!(
-        HookError::new(HookErrorCode::Unavailable, "").to_string(),
-        "UNAVAILABLE"
-    );
+    assert_eq!(HookError::new(HookErrorCode::Unavailable, "").to_string(), "UNAVAILABLE");
     for (code, wire) in [
         (HookErrorCode::InvalidArgument, "INVALID_ARGUMENT"),
         (HookErrorCode::DataPlaneError, "DATA_PLANE_ERROR"),
@@ -287,20 +240,11 @@ async fn hook_receives_exact_args_propagates_counts_and_rss_status() {
 
     assert_eq!(
         *hook.policy_calls.lock().unwrap(),
-        vec![PolicyCall {
-            version: "v1".to_owned(),
-            generation: 1,
-            rule_count: 2,
-            evict_existing: true,
-        }]
+        vec![PolicyCall { version: "v1".to_owned(), generation: 1, rule_count: 2, evict_existing: true }]
     );
 
     let patch_ack = control
-        .patch_data_set(sample_delta(
-            "stage0_deny",
-            &["198.51.100.0/24"],
-            &["203.0.113.0/24"],
-        ))
+        .patch_data_set(sample_delta("stage0_deny", &["198.51.100.0/24"], &["203.0.113.0/24"]))
         .await
         .expect("patch_data_set")
         .into_owned();
@@ -314,9 +258,7 @@ async fn hook_receives_exact_args_propagates_counts_and_rss_status() {
     assert_eq!(
         *hook.patch_calls.lock().unwrap(),
         vec![PatchCall {
-            patch: sample_delta("stage0_deny", &["198.51.100.0/24"], &["203.0.113.0/24"])
-                .try_into()
-                .unwrap(),
+            patch: sample_delta("stage0_deny", &["198.51.100.0/24"], &["203.0.113.0/24"]).try_into().unwrap(),
             next_revision: 1,
         }]
     );
@@ -331,24 +273,11 @@ async fn hook_receives_exact_args_propagates_counts_and_rss_status() {
     assert_eq!(server.state.override_count(), 1);
     assert_eq!(
         *hook.override_calls.lock().unwrap(),
-        vec![OverrideCall {
-            override_id: 1,
-            ttl_sec: 120,
-            target_ip: Some("203.0.113.10".to_owned()),
-        }]
+        vec![OverrideCall { override_id: 1, ttl_sec: 120, target_ip: Some("203.0.113.10".to_owned()) }]
     );
 
-    server
-        .state
-        .set_runtime_status(thunderwall_rpc::RuntimeStatus {
-            rss_bytes: 134_217_728,
-            ..Default::default()
-        });
-    let status = control
-        .get_engine_status(StatusRequest::default())
-        .await
-        .expect("get_engine_status")
-        .into_owned();
+    server.state.set_runtime_status(thunderwall_rpc::RuntimeStatus { rss_bytes: 134_217_728, ..Default::default() });
+    let status = control.get_engine_status(StatusRequest::default()).await.expect("get_engine_status").into_owned();
     assert_eq!(status.active_policy_version, "v1");
     assert_eq!(status.policy_generation, 1);
     assert_eq!(status.rss_bytes, 134_217_728);
@@ -356,10 +285,7 @@ async fn hook_receives_exact_args_propagates_counts_and_rss_status() {
     server.shutdown().await;
 }
 
-async fn seed_lkg_state(
-    control: &SharedControlClient,
-    state: &EngineState,
-) -> thunderwall_policy::PolicySnapshot {
+async fn seed_lkg_state(control: &SharedControlClient, state: &EngineState) -> thunderwall_policy::PolicySnapshot {
     let seed_policy = control
         .apply_rule_set(RuleSetSnapshot {
             version: "lkg-v1".to_owned(),
@@ -372,22 +298,15 @@ async fn seed_lkg_state(
     assert!(seed_policy.accepted);
 
     let seed_patch = control
-        .patch_data_set(sample_delta(
-            "stage0_deny",
-            &["198.51.100.0/24", "203.0.113.0/24"],
-            &[],
-        ))
+        .patch_data_set(sample_delta("stage0_deny", &["198.51.100.0/24", "203.0.113.0/24"], &[]))
         .await
         .expect("seed dataset")
         .into_owned();
     assert!(seed_patch.accepted);
     assert_eq!(seed_patch.revision, 1);
 
-    let seed_override = control
-        .upsert_flow_override(sample_override("192.0.2.1", 60))
-        .await
-        .expect("seed override")
-        .into_owned();
+    let seed_override =
+        control.upsert_flow_override(sample_override("192.0.2.1", 60)).await.expect("seed override").into_owned();
     assert!(seed_override.accepted);
     assert_eq!(seed_override.override_id, 1);
 
@@ -402,10 +321,7 @@ async fn assert_invalid_inputs_skip_hook(control: &SharedControlClient, hook: &R
     );
 
     let bad_policy = control
-        .apply_rule_set(RuleSetSnapshot {
-            version: "   ".to_owned(),
-            ..RuleSetSnapshot::default()
-        })
+        .apply_rule_set(RuleSetSnapshot { version: "   ".to_owned(), ..RuleSetSnapshot::default() })
         .await
         .expect("empty version")
         .into_owned();
@@ -424,11 +340,7 @@ async fn assert_invalid_inputs_skip_hook(control: &SharedControlClient, hook: &R
 
     let mut bad_override_req = sample_override("192.0.2.2", 0);
     bad_override_req.send_rst = true;
-    let bad_override = control
-        .upsert_flow_override(bad_override_req)
-        .await
-        .expect("revoke with send_rst")
-        .into_owned();
+    let bad_override = control.upsert_flow_override(bad_override_req).await.expect("revoke with send_rst").into_owned();
     assert!(!bad_override.accepted);
 
     assert_eq!(
@@ -441,11 +353,7 @@ async fn assert_invalid_inputs_skip_hook(control: &SharedControlClient, hook: &R
     );
 }
 
-async fn assert_next_success_reuses_ids(
-    control: &SharedControlClient,
-    state: &EngineState,
-    hook: &RecordingHook,
-) {
+async fn assert_next_success_reuses_ids(control: &SharedControlClient, state: &EngineState, hook: &RecordingHook) {
     // Subsequent successes reuse uncommitted IDs; evicted_flows > u32::MAX saturates.
     hook.set_policy_result(Ok(u64::from(u32::MAX) + 5));
     hook.set_patch_result(Ok(PatchHookResult {
@@ -507,18 +415,9 @@ async fn hook_errors_preserve_lkg_state_and_validation_skips_hook() {
     let lkg_snapshot = seed_lkg_state(&control, &server.state).await;
     assert_invalid_inputs_skip_hook(&control, &hook).await;
 
-    hook.set_policy_result(Err(HookError::new(
-        HookErrorCode::DataPlaneError,
-        "verifier failure",
-    )));
-    hook.set_patch_result(Err(HookError::new(
-        HookErrorCode::Unavailable,
-        "dataset map capacity",
-    )));
-    hook.set_override_result(Err(HookError::new(
-        HookErrorCode::DeadlineExceeded,
-        "override map busy",
-    )));
+    hook.set_policy_result(Err(HookError::new(HookErrorCode::DataPlaneError, "verifier failure")));
+    hook.set_patch_result(Err(HookError::new(HookErrorCode::Unavailable, "dataset map capacity")));
+    hook.set_override_result(Err(HookError::new(HookErrorCode::DeadlineExceeded, "override map busy")));
 
     let nack_policy = control
         .apply_rule_set(RuleSetSnapshot {
@@ -539,17 +438,10 @@ async fn hook_errors_preserve_lkg_state_and_validation_skips_hook() {
     assert_eq!(server.state.active_policy_version(), "lkg-v1");
     assert_eq!(server.state.policy_generation(), 1);
     assert_eq!(server.state.active_rule_count(), 1);
-    assert!(std::ptr::eq(
-        lkg_snapshot.index(),
-        server.state.active_policy().expect("LKG preserved").index(),
-    ));
+    assert!(std::ptr::eq(lkg_snapshot.index(), server.state.active_policy().expect("LKG preserved").index(),));
 
     let nack_patch_existing = control
-        .patch_data_set(sample_delta(
-            "stage0_deny",
-            &["192.0.2.0/24"],
-            &["198.51.100.0/24"],
-        ))
+        .patch_data_set(sample_delta("stage0_deny", &["192.0.2.0/24"], &["198.51.100.0/24"]))
         .await
         .expect("failed patch existing")
         .into_owned();
@@ -558,11 +450,7 @@ async fn hook_errors_preserve_lkg_state_and_validation_skips_hook() {
     assert_eq!(nack_patch_existing.applied_upserts, 0);
     assert_eq!(nack_patch_existing.applied_deletes, 0);
     assert!(nack_patch_existing.error_detail.contains("UNAVAILABLE"));
-    assert!(
-        nack_patch_existing
-            .error_detail
-            .contains("dataset map capacity")
-    );
+    assert!(nack_patch_existing.error_detail.contains("dataset map capacity"));
     assert_eq!(server.state.dataset_len("stage0_deny"), Some(2));
 
     let nack_patch_new = control
@@ -574,11 +462,8 @@ async fn hook_errors_preserve_lkg_state_and_validation_skips_hook() {
     assert_eq!(nack_patch_new.revision, 1);
     assert_eq!(server.state.dataset_len("stage0_bypass"), None);
 
-    let nack_override = control
-        .upsert_flow_override(sample_override("192.0.2.9", 300))
-        .await
-        .expect("failed override")
-        .into_owned();
+    let nack_override =
+        control.upsert_flow_override(sample_override("192.0.2.9", 300)).await.expect("failed override").into_owned();
     assert!(!nack_override.accepted);
     assert_eq!(nack_override.override_id, 0);
     assert_eq!(nack_override.expire_unix_sec, 0);
@@ -620,20 +505,13 @@ impl ReentrantHook {
         let _ = state.policy_generation();
         let _ = state.dataset_len("stage0_deny");
         let _ = state.override_count();
-        state.set_runtime_status(thunderwall_rpc::RuntimeStatus {
-            rss_bytes: rss,
-            ..Default::default()
-        });
+        state.set_runtime_status(thunderwall_rpc::RuntimeStatus { rss_bytes: rss, ..Default::default() });
     }
 }
 
 impl ControlPlaneHook for ReentrantHook {
     fn on_apply_policy(
-        &self,
-        _version: &str,
-        generation: u32,
-        _snapshot: &thunderwall_policy::PolicySnapshot,
-        _evict_existing: bool,
+        &self, _version: &str, generation: u32, _snapshot: &thunderwall_policy::PolicySnapshot, _evict_existing: bool,
     ) -> Result<ApplyHookResult, HookError> {
         let state = self.state.get().expect("state initialized");
         // Commit must not happen before the hook returns Ok.
@@ -644,20 +522,12 @@ impl ControlPlaneHook for ReentrantHook {
             let _ = tx.send(());
         }
         if let Some(rx) = self.resume_policy_rx.lock().unwrap().take() {
-            rx.recv_timeout(Duration::from_secs(2))
-                .expect("timed out waiting to resume policy hook");
+            rx.recv_timeout(Duration::from_secs(2)).expect("timed out waiting to resume policy hook");
         }
-        Ok(ApplyHookResult {
-            evicted_flows: 5,
-            ..ApplyHookResult::default()
-        })
+        Ok(ApplyHookResult { evicted_flows: 5, ..ApplyHookResult::default() })
     }
 
-    fn on_upsert_override(
-        &self,
-        override_id: u64,
-        _req: &ValidatedOverride,
-    ) -> Result<(), HookError> {
+    fn on_upsert_override(&self, override_id: u64, _req: &ValidatedOverride) -> Result<(), HookError> {
         let state = self.state.get().expect("state initialized");
         assert_eq!(state.override_count() as u64, override_id - 1);
         self.read_all_getters(8192);
@@ -665,17 +535,10 @@ impl ControlPlaneHook for ReentrantHook {
         Ok(())
     }
 
-    fn on_patch_dataset(
-        &self,
-        _req: DataSetPatch,
-        _next_revision: u64,
-    ) -> Result<PatchHookResult, HookError> {
+    fn on_patch_dataset(&self, _req: DataSetPatch, _next_revision: u64) -> Result<PatchHookResult, HookError> {
         self.read_all_getters(16_384);
         self.patch_entered.store(true, Ordering::SeqCst);
-        Ok(PatchHookResult {
-            applied_upserts: 1,
-            ..PatchHookResult::default()
-        })
+        Ok(PatchHookResult { applied_upserts: 1, ..PatchHookResult::default() })
     }
 }
 
@@ -685,9 +548,7 @@ async fn hooks_allow_reentrant_reads_and_concurrent_engine_status() {
     let (resume_tx, resume_rx) = mpsc::channel();
     let hook = Arc::new(ReentrantHook::new(pause_tx, resume_rx));
     let state = Arc::new(EngineState::default().with_hook(Arc::clone(&hook) as _));
-    hook.state
-        .set(Arc::clone(&state))
-        .expect("set hook state handle");
+    hook.state.set(Arc::clone(&state)).expect("set hook state handle");
 
     let server = RunningServer::start(Arc::clone(&state)).await;
     let control = server.client().await;
@@ -706,23 +567,18 @@ async fn hooks_allow_reentrant_reads_and_concurrent_engine_status() {
     });
 
     tokio::task::spawn_blocking(move || {
-        pause_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("policy hook did not start");
+        pause_rx.recv_timeout(Duration::from_secs(2)).expect("policy hook did not start");
     })
     .await
     .expect("join pause waiter");
 
     // While on_apply_policy is paused mid-flight, GetEngineStatus must succeed immediately
     // with the pre-commit policy and the rss_bytes updated inside the hook.
-    let status = tokio::time::timeout(
-        Duration::from_secs(2),
-        control.get_engine_status(StatusRequest::default()),
-    )
-    .await
-    .expect("GetEngineStatus deadlocked while policy hook was executing")
-    .expect("GetEngineStatus RPC error")
-    .into_owned();
+    let status = tokio::time::timeout(Duration::from_secs(2), control.get_engine_status(StatusRequest::default()))
+        .await
+        .expect("GetEngineStatus deadlocked while policy hook was executing")
+        .expect("GetEngineStatus RPC error")
+        .into_owned();
     assert_eq!(status.policy_generation, 0);
     assert_eq!(status.active_policy_version, "");
     assert_eq!(status.rss_bytes, 4096);
@@ -736,14 +592,12 @@ async fn hooks_allow_reentrant_reads_and_concurrent_engine_status() {
     assert_eq!(apply_ack.generation, 1);
     assert_eq!(apply_ack.evicted_flows, 5);
 
-    let override_ack = tokio::time::timeout(
-        Duration::from_secs(2),
-        control.upsert_flow_override(sample_override("203.0.113.5", 60)),
-    )
-    .await
-    .expect("override deadlocked")
-    .expect("override RPC")
-    .into_owned();
+    let override_ack =
+        tokio::time::timeout(Duration::from_secs(2), control.upsert_flow_override(sample_override("203.0.113.5", 60)))
+            .await
+            .expect("override deadlocked")
+            .expect("override RPC")
+            .into_owned();
     assert!(override_ack.accepted);
 
     let patch_ack = tokio::time::timeout(
@@ -760,11 +614,7 @@ async fn hooks_allow_reentrant_reads_and_concurrent_engine_status() {
     assert!(hook.override_entered.load(Ordering::SeqCst));
     assert!(hook.patch_entered.load(Ordering::SeqCst));
 
-    let final_status = control
-        .get_engine_status(StatusRequest::default())
-        .await
-        .expect("final status")
-        .into_owned();
+    let final_status = control.get_engine_status(StatusRequest::default()).await.expect("final status").into_owned();
     assert_eq!(final_status.policy_generation, 1);
     assert_eq!(final_status.active_policy_version, "reentrant-v1");
     assert_eq!(final_status.rss_bytes, 16_384);
@@ -781,11 +631,7 @@ struct SerializingHook {
 
 impl ControlPlaneHook for SerializingHook {
     fn on_apply_policy(
-        &self,
-        _version: &str,
-        generation: u32,
-        _snapshot: &thunderwall_policy::PolicySnapshot,
-        _evict_existing: bool,
+        &self, _version: &str, generation: u32, _snapshot: &thunderwall_policy::PolicySnapshot, _evict_existing: bool,
     ) -> Result<ApplyHookResult, HookError> {
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_in_flight.fetch_max(now, Ordering::SeqCst);
@@ -795,19 +641,11 @@ impl ControlPlaneHook for SerializingHook {
         Ok(ApplyHookResult::default())
     }
 
-    fn on_upsert_override(
-        &self,
-        _override_id: u64,
-        _req: &ValidatedOverride,
-    ) -> Result<(), HookError> {
+    fn on_upsert_override(&self, _override_id: u64, _req: &ValidatedOverride) -> Result<(), HookError> {
         Ok(())
     }
 
-    fn on_patch_dataset(
-        &self,
-        _req: DataSetPatch,
-        _next_revision: u64,
-    ) -> Result<PatchHookResult, HookError> {
+    fn on_patch_dataset(&self, _req: DataSetPatch, _next_revision: u64) -> Result<PatchHookResult, HookError> {
         Ok(PatchHookResult::default())
     }
 }
@@ -932,10 +770,7 @@ async fn dry_run_dataset_optimistic_lock_override_revoke_priority_and_status_fie
         .into_owned();
     assert!(dry_warn.accepted);
     assert_eq!(dry_warn.error_detail, "");
-    assert_eq!(
-        dry_warn.warnings,
-        ["WARN POLICY_SHADOWED count=1 rules=r-shadowed"]
-    );
+    assert_eq!(dry_warn.warnings, ["WARN POLICY_SHADOWED count=1 rules=r-shadowed"]);
     assert_eq!(state.policy_generation(), 0);
     assert!(hook.policy_calls.lock().unwrap().is_empty());
 
@@ -963,89 +798,52 @@ async fn dry_run_dataset_optimistic_lock_override_revoke_priority_and_status_fie
 
     let mut outdated = sample_delta("stage0_deny", &["203.0.113.0/24"], &[]);
     outdated.expected_base_revision = 99;
-    let p_stale = control
-        .patch_data_set(outdated)
-        .await
-        .expect("stale patch")
-        .into_owned();
+    let p_stale = control.patch_data_set(outdated).await.expect("stale patch").into_owned();
     assert!(!p_stale.accepted);
     assert!(p_stale.error_detail.contains("NEED_FULL_SYNC"));
     assert_eq!(p_stale.revision, 1);
 
     let mut matched = sample_delta("stage0_deny", &["203.0.113.0/24"], &[]);
     matched.expected_base_revision = 1;
-    let p2 = control
-        .patch_data_set(matched)
-        .await
-        .expect("matched patch")
-        .into_owned();
+    let p2 = control.patch_data_set(matched).await.expect("matched patch").into_owned();
     assert!(p2.accepted);
     assert_eq!(p2.revision, 2);
 
     let mut full = sample_delta("stage0_deny", &["192.0.2.0/24"], &[]);
     full.replace_all = true;
     full.expected_base_revision = 999;
-    let p3 = control
-        .patch_data_set(full)
-        .await
-        .expect("replace_all bypasses base check")
-        .into_owned();
+    let p3 = control.patch_data_set(full).await.expect("replace_all bypasses base check").into_owned();
     assert!(p3.accepted);
     assert_eq!(p3.revision, 3);
 
     // 3) Override priority guard & ttl_sec=0 revoke, plus EngineStatus counters.
     let mut manual = sample_override("203.0.113.77", 120);
     manual.priority = 100;
-    assert!(
-        control
-            .upsert_flow_override(manual)
-            .await
-            .expect("manual override")
-            .into_owned()
-            .accepted
-    );
+    assert!(control.upsert_flow_override(manual).await.expect("manual override").into_owned().accepted);
 
-    let st_mid = control
-        .get_engine_status(StatusRequest::default())
-        .await
-        .expect("status mid")
-        .into_owned();
+    let st_mid = control.get_engine_status(StatusRequest::default()).await.expect("status mid").into_owned();
     assert_eq!(st_mid.active_overrides, 1);
     assert_eq!(st_mid.dataset_revision, 3);
 
     // Lower-priority overwrite and revoke must be refused.
-    let low_overwrite = control
-        .upsert_flow_override(sample_override("203.0.113.77", 60))
-        .await
-        .expect("low overwrite")
-        .into_owned();
+    let low_overwrite =
+        control.upsert_flow_override(sample_override("203.0.113.77", 60)).await.expect("low overwrite").into_owned();
     assert!(!low_overwrite.accepted);
     assert!(low_overwrite.error_detail.contains("PERMISSION_DENIED"));
 
-    let low_revoke = control
-        .upsert_flow_override(sample_override("203.0.113.77", 0))
-        .await
-        .expect("low revoke")
-        .into_owned();
+    let low_revoke =
+        control.upsert_flow_override(sample_override("203.0.113.77", 0)).await.expect("low revoke").into_owned();
     assert!(!low_revoke.accepted);
     assert!(low_revoke.error_detail.contains("PERMISSION_DENIED"));
 
     // Equal/higher-priority revoke succeeds and clears active_overrides.
     let mut high_revoke = sample_override("203.0.113.77", 0);
     high_revoke.priority = 100;
-    let revoked = control
-        .upsert_flow_override(high_revoke)
-        .await
-        .expect("high revoke")
-        .into_owned();
+    let revoked = control.upsert_flow_override(high_revoke).await.expect("high revoke").into_owned();
     assert!(revoked.accepted);
     assert_eq!(revoked.override_id, 0);
 
-    let st_end = control
-        .get_engine_status(StatusRequest::default())
-        .await
-        .expect("status end")
-        .into_owned();
+    let st_end = control.get_engine_status(StatusRequest::default()).await.expect("status end").into_owned();
     assert_eq!(st_end.active_overrides, 0);
     assert_eq!(st_end.dataset_revision, 3);
 

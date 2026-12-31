@@ -30,22 +30,13 @@ impl NftTableName {
     pub fn parse(name: &str) -> Result<Self, String> {
         let bytes = name.as_bytes();
         if bytes.is_empty() || bytes.len() > 63 {
-            return Err(format!(
-                "invalid nftables table name '{name}': length must be in 1..=63"
-            ));
+            return Err(format!("invalid nftables table name '{name}': length must be in 1..=63"));
         }
         if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
-            return Err(format!(
-                "invalid nftables table name '{name}': must start with ASCII letter or '_'"
-            ));
+            return Err(format!("invalid nftables table name '{name}': must start with ASCII letter or '_'"));
         }
-        if !bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
-        {
-            return Err(format!(
-                "invalid nftables table name '{name}': allowed characters are [a-zA-Z0-9_-]"
-            ));
+        if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-') {
+            return Err(format!("invalid nftables table name '{name}': allowed characters are [a-zA-Z0-9_-]"));
         }
         Ok(Self(name.to_owned()))
     }
@@ -76,17 +67,10 @@ impl IfaceName {
     pub fn parse(iface: &str) -> Result<Self, String> {
         let bytes = iface.as_bytes();
         if bytes.is_empty() || bytes.len() > 15 {
-            return Err(format!(
-                "invalid interface name '{iface}': length must be in 1..=15"
-            ));
+            return Err(format!("invalid interface name '{iface}': length must be in 1..=15"));
         }
-        if !bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b':' | b'-'))
-        {
-            return Err(format!(
-                "invalid interface name '{iface}': allowed characters are [a-zA-Z0-9_.:-]"
-            ));
+        if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b':' | b'-')) {
+            return Err(format!("invalid interface name '{iface}': allowed characters are [a-zA-Z0-9_.:-]"));
         }
         Ok(Self(iface.to_owned()))
     }
@@ -116,10 +100,9 @@ impl NonLoopbackIface {
     pub fn parse(iface: &str) -> Result<Self, String> {
         let parsed = IfaceName::parse(iface)?;
         if parsed.as_str() == "lo" {
-            return Err(
-                "--iface cannot be loopback 'lo' (host mode already bypasses 'lo' unconditionally; omit --iface to inspect all non-loopback interfaces)"
-                    .to_owned(),
-            );
+            return Err("--iface cannot be loopback 'lo' (host mode already bypasses 'lo' unconditionally; \
+                 omit --iface to inspect all non-loopback interfaces)"
+                .to_owned());
         }
         Ok(Self(parsed))
     }
@@ -206,9 +189,7 @@ impl NfqueueRange {
     pub fn new(base: u16, queues: QueueCount) -> Result<Self, String> {
         let end = u32::from(base) + queues.get();
         if end > 65_536 {
-            return Err(format!(
-                "NFQUEUE range {base}..{end} exceeds maximum queue id 65535"
-            ));
+            return Err(format!("NFQUEUE range {base}..{end} exceeds maximum queue id 65535"));
         }
         Ok(Self { base, queues })
     }
@@ -228,11 +209,7 @@ impl NfqueueRange {
     /// Returns the queue number for zero-based worker `offset`, or `None` if out of range.
     #[inline]
     pub fn queue_num(self, offset: u32) -> Option<u16> {
-        if offset < self.queues.get() {
-            u16::try_from(u32::from(self.base) + offset).ok()
-        } else {
-            None
-        }
+        if offset < self.queues.get() { u16::try_from(u32::from(self.base) + offset).ok() } else { None }
     }
 }
 
@@ -319,12 +296,7 @@ impl AtomicAllowGen {
         let mut current = self.0.load(Ordering::Relaxed);
         loop {
             let next = AllowGen::new(current).unwrap_or(AllowGen::INITIAL).next();
-            match self.0.compare_exchange_weak(
-                current,
-                next.get(),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
+            match self.0.compare_exchange_weak(current, next.get(), Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => return next,
                 Err(actual) => current = actual,
             }
@@ -335,14 +307,8 @@ impl AtomicAllowGen {
 /// Deployment topology rendered into the `inet` `nftables` table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NftMode {
-    Host {
-        iface: Option<NonLoopbackIface>,
-        mgmt_tcp_ports: Vec<NonZeroU16>,
-    },
-    SideRouter {
-        iface: NonLoopbackIface,
-        snat_ipv4: bool,
-    },
+    Host { iface: Option<NonLoopbackIface>, mgmt_tcp_ports: Vec<NonZeroU16> },
+    SideRouter { iface: NonLoopbackIface, snat_ipv4: bool },
 }
 
 /// Pre-validated parameters for [`render_nft_ruleset`].
@@ -371,56 +337,44 @@ fn format_queue_stmt(queue_range: NfqueueRange, fail_mode: FailMode) -> String {
 
 fn write_commit_chain(out: &mut String, chain_name: &str, hook: &str, a_mark: u32) {
     let _ = writeln!(out, "    chain {chain_name} {{");
-    let _ = writeln!(
-        out,
-        "        type filter hook {hook} priority 5; policy accept;"
-    );
+    let _ = writeln!(out, "        type filter hook {hook} priority 5; policy accept;");
     let _ = writeln!(
         out,
         "        meta mark 0x{NFQ_MARK_BLOCK:08x} ct mark set 0x{NFQ_MARK_BLOCK:08x} meta mark set 0 drop"
     );
     let _ = writeln!(
         out,
-        "        meta mark 0x{NFQ_MARK_BLOCK_RST:08x} ct mark set 0x{NFQ_MARK_BLOCK:08x} meta mark set 0 meta l4proto tcp reject with tcp reset"
+        "        meta mark 0x{NFQ_MARK_BLOCK_RST:08x} ct mark set 0x{NFQ_MARK_BLOCK:08x} \
+         meta mark set 0 meta l4proto tcp reject with tcp reset"
     );
     let _ = writeln!(
         out,
         "        meta mark 0x{NFQ_MARK_BLOCK_RST:08x} ct mark set 0x{NFQ_MARK_BLOCK:08x} meta mark set 0 drop"
     );
-    let _ = writeln!(
-        out,
-        "        meta mark 0x{a_mark:08x} ct mark set 0x{a_mark:08x} meta mark set 0 accept"
-    );
+    let _ = writeln!(out, "        meta mark 0x{a_mark:08x} ct mark set 0x{a_mark:08x} meta mark set 0 accept");
     let _ = writeln!(out, "    }}");
 }
 
 fn write_host_chains(
-    out: &mut String,
-    iface: Option<&NonLoopbackIface>,
-    mgmt_tcp_ports: &[NonZeroU16],
-    a_mark: u32,
-    queue_stmt: &str,
+    out: &mut String, iface: Option<&NonLoopbackIface>, mgmt_tcp_ports: &[NonZeroU16], a_mark: u32, queue_stmt: &str,
 ) {
     let mut ports: Vec<u16> = mgmt_tcp_ports.iter().map(|p| p.get()).collect();
     ports.sort_unstable();
     ports.dedup();
 
-    for (chain, hook, if_kw, port_kw) in [
-        ("input_inspect", "input", "iifname", "dport"),
-        ("output_inspect", "output", "oifname", "sport"),
-    ] {
+    for (chain, hook, if_kw, port_kw) in
+        [("input_inspect", "input", "iifname", "dport"), ("output_inspect", "output", "oifname", "sport")]
+    {
         let _ = writeln!(out, "    chain {chain} {{");
-        let _ = writeln!(
-            out,
-            "        type filter hook {hook} priority 0; policy accept;"
-        );
+        let _ = writeln!(out, "        type filter hook {hook} priority 0; policy accept;");
         let _ = writeln!(out, "        {if_kw} \"lo\" accept");
         if let Some(ifname) = iface {
             let _ = writeln!(out, "        {if_kw} != \"{ifname}\" accept");
         }
         let _ = writeln!(
             out,
-            "        meta l4proto ipv6-icmp icmpv6 type {{ nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }} accept"
+            "        meta l4proto ipv6-icmp icmpv6 type {{ nd-router-solicit, nd-router-advert, \
+             nd-neighbor-solicit, nd-neighbor-advert }} accept"
         );
         let _ = writeln!(out, "        udp sport 67-68 udp dport 67-68 accept");
         for port in &ports {
@@ -430,31 +384,17 @@ fn write_host_chains(
         let _ = writeln!(out, "        ct mark 0x{a_mark:08x} accept");
         let _ = writeln!(out, "        {queue_stmt}");
         let _ = writeln!(out, "    }}");
-        let commit_name = if hook == "input" {
-            "input_commit"
-        } else {
-            "output_commit"
-        };
+        let commit_name = if hook == "input" { "input_commit" } else { "output_commit" };
         write_commit_chain(out, commit_name, hook, a_mark);
     }
 }
 
 fn write_side_router_chains(
-    out: &mut String,
-    iface: &NonLoopbackIface,
-    snat_ipv4: bool,
-    a_mark: u32,
-    queue_stmt: &str,
+    out: &mut String, iface: &NonLoopbackIface, snat_ipv4: bool, a_mark: u32, queue_stmt: &str,
 ) {
     let _ = writeln!(out, "    chain forward_inspect {{");
-    let _ = writeln!(
-        out,
-        "        type filter hook forward priority 0; policy accept;"
-    );
-    let _ = writeln!(
-        out,
-        "        iifname != \"{iface}\" oifname != \"{iface}\" accept"
-    );
+    let _ = writeln!(out, "        type filter hook forward priority 0; policy accept;");
+    let _ = writeln!(out, "        iifname != \"{iface}\" oifname != \"{iface}\" accept");
     let _ = writeln!(out, "        ct mark 0x{NFQ_MARK_BLOCK:08x} drop");
     let _ = writeln!(out, "        ct mark 0x{a_mark:08x} accept");
     let _ = writeln!(out, "        {queue_stmt}");
@@ -463,14 +403,8 @@ fn write_side_router_chains(
 
     if snat_ipv4 {
         let _ = writeln!(out, "    chain postrouting_nat {{");
-        let _ = writeln!(
-            out,
-            "        type nat hook postrouting priority 100; policy accept;"
-        );
-        let _ = writeln!(
-            out,
-            "        oifname \"{iface}\" meta nfproto ipv4 masquerade"
-        );
+        let _ = writeln!(out, "        type nat hook postrouting priority 100; policy accept;");
+        let _ = writeln!(out, "        oifname \"{iface}\" meta nfproto ipv4 masquerade");
         let _ = writeln!(out, "    }}");
     }
 }
@@ -486,17 +420,8 @@ pub fn render_nft_ruleset(cfg: &NftRenderConfig) -> String {
     let _ = writeln!(out, "table inet {} {{", cfg.table_name);
 
     match &cfg.mode {
-        NftMode::Host {
-            iface,
-            mgmt_tcp_ports,
-        } => {
-            write_host_chains(
-                &mut out,
-                iface.as_ref(),
-                mgmt_tcp_ports,
-                a_mark,
-                &queue_stmt,
-            );
+        NftMode::Host { iface, mgmt_tcp_ports } => {
+            write_host_chains(&mut out, iface.as_ref(), mgmt_tcp_ports, a_mark, &queue_stmt);
         }
         NftMode::SideRouter { iface, snat_ipv4 } => {
             write_side_router_chains(&mut out, iface, *snat_ipv4, a_mark, &queue_stmt);
@@ -541,20 +466,12 @@ pub fn apply_nft_ruleset(script: &str) -> Result<(), String> {
     let mut child = spawn_nft_cmd(&["-f", "-"], true)?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(script.as_bytes())
-            .map_err(|e| format!("write nft script: {e}"))?;
+        stdin.write_all(script.as_bytes()).map_err(|e| format!("write nft script: {e}"))?;
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("wait for nft: {e}"))?;
+    let output = child.wait_with_output().map_err(|e| format!("wait for nft: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "nft -f - failed (status {}): {}",
-            output.status,
-            stderr.trim()
-        ));
+        return Err(format!("nft -f - failed (status {}): {}", output.status, stderr.trim()));
     }
     Ok(())
 }
@@ -567,26 +484,17 @@ pub fn apply_nft_ruleset(script: &str) -> Result<(), String> {
 /// Returns an error if `nft` fails to spawn or deletion fails.
 pub fn delete_nft_table(table_name: &NftTableName) -> Result<(), String> {
     let child = spawn_nft_cmd(&["delete", "table", "inet", table_name.as_str()], false)?;
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("wait for nft delete table: {e}"))?;
+    let output = child.wait_with_output().map_err(|e| format!("wait for nft delete table: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "nft delete table inet {table_name} failed (status {}): {}",
-            output.status,
-            stderr.trim()
-        ));
+        return Err(format!("nft delete table inet {table_name} failed (status {}): {}", output.status, stderr.trim()));
     }
     Ok(())
 }
 
 fn read_sysctl_u32(path: &Path) -> Result<u32, String> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("read sysctl {}: {e}", path.display()))?;
-    raw.trim()
-        .parse::<u32>()
-        .map_err(|e| format!("parse sysctl {} ('{}'): {e}", path.display(), raw.trim()))
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read sysctl {}: {e}", path.display()))?;
+    raw.trim().parse::<u32>().map_err(|e| format!("parse sysctl {} ('{}'): {e}", path.display(), raw.trim()))
 }
 
 /// Validates required `side-router` sysctls beneath `proc_sys_net` (e.g. `/proc/sys/net`).
@@ -596,15 +504,10 @@ fn read_sysctl_u32(path: &Path) -> Result<u32, String> {
 /// # Errors
 /// Returns an error if a required sysctl cannot be read, `ipv4/ip_forward != 1`, or
 /// `send_redirects != 0` on `all` or `<iface>`.
-pub fn check_side_router_sysctls_in(
-    proc_sys_net: &Path,
-    iface: &NonLoopbackIface,
-) -> Result<Vec<String>, String> {
+pub fn check_side_router_sysctls_in(proc_sys_net: &Path, iface: &NonLoopbackIface) -> Result<Vec<String>, String> {
     let ip_forward = read_sysctl_u32(&proc_sys_net.join("ipv4/ip_forward"))?;
     if ip_forward != 1 {
-        return Err(format!(
-            "side-router requires net.ipv4.ip_forward=1 (found {ip_forward})"
-        ));
+        return Err(format!("side-router requires net.ipv4.ip_forward=1 (found {ip_forward})"));
     }
 
     for scope in ["all", iface.as_str()] {
@@ -612,7 +515,8 @@ pub fn check_side_router_sysctls_in(
         let val = read_sysctl_u32(&path)?;
         if val != 0 {
             return Err(format!(
-                "side-router requires net.ipv4.conf.{scope}.send_redirects=0 (found {val}) to prevent ICMP Redirect bypass"
+                "side-router requires net.ipv4.conf.{scope}.send_redirects=0 (found {val}) \
+                 to prevent ICMP Redirect bypass"
             ));
         }
     }
@@ -692,15 +596,14 @@ mod tests {
         assert!(script.contains("ct mark 0xb0000000 drop"));
         assert!(script.contains("ct mark 0xa0000003 accept"));
         assert!(script.contains("queue flags bypass to symhash mod 2 offset 10"));
-        assert!(script.contains("meta mark 0xb0000001 ct mark set 0xb0000000 meta mark set 0 meta l4proto tcp reject with tcp reset"));
+        assert!(script.contains(
+            "meta mark 0xb0000001 ct mark set 0xb0000000 meta mark set 0 meta l4proto tcp reject with tcp reset"
+        ));
 
         let closed = NftRenderConfig {
             fail_mode: FailMode::Closed,
             queue_range: NfqueueRange::new(10, QueueCount::ONE).unwrap(),
-            mode: NftMode::Host {
-                iface: None,
-                mgmt_tcp_ports: Vec::new(),
-            },
+            mode: NftMode::Host { iface: None, mgmt_tcp_ports: Vec::new() },
             ..cfg
         };
         let closed_script = render_nft_ruleset(&closed);
@@ -714,10 +617,7 @@ mod tests {
         let eth0 = NonLoopbackIface::parse("eth0").unwrap();
         let with_nat = NftRenderConfig {
             table_name: NftTableName::parse("tw_sr").unwrap(),
-            mode: NftMode::SideRouter {
-                iface: eth0.clone(),
-                snat_ipv4: true,
-            },
+            mode: NftMode::SideRouter { iface: eth0.clone(), snat_ipv4: true },
             queue_range: NfqueueRange::new(0, QueueCount::ONE).unwrap(),
             fail_mode: FailMode::Open,
             allow_gen: AllowGen::INITIAL,
@@ -729,13 +629,7 @@ mod tests {
         assert!(nat_script.contains("chain postrouting_nat {"));
         assert!(nat_script.contains("oifname \"eth0\" meta nfproto ipv4 masquerade"));
 
-        let no_nat = NftRenderConfig {
-            mode: NftMode::SideRouter {
-                iface: eth0,
-                snat_ipv4: false,
-            },
-            ..with_nat
-        };
+        let no_nat = NftRenderConfig { mode: NftMode::SideRouter { iface: eth0, snat_ipv4: false }, ..with_nat };
         assert!(!render_nft_ruleset(&no_nat).contains("postrouting_nat"));
 
         // Injection / invalid identifiers / loopback / queue bounds rejected at construction.
@@ -755,10 +649,7 @@ mod tests {
 
     #[test]
     fn side_router_sysctl_checks_enforce_forward_and_send_redirects_and_warn_rp_filter() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("tw-sysctl-test-{nanos}"));
         let conf_all = root.join("ipv4/conf/all");
         let conf_if = root.join("ipv4/conf/eth0");
@@ -770,27 +661,15 @@ mod tests {
         write(&root.join("ipv4/ip_forward"), "0");
         write(&conf_all.join("send_redirects"), "0");
         write(&conf_if.join("send_redirects"), "0");
-        assert!(
-            check_side_router_sysctls_in(&root, &iface)
-                .unwrap_err()
-                .contains("ip_forward=1")
-        );
+        assert!(check_side_router_sysctls_in(&root, &iface).unwrap_err().contains("ip_forward=1"));
 
         write(&root.join("ipv4/ip_forward"), "1");
         write(&conf_all.join("send_redirects"), "1");
-        assert!(
-            check_side_router_sysctls_in(&root, &iface)
-                .unwrap_err()
-                .contains("all.send_redirects=0")
-        );
+        assert!(check_side_router_sysctls_in(&root, &iface).unwrap_err().contains("all.send_redirects=0"));
 
         write(&conf_all.join("send_redirects"), "0");
         write(&conf_if.join("send_redirects"), "1");
-        assert!(
-            check_side_router_sysctls_in(&root, &iface)
-                .unwrap_err()
-                .contains("eth0.send_redirects=0")
-        );
+        assert!(check_side_router_sysctls_in(&root, &iface).unwrap_err().contains("eth0.send_redirects=0"));
 
         write(&conf_if.join("send_redirects"), "0");
         write(&conf_all.join("rp_filter"), "1");
@@ -800,10 +679,7 @@ mod tests {
         assert!(warnings[0].contains("all.rp_filter=1"));
 
         write(&conf_all.join("rp_filter"), "0");
-        assert_eq!(
-            check_side_router_sysctls_in(&root, &iface).unwrap(),
-            Vec::<String>::new()
-        );
+        assert_eq!(check_side_router_sysctls_in(&root, &iface).unwrap(), Vec::<String>::new());
 
         let _ = std::fs::remove_dir_all(&root);
     }

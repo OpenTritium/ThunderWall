@@ -8,9 +8,7 @@ use thunderwall_engine::{EvictionError, FlowInvalidation, InspectionSnapshot};
 use thunderwall_policy::save_datasets_lkg_atomic;
 use thunderwall_policy::{PolicySnapshot, RuleAction, save_lkg_atomic};
 #[cfg(feature = "rpc")]
-use thunderwall_rpc::{
-    ApplyHookResult, DataSetPatch, DataSetPatchPayload, HookError, HookErrorCode, PatchHookResult,
-};
+use thunderwall_rpc::{ApplyHookResult, DataSetPatch, DataSetPatchPayload, HookError, HookErrorCode, PatchHookResult};
 
 use crate::file_reload::{FileReloadEvent, ReloadAck};
 #[cfg(feature = "rpc")]
@@ -39,11 +37,7 @@ pub trait ControlBackend {
 
     /// # Errors
     /// On error the coordinator retains the pending eviction for retry.
-    fn evict(
-        &mut self,
-        active: &InspectionSnapshot,
-        now_sec: u32,
-    ) -> Result<CommitReport, EvictionError>;
+    fn evict(&mut self, active: &InspectionSnapshot, now_sec: u32) -> Result<CommitReport, EvictionError>;
 
     #[cfg(feature = "rpc")]
     fn active_overrides(&self) -> Option<u32> {
@@ -62,26 +56,16 @@ pub trait ControlBackend {
     /// Returns an unsupported operation or map error to the caller.
     #[cfg(feature = "rpc")]
     fn patch_stage0(
-        &mut self,
-        _patch: &Stage0Patch,
-        _mode: PatchMode,
-        _evict_existing: bool,
-        _now_sec: u32,
+        &mut self, _patch: &Stage0Patch, _mode: PatchMode, _evict_existing: bool, _now_sec: u32,
     ) -> Result<PatchHookResult, HookError> {
-        Err(HookError::new(
-            HookErrorCode::Unimplemented,
-            "Stage 0 eBPF dataset patches are unavailable in this mode",
-        ))
+        Err(HookError::new(HookErrorCode::Unimplemented, "Stage 0 eBPF dataset patches are unavailable in this mode"))
     }
 
     /// # Errors
     /// Returns an unsupported operation or override error to the caller.
     #[cfg(feature = "rpc")]
     fn apply_override(&mut self, _cmd: &OverrideCommand, _now_sec: u32) -> Result<(), HookError> {
-        Err(HookError::new(
-            HookErrorCode::Unimplemented,
-            "UpsertFlowOverride is unavailable in this mode",
-        ))
+        Err(HookError::new(HookErrorCode::Unimplemented, "UpsertFlowOverride is unavailable in this mode"))
     }
 }
 
@@ -129,21 +113,11 @@ impl DirtyFiles {
         self.policy
     }
 
-    fn flush(
-        &mut self,
-        dir: &std::path::Path,
-        snapshot: &InspectionSnapshot,
-        warnings: &mut Vec<String>,
-    ) {
+    fn flush(&mut self, dir: &std::path::Path, snapshot: &InspectionSnapshot, warnings: &mut Vec<String>) {
         if self.policy {
             let version = snapshot.policy_version.as_deref().unwrap_or_default();
             let policy = &snapshot.policy;
-            match save_lkg_atomic(
-                &dir.join("policy.lkg"),
-                version,
-                policy.default_action(),
-                policy.source_rules(),
-            ) {
+            match save_lkg_atomic(&dir.join("policy.lkg"), version, policy.default_action(), policy.source_rules()) {
                 Ok(()) => self.policy = false,
                 Err(err) => warnings.push(format!("policy LKG save pending: {err}")),
             }
@@ -176,10 +150,7 @@ pub struct Coordinator<B> {
 
 impl<B: ControlBackend> Coordinator<B> {
     pub fn new(
-        backend: B,
-        workers: Vec<WorkerHandle>,
-        initial: InspectionSnapshot,
-        watch_dir_owns_policy: bool,
+        backend: B, workers: Vec<WorkerHandle>, initial: InspectionSnapshot, watch_dir_owns_policy: bool,
         lkg_dir: Option<PathBuf>,
     ) -> Self {
         #[cfg(not(feature = "rpc"))]
@@ -235,9 +206,7 @@ impl<B: ControlBackend> Coordinator<B> {
         if let Some(pending) = &self.pending {
             let lagging = self.publisher.lagging(&self.workers);
             if !lagging.is_empty() {
-                result.warnings.push(format!(
-                    "snapshot committed; waiting for workers {lagging:?}"
-                ));
+                result.warnings.push(format!("snapshot committed; waiting for workers {lagging:?}"));
             } else if !pending.evict {
                 self.pending = None;
             } else {
@@ -248,9 +217,7 @@ impl<B: ControlBackend> Coordinator<B> {
                     }
                     Err(err) => {
                         result.evicted_flows = err.progress.evicted;
-                        result
-                            .warnings
-                            .push(format!("snapshot committed; eviction pending: {err}"));
+                        result.warnings.push(format!("snapshot committed; eviction pending: {err}"));
                     }
                 }
             }
@@ -270,23 +237,13 @@ impl<B: ControlBackend> Coordinator<B> {
     }
 
     fn publish(
-        &mut self,
-        next: InspectionSnapshot,
-        update: Update,
-        evict: bool,
-        gate: &UpdateGate,
-        now_sec: u32,
+        &mut self, next: InspectionSnapshot, update: Update, evict: bool, gate: &UpdateGate, now_sec: u32,
     ) -> Result<CommitReport, PublishError> {
         if self.pending.is_some() {
             return Err(PublishError::Reconciling);
         }
-        let invalidate = if evict {
-            B::INVALIDATE_ON_EVICTION
-        } else {
-            FlowInvalidation::PendingAllows
-        };
-        self.publisher
-            .publish(&self.workers, next, invalidate, gate)?;
+        let invalidate = if evict { B::INVALIDATE_ON_EVICTION } else { FlowInvalidation::PendingAllows };
+        self.publisher.publish(&self.workers, next, invalidate, gate)?;
         self.pending = Some(Pending { evict });
         if self.lkg_dir.is_some() {
             self.dirty.mark(update);
@@ -295,18 +252,9 @@ impl<B: ControlBackend> Coordinator<B> {
     }
 
     fn apply_policy(
-        &mut self,
-        policy: PolicySnapshot,
-        version: String,
-        evict: bool,
-        gate: &UpdateGate,
-        now_sec: u32,
+        &mut self, policy: PolicySnapshot, version: String, evict: bool, gate: &UpdateGate, now_sec: u32,
     ) -> Result<CommitReport, PublishError> {
-        let next = self
-            .publisher
-            .current()
-            .with_policy(policy)
-            .versioned(version);
+        let next = self.publisher.current().with_policy(policy).versioned(version);
         self.publish(next, Update::Policy, evict, gate, now_sec)
     }
 
@@ -362,10 +310,7 @@ impl<B: ControlBackend> Coordinator<B> {
                 "WATCH_DATASET kind={kind} upserts={} deletes={}",
                 summary.applied_upserts, summary.applied_deletes
             ),
-            Ok(None) => tracing::warn!(
-                kind,
-                "WARN WATCH_DATASET unsupported; encode IP/CIDR rules in rules.conf"
-            ),
+            Ok(None) => tracing::warn!(kind, "WARN WATCH_DATASET unsupported; encode IP/CIDR rules in rules.conf"),
             Err(err) => {
                 tracing::warn!(kind,%err,"WARN WATCH_DATASET");
                 return false;
@@ -379,18 +324,9 @@ impl<B: ControlBackend> Coordinator<B> {
 impl<B: ControlBackend> Coordinator<B> {
     /// Bound each drain so a busy client cannot starve file reloads or heartbeats.
     pub fn drain_control_cmds(&mut self, rx: &std::sync::mpsc::Receiver<ControlCmd>, now_sec: u32) {
-        for cmd in rx
-            .try_iter()
-            .take(crate::rpc_runtime::ChannelControlHook::QUEUE_CAPACITY)
-        {
+        for cmd in rx.try_iter().take(crate::rpc_runtime::ChannelControlHook::QUEUE_CAPACITY) {
             match cmd {
-                ControlCmd::ApplyPolicy {
-                    version,
-                    generation,
-                    snapshot,
-                    evict_existing,
-                    reply,
-                } => {
+                ControlCmd::ApplyPolicy { version, generation, snapshot, evict_existing, reply } => {
                     let result = if self.watch_dir_owns_policy {
                         Err(HookError::new(
                             HookErrorCode::FailedPrecondition,
@@ -405,20 +341,13 @@ impl<B: ControlBackend> Coordinator<B> {
                                     evicted = status.evicted_flows,
                                     "RPC_POLICY"
                                 );
-                                ApplyHookResult {
-                                    evicted_flows: status.evicted_flows,
-                                    warnings: status.warnings,
-                                }
+                                ApplyHookResult { evicted_flows: status.evicted_flows, warnings: status.warnings }
                             })
                             .map_err(HookError::from)
                     };
                     let _ = reply.send(result);
                 }
-                ControlCmd::PatchDataSet {
-                    revision,
-                    patch,
-                    reply,
-                } => {
+                ControlCmd::PatchDataSet { revision, patch, reply } => {
                     let (kind, mode) = (patch.kind(), patch.mode);
                     let result = self.patch(patch, reply.gate(), now_sec);
                     if let Ok(status) = &result {
@@ -433,21 +362,8 @@ impl<B: ControlBackend> Coordinator<B> {
                     }
                     let _ = reply.send(result);
                 }
-                ControlCmd::UpsertOverride {
-                    override_id,
-                    target,
-                    op,
-                    rule_id,
-                    priority,
-                    reply,
-                } => {
-                    let cmd = OverrideCommand {
-                        override_id,
-                        target,
-                        op,
-                        rule_id,
-                        priority,
-                    };
+                ControlCmd::UpsertOverride { override_id, target, op, rule_id, priority, reply } => {
+                    let cmd = OverrideCommand { override_id, target, op, rule_id, priority };
                     let result = reply
                         .gate()
                         .commit()
@@ -462,22 +378,12 @@ impl<B: ControlBackend> Coordinator<B> {
         }
     }
 
-    fn patch(
-        &mut self,
-        patch: DataSetPatch,
-        gate: &UpdateGate,
-        now_sec: u32,
-    ) -> Result<PatchHookResult, HookError> {
-        let DataSetPatch {
-            payload,
-            mode,
-            evict_existing,
-        } = patch;
+    fn patch(&mut self, patch: DataSetPatch, gate: &UpdateGate, now_sec: u32) -> Result<PatchHookResult, HookError> {
+        let DataSetPatch { payload, mode, evict_existing } = patch;
         match payload {
             DataSetPatchPayload::Stage0(change) => {
                 gate.commit()?;
-                self.backend
-                    .patch_stage0(&change, mode, evict_existing, now_sec)
+                self.backend.patch_stage0(&change, mode, evict_existing, now_sec)
             }
             DataSetPatchPayload::Live(change) => {
                 let mut next = self.publisher.current().clone();

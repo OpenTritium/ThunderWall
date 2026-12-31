@@ -40,12 +40,7 @@ fn inc32(block: &mut [u8; 16]) {
     block[12..16].copy_from_slice(&ctr.wrapping_add(1).to_be_bytes());
 }
 
-fn aes128_gcm_encrypt_in_place(
-    key: &[u8; 16],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    buf: &mut [u8],
-) -> [u8; 16] {
+fn aes128_gcm_encrypt_in_place(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
     let cipher = Aes128::new(key);
     let subkey = u128::from_be_bytes(cipher.encrypt_block([0u8; 16]));
     let mut j0 = [0u8; 16];
@@ -111,12 +106,7 @@ pub fn crypto_frame(offset: usize, data: &[u8]) -> Vec<u8> {
 /// # Panics
 /// Panics for an oversized destination CID or an invalid packet-number length.
 pub fn seal_initial_packet(
-    version: QuicVersion,
-    dcid: &[u8],
-    scid: &[u8],
-    pn: u64,
-    pn_len: usize,
-    frames: &[u8],
+    version: QuicVersion, dcid: &[u8], scid: &[u8], pn: u64, pn_len: usize, frames: &[u8],
 ) -> Vec<u8> {
     let type_bits = match version {
         QuicVersion::V1 => 0u8,

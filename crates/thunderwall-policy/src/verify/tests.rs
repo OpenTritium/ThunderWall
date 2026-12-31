@@ -2,12 +2,7 @@ use super::*;
 use crate::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
 fn make_rule(
-    priority: u32,
-    id: &str,
-    ips: (&[&str], &[&str]),
-    l4: (&[u8], &[PortRange]),
-    cel: &str,
-    action: RuleAction,
+    priority: u32, id: &str, ips: (&[&str], &[&str]), l4: (&[u8], &[PortRange]), cel: &str, action: RuleAction,
     mode: RuleMode,
 ) -> RuleSpec {
     let (src, dst) = ips;
@@ -28,9 +23,7 @@ fn make_rule(
 }
 
 fn cidrs(raw: &[&str]) -> Vec<IpCidr> {
-    raw.iter()
-        .map(|s| IpCidr::parse(s).expect("cidr"))
-        .collect()
+    raw.iter().map(|s| IpCidr::parse(s).expect("cidr")).collect()
 }
 
 #[test]
@@ -62,43 +55,16 @@ fn single_rule_l3_l4_shadowing_detected() {
     let shadowed = snap.find_shadowed_rules();
     assert_eq!(shadowed.len(), 1);
     assert_eq!(shadowed[0].rule_id, "narrow");
-    assert_eq!(
-        shadowed[0].reason,
-        UnreachableReason::ShadowedBy(vec!["broad".to_owned()])
-    );
+    assert_eq!(shadowed[0].reason, UnreachableReason::ShadowedBy(vec!["broad".to_owned()]));
 }
 
 #[test]
 fn multi_rule_collective_shadowing_lists_all_blockers() {
     let snap = PolicyCompiler::compile(
         &[
-            make_rule(
-                10,
-                "left-half",
-                (&["10.0.0.0/9"], &[]),
-                (&[6], &[]),
-                "",
-                RuleAction::Drop,
-                RuleMode::Enforce,
-            ),
-            make_rule(
-                20,
-                "right-half",
-                (&["10.128.0.0/9"], &[]),
-                (&[6], &[]),
-                "",
-                RuleAction::Drop,
-                RuleMode::Enforce,
-            ),
-            make_rule(
-                30,
-                "whole",
-                (&["10.0.0.0/8"], &[]),
-                (&[6], &[]),
-                "",
-                RuleAction::Allow,
-                RuleMode::Enforce,
-            ),
+            make_rule(10, "left-half", (&["10.0.0.0/9"], &[]), (&[6], &[]), "", RuleAction::Drop, RuleMode::Enforce),
+            make_rule(20, "right-half", (&["10.128.0.0/9"], &[]), (&[6], &[]), "", RuleAction::Drop, RuleMode::Enforce),
+            make_rule(30, "whole", (&["10.0.0.0/8"], &[]), (&[6], &[]), "", RuleAction::Allow, RuleMode::Enforce),
         ],
         RuleAction::Allow,
     )
@@ -116,24 +82,8 @@ fn multi_rule_collective_shadowing_lists_all_blockers() {
 fn partial_overlap_is_not_shadowed() {
     let snap = PolicyCompiler::compile(
         &[
-            make_rule(
-                10,
-                "half",
-                (&["10.0.0.0/9"], &[]),
-                (&[6], &[]),
-                "",
-                RuleAction::Drop,
-                RuleMode::Enforce,
-            ),
-            make_rule(
-                20,
-                "whole",
-                (&["10.0.0.0/8"], &[]),
-                (&[6], &[]),
-                "",
-                RuleAction::Allow,
-                RuleMode::Enforce,
-            ),
+            make_rule(10, "half", (&["10.0.0.0/9"], &[]), (&[6], &[]), "", RuleAction::Drop, RuleMode::Enforce),
+            make_rule(20, "whole", (&["10.0.0.0/8"], &[]), (&[6], &[]), "", RuleAction::Allow, RuleMode::Enforce),
         ],
         RuleAction::Allow,
     )
@@ -188,10 +138,7 @@ fn cel_structural_equivalence_and_non_shadowing() {
     let shadowed = snap.find_shadowed_rules();
     assert_eq!(shadowed.len(), 1);
     assert_eq!(shadowed[0].rule_id, "cel-a-dup");
-    assert_eq!(
-        shadowed[0].reason,
-        UnreachableReason::ShadowedBy(vec!["cel-a".to_owned()])
-    );
+    assert_eq!(shadowed[0].reason, UnreachableReason::ShadowedBy(vec!["cel-a".to_owned()]));
 }
 
 #[test]
@@ -241,10 +188,7 @@ fn cel_string_shadowing_respects_ignore_case() {
     let shadowed = snap.find_shadowed_rules();
     assert_eq!(shadowed.len(), 1);
     assert_eq!(shadowed[0].rule_id, "sni-lower");
-    assert_eq!(
-        shadowed[0].reason,
-        UnreachableReason::ShadowedBy(vec!["sni-upper".to_owned()])
-    );
+    assert_eq!(shadowed[0].reason, UnreachableReason::ShadowedBy(vec!["sni-upper".to_owned()]));
 }
 
 #[test]
@@ -276,10 +220,7 @@ fn unconditional_shadow_rule_shadows_later_enforce_rule() {
     let shadowed = snap.find_shadowed_rules();
     assert_eq!(shadowed.len(), 1);
     assert_eq!(shadowed[0].rule_id, "enforce-drop");
-    assert_eq!(
-        shadowed[0].reason,
-        UnreachableReason::ShadowedBy(vec!["shadow-drop".to_owned()])
-    );
+    assert_eq!(shadowed[0].reason, UnreachableReason::ShadowedBy(vec!["shadow-drop".to_owned()]));
 }
 
 #[test]
@@ -295,15 +236,7 @@ fn empty_header_space_and_constant_false_detected() {
                 RuleAction::Drop,
                 RuleMode::Enforce,
             ),
-            make_rule(
-                20,
-                "const-false",
-                (&[], &[]),
-                (&[], &[]),
-                "false",
-                RuleAction::Drop,
-                RuleMode::Enforce,
-            ),
+            make_rule(20, "const-false", (&[], &[]), (&[], &[]), "false", RuleAction::Drop, RuleMode::Enforce),
         ],
         RuleAction::Allow,
     )
@@ -320,15 +253,7 @@ fn empty_header_space_and_constant_false_detected() {
 fn ipv6_collective_shadowing_and_max_boundary_cidrs() {
     let snap = PolicyCompiler::compile(
         &[
-            make_rule(
-                10,
-                "v6-lo",
-                (&["2001:db8::/33"], &[]),
-                (&[6], &[]),
-                "",
-                RuleAction::Drop,
-                RuleMode::Enforce,
-            ),
+            make_rule(10, "v6-lo", (&["2001:db8::/33"], &[]), (&[6], &[]), "", RuleAction::Drop, RuleMode::Enforce),
             make_rule(
                 20,
                 "v6-hi",
@@ -338,15 +263,7 @@ fn ipv6_collective_shadowing_and_max_boundary_cidrs() {
                 RuleAction::Drop,
                 RuleMode::Enforce,
             ),
-            make_rule(
-                30,
-                "v6-all",
-                (&["2001:db8::/32"], &[]),
-                (&[6], &[]),
-                "",
-                RuleAction::Allow,
-                RuleMode::Enforce,
-            ),
+            make_rule(30, "v6-all", (&["2001:db8::/32"], &[]), (&[6], &[]), "", RuleAction::Allow, RuleMode::Enforce),
             make_rule(
                 40,
                 "v4-max",
@@ -381,15 +298,9 @@ fn ipv6_collective_shadowing_and_max_boundary_cidrs() {
     let shadowed = snap.find_shadowed_rules();
     assert_eq!(shadowed.len(), 2);
     assert_eq!(shadowed[0].rule_id, "v6-all");
-    assert_eq!(
-        shadowed[0].reason,
-        UnreachableReason::ShadowedBy(vec!["v6-lo".to_owned(), "v6-hi".to_owned()])
-    );
+    assert_eq!(shadowed[0].reason, UnreachableReason::ShadowedBy(vec!["v6-lo".to_owned(), "v6-hi".to_owned()]));
     assert_eq!(shadowed[1].rule_id, "v4-max-dup");
-    assert_eq!(
-        shadowed[1].reason,
-        UnreachableReason::ShadowedBy(vec!["v4-max".to_owned()])
-    );
+    assert_eq!(shadowed[1].reason, UnreachableReason::ShadowedBy(vec!["v4-max".to_owned()]));
 }
 
 #[test]
@@ -476,11 +387,7 @@ fn invariant_is_sound_under_conditional_l7_rules() {
     .expect("compile");
     assert!(matches!(
         cond_drop.verify_invariant(&inv),
-        InvariantResult::Violated(PolicyCounterexample {
-            matched_rule_id: None,
-            conditional: false,
-            ..
-        })
+        InvariantResult::Violated(PolicyCounterexample { matched_rule_id: None, conditional: false, .. })
     ));
 
     // Conditional Allow before unconditional Drop must yield Violated { conditional: true }.
@@ -660,15 +567,7 @@ fn ports_to_ranges_merges_validated_port_ranges_and_rejects_inverted_constructio
 #[test]
 fn compound_mismatch_does_not_affect_the_next_comparison() {
     let rule = |priority, id, cel| {
-        make_rule(
-            priority,
-            id,
-            (&[], &[]),
-            (&[6], &[PortRange::single(443)]),
-            cel,
-            RuleAction::Drop,
-            RuleMode::Enforce,
-        )
+        make_rule(priority, id, (&[], &[]), (&[6], &[PortRange::single(443)]), cel, RuleAction::Drop, RuleMode::Enforce)
     };
     let snap = PolicyCompiler::compile(
         &[
@@ -682,8 +581,5 @@ fn compound_mismatch_does_not_affect_the_next_comparison() {
     let shadowed = snap.find_shadowed_rules();
     assert_eq!(shadowed.len(), 1);
     assert_eq!(shadowed[0].rule_id, "b-dup");
-    assert_eq!(
-        shadowed[0].reason,
-        UnreachableReason::ShadowedBy(vec!["b".to_owned()])
-    );
+    assert_eq!(shadowed[0].reason, UnreachableReason::ShadowedBy(vec!["b".to_owned()]));
 }

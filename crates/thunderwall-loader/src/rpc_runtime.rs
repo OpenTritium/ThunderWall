@@ -11,19 +11,16 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use buffa::EnumValue;
-use thunderwall_api::{
-    FlowEventKind, OverrideOp, OverrideTarget, TelemetryHub, TokenAuthorizer, ValidatedOverride,
-};
+use thunderwall_api::{FlowEventKind, OverrideOp, OverrideTarget, TelemetryHub, TokenAuthorizer, ValidatedOverride};
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::metrics::{MetricsConfig, serve_metrics_listener};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::reverse::{ReverseAgentConfig, run_reverse_agent};
 use thunderwall_rpc::tls::{HotReloadClientTls, HotReloadServerTls, serve_tls_listener};
 use thunderwall_rpc::{
-    Action as RpcAction, ApplyHookResult, BindMode, ControlPlaneHook, DataSetPatch, EngineState,
-    FlowEvent, FlowEventBatch as RpcFlowEventBatch, FlowInterimUpdate, FlowKey, FlowSummary,
-    FlowVerdict, HookError, HookErrorCode, PatchHookResult, ThunderwallRpcService,
-    build_router_for_service, serve_uds,
+    Action as RpcAction, ApplyHookResult, BindMode, ControlPlaneHook, DataSetPatch, EngineState, FlowEvent,
+    FlowEventBatch as RpcFlowEventBatch, FlowInterimUpdate, FlowKey, FlowSummary, FlowVerdict, HookError,
+    HookErrorCode, PatchHookResult, ThunderwallRpcService, build_router_for_service, serve_uds,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
@@ -49,10 +46,7 @@ impl<T> CommandReply<T> {
 
     /// # Errors
     /// Returns the reply if the request thread has exited.
-    pub fn send(
-        self,
-        result: Result<T, HookError>,
-    ) -> Result<(), mpsc::SendError<Result<T, HookError>>> {
+    pub fn send(self, result: Result<T, HookError>) -> Result<(), mpsc::SendError<Result<T, HookError>>> {
         self.tx.send(result)
     }
 }
@@ -127,37 +121,22 @@ impl ChannelControlHook {
         Self { tx, timeout }
     }
 
-    fn request<T>(
-        &self,
-        build: impl FnOnce(CommandReply<T>) -> ControlCmd,
-    ) -> Result<T, HookError> {
+    fn request<T>(&self, build: impl FnOnce(CommandReply<T>) -> ControlCmd) -> Result<T, HookError> {
         let (tx, rx) = mpsc::sync_channel(1);
         let gate = UpdateGate::new(self.timeout);
         let deadline = gate.deadline();
         let cancel = gate.cancellation();
-        let closed = || {
-            HookError::new(
-                HookErrorCode::Unavailable,
-                "data plane control channel closed",
-            )
-        };
-        self.tx
-            .try_send(build(CommandReply { gate, tx }))
-            .map_err(|err| match err {
-                mpsc::TrySendError::Full(_) => {
-                    HookError::new(HookErrorCode::Unavailable, "data plane control queue full")
-                }
-                mpsc::TrySendError::Disconnected(_) => closed(),
-            })?;
+        let closed = || HookError::new(HookErrorCode::Unavailable, "data plane control channel closed");
+        self.tx.try_send(build(CommandReply { gate, tx })).map_err(|err| match err {
+            mpsc::TrySendError::Full(_) => HookError::new(HookErrorCode::Unavailable, "data plane control queue full"),
+            mpsc::TrySendError::Disconnected(_) => closed(),
+        })?;
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(closed()),
             Err(mpsc::RecvTimeoutError::Timeout) if cancel() => Err(HookError::new(
                 HookErrorCode::DeadlineExceeded,
-                format!(
-                    "data plane control command timed out after {} ms",
-                    self.timeout.as_millis()
-                ),
+                format!("data plane control command timed out after {} ms", self.timeout.as_millis()),
             )),
             // Commit beat cancellation. The sender is owned solely by the
             // command handler and is dropped on unwind/shutdown.
@@ -168,11 +147,7 @@ impl ChannelControlHook {
 
 impl ControlPlaneHook for ChannelControlHook {
     fn on_apply_policy(
-        &self,
-        version: &str,
-        generation: u32,
-        snapshot: &PolicySnapshot,
-        evict_existing: bool,
+        &self, version: &str, generation: u32, snapshot: &PolicySnapshot, evict_existing: bool,
     ) -> Result<ApplyHookResult, HookError> {
         self.request(|reply| ControlCmd::ApplyPolicy {
             version: version.to_owned(),
@@ -183,11 +158,7 @@ impl ControlPlaneHook for ChannelControlHook {
         })
     }
 
-    fn on_upsert_override(
-        &self,
-        override_id: u64,
-        req: &ValidatedOverride,
-    ) -> Result<(), HookError> {
+    fn on_upsert_override(&self, override_id: u64, req: &ValidatedOverride) -> Result<(), HookError> {
         self.request(|reply| ControlCmd::UpsertOverride {
             override_id,
             target: req.target,
@@ -198,16 +169,8 @@ impl ControlPlaneHook for ChannelControlHook {
         })
     }
 
-    fn on_patch_dataset(
-        &self,
-        patch: DataSetPatch,
-        next_revision: u64,
-    ) -> Result<PatchHookResult, HookError> {
-        self.request(|reply| ControlCmd::PatchDataSet {
-            revision: next_revision,
-            patch,
-            reply,
-        })
+    fn on_patch_dataset(&self, patch: DataSetPatch, next_revision: u64) -> Result<PatchHookResult, HookError> {
+        self.request(|reply| ControlCmd::PatchDataSet { revision: next_revision, patch, reply })
     }
 }
 
@@ -221,11 +184,7 @@ const fn convert_action(action: thunderwall_api::Action) -> RpcAction {
 }
 
 fn format_hash_label(hash: u64) -> String {
-    if hash == 0 {
-        String::new()
-    } else {
-        format!("hash:{hash:016x}")
-    }
+    if hash == 0 { String::new() } else { format!("hash:{hash:016x}") }
 }
 
 /// Converts a compact [`thunderwall_api::FlowEventBatch`] drained from [`TelemetryHub`]
@@ -262,11 +221,7 @@ pub fn convert_event_batch(batch: thunderwall_api::FlowEventBatch) -> RpcFlowEve
                     let mut verdict = FlowVerdict {
                         action: EnumValue::Known(convert_action(action)),
                         rule_index,
-                        app_proto: if app_proto_id == 0 {
-                            String::new()
-                        } else {
-                            app_proto_id.to_string()
-                        },
+                        app_proto: if app_proto_id == 0 { String::new() } else { app_proto_id.to_string() },
                         tls_sni: format_hash_label(sni_hash),
                         tls_ja4: format_hash_label(ja4_hash),
                         tls_has_ech,
@@ -287,30 +242,24 @@ pub fn convert_event_batch(batch: thunderwall_api::FlowEventBatch) -> RpcFlowEve
                     }
                     verdict
                 })),
-                FlowEventKind::InterimUpdate {
-                    total_packets,
-                    total_bytes,
-                    duration_sec,
-                } => EventPayload::InterimUpdate(Box::new(FlowInterimUpdate {
-                    total_packets,
-                    total_bytes,
-                    duration_sec,
-                    ..FlowInterimUpdate::default()
-                })),
-                FlowEventKind::Summary {
-                    final_action,
-                    total_packets,
-                    total_bytes,
-                    duration_sec,
-                    close_reason,
-                } => EventPayload::Summary(Box::new(FlowSummary {
-                    final_action: EnumValue::Known(convert_action(final_action)),
-                    total_packets,
-                    total_bytes,
-                    duration_sec,
-                    close_reason: close_reason.as_str().to_owned(),
-                    ..FlowSummary::default()
-                })),
+                FlowEventKind::InterimUpdate { total_packets, total_bytes, duration_sec } => {
+                    EventPayload::InterimUpdate(Box::new(FlowInterimUpdate {
+                        total_packets,
+                        total_bytes,
+                        duration_sec,
+                        ..FlowInterimUpdate::default()
+                    }))
+                }
+                FlowEventKind::Summary { final_action, total_packets, total_bytes, duration_sec, close_reason } => {
+                    EventPayload::Summary(Box::new(FlowSummary {
+                        final_action: EnumValue::Known(convert_action(final_action)),
+                        total_packets,
+                        total_bytes,
+                        duration_sec,
+                        close_reason: close_reason.as_str().to_owned(),
+                        ..FlowSummary::default()
+                    }))
+                }
             };
             FlowEvent {
                 flow_id: record.flow_id,
@@ -378,10 +327,7 @@ fn pump_telemetry_once(ring: &TelemetryHub, state: &EngineState) {
     for _ in 0..8 {
         let batch = ring.drain_batch(TELEMETRY_MAX_BATCH);
         let has_events = !batch.events.is_empty();
-        if has_events
-            || batch.dropped_low_prio_since_last > 0
-            || batch.dropped_high_prio_since_last > 0
-        {
+        if has_events || batch.dropped_low_prio_since_last > 0 || batch.dropped_high_prio_since_last > 0 {
             state.publish_event_batch(convert_event_batch(batch));
         }
         if !has_events {
@@ -391,15 +337,10 @@ fn pump_telemetry_once(ring: &TelemetryHub, state: &EngineState) {
 }
 
 async fn abort_aux_tasks(
-    reverse_task: Option<tokio::task::JoinHandle<()>>,
-    metrics_task: Option<tokio::task::JoinHandle<()>>,
-    sighup_task: Option<tokio::task::JoinHandle<()>>,
-    pump_task: tokio::task::JoinHandle<()>,
+    reverse_task: Option<tokio::task::JoinHandle<()>>, metrics_task: Option<tokio::task::JoinHandle<()>>,
+    sighup_task: Option<tokio::task::JoinHandle<()>>, pump_task: tokio::task::JoinHandle<()>,
 ) {
-    for task in [reverse_task, metrics_task, sighup_task]
-        .into_iter()
-        .flatten()
-    {
+    for task in [reverse_task, metrics_task, sighup_task].into_iter().flatten() {
         task.abort();
         let _ = task.await;
     }
@@ -409,19 +350,11 @@ async fn abort_aux_tasks(
 
 #[expect(clippy::too_many_lines)]
 fn run_rpc_thread(
-    cfg: RpcRuntimeConfig,
-    server_tls: Option<Arc<HotReloadServerTls>>,
-    state: Arc<EngineState>,
-    ring: Arc<TelemetryHub>,
-    shutdown_rx: watch::Receiver<bool>,
-    tls_reload_notify: Arc<Notify>,
+    cfg: RpcRuntimeConfig, server_tls: Option<Arc<HotReloadServerTls>>, state: Arc<EngineState>,
+    ring: Arc<TelemetryHub>, shutdown_rx: watch::Receiver<bool>, tls_reload_notify: Arc<Notify>,
     ready_tx: &mpsc::SyncSender<io::Result<()>>,
 ) {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-    {
+    let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(rt) => rt,
         Err(err) => {
             let _ = ready_tx.send(Err(err));
@@ -514,9 +447,7 @@ fn run_rpc_thread(
             let rev_state = Arc::clone(&state);
             let rev_notify = Arc::clone(&tls_reload_notify);
             let rev_sd = shutdown_rx.clone();
-            tokio::spawn(run_reverse_agent(
-                rev_cfg, rev_router, rev_state, rev_notify, rev_sd,
-            ))
+            tokio::spawn(run_reverse_agent(rev_cfg, rev_router, rev_state, rev_notify, rev_sd))
         });
 
         match cfg.bind_mode {
@@ -535,18 +466,13 @@ fn run_rpc_thread(
                     Ok(bound) => bound,
                     Err(err) => {
                         abort_aux_tasks(reverse_task, metrics_task, sighup_task, pump_task).await;
-                        let io_err = err
-                            .downcast::<io::Error>()
-                            .map_or_else(io::Error::other, |boxed| *boxed);
+                        let io_err = err.downcast::<io::Error>().map_or_else(io::Error::other, |boxed| *boxed);
                         let _ = ready_tx.send(Err(io_err));
                         return;
                     }
                 };
                 let _ = ready_tx.send(Ok(()));
-                if let Err(err) = bound
-                    .serve_with_graceful_shutdown(router, shutdown_fut)
-                    .await
-                {
+                if let Err(err) = bound.serve_with_graceful_shutdown(router, shutdown_fut).await {
                     eprintln!("tw-core0-rpc TCP server error: {err}");
                 }
             }
@@ -556,10 +482,8 @@ fn run_rpc_thread(
                     None => match HotReloadServerTls::load(&tls) {
                         Ok(loaded) => Arc::new(loaded),
                         Err(err) => {
-                            abort_aux_tasks(reverse_task, metrics_task, sighup_task, pump_task)
-                                .await;
-                            let _ = ready_tx
-                                .send(Err(io::Error::new(io::ErrorKind::InvalidInput, err)));
+                            abort_aux_tasks(reverse_task, metrics_task, sighup_task, pump_task).await;
+                            let _ = ready_tx.send(Err(io::Error::new(io::ErrorKind::InvalidInput, err)));
                             return;
                         }
                     },
@@ -612,20 +536,15 @@ fn run_rpc_thread(
 /// reverse-agent configs, or unreadable/invalid TLS PEM bundles, plus any I/O errors during
 /// listener creation or thread startup.
 pub fn spawn_rpc_runtime(
-    cfg: RpcRuntimeConfig,
-    state: Arc<EngineState>,
-    ring: Arc<TelemetryHub>,
+    cfg: RpcRuntimeConfig, state: Arc<EngineState>, ring: Arc<TelemetryHub>,
 ) -> io::Result<RpcRuntimeHandle> {
     let mut server_tls = None;
     if let Some(bind_mode) = &cfg.bind_mode {
-        bind_mode
-            .validate_bind()
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        bind_mode.validate_bind().map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         if let BindMode::TcpTls { tls, .. } = bind_mode {
-            server_tls =
-                Some(Arc::new(HotReloadServerTls::load(tls).map_err(|err| {
-                    io::Error::new(io::ErrorKind::InvalidInput, err)
-                })?));
+            server_tls = Some(Arc::new(
+                HotReloadServerTls::load(tls).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
+            ));
         }
         if let BindMode::Uds { socket_path } = bind_mode {
             if let Some(parent) = socket_path.parent()
@@ -643,17 +562,12 @@ pub fn spawn_rpc_runtime(
         }
     }
     if let Some(metrics) = &cfg.metrics {
-        metrics
-            .validate()
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        metrics.validate().map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     }
     if let Some(reverse) = &cfg.reverse {
-        reverse
-            .validate()
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        reverse.validate().map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         if let Some(tls) = &reverse.tls {
-            let _ = HotReloadClientTls::load(tls)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            let _ = HotReloadClientTls::load(tls).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         }
     }
 
@@ -662,35 +576,19 @@ pub fn spawn_rpc_runtime(
     let thread_notify = Arc::clone(&tls_reload_notify);
     let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
 
-    let thread = std::thread::Builder::new()
-        .name("tw-core0-rpc".to_owned())
-        .spawn(move || {
-            run_rpc_thread(
-                cfg,
-                server_tls,
-                state,
-                ring,
-                shutdown_rx,
-                thread_notify,
-                &ready_tx,
-            );
-        })?;
+    let thread = std::thread::Builder::new().name("tw-core0-rpc".to_owned()).spawn(move || {
+        run_rpc_thread(cfg, server_tls, state, ring, shutdown_rx, thread_notify, &ready_tx);
+    })?;
 
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok(RpcRuntimeHandle {
-            shutdown_tx: Some(shutdown_tx),
-            tls_reload_notify,
-            thread: Some(thread),
-        }),
+        Ok(Ok(())) => Ok(RpcRuntimeHandle { shutdown_tx: Some(shutdown_tx), tls_reload_notify, thread: Some(thread) }),
         Ok(Err(err)) => {
             let _ = thread.join();
             Err(err)
         }
         Err(_) => {
             let _ = thread.join();
-            Err(io::Error::other(
-                "tw-core0-rpc thread exited before signaling readiness",
-            ))
+            Err(io::Error::other("tw-core0-rpc thread exited before signaling readiness"))
         }
     }
 }

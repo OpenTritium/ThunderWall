@@ -73,20 +73,13 @@ impl WasmMemoryLimit {
     /// Rejects non-integers, byte counts that overflow `usize`, and limits below [`Self::MIN`].
     pub fn parse_kib(raw: &str) -> Result<Self, String> {
         let kib = raw.parse::<usize>().map_err(|err| err.to_string())?;
-        let bytes = kib
-            .checked_mul(1024)
-            .ok_or_else(|| "memory limit overflow".to_owned())?;
-        Self::new(bytes)
-            .ok_or_else(|| format!("memory limit must be at least {} KiB", Self::MIN.as_kib()))
+        let bytes = kib.checked_mul(1024).ok_or_else(|| "memory limit overflow".to_owned())?;
+        Self::new(bytes).ok_or_else(|| format!("memory limit must be at least {} KiB", Self::MIN.as_kib()))
     }
 
     /// Validates a linear memory cap in bytes.
     pub const fn new(bytes: usize) -> Option<Self> {
-        if bytes >= Self::MIN.get() {
-            Some(Self(bytes))
-        } else {
-            None
-        }
+        if bytes >= Self::MIN.get() { Some(Self(bytes)) } else { None }
     }
 
     /// Returns the linear memory cap in bytes.
@@ -151,10 +144,7 @@ impl PluginFilter {
         {
             return false;
         }
-        if !self.ports.is_empty()
-            && !self.ports.contains(&meta.src_port)
-            && !self.ports.contains(&meta.dst_port)
-        {
+        if !self.ports.is_empty() && !self.ports.contains(&meta.src_port) && !self.ports.contains(&meta.dst_port) {
             return false;
         }
         if !self.prefix.is_empty() && !payload.starts_with(&self.prefix) {
@@ -171,10 +161,7 @@ mod tests {
     #[test]
     fn command_line_limits_match_typed_defaults_and_reject_invalid_units() {
         let default = WasmMemoryLimit::DEFAULT;
-        assert_eq!(
-            WasmMemoryLimit::parse_kib(&default.as_kib().to_string()),
-            Ok(default)
-        );
+        assert_eq!(WasmMemoryLimit::parse_kib(&default.as_kib().to_string()), Ok(default));
         assert_eq!(WasmMemoryLimit::parse_kib("64"), Ok(WasmMemoryLimit::MIN));
         for input in ["", "0", "-1", "63", "64KiB", "1.5"] {
             assert!(WasmMemoryLimit::parse_kib(input).is_err());

@@ -11,15 +11,13 @@ use thunderwall_l2::heuristics::{
     ExactSetThreshold, HeuristicConfig, HeuristicEngine, HeuristicKind, HeuristicMode, Hll64,
 };
 use thunderwall_l2::{
-    AutoEscalator, ConnectRpcClient, EscalatorConfig, IpAllowlist, RpcClientConfig, RpcEndpoint,
-    run_telemetry_loop,
+    AutoEscalator, ConnectRpcClient, EscalatorConfig, IpAllowlist, RpcClientConfig, RpcEndpoint, run_telemetry_loop,
 };
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::{
-    Action, ApplyHookResult, ControlPlaneHook, DataSetPatch, EngineState, FlowEvent,
-    FlowEventBatch, FlowKey, FlowVerdict, HookError, PatchHookResult, ThunderwallRpcService,
-    build_router_for_service, serve_uds,
+    Action, ApplyHookResult, ControlPlaneHook, DataSetPatch, EngineState, FlowEvent, FlowEventBatch, FlowKey,
+    FlowVerdict, HookError, PatchHookResult, ThunderwallRpcService, build_router_for_service, serve_uds,
 };
 use tokio::sync::{oneshot, watch};
 
@@ -36,29 +34,17 @@ impl RecordingHook {
 
 impl ControlPlaneHook for RecordingHook {
     fn on_apply_policy(
-        &self,
-        _version: &str,
-        _generation: u32,
-        _snapshot: &PolicySnapshot,
-        _evict_existing: bool,
+        &self, _version: &str, _generation: u32, _snapshot: &PolicySnapshot, _evict_existing: bool,
     ) -> Result<ApplyHookResult, HookError> {
         Ok(ApplyHookResult::default())
     }
 
-    fn on_upsert_override(
-        &self,
-        _override_id: u64,
-        req: &ValidatedOverride,
-    ) -> Result<(), HookError> {
+    fn on_upsert_override(&self, _override_id: u64, req: &ValidatedOverride) -> Result<(), HookError> {
         self.overrides.lock().expect("lock").push(req.clone());
         Ok(())
     }
 
-    fn on_patch_dataset(
-        &self,
-        _req: DataSetPatch,
-        _next_revision: u64,
-    ) -> Result<PatchHookResult, HookError> {
+    fn on_patch_dataset(&self, _req: DataSetPatch, _next_revision: u64) -> Result<PatchHookResult, HookError> {
         Ok(PatchHookResult::default())
     }
 }
@@ -68,26 +54,14 @@ fn host(last: u8) -> Ipv4Addr {
 }
 
 fn make_verdict_event(
-    src_ip: Ipv4Addr,
-    dst_ip: Ipv4Addr,
-    src_port: u16,
-    dst_port: u16,
-    ip_proto: u8,
+    src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16, ip_proto: u8,
     mut customize: impl FnMut(&mut FlowVerdict),
 ) -> FlowEvent {
-    let mut v = FlowVerdict {
-        action: EnumValue::Known(Action::ACTION_ALLOW),
-        ..FlowVerdict::default()
-    };
-    *v.key.get_or_insert_default() = FlowKey::from(PacketMeta::from_ipv4(
-        src_ip, dst_ip, src_port, dst_port, ip_proto, 0,
-    ));
+    let mut v = FlowVerdict { action: EnumValue::Known(Action::ACTION_ALLOW), ..FlowVerdict::default() };
+    *v.key.get_or_insert_default() =
+        FlowKey::from(PacketMeta::from_ipv4(src_ip, dst_ip, src_port, dst_port, ip_proto, 0));
     customize(&mut v);
-    FlowEvent {
-        flow_id: 1,
-        payload: Some(EventPayload::Verdict(Box::new(v))),
-        ..FlowEvent::default()
-    }
+    FlowEvent { flow_id: 1, payload: Some(EventPayload::Verdict(Box::new(v))), ..FlowEvent::default() }
 }
 
 #[test]
@@ -111,10 +85,7 @@ fn sidecar_consumers_agree_on_invalid_flow_keys() {
 }
 
 fn enabled_cfg() -> HeuristicConfig {
-    HeuristicConfig {
-        mode: HeuristicMode::Enforce,
-        ..HeuristicConfig::default()
-    }
+    HeuristicConfig { mode: HeuristicMode::Enforce, ..HeuristicConfig::default() }
 }
 
 #[test]
@@ -191,11 +162,7 @@ fn dns_tunnel_detects_slow_queries_and_nxdomain_without_banning_resolver_or_cdn(
             v.dns_qtype = 1;
             v.dns_label_max_len = 32;
         });
-        if let Some(act) = eng
-            .observe_event(&ev, 200 + u64::from(i))
-            .into_iter()
-            .next()
-        {
+        if let Some(act) = eng.observe_event(&ev, 200 + u64::from(i)).into_iter().next() {
             triggered = Some(act);
             break;
         }
@@ -299,21 +266,10 @@ fn hysteria2_pt_vless_mtproto_and_stratum_detectors_separate_attack_from_benign(
     // PT: 12 distinct peers & >=8 distinct high ports -> triggers.
     let mut pt = None;
     for i in 1..=12u8 {
-        let ev = make_verdict_event(
-            host(23),
-            [10, 2, 0, i].into(),
-            45_000,
-            30_000 + u16::from(i),
-            17,
-            |v| {
-                v.fet_yes = true;
-            },
-        );
-        if let Some(a) = eng
-            .observe_event(&ev, 100)
-            .into_iter()
-            .find(|a| a.kind == HeuristicKind::Pt)
-        {
+        let ev = make_verdict_event(host(23), [10, 2, 0, i].into(), 45_000, 30_000 + u16::from(i), 17, |v| {
+            v.fet_yes = true;
+        });
+        if let Some(a) = eng.observe_event(&ev, 100).into_iter().find(|a| a.kind == HeuristicKind::Pt) {
             pt = Some(a);
             break;
         }
@@ -387,23 +343,11 @@ fn heuristic_engine_enforces_capacity_and_shadow_flag() {
 #[expect(clippy::too_many_lines)]
 async fn end_to_end_heuristics_subscribe_allow_verdicts_and_respect_shadow_mode() {
     let hook = Arc::new(RecordingHook::default());
-    let state =
-        Arc::new(EngineState::default().with_hook(Arc::clone(&hook) as Arc<dyn ControlPlaneHook>));
-    let auth = TokenAuthorizer::new(vec![TokenEntry {
-        token: "l2-tok".to_owned(),
-        scope: Scope::Admin,
-    }]);
-    let router = build_router_for_service(
-        ThunderwallRpcService::new(Arc::clone(&state)).with_authorizer(auth),
-    );
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("epoch")
-        .as_nanos();
-    let sock_path = std::env::temp_dir().join(format!(
-        "thunderwall-l2-heur-{}-{nonce}.sock",
-        std::process::id()
-    ));
+    let state = Arc::new(EngineState::default().with_hook(Arc::clone(&hook) as Arc<dyn ControlPlaneHook>));
+    let auth = TokenAuthorizer::new(vec![TokenEntry { token: "l2-tok".to_owned(), scope: Scope::Admin }]);
+    let router = build_router_for_service(ThunderwallRpcService::new(Arc::clone(&state)).with_authorizer(auth));
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).expect("epoch").as_nanos();
+    let sock_path = std::env::temp_dir().join(format!("thunderwall-l2-heur-{}-{nonce}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sock_path);
 
     let (rpc_sd_tx, rpc_sd_rx) = oneshot::channel::<()>();
@@ -454,14 +398,9 @@ async fn end_to_end_heuristics_subscribe_allow_verdicts_and_respect_shadow_mode(
     .await
     .expect("shadow subscriber ready");
 
-    let batch: Vec<FlowEvent> = (0..3u16)
-        .map(|i| make_verdict_event(host(50), host(2), 50_000 + i, 3333, 6, |_| {}))
-        .collect();
-    state.publish_event_batch(FlowEventBatch {
-        sequence: 1,
-        events: batch.clone(),
-        ..FlowEventBatch::default()
-    });
+    let batch: Vec<FlowEvent> =
+        (0..3u16).map(|i| make_verdict_event(host(50), host(2), 50_000 + i, 3333, 6, |_| {})).collect();
+    state.publish_event_batch(FlowEventBatch { sequence: 1, events: batch.clone(), ..FlowEventBatch::default() });
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(hook.captured().is_empty(), "shadow mode must not ban");
     let _ = sh_tx.send(true);
@@ -499,11 +438,7 @@ async fn end_to_end_heuristics_subscribe_allow_verdicts_and_respect_shadow_mode(
     .await
     .expect("enforce subscriber ready");
 
-    state.publish_event_batch(FlowEventBatch {
-        sequence: 2,
-        events: batch,
-        ..FlowEventBatch::default()
-    });
+    state.publish_event_batch(FlowEventBatch { sequence: 2, events: batch, ..FlowEventBatch::default() });
     tokio::time::timeout(Duration::from_secs(2), async {
         while hook.captured().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -514,10 +449,7 @@ async fn end_to_end_heuristics_subscribe_allow_verdicts_and_respect_shadow_mode(
 
     let captured = hook.captured();
     assert_eq!(captured.len(), 1);
-    assert_eq!(
-        captured[0].target,
-        OverrideTarget::Ip("10.1.0.50".parse().unwrap())
-    );
+    assert_eq!(captured[0].target, OverrideTarget::Ip("10.1.0.50".parse().unwrap()));
     assert_eq!(captured[0].op.ttl_sec(), 90);
     assert!(captured[0].reason.starts_with("tw-l2:heuristic:stratum:"));
 

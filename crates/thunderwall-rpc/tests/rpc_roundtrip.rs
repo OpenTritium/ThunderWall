@@ -12,10 +12,9 @@ use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
-    Action, BindMode, BindValidationError, DataSetDelta, DataSetEntry, DataSetKind,
-    FirewallControlClient, FirewallTelemetryClient, FlowEvent, FlowEventBatch, FlowKey,
-    FlowOverrideRequest, FlowSummary, FlowVerdict, PortRange, Rule, RuleMode, RuleSetSnapshot,
-    StatusRequest, TelemetrySubscribe, ThunderwallRpcService, build_router,
+    Action, BindMode, BindValidationError, DataSetDelta, DataSetEntry, DataSetKind, FirewallControlClient,
+    FirewallTelemetryClient, FlowEvent, FlowEventBatch, FlowKey, FlowOverrideRequest, FlowSummary, FlowVerdict,
+    PortRange, Rule, RuleMode, RuleSetSnapshot, StatusRequest, TelemetrySubscribe, ThunderwallRpcService, build_router,
     build_router_for_service, serve_uds,
 };
 use tokio::sync::oneshot;
@@ -39,9 +38,7 @@ impl RunningServer {
             service = service.with_authorizer(auth);
         }
         let router = build_router_for_service(service);
-        let bound = connectrpc::Server::bind("127.0.0.1:0")
-            .await
-            .expect("bind ephemeral loopback port");
+        let bound = connectrpc::Server::bind("127.0.0.1:0").await.expect("bind ephemeral loopback port");
         let addr = bound.local_addr().expect("read bound local_addr");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -51,18 +48,11 @@ impl RunningServer {
                 })
                 .await
         });
-        Self {
-            addr,
-            state,
-            shutdown_tx: Some(shutdown_tx),
-            task,
-        }
+        Self { addr, state, shutdown_tx: Some(shutdown_tx), task }
     }
 
     fn base_uri(&self) -> Uri {
-        format!("http://{}", self.addr)
-            .parse()
-            .expect("valid base URI")
+        format!("http://{}", self.addr).parse().expect("valid base URI")
     }
 
     async fn shutdown(mut self) {
@@ -103,10 +93,7 @@ type SharedTelemetryClient = FirewallTelemetryClient<connectrpc::client::SharedH
 
 async fn assert_apply_rule_set(control: &SharedControlClient) {
     let nack_empty = control
-        .apply_rule_set(RuleSetSnapshot {
-            version: "   ".to_owned(),
-            ..RuleSetSnapshot::default()
-        })
+        .apply_rule_set(RuleSetSnapshot { version: "   ".to_owned(), ..RuleSetSnapshot::default() })
         .await
         .expect("empty version RPC call")
         .into_owned();
@@ -119,11 +106,7 @@ async fn assert_apply_rule_set(control: &SharedControlClient) {
             version: "v1".to_owned(),
             rules: vec![Rule {
                 id: "bad-port".to_owned(),
-                dst_ports: vec![PortRange {
-                    start: 443,
-                    end: 80,
-                    ..PortRange::default()
-                }],
+                dst_ports: vec![PortRange { start: 443, end: 80, ..PortRange::default() }],
                 ..Rule::default()
             }],
             ..RuleSetSnapshot::default()
@@ -140,11 +123,7 @@ async fn assert_apply_rule_set(control: &SharedControlClient) {
             version: "v1".to_owned(),
             rules: vec![Rule {
                 id: "overflow-port".to_owned(),
-                dst_ports: vec![PortRange {
-                    start: 80,
-                    end: 70_000,
-                    ..PortRange::default()
-                }],
+                dst_ports: vec![PortRange { start: 80, end: 70_000, ..PortRange::default() }],
                 ..Rule::default()
             }],
             ..RuleSetSnapshot::default()
@@ -161,11 +140,7 @@ async fn assert_apply_rule_set(control: &SharedControlClient) {
             rules: vec![Rule {
                 priority: 10,
                 id: "deny-quic".to_owned(),
-                dst_ports: vec![PortRange {
-                    start: 443,
-                    end: 443,
-                    ..PortRange::default()
-                }],
+                dst_ports: vec![PortRange { start: 443, end: 443, ..PortRange::default() }],
                 action: EnumValue::Known(Action::ACTION_DROP),
                 mode: EnumValue::Known(RuleMode::RULE_MODE_ENFORCE),
                 ..Rule::default()
@@ -181,10 +156,7 @@ async fn assert_apply_rule_set(control: &SharedControlClient) {
     assert_eq!(ack.error_code, "");
 }
 
-async fn assert_patch_data_set(
-    control: &SharedControlClient,
-    state: &thunderwall_rpc::EngineState,
-) {
+async fn assert_patch_data_set(control: &SharedControlClient, state: &thunderwall_rpc::EngineState) {
     let patch_empty_id = control
         .patch_data_set(DataSetDelta {
             set_id: String::new(),
@@ -214,14 +186,8 @@ async fn assert_patch_data_set(
             set_id: "stage0_deny".to_owned(),
             kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR),
             upserts: vec![
-                DataSetEntry {
-                    key: "198.51.100.0/24".to_owned(),
-                    ..DataSetEntry::default()
-                },
-                DataSetEntry {
-                    key: "203.0.113.0/24".to_owned(),
-                    ..DataSetEntry::default()
-                },
+                DataSetEntry { key: "198.51.100.0/24".to_owned(), ..DataSetEntry::default() },
+                DataSetEntry { key: "203.0.113.0/24".to_owned(), ..DataSetEntry::default() },
             ],
             ..DataSetDelta::default()
         })
@@ -265,10 +231,7 @@ async fn assert_patch_data_set(
             set_id: "stage0_deny".to_owned(),
             kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR),
             replace_all: true,
-            upserts: vec![DataSetEntry {
-                key: "192.0.2.0/24".to_owned(),
-                ..DataSetEntry::default()
-            }],
+            upserts: vec![DataSetEntry { key: "192.0.2.0/24".to_owned(), ..DataSetEntry::default() }],
             ..DataSetDelta::default()
         })
         .await
@@ -279,22 +242,14 @@ async fn assert_patch_data_set(
     assert_eq!(state.dataset_len("stage0_deny"), Some(1));
 }
 
-async fn assert_upsert_flow_override(
-    control: &SharedControlClient,
-    state: &thunderwall_rpc::EngineState,
-) {
+async fn assert_upsert_flow_override(control: &SharedControlClient, state: &thunderwall_rpc::EngineState) {
     assert_upsert_flow_override_rejects(control).await;
     assert_upsert_flow_override_accepts(control, state).await;
 }
 
 async fn assert_upsert_flow_override_rejects(control: &SharedControlClient) {
     for (ttl, send_rst, target, label) in [
-        (
-            0,
-            true,
-            Some(OverrideTarget::Ip("192.0.2.1".to_owned())),
-            "revoke with send_rst",
-        ),
+        (0, true, Some(OverrideTarget::Ip("192.0.2.1".to_owned())), "revoke with send_rst"),
         (
             thunderwall_api::OverrideTtl::MAX_SEC + 1,
             false,
@@ -302,30 +257,10 @@ async fn assert_upsert_flow_override_rejects(control: &SharedControlClient) {
             "ttl too large",
         ),
         (60, false, None, "missing target"),
-        (
-            60,
-            false,
-            Some(OverrideTarget::Ip("not-an-ip".to_owned())),
-            "invalid ip",
-        ),
-        (
-            60,
-            false,
-            Some(OverrideTarget::Cidr("192.0.2.0/33".to_owned())),
-            "ipv4 prefix > 32",
-        ),
-        (
-            60,
-            false,
-            Some(OverrideTarget::Cidr("2001:db8::/129".to_owned())),
-            "ipv6 prefix > 128",
-        ),
-        (
-            60,
-            false,
-            Some(OverrideTarget::Cidr("192.0.2.0/+24".to_owned())),
-            "signed prefix",
-        ),
+        (60, false, Some(OverrideTarget::Ip("not-an-ip".to_owned())), "invalid ip"),
+        (60, false, Some(OverrideTarget::Cidr("192.0.2.0/33".to_owned())), "ipv4 prefix > 32"),
+        (60, false, Some(OverrideTarget::Cidr("2001:db8::/129".to_owned())), "ipv6 prefix > 128"),
+        (60, false, Some(OverrideTarget::Cidr("192.0.2.0/+24".to_owned())), "signed prefix"),
         (
             60,
             false,
@@ -353,14 +288,8 @@ async fn assert_upsert_flow_override_rejects(control: &SharedControlClient) {
     }
 }
 
-async fn assert_upsert_flow_override_accepts(
-    control: &SharedControlClient,
-    state: &thunderwall_rpc::EngineState,
-) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock after epoch")
-        .as_secs();
+async fn assert_upsert_flow_override_accepts(control: &SharedControlClient, state: &thunderwall_rpc::EngineState) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock after epoch").as_secs();
     let ov1 = control
         .upsert_flow_override(FlowOverrideRequest {
             target: Some(OverrideTarget::Ip("192.0.2.42".to_owned())),
@@ -412,26 +341,15 @@ async fn assert_upsert_flow_override_accepts(
 }
 
 async fn assert_engine_status(control: &SharedControlClient) {
-    let status = control
-        .get_engine_status(StatusRequest::default())
-        .await
-        .expect("get_engine_status RPC")
-        .into_owned();
+    let status = control.get_engine_status(StatusRequest::default()).await.expect("get_engine_status RPC").into_owned();
     assert_eq!(status.engine_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(status.active_policy_version, "2026.12.30-r1");
     assert_eq!(status.policy_generation, 1);
     assert!(!status.degraded);
-    assert_eq!(
-        status.workers.len(),
-        0,
-        "no daemon published a worker sample"
-    );
+    assert_eq!(status.workers.len(), 0, "no daemon published a worker sample");
 }
 
-async fn assert_stream_flow_events(
-    telemetry: &SharedTelemetryClient,
-    state: &thunderwall_rpc::EngineState,
-) {
+async fn assert_stream_flow_events(telemetry: &SharedTelemetryClient, state: &thunderwall_rpc::EngineState) {
     let mut stream = telemetry
         .stream_flow_events(TelemetrySubscribe {
             include_allow_verdicts: false,
@@ -521,10 +439,7 @@ async fn rpc_supports_connect_json_and_grpc_protocols() {
     let http1 = HttpClient::plaintext();
     let json_client = FirewallControlClient::new(http1, ClientConfig::new(uri.clone()).json());
     let applied = json_client
-        .apply_rule_set(RuleSetSnapshot {
-            version: "json-v1".to_owned(),
-            ..RuleSetSnapshot::default()
-        })
+        .apply_rule_set(RuleSetSnapshot { version: "json-v1".to_owned(), ..RuleSetSnapshot::default() })
         .await
         .expect("Connect JSON ApplyRuleSet")
         .into_owned();
@@ -533,19 +448,10 @@ async fn rpc_supports_connect_json_and_grpc_protocols() {
     assert_eq!(applied.generation, 1);
 
     // gRPC (protobuf) over HTTP/2
-    let h2 = Http2Connection::connect_plaintext(uri.clone())
-        .await
-        .expect("connect HTTP/2 for gRPC")
-        .shared(16);
-    let grpc_client = FirewallControlClient::new(
-        h2,
-        ClientConfig::new(uri).with_protocol(Protocol::Grpc).proto(),
-    );
-    let status = grpc_client
-        .get_engine_status(StatusRequest::default())
-        .await
-        .expect("gRPC GetEngineStatus")
-        .into_owned();
+    let h2 = Http2Connection::connect_plaintext(uri.clone()).await.expect("connect HTTP/2 for gRPC").shared(16);
+    let grpc_client = FirewallControlClient::new(h2, ClientConfig::new(uri).with_protocol(Protocol::Grpc).proto());
+    let status =
+        grpc_client.get_engine_status(StatusRequest::default()).await.expect("gRPC GetEngineStatus").into_owned();
     assert_eq!(status.active_policy_version, "json-v1");
     assert_eq!(status.policy_generation, 1);
 
@@ -577,26 +483,15 @@ async fn uds_server_roundtrip_and_cleanup() {
     .expect("UDS socket did not appear");
 
     let authority: Uri = "http://localhost".parse().expect("valid authority URI");
-    let conn = Http2Connection::connect_unix(&socket_path, authority.clone())
-        .await
-        .expect("connect over UDS")
-        .shared(16);
+    let conn =
+        Http2Connection::connect_unix(&socket_path, authority.clone()).await.expect("connect over UDS").shared(16);
     let client = FirewallControlClient::new(conn, ClientConfig::new(authority));
-    let status = client
-        .get_engine_status(StatusRequest::default())
-        .await
-        .expect("UDS GetEngineStatus")
-        .into_owned();
+    let status = client.get_engine_status(StatusRequest::default()).await.expect("UDS GetEngineStatus").into_owned();
     assert_eq!(status.engine_version, env!("CARGO_PKG_VERSION"));
 
     let _ = shutdown_tx.send(());
-    task.await
-        .expect("UDS task panicked")
-        .expect("UDS server error");
-    assert!(
-        !socket_path.exists(),
-        "UDS socket file should be removed on graceful shutdown"
-    );
+    task.await.expect("UDS task panicked").expect("UDS server error");
+    assert!(!socket_path.exists(), "UDS socket file should be removed on graceful shutdown");
 }
 
 #[test]
@@ -615,10 +510,8 @@ fn bind_mode_refuses_non_loopback_plaintext_by_default() {
     };
     assert!(lo_v4.validate_bind().is_ok());
 
-    let lo_v6 = BindMode::TcpPlaintext {
-        bind: "[::1]:9443".parse().expect("valid addr"),
-        unsafe_allow_plaintext_bind: false,
-    };
+    let lo_v6 =
+        BindMode::TcpPlaintext { bind: "[::1]:9443".parse().expect("valid addr"), unsafe_allow_plaintext_bind: false };
     assert!(lo_v6.validate_bind().is_ok());
 
     let lan = BindMode::TcpPlaintext {
@@ -627,32 +520,23 @@ fn bind_mode_refuses_non_loopback_plaintext_by_default() {
     };
     assert_eq!(
         lan.validate_bind(),
-        Err(BindValidationError::NonLoopbackPlaintextRefused {
-            bind: "0.0.0.0:9443".parse().expect("valid addr")
-        })
+        Err(BindValidationError::NonLoopbackPlaintextRefused { bind: "0.0.0.0:9443".parse().expect("valid addr") })
     );
 
-    let any_v6 = BindMode::TcpPlaintext {
-        bind: "[::]:9443".parse().expect("valid addr"),
-        unsafe_allow_plaintext_bind: false,
-    };
+    let any_v6 =
+        BindMode::TcpPlaintext { bind: "[::]:9443".parse().expect("valid addr"), unsafe_allow_plaintext_bind: false };
     assert!(any_v6.validate_bind().is_err());
 
-    let override_ok =
-        BindMode::tcp_plaintext("192.168.1.10:9443".parse().expect("valid addr"), true)
-            .expect("override allows non-loopback");
+    let override_ok = BindMode::tcp_plaintext("192.168.1.10:9443".parse().expect("valid addr"), true)
+        .expect("override allows non-loopback");
     assert!(override_ok.validate_bind().is_ok());
 
     assert_eq!(
         BindMode::tcp_plaintext("0.0.0.0:9443".parse().expect("valid addr"), false),
-        Err(BindValidationError::NonLoopbackPlaintextRefused {
-            bind: "0.0.0.0:9443".parse().expect("valid addr")
-        })
+        Err(BindValidationError::NonLoopbackPlaintextRefused { bind: "0.0.0.0:9443".parse().expect("valid addr") })
     );
 
-    let uds = BindMode::Uds {
-        socket_path: "/run/thunderwall/control.sock".into(),
-    };
+    let uds = BindMode::Uds { socket_path: "/run/thunderwall/control.sock".into() };
     assert!(uds.validate_bind().is_ok());
 }
 
@@ -660,11 +544,7 @@ fn valid_rule(id: &str, cel_expr: &str) -> Rule {
     Rule {
         priority: 10,
         id: id.to_owned(),
-        dst_ports: vec![PortRange {
-            start: 443,
-            end: 443,
-            ..PortRange::default()
-        }],
+        dst_ports: vec![PortRange { start: 443, end: 443, ..PortRange::default() }],
         cel_expr: cel_expr.to_owned(),
         action: EnumValue::Known(Action::ACTION_DROP),
         mode: EnumValue::Known(RuleMode::RULE_MODE_ENFORCE),
@@ -676,10 +556,7 @@ fn valid_rule(id: &str, cel_expr: &str) -> Rule {
 async fn apply_rule_set_compiles_cel_and_preserves_previous_snapshot_on_failure() {
     let server = RunningServer::start().await;
     let uri = server.base_uri();
-    let conn = Http2Connection::connect_plaintext(uri.clone())
-        .await
-        .expect("connect HTTP/2")
-        .shared(32);
+    let conn = Http2Connection::connect_plaintext(uri.clone()).await.expect("connect HTTP/2").shared(32);
     let control = FirewallControlClient::new(conn, ClientConfig::new(uri));
 
     assert!(server.state.active_policy().is_none());
@@ -698,10 +575,7 @@ async fn apply_rule_set_compiles_cel_and_preserves_previous_snapshot_on_failure(
     assert_eq!(accepted.generation, 1);
     assert_eq!(accepted.error_code, "");
 
-    let initial_snapshot = server
-        .state
-        .active_policy()
-        .expect("compiled policy snapshot should be stored");
+    let initial_snapshot = server.state.active_policy().expect("compiled policy snapshot should be stored");
     assert_eq!(initial_snapshot.rule_count(), 1);
     assert!(!initial_snapshot.all_needed_facts().is_empty());
 
@@ -729,24 +603,14 @@ async fn apply_rule_set_compiles_cel_and_preserves_previous_snapshot_on_failure(
 }
 
 async fn assert_invalid_cel_preserves_snapshot(
-    control: &SharedControlClient,
-    state: &thunderwall_rpc::EngineState,
+    control: &SharedControlClient, state: &thunderwall_rpc::EngineState,
     initial_snapshot: &thunderwall_policy::PolicySnapshot,
 ) {
     for (label, rule) in [
         ("type mismatch", valid_rule("bad-type", "tls.sni == 123")),
-        (
-            "unknown field",
-            valid_rule("bad-field", "unknown.field == 'x'"),
-        ),
+        ("unknown field", valid_rule("bad-field", "unknown.field == 'x'")),
         ("syntax error", valid_rule("bad-syntax", "(((")),
-        (
-            "invalid CIDR",
-            Rule {
-                src_cidrs: vec!["not-a-cidr".to_owned()],
-                ..valid_rule("bad-cidr", "")
-            },
-        ),
+        ("invalid CIDR", Rule { src_cidrs: vec!["not-a-cidr".to_owned()], ..valid_rule("bad-cidr", "") }),
     ] {
         let nack = control
             .apply_rule_set(RuleSetSnapshot {
@@ -758,47 +622,27 @@ async fn assert_invalid_cel_preserves_snapshot(
             .expect("apply invalid CEL rule")
             .into_owned();
         assert!(!nack.accepted, "expected NACK for {label}");
-        assert_eq!(
-            nack.error_code, "INVALID_CEL",
-            "wrong error_code for {label}"
-        );
+        assert_eq!(nack.error_code, "INVALID_CEL", "wrong error_code for {label}");
         assert!(!nack.error_detail.is_empty(), "expected detail for {label}");
         assert_eq!(nack.active_version, "cel-v1", "version changed for {label}");
         assert_eq!(nack.generation, 1, "generation changed for {label}");
 
-        let current = state
-            .active_policy()
-            .expect("previous snapshot must stay active");
-        assert!(
-            std::ptr::eq(initial_snapshot.index(), current.index()),
-            "snapshot replaced on failure for {label}"
-        );
+        let current = state.active_policy().expect("previous snapshot must stay active");
+        assert!(std::ptr::eq(initial_snapshot.index(), current.index()), "snapshot replaced on failure for {label}");
     }
 }
 
 async fn assert_invalid_argument_rules_rejected(control: &SharedControlClient) {
     for (label, rule) in [
         ("empty id", valid_rule("  ", "")),
-        (
-            "ip_proto overflow",
-            Rule {
-                ip_protos: vec![256],
-                ..valid_rule("bad-proto", "")
-            },
-        ),
+        ("ip_proto overflow", Rule { ip_protos: vec![256], ..valid_rule("bad-proto", "") }),
         (
             "unspecified action",
-            Rule {
-                action: EnumValue::Known(Action::ACTION_UNSPECIFIED),
-                ..valid_rule("bad-action", "")
-            },
+            Rule { action: EnumValue::Known(Action::ACTION_UNSPECIFIED), ..valid_rule("bad-action", "") },
         ),
         (
             "unspecified mode",
-            Rule {
-                mode: EnumValue::Known(RuleMode::RULE_MODE_UNSPECIFIED),
-                ..valid_rule("bad-mode", "")
-            },
+            Rule { mode: EnumValue::Known(RuleMode::RULE_MODE_UNSPECIFIED), ..valid_rule("bad-mode", "") },
         ),
     ] {
         let nack = control
@@ -811,10 +655,7 @@ async fn assert_invalid_argument_rules_rejected(control: &SharedControlClient) {
             .expect("apply invalid argument rule")
             .into_owned();
         assert!(!nack.accepted, "expected NACK for {label}");
-        assert_eq!(
-            nack.error_code, "INVALID_ARGUMENT",
-            "wrong code for {label}"
-        );
+        assert_eq!(nack.error_code, "INVALID_ARGUMENT", "wrong code for {label}");
         assert_eq!(nack.active_version, "cel-v1");
         assert_eq!(nack.generation, 1);
     }
@@ -832,10 +673,7 @@ fn sample_dataset_req() -> DataSetDelta {
     DataSetDelta {
         set_id: "stage0_deny".to_owned(),
         kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_CIDR),
-        upserts: vec![DataSetEntry {
-            key: "203.0.113.0/24".to_owned(),
-            ..DataSetEntry::default()
-        }],
+        upserts: vec![DataSetEntry { key: "203.0.113.0/24".to_owned(), ..DataSetEntry::default() }],
         ..DataSetDelta::default()
     }
 }
@@ -852,48 +690,26 @@ fn sample_override_req() -> FlowOverrideRequest {
 #[tokio::test]
 async fn bearer_token_authorizer_enforces_rbac_over_http() {
     let authorizer = TokenAuthorizer::new([
-        TokenEntry {
-            token: "admin-tok".to_owned(),
-            scope: Scope::Admin,
-        },
-        TokenEntry {
-            token: "intel-tok".to_owned(),
-            scope: Scope::Intel,
-        },
-        TokenEntry {
-            token: "readonly-tok".to_owned(),
-            scope: Scope::ReadOnly,
-        },
+        TokenEntry { token: "admin-tok".to_owned(), scope: Scope::Admin },
+        TokenEntry { token: "intel-tok".to_owned(), scope: Scope::Intel },
+        TokenEntry { token: "readonly-tok".to_owned(), scope: Scope::ReadOnly },
     ]);
     let server = RunningServer::start_with_authorizer(Some(authorizer)).await;
     let uri = server.base_uri();
-    let conn = Http2Connection::connect_plaintext(uri.clone())
-        .await
-        .expect("connect HTTP/2")
-        .shared(32);
+    let conn = Http2Connection::connect_plaintext(uri.clone()).await.expect("connect HTTP/2").shared(32);
 
     let client_with = |auth_header: Option<&str>| {
         let mut cfg = ClientConfig::new(uri.clone());
         if let Some(val) = auth_header {
             cfg = cfg.with_default_header("authorization", val);
         }
-        (
-            FirewallControlClient::new(conn.clone(), cfg.clone()),
-            FirewallTelemetryClient::new(conn.clone(), cfg),
-        )
+        (FirewallControlClient::new(conn.clone(), cfg.clone()), FirewallTelemetryClient::new(conn.clone(), cfg))
     };
 
     let (unauth_ctrl, unauth_tel) = client_with(None);
     let (bad_ctrl, _) = client_with(Some("Bearer wrong-tok"));
     let (malformed_ctrl, _) = client_with(Some("Basic admin-tok"));
-    assert_unauthenticated_calls(
-        &unauth_ctrl,
-        &unauth_tel,
-        &bad_ctrl,
-        &malformed_ctrl,
-        &server.state,
-    )
-    .await;
+    assert_unauthenticated_calls(&unauth_ctrl, &unauth_tel, &bad_ctrl, &malformed_ctrl, &server.state).await;
 
     let (ro_ctrl, ro_tel) = client_with(Some("Bearer readonly-tok"));
     assert_readonly_rbac(&ro_ctrl, &ro_tel, &server.state).await;
@@ -908,106 +724,59 @@ async fn bearer_token_authorizer_enforces_rbac_over_http() {
 }
 
 async fn assert_unauthenticated_calls(
-    unauth_ctrl: &SharedControlClient,
-    unauth_tel: &SharedTelemetryClient,
-    bad_ctrl: &SharedControlClient,
-    malformed_ctrl: &SharedControlClient,
-    state: &thunderwall_rpc::EngineState,
+    unauth_ctrl: &SharedControlClient, unauth_tel: &SharedTelemetryClient, bad_ctrl: &SharedControlClient,
+    malformed_ctrl: &SharedControlClient, state: &thunderwall_rpc::EngineState,
 ) {
     assert_eq!(
-        unauth_ctrl
-            .get_engine_status(StatusRequest::default())
-            .await
-            .expect_err("missing token must fail")
-            .code,
+        unauth_ctrl.get_engine_status(StatusRequest::default()).await.expect_err("missing token must fail").code,
         ErrorCode::Unauthenticated
     );
-    let mut tel_stream = unauth_tel
-        .stream_flow_events(TelemetrySubscribe::default())
-        .await
-        .expect("connect server stream envelope");
+    let mut tel_stream =
+        unauth_tel.stream_flow_events(TelemetrySubscribe::default()).await.expect("connect server stream envelope");
     assert_eq!(
-        tel_stream
-            .message::<FlowEventBatch>()
-            .await
-            .expect_err("missing token must fail telemetry stream")
-            .code,
+        tel_stream.message::<FlowEventBatch>().await.expect_err("missing token must fail telemetry stream").code,
         ErrorCode::Unauthenticated
     );
     assert_eq!(state.subscriber_count(), 0);
     assert_eq!(
-        bad_ctrl
-            .get_engine_status(StatusRequest::default())
-            .await
-            .expect_err("wrong token must fail")
-            .code,
+        bad_ctrl.get_engine_status(StatusRequest::default()).await.expect_err("wrong token must fail").code,
         ErrorCode::Unauthenticated
     );
     assert_eq!(
-        malformed_ctrl
-            .get_engine_status(StatusRequest::default())
-            .await
-            .expect_err("malformed header must fail")
-            .code,
+        malformed_ctrl.get_engine_status(StatusRequest::default()).await.expect_err("malformed header must fail").code,
         ErrorCode::Unauthenticated
     );
 }
 
 async fn assert_readonly_rbac(
-    ctrl: &SharedControlClient,
-    tel: &SharedTelemetryClient,
-    state: &thunderwall_rpc::EngineState,
+    ctrl: &SharedControlClient, tel: &SharedTelemetryClient, state: &thunderwall_rpc::EngineState,
 ) {
     assert_eq!(
-        ctrl.apply_rule_set(sample_rule_req())
-            .await
-            .expect_err("readonly ApplyRuleSet")
-            .code,
+        ctrl.apply_rule_set(sample_rule_req()).await.expect_err("readonly ApplyRuleSet").code,
         ErrorCode::PermissionDenied
     );
     assert_eq!(
-        ctrl.patch_data_set(sample_dataset_req())
-            .await
-            .expect_err("readonly PatchDataSet")
-            .code,
+        ctrl.patch_data_set(sample_dataset_req()).await.expect_err("readonly PatchDataSet").code,
         ErrorCode::PermissionDenied
     );
     assert_eq!(
-        ctrl.upsert_flow_override(sample_override_req())
-            .await
-            .expect_err("readonly UpsertFlowOverride")
-            .code,
+        ctrl.upsert_flow_override(sample_override_req()).await.expect_err("readonly UpsertFlowOverride").code,
         ErrorCode::PermissionDenied
     );
-    assert!(
-        ctrl.get_engine_status(StatusRequest::default())
-            .await
-            .is_ok()
-    );
+    assert!(ctrl.get_engine_status(StatusRequest::default()).await.is_ok());
     assert_stream_authorized(tel, state, "readonly").await;
 }
 
 async fn assert_intel_rbac(
-    ctrl: &SharedControlClient,
-    tel: &SharedTelemetryClient,
-    state: &thunderwall_rpc::EngineState,
+    ctrl: &SharedControlClient, tel: &SharedTelemetryClient, state: &thunderwall_rpc::EngineState,
 ) {
     // Per `thunderwall_api::Scope::Intel`: PatchDataSet, UpsertFlowOverride,
     // GetEngineStatus, and StreamFlowEvents are allowed; ApplyRuleSet is denied.
     assert_eq!(
-        ctrl.apply_rule_set(sample_rule_req())
-            .await
-            .expect_err("intel ApplyRuleSet")
-            .code,
+        ctrl.apply_rule_set(sample_rule_req()).await.expect_err("intel ApplyRuleSet").code,
         ErrorCode::PermissionDenied
     );
-    assert!(
-        ctrl.patch_data_set(sample_dataset_req())
-            .await
-            .expect("intel PatchDataSet")
-            .into_owned()
-            .accepted
-    );
+    assert!(ctrl.patch_data_set(sample_dataset_req()).await.expect("intel PatchDataSet").into_owned().accepted);
     assert!(
         ctrl.upsert_flow_override(sample_override_req())
             .await
@@ -1015,54 +784,26 @@ async fn assert_intel_rbac(
             .into_owned()
             .accepted
     );
-    assert!(
-        ctrl.get_engine_status(StatusRequest::default())
-            .await
-            .is_ok()
-    );
+    assert!(ctrl.get_engine_status(StatusRequest::default()).await.is_ok());
     assert_stream_authorized(tel, state, "intel").await;
 }
 
 async fn assert_admin_rbac(
-    ctrl: &SharedControlClient,
-    tel: &SharedTelemetryClient,
-    state: &thunderwall_rpc::EngineState,
+    ctrl: &SharedControlClient, tel: &SharedTelemetryClient, state: &thunderwall_rpc::EngineState,
 ) {
+    assert!(ctrl.apply_rule_set(sample_rule_req()).await.expect("admin ApplyRuleSet").into_owned().accepted);
+    assert!(ctrl.patch_data_set(sample_dataset_req()).await.expect("admin PatchDataSet").into_owned().accepted);
     assert!(
-        ctrl.apply_rule_set(sample_rule_req())
-            .await
-            .expect("admin ApplyRuleSet")
-            .into_owned()
-            .accepted
+        ctrl.upsert_flow_override(sample_override_req()).await.expect("admin UpsertFlowOverride").into_owned().accepted
     );
-    assert!(
-        ctrl.patch_data_set(sample_dataset_req())
-            .await
-            .expect("admin PatchDataSet")
-            .into_owned()
-            .accepted
-    );
-    assert!(
-        ctrl.upsert_flow_override(sample_override_req())
-            .await
-            .expect("admin UpsertFlowOverride")
-            .into_owned()
-            .accepted
-    );
-    let status = ctrl
-        .get_engine_status(StatusRequest::default())
-        .await
-        .expect("admin GetEngineStatus")
-        .into_owned();
+    let status = ctrl.get_engine_status(StatusRequest::default()).await.expect("admin GetEngineStatus").into_owned();
     assert_eq!(status.active_policy_version, "auth-v1");
     assert_eq!(status.policy_generation, 1);
     assert_stream_authorized(tel, state, "admin").await;
 }
 
 async fn assert_stream_authorized(
-    telemetry: &SharedTelemetryClient,
-    state: &thunderwall_rpc::EngineState,
-    label: &str,
+    telemetry: &SharedTelemetryClient, state: &thunderwall_rpc::EngineState, label: &str,
 ) {
     let mut stream = telemetry
         .stream_flow_events(TelemetrySubscribe::default())
@@ -1110,10 +851,7 @@ async fn assert_stream_authorized(
 async fn stream_flow_events_chunks_batches_by_max_batch_size_without_double_counting_drops() {
     let server = RunningServer::start().await;
     let uri = server.base_uri();
-    let conn = Http2Connection::connect_plaintext(uri.clone())
-        .await
-        .expect("connect HTTP/2")
-        .shared(16);
+    let conn = Http2Connection::connect_plaintext(uri.clone()).await.expect("connect HTTP/2").shared(16);
     let telemetry = FirewallTelemetryClient::new(conn, ClientConfig::new(uri));
 
     let mut stream = telemetry
@@ -1169,22 +907,18 @@ async fn stream_flow_events_chunks_batches_by_max_batch_size_without_double_coun
 
     let mut chunks = Vec::new();
     for _ in 0..3 {
-        let batch =
-            tokio::time::timeout(Duration::from_secs(2), stream.message::<FlowEventBatch>())
-                .await
-                .expect("timed out waiting for chunk")
-                .expect("stream error")
-                .expect("stream ended early")
-                .to_owned_message();
+        let batch = tokio::time::timeout(Duration::from_secs(2), stream.message::<FlowEventBatch>())
+            .await
+            .expect("timed out waiting for chunk")
+            .expect("stream error")
+            .expect("stream ended early")
+            .to_owned_message();
         chunks.push(batch);
     }
 
     let lengths: Vec<usize> = chunks.iter().map(|b| b.events.len()).collect();
     assert_eq!(lengths, vec![2, 2, 1]);
-    let flow_ids: Vec<u64> = chunks
-        .iter()
-        .flat_map(|b| b.events.iter().map(|e| e.flow_id))
-        .collect();
+    let flow_ids: Vec<u64> = chunks.iter().flat_map(|b| b.events.iter().map(|e| e.flow_id)).collect();
     assert_eq!(flow_ids, vec![1, 2, 3, 4, 5]);
     assert!(chunks.iter().all(|b| b.sequence == 42));
     assert_eq!(chunks[0].dropped_low_prio_since_last, 11);

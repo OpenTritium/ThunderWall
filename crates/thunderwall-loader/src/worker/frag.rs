@@ -37,10 +37,7 @@ pub(super) enum Ingress<'a> {
 #[derive(Debug)]
 enum Route {
     Local(FragBridge),
-    Shared {
-        input: mpsc::SyncSender<Fragment>,
-        output: Option<mpsc::Receiver<Datagram<Vec<u8>>>>,
-    },
+    Shared { input: mpsc::SyncSender<Fragment>, output: Option<mpsc::Receiver<Datagram<Vec<u8>>>> },
 }
 
 /// Exclusive reassembly endpoint for one RX queue pair.
@@ -53,11 +50,7 @@ impl FragmentPort {
     }
 
     pub(super) fn ingest(
-        &mut self,
-        frame: &[u8],
-        ingress_is_a: bool,
-        tick_ns: MonotonicNs,
-        counters: &WorkerCounters,
+        &mut self, frame: &[u8], ingress_is_a: bool, tick_ns: MonotonicNs, counters: &WorkerCounters,
     ) -> Ingress<'_> {
         match &mut self.0 {
             Route::Local(bridge) => reassemble(bridge, frame, ingress_is_a, tick_ns, counters),
@@ -65,13 +58,7 @@ impl FragmentPort {
                 if !is_ip_fragment(frame) {
                     return Ingress::Original;
                 }
-                if input
-                    .try_send(Fragment {
-                        ingress_is_a,
-                        bytes: frame.to_vec(),
-                    })
-                    .is_err()
-                {
+                if input.try_send(Fragment { ingress_is_a, bytes: frame.to_vec() }).is_err() {
                     counters.fragment_drops.fetch_add(1, Ordering::Relaxed);
                 }
                 Ingress::Consumed
@@ -87,10 +74,7 @@ impl FragmentPort {
 
     pub(super) fn try_datagram(&self) -> Option<Datagram<Vec<u8>>> {
         match &self.0 {
-            Route::Shared {
-                output: Some(output),
-                ..
-            } => output.try_recv().ok(),
+            Route::Shared { output: Some(output), .. } => output.try_recv().ok(),
             _ => None,
         }
     }
@@ -99,18 +83,12 @@ impl FragmentPort {
 fn reap(bridge: &mut FragBridge, tick_ns: MonotonicNs, counters: &WorkerCounters) {
     let reaped = bridge.reap_expired(tick_ns);
     if reaped > 0 {
-        counters
-            .fragment_drops
-            .fetch_add(reaped as u64, Ordering::Relaxed);
+        counters.fragment_drops.fetch_add(reaped as u64, Ordering::Relaxed);
     }
 }
 
 fn reassemble<'a>(
-    bridge: &'a mut FragBridge,
-    frame: &[u8],
-    ingress_is_a: bool,
-    tick_ns: MonotonicNs,
-    counters: &WorkerCounters,
+    bridge: &'a mut FragBridge, frame: &[u8], ingress_is_a: bool, tick_ns: MonotonicNs, counters: &WorkerCounters,
 ) -> Ingress<'a> {
     match bridge.process_frame(frame, tick_ns) {
         FragBridgeResult::NotFragment => Ingress::Original,
@@ -144,38 +122,26 @@ impl Default for FragmentRouter {
     fn default() -> Self {
         let (input, jobs) = mpsc::sync_channel(INPUT_CAPACITY);
         let (completed, output) = mpsc::sync_channel(OUTPUT_CAPACITY);
-        Self {
-            input,
-            jobs,
-            completed,
-            output: Some(output),
-        }
+        Self { input, jobs, completed, output: Some(output) }
     }
 }
 
 impl FragmentRouter {
     pub fn port(&mut self) -> FragmentPort {
-        FragmentPort(Route::Shared {
-            input: self.input.clone(),
-            output: self.output.take(),
-        })
+        FragmentPort(Route::Shared { input: self.input.clone(), output: self.output.take() })
     }
 
     /// Starts the optional reassembler after every worker has its endpoint.
     /// # Errors
     /// Returns an error if the OS cannot start or pin the thread.
     pub fn spawn(
-        self,
-        worker_id: u32,
-        cpu_id: Option<usize>,
-        counters: Arc<WorkerCounters>,
+        self, worker_id: u32, cpu_id: Option<usize>, counters: Arc<WorkerCounters>,
     ) -> Result<FragmentWorker, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::clone(&stop);
         let thread = StartingThread::spawn("tw-frag", move |ready| {
             if let Some(cpu) = cpu_id {
-                pin_current_thread(cpu)
-                    .map_err(|err| format!("pin frag worker {worker_id}: {err}"))?;
+                pin_current_thread(cpu).map_err(|err| format!("pin frag worker {worker_id}: {err}"))?;
             }
             let mut bridge = FragBridge::new();
             println!("FRAG_WORKER worker={worker_id} status=ready");
@@ -193,18 +159,12 @@ impl FragmentRouter {
             Ok(())
         })?
         .wait()?;
-        Ok(FragmentWorker {
-            stop,
-            thread: Some(thread),
-        })
+        Ok(FragmentWorker { stop, thread: Some(thread) })
     }
 }
 
 fn handle_job(
-    mut job: Fragment,
-    bridge: &mut FragBridge,
-    tick: MonotonicNs,
-    completed: &mpsc::SyncSender<Datagram<Vec<u8>>>,
+    mut job: Fragment, bridge: &mut FragBridge, tick: MonotonicNs, completed: &mpsc::SyncSender<Datagram<Vec<u8>>>,
     counters: &WorkerCounters,
 ) {
     match reassemble(bridge, &job.bytes, job.ingress_is_a, tick, counters) {

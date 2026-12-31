@@ -23,13 +23,7 @@ fn all_ports_match_including_overlaps_and_inserts_after_finalize() {
         );
     }
     idx.insert(999, &[], &[], &[], &[PortRange::ANY]);
-    idx.insert(
-        1999,
-        &[],
-        &[],
-        &[],
-        &[PortRange::new(65530, 65535).unwrap()],
-    );
+    idx.insert(1999, &[], &[], &[], &[PortRange::new(65530, 65535).unwrap()]);
     idx.insert(2000, &[], &[], &[], &[PortRange::new(0, 5).unwrap()]);
     let mut raw = idx.clone();
     idx.finalize();

@@ -124,12 +124,7 @@ fn build_dns_a_response(txid: u16, qname: &str, ip: Ipv4Addr, ttl: u32) -> Vec<u
 }
 
 fn rule(
-    priority: u32,
-    id: &str,
-    ip_protos: Vec<u8>,
-    dst_ports: Vec<PortRange>,
-    cel: &str,
-    action: RuleAction,
+    priority: u32, id: &str, ip_protos: Vec<u8>, dst_ports: Vec<PortRange>, cel: &str, action: RuleAction,
 ) -> RuleSpec {
     RuleSpec {
         priority,
@@ -155,7 +150,6 @@ fn run_batch(pipeline: &mut InspectionPipeline, packets: &[(u64, Vec<u8>)]) -> P
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn multi_packet_pq_quic_v1_initial_blocked_by_sni_and_ja4_and_persists_hashes() {
     let rules = vec![
         rule(
@@ -176,55 +170,25 @@ fn multi_packet_pq_quic_v1_initial_blocked_by_sni_and_ja4_and_persists_hashes() 
         ),
     ];
     let snapshot = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
-    let config = PipelineConfig {
-        flow_capacity: 8,
-        stage2_capacity: 4,
-        ..PipelineConfig::default()
-    };
+    let config = PipelineConfig { flow_capacity: 8, stage2_capacity: 4, ..PipelineConfig::default() };
     let mut pipeline = InspectionPipeline::new(snapshot, &config);
 
     let dcid = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11];
     let hs = build_client_hello("pq.blocked.example", 1800, true);
     assert!(hs.len() > 1800);
     let split = 980usize;
-    let pkt1 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[1, 2, 3, 4],
-        0,
-        2,
-        &crypto_frame(0, &hs[..split]),
-    );
-    let pkt2 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[1, 2, 3, 4],
-        1,
-        2,
-        &crypto_frame(split, &hs[split..]),
-    );
+    let pkt1 = seal_initial_packet(QuicVersion::V1, &dcid, &[1, 2, 3, 4], 0, 2, &crypto_frame(0, &hs[..split]));
+    let pkt2 = seal_initial_packet(QuicVersion::V1, &dcid, &[1, 2, 3, 4], 1, 2, &crypto_frame(split, &hs[split..]));
 
     // Out-of-order: second fragment arrives first and must NOT emit an Allow decision.
-    let f2 = build_eth_ipv4_udp(
-        [10, 0, 0, 1].into(),
-        [1, 1, 1, 1].into(),
-        50_001,
-        443,
-        &pkt2,
-    );
+    let f2 = build_eth_ipv4_udp([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 50_001, 443, &pkt2);
     let r1 = run_batch(&mut pipeline, &[(1_000_000_000, f2)]);
     assert_eq!(r1.decisions(), []);
     assert_eq!(r1.pending_segments, 1);
     assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity - 1);
 
     // First fragment completes reassembly, drops by `tls.sni`, persists hashes, and frees slot.
-    let f1 = build_eth_ipv4_udp(
-        [10, 0, 0, 1].into(),
-        [1, 1, 1, 1].into(),
-        50_001,
-        443,
-        &pkt1,
-    );
+    let f1 = build_eth_ipv4_udp([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 50_001, 443, &pkt1);
     let r2 = run_batch(&mut pipeline, &[(1_001_000_000, f1)]);
     assert_eq!(r2.decisions().len(), 1);
     let d = &r2.decisions()[0];
@@ -232,16 +196,11 @@ fn multi_packet_pq_quic_v1_initial_blocked_by_sni_and_ja4_and_persists_hashes() 
     assert_eq!(d.matched_rule_index, Some(0));
     assert!(d.flags.tls_has_ech());
     assert_eq!(d.sni_hash, fnv1a_64_ascii_lower(b"pq.blocked.example"));
-    assert_eq!(
-        d.etld1_hash,
-        fnv1a_64_ascii_lower(extract_etld1("pq.blocked.example").as_bytes())
-    );
+    assert_eq!(d.etld1_hash, fnv1a_64_ascii_lower(extract_etld1("pq.blocked.example").as_bytes()));
     assert_ne!(d.ja4_hash, 0);
     assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity);
 
-    let entry = pipeline
-        .flow_entry(&d.flow_key)
-        .expect("decided QUIC flow stored in FlowSlab");
+    let entry = pipeline.flow_entry(&d.flow_key).expect("decided QUIC flow stored in FlowSlab");
     assert_eq!(entry.meta.sni_hash.raw(), d.sni_hash);
     assert_eq!(entry.meta.etld1_hash.raw(), d.etld1_hash);
     assert_eq!(entry.meta.ja4_hash.raw(), d.ja4_hash);
@@ -250,36 +209,17 @@ fn multi_packet_pq_quic_v1_initial_blocked_by_sni_and_ja4_and_persists_hashes() 
     let post_0rtt = [0xd0, 0x00, 0x00, 0x00, 0x01, 0x00, 0xaa];
     let r3 = run_batch(
         &mut pipeline,
-        &[(
-            1_002_000_000,
-            build_eth_ipv4_udp(
-                [10, 0, 0, 1].into(),
-                [1, 1, 1, 1].into(),
-                50_001,
-                443,
-                &post_0rtt,
-            ),
-        )],
+        &[(1_002_000_000, build_eth_ipv4_udp([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 50_001, 443, &post_0rtt))],
     );
     assert_eq!(r3.decisions(), []);
     assert_eq!(r3.quic_0rtt_held, 0);
 
     // Second QUIC flow matched via `quic.is_quic`, `quic.version`, `tls.ja4` ('q' prefix), and `tls.etld1`.
     let hs2 = build_client_hello("api.ja4target.example", 0, false);
-    let q2 = seal_initial_packet(
-        QuicVersion::V1,
-        &[0x11; 8],
-        &[],
-        0,
-        2,
-        &crypto_frame(0, &hs2),
-    );
+    let q2 = seal_initial_packet(QuicVersion::V1, &[0x11; 8], &[], 0, 2, &crypto_frame(0, &hs2));
     let r4 = run_batch(
         &mut pipeline,
-        &[(
-            2_000_000_000,
-            build_eth_ipv4_udp([10, 0, 0, 2].into(), [1, 1, 1, 1].into(), 50_002, 443, &q2),
-        )],
+        &[(2_000_000_000, build_eth_ipv4_udp([10, 0, 0, 2].into(), [1, 1, 1, 1].into(), 50_002, 443, &q2))],
     );
     assert_eq!(r4.decisions().len(), 1);
     assert_eq!(r4.decisions()[0].action, RuleAction::Drop);
@@ -289,7 +229,6 @@ fn multi_packet_pq_quic_v1_initial_blocked_by_sni_and_ja4_and_persists_hashes() 
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn quic_0rtt_held_before_initial_and_explicitly_dropped_by_policy() {
     let v1_0rtt = [0xd0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
     let v2_0rtt = [0xe0, 0x6b, 0x33, 0x43, 0xcf, 0x00, 0x00];
@@ -297,44 +236,15 @@ fn quic_0rtt_held_before_initial_and_explicitly_dropped_by_policy() {
     // Case A: no `quic.is_0rtt` rule, even with `!tls.has_sni -> Allow` present.
     // 0-RTT MUST be held (never allowed) and consume zero Stage2 slots.
     let hold_rules = vec![
-        rule(
-            10,
-            "drop-evil",
-            vec![17],
-            vec![PortRange::single(443)],
-            "tls.sni == 'evil.example'",
-            RuleAction::Drop,
-        ),
-        rule(
-            20,
-            "allow-no-sni",
-            vec![17],
-            vec![PortRange::single(443)],
-            "!tls.has_sni",
-            RuleAction::Allow,
-        ),
+        rule(10, "drop-evil", vec![17], vec![PortRange::single(443)], "tls.sni == 'evil.example'", RuleAction::Drop),
+        rule(20, "allow-no-sni", vec![17], vec![PortRange::single(443)], "!tls.has_sni", RuleAction::Allow),
     ];
-    let cfg = PipelineConfig {
-        flow_capacity: 8,
-        stage2_capacity: 4,
-        ..PipelineConfig::default()
-    };
-    let mut hold_pipe = InspectionPipeline::new(
-        PolicyCompiler::compile(&hold_rules, RuleAction::Allow).expect("compile"),
-        &cfg,
-    );
+    let cfg = PipelineConfig { flow_capacity: 8, stage2_capacity: 4, ..PipelineConfig::default() };
+    let mut hold_pipe =
+        InspectionPipeline::new(PolicyCompiler::compile(&hold_rules, RuleAction::Allow).expect("compile"), &cfg);
     let r_hold = run_batch(
         &mut hold_pipe,
-        &[(
-            1_000_000_000,
-            build_eth_ipv4_udp(
-                [10, 0, 1, 1].into(),
-                [1, 1, 1, 1].into(),
-                51_001,
-                443,
-                &v1_0rtt,
-            ),
-        )],
+        &[(1_000_000_000, build_eth_ipv4_udp([10, 0, 1, 1].into(), [1, 1, 1, 1].into(), 51_001, 443, &v1_0rtt))],
     );
     assert_eq!(r_hold.decisions(), []);
     assert_eq!(r_hold.quic_0rtt_held, 1);
@@ -344,55 +254,14 @@ fn quic_0rtt_held_before_initial_and_explicitly_dropped_by_policy() {
     let dcid = [0x42; 8];
     let hs = build_client_hello("evil.example", 1800, false);
     let split = 980usize;
-    let init1 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[],
-        0,
-        2,
-        &crypto_frame(0, &hs[..split]),
-    );
-    let init2 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[],
-        1,
-        2,
-        &crypto_frame(split, &hs[split..]),
-    );
+    let init1 = seal_initial_packet(QuicVersion::V1, &dcid, &[], 0, 2, &crypto_frame(0, &hs[..split]));
+    let init2 = seal_initial_packet(QuicVersion::V1, &dcid, &[], 1, 2, &crypto_frame(split, &hs[split..]));
     let r_mid = run_batch(
         &mut hold_pipe,
         &[
-            (
-                2_000_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 1, 1].into(),
-                    [1, 1, 1, 1].into(),
-                    51_001,
-                    443,
-                    &init1,
-                ),
-            ),
-            (
-                2_001_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 1, 1].into(),
-                    [1, 1, 1, 1].into(),
-                    51_001,
-                    443,
-                    &v1_0rtt,
-                ),
-            ),
-            (
-                2_002_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 1, 1].into(),
-                    [1, 1, 1, 1].into(),
-                    51_001,
-                    443,
-                    &init2,
-                ),
-            ),
+            (2_000_000_000, build_eth_ipv4_udp([10, 0, 1, 1].into(), [1, 1, 1, 1].into(), 51_001, 443, &init1)),
+            (2_001_000_000, build_eth_ipv4_udp([10, 0, 1, 1].into(), [1, 1, 1, 1].into(), 51_001, 443, &v1_0rtt)),
+            (2_002_000_000, build_eth_ipv4_udp([10, 0, 1, 1].into(), [1, 1, 1, 1].into(), 51_001, 443, &init2)),
         ],
     );
     assert_eq!(r_mid.quic_0rtt_held, 1);
@@ -402,41 +271,15 @@ fn quic_0rtt_held_before_initial_and_explicitly_dropped_by_policy() {
     assert_eq!(hold_pipe.free_stage2_slots(), cfg.stage2_capacity);
 
     // Case B: explicit `quic.is_0rtt == true -> Drop` rule drops both v1 and v2 0-RTT immediately.
-    let drop_0rtt_rules = vec![rule(
-        10,
-        "drop-0rtt",
-        vec![17],
-        vec![PortRange::single(443)],
-        "quic.is_0rtt == true",
-        RuleAction::Drop,
-    )];
-    let mut drop_pipe = InspectionPipeline::new(
-        PolicyCompiler::compile(&drop_0rtt_rules, RuleAction::Allow).expect("compile"),
-        &cfg,
-    );
+    let drop_0rtt_rules =
+        vec![rule(10, "drop-0rtt", vec![17], vec![PortRange::single(443)], "quic.is_0rtt == true", RuleAction::Drop)];
+    let mut drop_pipe =
+        InspectionPipeline::new(PolicyCompiler::compile(&drop_0rtt_rules, RuleAction::Allow).expect("compile"), &cfg);
     let r_drop = run_batch(
         &mut drop_pipe,
         &[
-            (
-                1_000_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 1, 2].into(),
-                    [1, 1, 1, 1].into(),
-                    51_002,
-                    443,
-                    &v1_0rtt,
-                ),
-            ),
-            (
-                1_001_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 1, 3].into(),
-                    [1, 1, 1, 1].into(),
-                    51_003,
-                    443,
-                    &v2_0rtt,
-                ),
-            ),
+            (1_000_000_000, build_eth_ipv4_udp([10, 0, 1, 2].into(), [1, 1, 1, 1].into(), 51_002, 443, &v1_0rtt)),
+            (1_001_000_000, build_eth_ipv4_udp([10, 0, 1, 3].into(), [1, 1, 1, 1].into(), 51_003, 443, &v2_0rtt)),
         ],
     );
     assert_eq!(r_drop.quic_0rtt_held, 2);
@@ -448,30 +291,13 @@ fn quic_0rtt_held_before_initial_and_explicitly_dropped_by_policy() {
     }
 
     // Case C: even an explicit `quic.is_0rtt == true -> Allow` must NOT emit Allow on 0-RTT.
-    let allow_0rtt_rules = vec![rule(
-        10,
-        "allow-0rtt",
-        vec![17],
-        vec![PortRange::single(443)],
-        "quic.is_0rtt == true",
-        RuleAction::Allow,
-    )];
-    let mut allow_pipe = InspectionPipeline::new(
-        PolicyCompiler::compile(&allow_0rtt_rules, RuleAction::Allow).expect("compile"),
-        &cfg,
-    );
+    let allow_0rtt_rules =
+        vec![rule(10, "allow-0rtt", vec![17], vec![PortRange::single(443)], "quic.is_0rtt == true", RuleAction::Allow)];
+    let mut allow_pipe =
+        InspectionPipeline::new(PolicyCompiler::compile(&allow_0rtt_rules, RuleAction::Allow).expect("compile"), &cfg);
     let r_allow = run_batch(
         &mut allow_pipe,
-        &[(
-            1_000_000_000,
-            build_eth_ipv4_udp(
-                [10, 0, 1, 4].into(),
-                [1, 1, 1, 1].into(),
-                51_004,
-                443,
-                &v1_0rtt,
-            ),
-        )],
+        &[(1_000_000_000, build_eth_ipv4_udp([10, 0, 1, 4].into(), [1, 1, 1, 1].into(), 51_004, 443, &v1_0rtt))],
     );
     assert_eq!(r_allow.decisions(), []);
     assert_eq!(r_allow.quic_0rtt_held, 1);
@@ -480,77 +306,25 @@ fn quic_0rtt_held_before_initial_and_explicitly_dropped_by_policy() {
 #[test]
 fn quic_conflicting_crypto_overlap_sets_tcp_overlap_and_drops() {
     let rules = vec![
-        rule(
-            10,
-            "drop-overlap",
-            vec![17],
-            vec![PortRange::single(443)],
-            "evasion.tcp_overlap",
-            RuleAction::Drop,
-        ),
-        rule(
-            20,
-            "drop-sni",
-            vec![17],
-            vec![PortRange::single(443)],
-            "tls.sni == 'evil.example'",
-            RuleAction::Drop,
-        ),
+        rule(10, "drop-overlap", vec![17], vec![PortRange::single(443)], "evasion.tcp_overlap", RuleAction::Drop),
+        rule(20, "drop-sni", vec![17], vec![PortRange::single(443)], "tls.sni == 'evil.example'", RuleAction::Drop),
     ];
-    let cfg = PipelineConfig {
-        flow_capacity: 8,
-        stage2_capacity: 4,
-        ..PipelineConfig::default()
-    };
-    let mut pipeline = InspectionPipeline::new(
-        PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
-        &cfg,
-    );
+    let cfg = PipelineConfig { flow_capacity: 8, stage2_capacity: 4, ..PipelineConfig::default() };
+    let mut pipeline =
+        InspectionPipeline::new(PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"), &cfg);
 
     let dcid = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
     let hs = build_client_hello("safe.example.com", 0, false);
     let mut tampered = hs.clone();
     tampered[20] ^= 0xff;
-    let pkt1 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[],
-        0,
-        2,
-        &crypto_frame(0, &hs[..100]),
-    );
-    let pkt2 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[],
-        1,
-        2,
-        &crypto_frame(10, &tampered[10..100]),
-    );
+    let pkt1 = seal_initial_packet(QuicVersion::V1, &dcid, &[], 0, 2, &crypto_frame(0, &hs[..100]));
+    let pkt2 = seal_initial_packet(QuicVersion::V1, &dcid, &[], 1, 2, &crypto_frame(10, &tampered[10..100]));
 
     let report = run_batch(
         &mut pipeline,
         &[
-            (
-                1_000_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 2, 1].into(),
-                    [1, 1, 1, 1].into(),
-                    52_001,
-                    443,
-                    &pkt1,
-                ),
-            ),
-            (
-                1_001_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 2, 1].into(),
-                    [1, 1, 1, 1].into(),
-                    52_001,
-                    443,
-                    &pkt2,
-                ),
-            ),
+            (1_000_000_000, build_eth_ipv4_udp([10, 0, 2, 1].into(), [1, 1, 1, 1].into(), 52_001, 443, &pkt1)),
+            (1_001_000_000, build_eth_ipv4_udp([10, 0, 2, 1].into(), [1, 1, 1, 1].into(), 52_001, 443, &pkt2)),
         ],
     );
     assert_eq!(report.decisions().len(), 1);
@@ -612,36 +386,12 @@ fn quic_dns_mismatch_uses_sni_from_quic_initial() {
         &[
             (1_000_000_000, dns_q),
             (1_001_000_000, dns_r),
-            (
-                1_002_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 3, 1].into(),
-                    [203, 0, 113, 9].into(),
-                    53_001,
-                    443,
-                    &bad_sni,
-                ),
-            ),
-            (
-                1_003_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 3, 1].into(),
-                    [203, 0, 113, 9].into(),
-                    53_002,
-                    443,
-                    &good_sni,
-                ),
-            ),
+            (1_002_000_000, build_eth_ipv4_udp([10, 0, 3, 1].into(), [203, 0, 113, 9].into(), 53_001, 443, &bad_sni)),
+            (1_003_000_000, build_eth_ipv4_udp([10, 0, 3, 1].into(), [203, 0, 113, 9].into(), 53_002, 443, &good_sni)),
         ],
     );
     assert_eq!(report.dns_cache_inserts, 1);
-    let by_port = |port: u16| {
-        report
-            .decisions()
-            .iter()
-            .find(|d| d.flow_key.ports().contains(&port))
-            .expect("decision")
-    };
+    let by_port = |port: u16| report.decisions().iter().find(|d| d.flow_key.ports().contains(&port)).expect("decision");
     assert_eq!(by_port(53_001).action, RuleAction::Drop);
     assert_eq!(by_port(53_001).matched_rule_index, Some(0));
     assert_eq!(by_port(53_002).action, RuleAction::Allow);
@@ -649,23 +399,10 @@ fn quic_dns_mismatch_uses_sni_from_quic_initial() {
 
 #[test]
 fn pure_l3_l4_rule_on_quic_skips_decryption() {
-    let rules = vec![rule(
-        10,
-        "drop-udp-443",
-        vec![17],
-        vec![PortRange::single(443)],
-        "",
-        RuleAction::Drop,
-    )];
-    let cfg = PipelineConfig {
-        flow_capacity: 8,
-        stage2_capacity: 4,
-        ..PipelineConfig::default()
-    };
-    let mut pipeline = InspectionPipeline::new(
-        PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
-        &cfg,
-    );
+    let rules = vec![rule(10, "drop-udp-443", vec![17], vec![PortRange::single(443)], "", RuleAction::Drop)];
+    let cfg = PipelineConfig { flow_capacity: 8, stage2_capacity: 4, ..PipelineConfig::default() };
+    let mut pipeline =
+        InspectionPipeline::new(PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"), &cfg);
 
     let init = seal_initial_packet(
         QuicVersion::V1,
@@ -679,26 +416,8 @@ fn pure_l3_l4_rule_on_quic_skips_decryption() {
     let report = run_batch(
         &mut pipeline,
         &[
-            (
-                1_000_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 4, 1].into(),
-                    [1, 1, 1, 1].into(),
-                    54_001,
-                    443,
-                    &init,
-                ),
-            ),
-            (
-                1_001_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 4, 2].into(),
-                    [1, 1, 1, 1].into(),
-                    54_002,
-                    443,
-                    &v1_0rtt,
-                ),
-            ),
+            (1_000_000_000, build_eth_ipv4_udp([10, 0, 4, 1].into(), [1, 1, 1, 1].into(), 54_001, 443, &init)),
+            (1_001_000_000, build_eth_ipv4_udp([10, 0, 4, 2].into(), [1, 1, 1, 1].into(), 54_002, 443, &v1_0rtt)),
         ],
     );
     assert_eq!(report.decisions().len(), 2);
@@ -712,7 +431,6 @@ fn pure_l3_l4_rule_on_quic_skips_decryption() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn tunnel_rules_ssh_wireguard_and_openvpn_lazy_eval() {
     let rules = vec![
         rule(
@@ -779,96 +497,24 @@ fn tunnel_rules_ssh_wireguard_and_openvpn_lazy_eval() {
                     b"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3\r\n",
                 ),
             ),
-            (
-                1_001_000_000,
-                build_eth_ipv4_tcp(
-                    [10, 0, 5, 1].into(),
-                    [2, 2, 2, 2].into(),
-                    55_002,
-                    22,
-                    http_decoy,
-                ),
-            ),
-            (
-                1_002_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 5, 2].into(),
-                    [2, 2, 2, 3].into(),
-                    55_003,
-                    51_820,
-                    &wg_init,
-                ),
-            ),
+            (1_001_000_000, build_eth_ipv4_tcp([10, 0, 5, 1].into(), [2, 2, 2, 2].into(), 55_002, 22, http_decoy)),
+            (1_002_000_000, build_eth_ipv4_udp([10, 0, 5, 2].into(), [2, 2, 2, 3].into(), 55_003, 51_820, &wg_init)),
             (
                 1_003_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 5, 2].into(),
-                    [2, 2, 2, 3].into(),
-                    55_004,
-                    51_820,
-                    &wg_bad_reserved,
-                ),
+                build_eth_ipv4_udp([10, 0, 5, 2].into(), [2, 2, 2, 3].into(), 55_004, 51_820, &wg_bad_reserved),
             ),
-            (
-                1_004_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 5, 3].into(),
-                    [2, 2, 2, 4].into(),
-                    55_005,
-                    1_194,
-                    &ovpn_udp,
-                ),
-            ),
-            (
-                1_005_000_000,
-                build_eth_ipv4_tcp(
-                    [10, 0, 5, 3].into(),
-                    [2, 2, 2, 4].into(),
-                    55_006,
-                    1_194,
-                    &ovpn_tcp,
-                ),
-            ),
-            (
-                1_006_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 5, 3].into(),
-                    [2, 2, 2, 4].into(),
-                    55_007,
-                    1_194,
-                    http_decoy,
-                ),
-            ),
-            (
-                1_007_000_000,
-                build_eth_ipv4_tcp(
-                    [10, 0, 5, 3].into(),
-                    [2, 2, 2, 4].into(),
-                    55_008,
-                    1_194,
-                    http_decoy,
-                ),
-            ),
+            (1_004_000_000, build_eth_ipv4_udp([10, 0, 5, 3].into(), [2, 2, 2, 4].into(), 55_005, 1_194, &ovpn_udp)),
+            (1_005_000_000, build_eth_ipv4_tcp([10, 0, 5, 3].into(), [2, 2, 2, 4].into(), 55_006, 1_194, &ovpn_tcp)),
+            (1_006_000_000, build_eth_ipv4_udp([10, 0, 5, 3].into(), [2, 2, 2, 4].into(), 55_007, 1_194, http_decoy)),
+            (1_007_000_000, build_eth_ipv4_tcp([10, 0, 5, 3].into(), [2, 2, 2, 4].into(), 55_008, 1_194, http_decoy)),
             (
                 1_008_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 5, 3].into(),
-                    [2, 2, 2, 4].into(),
-                    55_009,
-                    1_195,
-                    &ovpn_data_v2,
-                ),
+                build_eth_ipv4_udp([10, 0, 5, 3].into(), [2, 2, 2, 4].into(), 55_009, 1_195, &ovpn_data_v2),
             ),
         ],
     );
 
-    let by_port = |port: u16| {
-        report
-            .decisions()
-            .iter()
-            .find(|d| d.flow_key.ports().contains(&port))
-            .expect("decision")
-    };
+    let by_port = |port: u16| report.decisions().iter().find(|d| d.flow_key.ports().contains(&port)).expect("decision");
 
     assert_eq!(by_port(55_001).action, RuleAction::Drop);
     assert_eq!(by_port(55_001).facts_requested, FactMask::SSH);
@@ -891,14 +537,8 @@ fn tunnel_rules_ssh_wireguard_and_openvpn_lazy_eval() {
 
 #[test]
 fn pending_dns_table_bounds_flood_evicts_oldest_and_resolves_recent() {
-    let cfg = PipelineConfig {
-        pending_dns_capacity: 4,
-        ..PipelineConfig::default()
-    };
-    let mut pipeline = InspectionPipeline::new(
-        PolicyCompiler::compile(&[], RuleAction::Allow).expect("compile"),
-        &cfg,
-    );
+    let cfg = PipelineConfig { pending_dns_capacity: 4, ..PipelineConfig::default() };
+    let mut pipeline = InspectionPipeline::new(PolicyCompiler::compile(&[], RuleAction::Allow).expect("compile"), &cfg);
 
     // Flood 10 live queries at t=10s into capacity=4 -> 6 live evictions, table stays bounded at 4.
     let flood: Vec<(u64, Vec<u8>)> = (1u16..=10)
@@ -1000,17 +640,9 @@ fn pending_dns_table_bounds_flood_evicts_oldest_and_resolves_recent() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn quic_slot_recycling_and_exhaustion_zero_leak() {
     let rules = vec![
-        rule(
-            10,
-            "drop-truncated",
-            vec![17],
-            vec![PortRange::single(443)],
-            "dpi.truncated",
-            RuleAction::Drop,
-        ),
+        rule(10, "drop-truncated", vec![17], vec![PortRange::single(443)], "dpi.truncated", RuleAction::Drop),
         rule(
             20,
             "inspect-sni",
@@ -1022,38 +654,19 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
     ];
 
     // Part 1: FlowSlab LRU eviction recycles QUIC slots cleanly across 10 flows with capacity=4.
-    let lru_cfg = PipelineConfig {
-        flow_capacity: 4,
-        stage2_capacity: 4,
-        ..PipelineConfig::default()
-    };
-    let mut lru_pipe = InspectionPipeline::new(
-        PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
-        &lru_cfg,
-    );
+    let lru_cfg = PipelineConfig { flow_capacity: 4, stage2_capacity: 4, ..PipelineConfig::default() };
+    let mut lru_pipe =
+        InspectionPipeline::new(PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"), &lru_cfg);
     let hs = build_client_hello("ok.example", 1800, false);
     let split = 980usize;
 
     let flood: Vec<(u64, Vec<u8>)> = (0u16..10)
         .map(|i| {
             let dcid = [i as u8; 8];
-            let pkt1 = seal_initial_packet(
-                QuicVersion::V1,
-                &dcid,
-                &[],
-                0,
-                2,
-                &crypto_frame(0, &hs[..split]),
-            );
+            let pkt1 = seal_initial_packet(QuicVersion::V1, &dcid, &[], 0, 2, &crypto_frame(0, &hs[..split]));
             (
                 1_000_000_000 + u64::from(i) * 1_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 7, (i as u8) + 1].into(),
-                    [1, 1, 1, 1].into(),
-                    57_000 + i,
-                    443,
-                    &pkt1,
-                ),
+                build_eth_ipv4_udp([10, 0, 7, (i as u8) + 1].into(), [1, 1, 1, 1].into(), 57_000 + i, 443, &pkt1),
             )
         })
         .collect();
@@ -1066,73 +679,29 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
     let tail: Vec<(u64, Vec<u8>)> = (6u16..10)
         .map(|i| {
             let dcid = [i as u8; 8];
-            let pkt2 = seal_initial_packet(
-                QuicVersion::V1,
-                &dcid,
-                &[],
-                1,
-                2,
-                &crypto_frame(split, &hs[split..]),
-            );
+            let pkt2 = seal_initial_packet(QuicVersion::V1, &dcid, &[], 1, 2, &crypto_frame(split, &hs[split..]));
             (
                 2_000_000_000 + u64::from(i) * 1_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 7, (i as u8) + 1].into(),
-                    [1, 1, 1, 1].into(),
-                    57_000 + i,
-                    443,
-                    &pkt2,
-                ),
+                build_eth_ipv4_udp([10, 0, 7, (i as u8) + 1].into(), [1, 1, 1, 1].into(), 57_000 + i, 443, &pkt2),
             )
         })
         .collect();
     let r_tail = run_batch(&mut lru_pipe, &tail);
     assert_eq!(r_tail.decisions().len(), 4);
-    assert!(
-        r_tail
-            .decisions()
-            .iter()
-            .all(|d| d.action == RuleAction::Allow && !d.flags.dpi_truncated())
-    );
+    assert!(r_tail.decisions().iter().all(|d| d.action == RuleAction::Allow && !d.flags.dpi_truncated()));
     assert_eq!(lru_pipe.free_stage2_slots(), lru_cfg.stage2_capacity);
 
     // Part 2: Stage2Slab exhaustion fails closed with `dpi.truncated` and releases zero-leak.
-    let exh_cfg = PipelineConfig {
-        flow_capacity: 8,
-        stage2_capacity: 1,
-        ..PipelineConfig::default()
-    };
-    let mut exh_pipe = InspectionPipeline::new(
-        PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
-        &exh_cfg,
-    );
-    let p1 = seal_initial_packet(
-        QuicVersion::V1,
-        &[0xaa; 8],
-        &[],
-        0,
-        2,
-        &crypto_frame(0, &hs[..split]),
-    );
-    let p2 = seal_initial_packet(
-        QuicVersion::V1,
-        &[0xbb; 8],
-        &[],
-        0,
-        2,
-        &crypto_frame(0, &hs[..split]),
-    );
+    let exh_cfg = PipelineConfig { flow_capacity: 8, stage2_capacity: 1, ..PipelineConfig::default() };
+    let mut exh_pipe =
+        InspectionPipeline::new(PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"), &exh_cfg);
+    let p1 = seal_initial_packet(QuicVersion::V1, &[0xaa; 8], &[], 0, 2, &crypto_frame(0, &hs[..split]));
+    let p2 = seal_initial_packet(QuicVersion::V1, &[0xbb; 8], &[], 0, 2, &crypto_frame(0, &hs[..split]));
     let r_exh = run_batch(
         &mut exh_pipe,
         &[
-            (
-                1_000_000_000,
-                build_eth_ipv4_udp([10, 0, 8, 1].into(), [1, 1, 1, 1].into(), 58_001, 443, &p1),
-            ),
-            (
-                1_001_000_000,
-                build_eth_ipv4_udp([10, 0, 8, 2].into(), [1, 1, 1, 1].into(), 58_002, 443, &p2),
-            ),
+            (1_000_000_000, build_eth_ipv4_udp([10, 0, 8, 1].into(), [1, 1, 1, 1].into(), 58_001, 443, &p1)),
+            (1_001_000_000, build_eth_ipv4_udp([10, 0, 8, 2].into(), [1, 1, 1, 1].into(), 58_002, 443, &p2)),
         ],
     );
     assert_eq!(r_exh.reasm_pool_exhausted, 1);
@@ -1143,53 +712,21 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
     assert_eq!(exh_pipe.free_stage2_slots(), 0);
 
     // Completing flow 1 returns the sole Stage2 slot.
-    let p1_cont = seal_initial_packet(
-        QuicVersion::V1,
-        &[0xaa; 8],
-        &[],
-        1,
-        2,
-        &crypto_frame(split, &hs[split..]),
-    );
+    let p1_cont = seal_initial_packet(QuicVersion::V1, &[0xaa; 8], &[], 1, 2, &crypto_frame(split, &hs[split..]));
     let r_done = run_batch(
         &mut exh_pipe,
-        &[(
-            2_000_000_000,
-            build_eth_ipv4_udp(
-                [10, 0, 8, 1].into(),
-                [1, 1, 1, 1].into(),
-                58_001,
-                443,
-                &p1_cont,
-            ),
-        )],
+        &[(2_000_000_000, build_eth_ipv4_udp([10, 0, 8, 1].into(), [1, 1, 1, 1].into(), 58_001, 443, &p1_cont))],
     );
     assert_eq!(r_done.decisions().len(), 1);
     assert_eq!(r_done.decisions()[0].action, RuleAction::Allow);
     assert_eq!(exh_pipe.free_stage2_slots(), 1);
 
     // Part 3: DecryptFailed on first Initial packet must release its slot with zero leak.
-    let mut tampered = seal_initial_packet(
-        QuicVersion::V1,
-        &[0xcc; 8],
-        &[],
-        0,
-        2,
-        &crypto_frame(0, &hs[..split]),
-    );
+    let mut tampered = seal_initial_packet(QuicVersion::V1, &[0xcc; 8], &[], 0, 2, &crypto_frame(0, &hs[..split]));
     tampered[800] ^= 0x01;
     let r_bad = run_batch(
         &mut exh_pipe,
-        &[(
-            3_000_000_000,
-            build_eth_ipv4_udp(
-                [10, 0, 8, 3].into(),
-                [1, 1, 1, 1].into(),
-                58_003,
-                443,
-                &tampered,
-            ),
-        )],
+        &[(3_000_000_000, build_eth_ipv4_udp([10, 0, 8, 3].into(), [1, 1, 1, 1].into(), 58_003, 443, &tampered))],
     );
     assert_eq!(r_bad.decisions().len(), 1);
     assert_eq!(exh_pipe.free_stage2_slots(), 1);
@@ -1197,51 +734,22 @@ fn quic_slot_recycling_and_exhaustion_zero_leak() {
     // Part 4: Mid-handshake DecryptFailed after an authenticated Initial #1 must NOT prematurely
     // allow/close the flow; the genuine Initial #2 must still complete and release the slot.
     let dcid4 = [0xdd; 8];
-    let ok1 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid4,
-        &[],
-        0,
-        2,
-        &crypto_frame(0, &hs[..split]),
-    );
-    let ok2 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid4,
-        &[],
-        1,
-        2,
-        &crypto_frame(split, &hs[split..]),
-    );
+    let ok1 = seal_initial_packet(QuicVersion::V1, &dcid4, &[], 0, 2, &crypto_frame(0, &hs[..split]));
+    let ok2 = seal_initial_packet(QuicVersion::V1, &dcid4, &[], 1, 2, &crypto_frame(split, &hs[split..]));
     let mut spoof2 = ok2.clone();
     spoof2[800] ^= 0x01;
     let r_mid = run_batch(
         &mut exh_pipe,
         &[
-            (
-                4_000_000_000,
-                build_eth_ipv4_udp([10, 0, 8, 4].into(), [1, 1, 1, 1].into(), 58_004, 443, &ok1),
-            ),
-            (
-                4_001_000_000,
-                build_eth_ipv4_udp(
-                    [10, 0, 8, 4].into(),
-                    [1, 1, 1, 1].into(),
-                    58_004,
-                    443,
-                    &spoof2,
-                ),
-            ),
+            (4_000_000_000, build_eth_ipv4_udp([10, 0, 8, 4].into(), [1, 1, 1, 1].into(), 58_004, 443, &ok1)),
+            (4_001_000_000, build_eth_ipv4_udp([10, 0, 8, 4].into(), [1, 1, 1, 1].into(), 58_004, 443, &spoof2)),
         ],
     );
     assert_eq!(r_mid.decisions(), []);
     assert_eq!(exh_pipe.free_stage2_slots(), 0);
     let r_mid_done = run_batch(
         &mut exh_pipe,
-        &[(
-            4_002_000_000,
-            build_eth_ipv4_udp([10, 0, 8, 4].into(), [1, 1, 1, 1].into(), 58_004, 443, &ok2),
-        )],
+        &[(4_002_000_000, build_eth_ipv4_udp([10, 0, 8, 4].into(), [1, 1, 1, 1].into(), 58_004, 443, &ok2))],
     );
     assert_eq!(r_mid_done.decisions().len(), 1);
     assert_eq!(r_mid_done.decisions()[0].action, RuleAction::Allow);
@@ -1263,15 +771,8 @@ fn quic_retry_dcid_change_resets_crypto_buffer_in_pipeline() {
         max_packets: 16,
         max_bytes: 16_384,
     }];
-    let cfg = PipelineConfig {
-        flow_capacity: 8,
-        stage2_capacity: 2,
-        ..PipelineConfig::default()
-    };
-    let mut pipe = InspectionPipeline::new(
-        PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
-        &cfg,
-    );
+    let cfg = PipelineConfig { flow_capacity: 8, stage2_capacity: 2, ..PipelineConfig::default() };
+    let mut pipe = InspectionPipeline::new(PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"), &cfg);
 
     let dcid1 = [0x21u8; 8];
     let dcid2 = [0x42u8; 8];
@@ -1279,63 +780,17 @@ fn quic_retry_dcid_change_resets_crypto_buffer_in_pipeline() {
     let hs2 = build_client_hello("retry-evil.example", 1600, false);
     let split = 900usize;
 
-    let p1 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid1,
-        &[1, 2, 3, 4],
-        0,
-        2,
-        &crypto_frame(0, &hs1[..split]),
-    );
-    let mut forged = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid2,
-        &[1, 2, 3, 4],
-        0,
-        2,
-        &crypto_frame(0, &hs2[..split]),
-    );
+    let p1 = seal_initial_packet(QuicVersion::V1, &dcid1, &[1, 2, 3, 4], 0, 2, &crypto_frame(0, &hs1[..split]));
+    let mut forged = seal_initial_packet(QuicVersion::V1, &dcid2, &[1, 2, 3, 4], 0, 2, &crypto_frame(0, &hs2[..split]));
     forged[700] ^= 0x55;
-    let r1 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid2,
-        &[1, 2, 3, 4],
-        0,
-        2,
-        &crypto_frame(0, &hs2[..split]),
-    );
-    let r2 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid2,
-        &[1, 2, 3, 4],
-        1,
-        2,
-        &crypto_frame(split, &hs2[split..]),
-    );
+    let r1 = seal_initial_packet(QuicVersion::V1, &dcid2, &[1, 2, 3, 4], 0, 2, &crypto_frame(0, &hs2[..split]));
+    let r2 = seal_initial_packet(QuicVersion::V1, &dcid2, &[1, 2, 3, 4], 1, 2, &crypto_frame(split, &hs2[split..]));
 
     let frames = vec![
-        (
-            1_000_000_000,
-            build_eth_ipv4_udp([10, 0, 9, 1].into(), [1, 1, 1, 1].into(), 59_001, 443, &p1),
-        ),
-        (
-            1_001_000_000,
-            build_eth_ipv4_udp(
-                [10, 0, 9, 1].into(),
-                [1, 1, 1, 1].into(),
-                59_001,
-                443,
-                &forged,
-            ),
-        ),
-        (
-            1_002_000_000,
-            build_eth_ipv4_udp([10, 0, 9, 1].into(), [1, 1, 1, 1].into(), 59_001, 443, &r1),
-        ),
-        (
-            1_003_000_000,
-            build_eth_ipv4_udp([10, 0, 9, 1].into(), [1, 1, 1, 1].into(), 59_001, 443, &r2),
-        ),
+        (1_000_000_000, build_eth_ipv4_udp([10, 0, 9, 1].into(), [1, 1, 1, 1].into(), 59_001, 443, &p1)),
+        (1_001_000_000, build_eth_ipv4_udp([10, 0, 9, 1].into(), [1, 1, 1, 1].into(), 59_001, 443, &forged)),
+        (1_002_000_000, build_eth_ipv4_udp([10, 0, 9, 1].into(), [1, 1, 1, 1].into(), 59_001, 443, &r1)),
+        (1_003_000_000, build_eth_ipv4_udp([10, 0, 9, 1].into(), [1, 1, 1, 1].into(), 59_001, 443, &r2)),
     ];
     let report = run_batch(&mut pipe, &frames);
     assert_eq!(report.decisions().len(), 1);
@@ -1366,29 +821,12 @@ fn quic_stage2_independent_timeout_reaps_stalled_initial_and_fails_closed() {
         stage2_reasm_timeout_sec: 2,
         ..PipelineConfig::default()
     };
-    let mut pipe = InspectionPipeline::new(
-        PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
-        &cfg,
-    );
+    let mut pipe = InspectionPipeline::new(PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"), &cfg);
     let dcid = [0x61u8; 8];
     let hs = build_client_hello("stalled-quic.example", 1600, false);
     let split = 900usize;
-    let p1 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[1, 2, 3, 4],
-        0,
-        2,
-        &crypto_frame(0, &hs[..split]),
-    );
-    let p2 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[1, 2, 3, 4],
-        1,
-        2,
-        &crypto_frame(split, &hs[split..]),
-    );
+    let p1 = seal_initial_packet(QuicVersion::V1, &dcid, &[1, 2, 3, 4], 0, 2, &crypto_frame(0, &hs[..split]));
+    let p2 = seal_initial_packet(QuicVersion::V1, &dcid, &[1, 2, 3, 4], 1, 2, &crypto_frame(split, &hs[split..]));
     let f1 = build_eth_ipv4_udp([10, 0, 9, 5].into(), [1, 1, 1, 1].into(), 59_005, 443, &p1);
     let f2 = build_eth_ipv4_udp([10, 0, 9, 5].into(), [1, 1, 1, 1].into(), 59_005, 443, &p2);
     let mut report = PipelineReport::default();
@@ -1414,25 +852,13 @@ fn quic_stage2_independent_timeout_reaps_stalled_initial_and_fails_closed() {
 
 #[test]
 fn shadow_drop_cannot_release_early_quic_data() {
-    let mut shadow = rule(
-        10,
-        "shadow-0rtt",
-        vec![17],
-        vec![PortRange::single(443)],
-        "quic.is_0rtt == true",
-        RuleAction::Drop,
-    );
+    let mut shadow =
+        rule(10, "shadow-0rtt", vec![17], vec![PortRange::single(443)], "quic.is_0rtt == true", RuleAction::Drop);
     shadow.mode = RuleMode::Shadow;
     let snapshot = PolicyCompiler::compile(&[shadow], RuleAction::Allow).expect("compile");
     let mut pipe = InspectionPipeline::new(snapshot, &PipelineConfig::default());
     let payload = [0xd0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
-    let packet = build_eth_ipv4_udp(
-        [10, 0, 1, 2].into(),
-        [1, 1, 1, 1].into(),
-        51_002,
-        443,
-        &payload,
-    );
+    let packet = build_eth_ipv4_udp([10, 0, 1, 2].into(), [1, 1, 1, 1].into(), 51_002, 443, &payload);
     let mut report = PipelineReport::default();
     let outcome = pipe.inspect_frame(&packet, 1, &mut report);
     assert_eq!(outcome.verdict(), thunderwall_engine::PacketVerdict::Hold);

@@ -96,12 +96,7 @@ pub struct FlowEventBatch {
 
 impl FlowEventBatch {
     const fn empty() -> Self {
-        Self {
-            sequence: 0,
-            events: Vec::new(),
-            dropped_high_prio_since_last: 0,
-            dropped_low_prio_since_last: 0,
-        }
+        Self { sequence: 0, events: Vec::new(), dropped_high_prio_since_last: 0, dropped_low_prio_since_last: 0 }
     }
 }
 
@@ -132,14 +127,8 @@ impl TelemetryHub {
     /// The capacity is per priority and per producer. The control ring
     /// carries only low-priority statistics.
     pub fn new(worker_count: usize, capacity: usize) -> Self {
-        let workers = (0..worker_count)
-            .map(|_| Arc::new(DualTelemetryRing::new(capacity, capacity)))
-            .collect();
-        Self {
-            workers,
-            control: DualTelemetryRing::new(0, capacity),
-            cursor: AtomicU64::new(0),
-        }
+        let workers = (0..worker_count).map(|_| Arc::new(DualTelemetryRing::new(capacity, capacity))).collect();
+        Self { workers, control: DualTelemetryRing::new(0, capacity), cursor: AtomicU64::new(0) }
     }
 
     pub fn workers(&self) -> &[Arc<DualTelemetryRing>] {
@@ -157,13 +146,8 @@ impl TelemetryHub {
         let mut batch = FlowEventBatch::empty();
         let count = self.workers.len() + 1;
         let start = (self.cursor.fetch_add(1, Ordering::Relaxed) % count as u64) as usize;
-        let sources = || {
-            (0..count).map(|offset| {
-                self.workers
-                    .get((start + offset) % count)
-                    .map_or(&self.control, Arc::as_ref)
-            })
-        };
+        let sources =
+            || (0..count).map(|offset| self.workers.get((start + offset) % count).map_or(&self.control, Arc::as_ref));
         for ring in sources() {
             ring.drain_high(&mut batch, max_batch);
             ring.take_drops(&mut batch);
@@ -190,11 +174,7 @@ impl<T> FixedRing<T> {
     fn new(capacity: usize) -> Self {
         let mut slots = Vec::with_capacity(capacity);
         slots.resize_with(capacity, || None);
-        Self {
-            slots: slots.into_boxed_slice(),
-            head: 0,
-            len: 0,
-        }
+        Self { slots: slots.into_boxed_slice(), head: 0, len: 0 }
     }
 
     fn capacity(&self) -> usize {
@@ -211,11 +191,7 @@ impl<T> FixedRing<T> {
             return false;
         }
         let rem = cap - self.head;
-        let tail = if self.len < rem {
-            self.head + self.len
-        } else {
-            self.len - rem
-        };
+        let tail = if self.len < rem { self.head + self.len } else { self.len - rem };
         self.slots[tail] = Some(value);
         self.len += 1;
         true
@@ -329,12 +305,10 @@ impl DualTelemetryRing {
     }
 
     fn take_drops(&self, batch: &mut FlowEventBatch) {
-        batch.dropped_high_prio_since_last = batch
-            .dropped_high_prio_since_last
-            .saturating_add(self.dropped_high_pending.swap(0, Ordering::AcqRel));
-        batch.dropped_low_prio_since_last = batch
-            .dropped_low_prio_since_last
-            .saturating_add(self.dropped_low_pending.swap(0, Ordering::AcqRel));
+        batch.dropped_high_prio_since_last =
+            batch.dropped_high_prio_since_last.saturating_add(self.dropped_high_pending.swap(0, Ordering::AcqRel));
+        batch.dropped_low_prio_since_last =
+            batch.dropped_low_prio_since_last.saturating_add(self.dropped_low_pending.swap(0, Ordering::AcqRel));
     }
 
     /// Returns the fixed capacity of the high-priority ring.
@@ -349,18 +323,12 @@ impl DualTelemetryRing {
 
     /// Returns the current number of buffered high-priority events.
     pub fn high_len(&self) -> usize {
-        self.high
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.high.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
     /// Returns the current number of buffered low-priority events.
     pub fn low_len(&self) -> usize {
-        self.low
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.low.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
     /// Returns cumulative high-priority events dropped since creation.
@@ -414,34 +382,19 @@ impl StatsDeltaTracker {
 
     /// Creates a tracker using the architecture defaults (10 MiB byte delta or 60 s elapsed).
     pub fn new(max_flows: usize) -> Self {
-        Self::with_thresholds(
-            max_flows,
-            Self::DEFAULT_BYTES_THRESHOLD,
-            Self::DEFAULT_INTERVAL_SEC,
-        )
+        Self::with_thresholds(max_flows, Self::DEFAULT_BYTES_THRESHOLD, Self::DEFAULT_INTERVAL_SEC)
     }
 
     /// Creates a tracker with explicit interim-update thresholds.
     pub fn with_thresholds(max_flows: usize, bytes_threshold: u64, interval_sec: u64) -> Self {
-        Self {
-            flows: HashMap::new(),
-            max_flows,
-            bytes_threshold,
-            interval_sec,
-            overflow_drops: 0,
-            scan: 0,
-        }
+        Self { flows: HashMap::new(), max_flows, bytes_threshold, interval_sec, overflow_drops: 0, scan: 0 }
     }
 
     /// Records the latest cumulative counters for `flow_id` and emits an `InterimUpdate` when
     /// at least `bytes_threshold` bytes have elapsed since the previous emit or at least
     /// `interval_sec` seconds have passed.
     pub fn observe(
-        &mut self,
-        flow_id: u64,
-        total_packets: u64,
-        total_bytes: u64,
-        now_sec: u64,
+        &mut self, flow_id: u64, total_packets: u64, total_bytes: u64, now_sec: u64,
     ) -> Option<FlowEventRecord> {
         let baseline = TrackedFlow {
             observed_packets: total_packets,
@@ -481,11 +434,7 @@ impl StatsDeltaTracker {
         Some(FlowEventRecord {
             flow_id,
             timestamp_unix_ms: now_sec.saturating_mul(1_000),
-            kind: FlowEventKind::InterimUpdate {
-                total_packets,
-                total_bytes,
-                duration_sec,
-            },
+            kind: FlowEventKind::InterimUpdate { total_packets, total_bytes, duration_sec },
         })
     }
 
@@ -494,38 +443,23 @@ impl StatsDeltaTracker {
     pub fn finish_complete_scan(&mut self) -> usize {
         let before = self.flows.len();
         let scan = self.scan;
-        self.flows
-            .retain(|_, flow| scan.wrapping_sub(flow.seen_scan) < 2);
+        self.flows.retain(|_, flow| scan.wrapping_sub(flow.seen_scan) < 2);
         self.scan = self.scan.wrapping_add(1);
         before - self.flows.len()
     }
 
     /// Removes `flow_id` from active tracking and emits its final `Summary` record.
     pub fn close(
-        &mut self,
-        flow_id: u64,
-        final_action: Action,
-        total_packets: u64,
-        total_bytes: u64,
-        now_sec: u64,
+        &mut self, flow_id: u64, final_action: Action, total_packets: u64, total_bytes: u64, now_sec: u64,
         close_reason: CloseReason,
     ) -> FlowEventRecord {
-        let first_seen_sec = self
-            .flows
-            .remove(&flow_id)
-            .map_or(now_sec, |state| state.first_seen_sec);
+        let first_seen_sec = self.flows.remove(&flow_id).map_or(now_sec, |state| state.first_seen_sec);
         let duration_sec = saturating_duration_u32(now_sec, first_seen_sec);
 
         FlowEventRecord {
             flow_id,
             timestamp_unix_ms: now_sec.saturating_mul(1_000),
-            kind: FlowEventKind::Summary {
-                final_action,
-                total_packets,
-                total_bytes,
-                duration_sec,
-                close_reason,
-            },
+            kind: FlowEventKind::Summary { final_action, total_packets, total_bytes, duration_sec, close_reason },
         }
     }
 
@@ -657,19 +591,13 @@ mod tests {
         assert!(ring.push_high(sample_verdict(2, Action::Drop)));
         assert!(ring.push_high(sample_verdict(3, Action::Drop)));
         let b1 = ring.drain_batch(2);
-        assert_eq!(
-            b1.events.iter().map(|e| e.flow_id).collect::<Vec<_>>(),
-            vec![1, 2]
-        );
+        assert_eq!(b1.events.iter().map(|e| e.flow_id).collect::<Vec<_>>(), vec![1, 2]);
 
         assert!(ring.push_high(sample_verdict(4, Action::Drop)));
         assert!(ring.push_high(sample_verdict(5, Action::Drop)));
         assert!(ring.push_high(sample_verdict(6, Action::Drop)));
         let b2 = ring.drain_batch(4);
-        assert_eq!(
-            b2.events.iter().map(|e| e.flow_id).collect::<Vec<_>>(),
-            vec![3, 4, 5, 6]
-        );
+        assert_eq!(b2.events.iter().map(|e| e.flow_id).collect::<Vec<_>>(), vec![3, 4, 5, 6]);
     }
 
     #[test]
@@ -681,24 +609,11 @@ mod tests {
         assert_eq!(tracker.len(), 1);
 
         // Strictly below both thresholds (10 MiB - 1 byte, 59 s).
-        assert_eq!(
-            tracker.observe(
-                42,
-                50,
-                1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD - 1,
-                159
-            ),
-            None
-        );
+        assert_eq!(tracker.observe(42, 50, 1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD - 1, 159), None);
 
         // Exact 10 MiB delta triggers InterimUpdate even before 60 s.
         let by_bytes = tracker
-            .observe(
-                42,
-                55,
-                1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD,
-                159,
-            )
+            .observe(42, 55, 1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD, 159)
             .expect("emit on exact 10 MiB delta");
         assert_eq!(by_bytes.flow_id, 42);
         assert_eq!(by_bytes.timestamp_unix_ms, 159_000);
@@ -712,24 +627,11 @@ mod tests {
         );
 
         // After emitting at t=159, t=218 (59 s elapsed) with small byte delta does not emit.
-        assert_eq!(
-            tracker.observe(
-                42,
-                56,
-                1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD + 64,
-                218
-            ),
-            None
-        );
+        assert_eq!(tracker.observe(42, 56, 1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD + 64, 218), None);
 
         // Exact 60 s elapsed triggers InterimUpdate even with small byte delta.
         let by_time = tracker
-            .observe(
-                42,
-                57,
-                1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD + 128,
-                219,
-            )
+            .observe(42, 57, 1_000 + StatsDeltaTracker::DEFAULT_BYTES_THRESHOLD + 128, 219)
             .expect("emit on exact 60 s elapsed");
         assert_eq!(
             by_time.kind,
@@ -785,14 +687,7 @@ mod tests {
 
     #[test]
     fn telemetry_flow_key_roundtrips_through_dual_ring() {
-        let key = PacketMeta::from_ipv4(
-            [198, 51, 100, 9].into(),
-            [10, 0, 0, 2].into(),
-            54_321,
-            80,
-            6,
-            10,
-        );
+        let key = PacketMeta::from_ipv4([198, 51, 100, 9].into(), [10, 0, 0, 2].into(), 54_321, 80, 6, 10);
         let ring = DualTelemetryRing::new(4, 4);
         assert!(ring.push_high(FlowEventRecord {
             flow_id: 99,
@@ -855,10 +750,7 @@ mod tests {
         assert_eq!(a.dropped_high_total(), 0);
         assert_eq!(b.dropped_high_total(), 1);
         let second = hub.drain_batch(3);
-        assert_eq!(
-            second.events.iter().map(|e| e.flow_id).collect::<Vec<_>>(),
-            [4, 2, 1]
-        );
+        assert_eq!(second.events.iter().map(|e| e.flow_id).collect::<Vec<_>>(), [4, 2, 1]);
         assert_eq!(second.dropped_high_prio_since_last, 0);
         assert_eq!(hub.drain_batch(8).events.len(), 0);
     }
@@ -870,9 +762,7 @@ mod tests {
             for (source, ring) in hub.workers().iter().enumerate() {
                 scope.spawn(move || {
                     for n in 0..4 {
-                        assert!(
-                            ring.push_high(sample_verdict(source as u64 * 10 + n, Action::Drop))
-                        );
+                        assert!(ring.push_high(sample_verdict(source as u64 * 10 + n, Action::Drop)));
                     }
                 });
             }
@@ -917,10 +807,7 @@ mod tests {
         assert_eq!(tracker.observe(5, 3, 51, 120), None);
         assert!(matches!(
             tracker.observe(5, 4, 52, 121).unwrap().kind,
-            FlowEventKind::InterimUpdate {
-                duration_sec: 60,
-                ..
-            }
+            FlowEventKind::InterimUpdate { duration_sec: 60, .. }
         ));
     }
 }

@@ -9,12 +9,10 @@ use std::task::{Context, Poll};
 use buffa::EnumValue;
 use connectrpc::http::HeaderMap;
 use connectrpc::http::header::AUTHORIZATION;
-use connectrpc::{
-    ConnectError, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream,
-};
+use connectrpc::{ConnectError, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream};
 use thunderwall_api::{
-    Action as ApiAction, AuthError, ControlError, ControlMethod, OverrideOp, OverrideTarget,
-    TokenAuthorizer, ValidatedOverride,
+    Action as ApiAction, AuthError, ControlError, ControlMethod, OverrideOp, OverrideTarget, TokenAuthorizer,
+    ValidatedOverride,
 };
 use thunderwall_common::{CanonicalFlowKey, PacketMeta, PortRange};
 use thunderwall_policy::{RuleAction, RuleMode as PolicyRuleMode, RuleSpec};
@@ -26,13 +24,12 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use crate::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use crate::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as ProtoOverrideTarget;
 use crate::state::{
-    EngineState, apply_rule_set, engine_status, patch_data_set, subscribe_events,
-    upsert_flow_override,
+    EngineState, apply_rule_set, engine_status, patch_data_set, subscribe_events, upsert_flow_override,
 };
 use crate::{
-    Action, ApplyReceipt, DataSetDelta, EngineStatus, FirewallControl, FirewallTelemetry,
-    FlowEvent, FlowEventBatch, FlowOverrideRequest, OverrideReceipt, PatchReceipt, Rule, RuleMode,
-    RuleSetSnapshot, StatusRequest, TelemetrySubscribe,
+    Action, ApplyReceipt, DataSetDelta, EngineStatus, FirewallControl, FirewallTelemetry, FlowEvent, FlowEventBatch,
+    FlowOverrideRequest, OverrideReceipt, PatchReceipt, Rule, RuleMode, RuleSetSnapshot, StatusRequest,
+    TelemetrySubscribe,
 };
 
 fn control_error_detail(err: ControlError) -> String {
@@ -46,32 +43,19 @@ pub fn parse_override_request(req: &FlowOverrideRequest) -> Result<ValidatedOver
         EnumValue::Known(Action::ACTION_ALLOW) => ApiAction::Allow,
         EnumValue::Known(Action::ACTION_DROP) => ApiAction::Drop,
         EnumValue::Known(Action::ACTION_SHADOW_LOG) => ApiAction::ShadowLog,
-        EnumValue::Known(Action::ACTION_UNSPECIFIED) | EnumValue::Unknown(_) => {
-            ApiAction::Unspecified
-        }
+        EnumValue::Known(Action::ACTION_UNSPECIFIED) | EnumValue::Unknown(_) => ApiAction::Unspecified,
     };
-    let op = OverrideOp::from_parts(api_action, req.ttl_sec, req.send_rst)
-        .map_err(control_error_detail)?;
+    let op = OverrideOp::from_parts(api_action, req.ttl_sec, req.send_rst).map_err(control_error_detail)?;
     let target = match req.target.as_ref() {
         None => return Err("target must be specified".to_owned()),
-        Some(ProtoOverrideTarget::Ip(ip)) => {
-            OverrideTarget::parse_ip(ip).map_err(control_error_detail)?
-        }
-        Some(ProtoOverrideTarget::Cidr(cidr)) => {
-            OverrideTarget::parse_cidr(cidr).map_err(control_error_detail)?
-        }
+        Some(ProtoOverrideTarget::Ip(ip)) => OverrideTarget::parse_ip(ip).map_err(control_error_detail)?,
+        Some(ProtoOverrideTarget::Cidr(cidr)) => OverrideTarget::parse_cidr(cidr).map_err(control_error_detail)?,
         Some(ProtoOverrideTarget::Flow(flow)) => {
             let packet = PacketMeta::try_from(flow.as_ref())?;
             OverrideTarget::Flow(CanonicalFlowKey::from_packet(packet).0)
         }
     };
-    Ok(ValidatedOverride {
-        target,
-        op,
-        priority: req.priority,
-        reason: req.reason.clone(),
-        source_id: String::new(),
-    })
+    Ok(ValidatedOverride { target, op, priority: req.priority, reason: req.reason.clone(), source_id: String::new() })
 }
 
 pub fn convert_rules(rules: &[Rule]) -> Result<Vec<RuleSpec>, String> {
@@ -86,16 +70,10 @@ pub fn convert_rules(rules: &[Rule]) -> Result<Vec<RuleSpec>, String> {
             EnumValue::Known(Action::ACTION_DROP) => RuleAction::Drop,
             EnumValue::Known(Action::ACTION_SHADOW_LOG) => RuleAction::ShadowLog,
             EnumValue::Known(Action::ACTION_UNSPECIFIED) => {
-                return Err(format!(
-                    "rule {rule_idx} ({:?}) action must be specified",
-                    rule.id
-                ));
+                return Err(format!("rule {rule_idx} ({:?}) action must be specified", rule.id));
             }
             EnumValue::Unknown(raw) => {
-                return Err(format!(
-                    "rule {rule_idx} ({:?}) has unknown action value {raw}",
-                    rule.id
-                ));
+                return Err(format!("rule {rule_idx} ({:?}) has unknown action value {raw}", rule.id));
             }
         };
 
@@ -103,54 +81,30 @@ pub fn convert_rules(rules: &[Rule]) -> Result<Vec<RuleSpec>, String> {
             EnumValue::Known(RuleMode::RULE_MODE_ENFORCE) => PolicyRuleMode::Enforce,
             EnumValue::Known(RuleMode::RULE_MODE_SHADOW) => PolicyRuleMode::Shadow,
             EnumValue::Known(RuleMode::RULE_MODE_UNSPECIFIED) => {
-                return Err(format!(
-                    "rule {rule_idx} ({:?}) mode must be specified",
-                    rule.id
-                ));
+                return Err(format!("rule {rule_idx} ({:?}) mode must be specified", rule.id));
             }
             EnumValue::Unknown(raw) => {
-                return Err(format!(
-                    "rule {rule_idx} ({:?}) has unknown mode value {raw}",
-                    rule.id
-                ));
+                return Err(format!("rule {rule_idx} ({:?}) has unknown mode value {raw}", rule.id));
             }
         };
 
         let mut ip_protos = Vec::with_capacity(rule.ip_protos.len());
         for &proto in &rule.ip_protos {
-            let proto_u8 = u8::try_from(proto).map_err(|_| {
-                format!(
-                    "rule {rule_idx} ({:?}) has ip_proto {proto} exceeding 255",
-                    rule.id
-                )
-            })?;
+            let proto_u8 = u8::try_from(proto)
+                .map_err(|_| format!("rule {rule_idx} ({:?}) has ip_proto {proto} exceeding 255", rule.id))?;
             ip_protos.push(proto_u8);
         }
 
         let mut dst_ports = Vec::with_capacity(rule.dst_ports.len());
         for range in &rule.dst_ports {
             let start = u16::try_from(range.start).map_err(|_| {
-                format!(
-                    "rule {rule_idx} ({:?}) has port {} exceeding {}",
-                    rule.id,
-                    range.start,
-                    u16::MAX
-                )
+                format!("rule {rule_idx} ({:?}) has port {} exceeding {}", rule.id, range.start, u16::MAX)
             })?;
             let end = u16::try_from(range.end).map_err(|_| {
-                format!(
-                    "rule {rule_idx} ({:?}) has port {} exceeding {}",
-                    rule.id,
-                    range.end,
-                    u16::MAX
-                )
+                format!("rule {rule_idx} ({:?}) has port {} exceeding {}", rule.id, range.end, u16::MAX)
             })?;
-            let port_range = PortRange::new(start, end).ok_or_else(|| {
-                format!(
-                    "rule {rule_idx} ({:?}) has inverted port range {start}..={end}",
-                    rule.id
-                )
-            })?;
+            let port_range = PortRange::new(start, end)
+                .ok_or_else(|| format!("rule {rule_idx} ({:?}) has inverted port range {start}..={end}", rule.id))?;
             dst_ports.push(port_range);
         }
 
@@ -190,8 +144,7 @@ impl SubscriptionFilter {
     fn allows_event(self, event: &FlowEvent) -> bool {
         match event.payload.as_ref() {
             Some(EventPayload::Verdict(verdict)) => {
-                self.include_allow_verdicts
-                    || verdict.action != EnumValue::Known(Action::ACTION_ALLOW)
+                self.include_allow_verdicts || verdict.action != EnumValue::Known(Action::ACTION_ALLOW)
             }
             Some(EventPayload::InterimUpdate(_)) => self.include_interim_updates,
             Some(EventPayload::Summary(_)) => self.include_summaries,
@@ -209,11 +162,7 @@ struct EventBatchStream {
 }
 
 impl EventBatchStream {
-    fn new(
-        rx: broadcast::Receiver<FlowEventBatch>,
-        filter: SubscriptionFilter,
-        max_batch_size: u32,
-    ) -> Self {
+    fn new(rx: broadcast::Receiver<FlowEventBatch>, filter: SubscriptionFilter, max_batch_size: u32) -> Self {
         Self {
             inner: BroadcastStream::new(rx),
             filter,
@@ -246,17 +195,15 @@ impl Stream for EventBatchStream {
                         continue;
                     }
                     if self.pending_lagged > 0 {
-                        batch.dropped_low_prio_since_last = batch
-                            .dropped_low_prio_since_last
-                            .saturating_add(self.pending_lagged);
+                        batch.dropped_low_prio_since_last =
+                            batch.dropped_low_prio_since_last.saturating_add(self.pending_lagged);
                         self.pending_lagged = 0;
                     }
                     if self.max_batch_size > 0 && batch.events.len() > self.max_batch_size {
                         let mut iter = batch.events.into_iter();
                         let mut first_chunk = true;
                         loop {
-                            let chunk_events: Vec<FlowEvent> =
-                                iter.by_ref().take(self.max_batch_size).collect();
+                            let chunk_events: Vec<FlowEvent> = iter.by_ref().take(self.max_batch_size).collect();
                             if chunk_events.is_empty() {
                                 break;
                             }
@@ -291,9 +238,7 @@ impl Stream for EventBatchStream {
 }
 
 fn authorize_request(
-    authorizer: Option<&TokenAuthorizer>,
-    headers: &HeaderMap,
-    method: ControlMethod,
+    authorizer: Option<&TokenAuthorizer>, headers: &HeaderMap, method: ControlMethod,
 ) -> Result<(), ConnectError> {
     let Some(authorizer) = authorizer else {
         return Ok(());
@@ -303,31 +248,23 @@ fn authorize_request(
     let header_value = match (values.next(), values.next()) {
         (None, _) => None,
         (Some(_), Some(_)) => {
-            return Err(ConnectError::new(
-                ErrorCode::Unauthenticated,
-                "multiple authorization headers",
-            ));
+            return Err(ConnectError::new(ErrorCode::Unauthenticated, "multiple authorization headers"));
         }
-        (Some(val), None) => Some(val.to_str().map_err(|_| {
-            ConnectError::new(
-                ErrorCode::Unauthenticated,
-                "malformed bearer authorization header",
-            )
-        })?),
+        (Some(val), None) => Some(
+            val.to_str()
+                .map_err(|_| ConnectError::new(ErrorCode::Unauthenticated, "malformed bearer authorization header"))?,
+        ),
     };
 
-    authorizer
-        .authorize_bearer(header_value, method)
-        .map(|_| ())
-        .map_err(|err| {
-            let code = match err {
-                AuthError::MissingToken | AuthError::MalformedHeader | AuthError::InvalidToken => {
-                    ErrorCode::Unauthenticated
-                }
-                AuthError::InsufficientScope { .. } => ErrorCode::PermissionDenied,
-            };
-            ConnectError::new(code, err.to_string())
-        })
+    authorizer.authorize_bearer(header_value, method).map(|_| ()).map_err(|err| {
+        let code = match err {
+            AuthError::MissingToken | AuthError::MalformedHeader | AuthError::InvalidToken => {
+                ErrorCode::Unauthenticated
+            }
+            AuthError::InsufficientScope { .. } => ErrorCode::PermissionDenied,
+        };
+        ConnectError::new(code, err.to_string())
+    })
 }
 
 /// Service handler implementing `FirewallControl` and `FirewallTelemetry`.
@@ -340,10 +277,7 @@ pub struct ThunderwallRpcService {
 impl ThunderwallRpcService {
     /// Wraps shared engine state in a `ConnectRPC` service handler.
     pub fn new(state: Arc<EngineState>) -> Self {
-        Self {
-            state,
-            authorizer: None,
-        }
+        Self { state, authorizer: None }
     }
 
     /// Enables Bearer token RBAC enforcement on all control and telemetry RPC methods.
@@ -377,9 +311,7 @@ where
 #[allow(refining_impl_trait)]
 impl FirewallControl for ThunderwallRpcService {
     fn apply_rule_set(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, RuleSetSnapshot>,
+        &self, ctx: RequestContext, request: ServiceRequest<'_, RuleSetSnapshot>,
     ) -> impl Future<Output = ServiceResult<ApplyReceipt>> + Send {
         let prepared = self
             .check_auth(&ctx, ControlMethod::ApplyRuleSet)
@@ -391,9 +323,7 @@ impl FirewallControl for ThunderwallRpcService {
     }
 
     fn patch_data_set(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, DataSetDelta>,
+        &self, ctx: RequestContext, request: ServiceRequest<'_, DataSetDelta>,
     ) -> impl Future<Output = ServiceResult<PatchReceipt>> + Send {
         let prepared = self
             .check_auth(&ctx, ControlMethod::PatchDataSet)
@@ -405,9 +335,7 @@ impl FirewallControl for ThunderwallRpcService {
     }
 
     fn upsert_flow_override(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, FlowOverrideRequest>,
+        &self, ctx: RequestContext, request: ServiceRequest<'_, FlowOverrideRequest>,
     ) -> impl Future<Output = ServiceResult<OverrideReceipt>> + Send {
         let prepared = self
             .check_auth(&ctx, ControlMethod::UpsertFlowOverride)
@@ -419,13 +347,10 @@ impl FirewallControl for ThunderwallRpcService {
     }
 
     fn get_engine_status(
-        &self,
-        ctx: RequestContext,
-        _request: ServiceRequest<'_, StatusRequest>,
+        &self, ctx: RequestContext, _request: ServiceRequest<'_, StatusRequest>,
     ) -> impl Future<Output = ServiceResult<EngineStatus>> + Send {
-        let result = self
-            .check_auth(&ctx, ControlMethod::GetEngineStatus)
-            .map(|()| Response::new(engine_status(&self.state)));
+        let result =
+            self.check_auth(&ctx, ControlMethod::GetEngineStatus).map(|()| Response::new(engine_status(&self.state)));
         std::future::ready(result)
     }
 }
@@ -433,20 +358,15 @@ impl FirewallControl for ThunderwallRpcService {
 #[allow(refining_impl_trait)]
 impl FirewallTelemetry for ThunderwallRpcService {
     fn stream_flow_events(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, TelemetrySubscribe>,
+        &self, ctx: RequestContext, request: ServiceRequest<'_, TelemetrySubscribe>,
     ) -> impl Future<Output = ServiceResult<ServiceStream<FlowEventBatch>>> + Send {
-        let result = self
-            .check_auth(&ctx, ControlMethod::StreamFlowEvents)
-            .map(|()| {
-                let sub = request.to_owned_message();
-                let filter = SubscriptionFilter::from_request(&sub);
-                let rx = subscribe_events(&self.state);
-                let stream: ServiceStream<FlowEventBatch> =
-                    Box::pin(EventBatchStream::new(rx, filter, sub.max_batch_size));
-                Response::new(stream)
-            });
+        let result = self.check_auth(&ctx, ControlMethod::StreamFlowEvents).map(|()| {
+            let sub = request.to_owned_message();
+            let filter = SubscriptionFilter::from_request(&sub);
+            let rx = subscribe_events(&self.state);
+            let stream: ServiceStream<FlowEventBatch> = Box::pin(EventBatchStream::new(rx, filter, sub.max_batch_size));
+            Response::new(stream)
+        });
         std::future::ready(result)
     }
 }

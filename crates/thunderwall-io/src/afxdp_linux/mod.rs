@@ -36,18 +36,10 @@ const _: () = {
 };
 
 fn setsockopt<T>(fd: RawFd, optname: i32, val: &T) -> io::Result<()> {
-    let len = libc::socklen_t::try_from(size_of::<T>())
-        .map_err(|_| io::Error::other("setsockopt value size overflow"))?;
+    let len =
+        libc::socklen_t::try_from(size_of::<T>()).map_err(|_| io::Error::other("setsockopt value size overflow"))?;
     // SAFETY: `val` points to `size_of::<T>()` readable bytes matching the `SOL_XDP` option type.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            SOL_XDP,
-            optname,
-            ptr::from_ref(val).cast::<libc::c_void>(),
-            len,
-        )
-    };
+    let rc = unsafe { libc::setsockopt(fd, SOL_XDP, optname, ptr::from_ref(val).cast::<libc::c_void>(), len) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -61,13 +53,7 @@ fn getsockopt_mmap_offsets(fd: RawFd) -> io::Result<libc::xdp_mmap_offsets> {
         .map_err(|_| io::Error::other("mmap offsets size overflow"))?;
     // SAFETY: `offsets` is writable for `len` bytes.
     let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            SOL_XDP,
-            XDP_MMAP_OFFSETS,
-            (&raw mut offsets).cast::<libc::c_void>(),
-            &raw mut len,
-        )
+        libc::getsockopt(fd, SOL_XDP, XDP_MMAP_OFFSETS, (&raw mut offsets).cast::<libc::c_void>(), &raw mut len)
     };
     if rc != 0 {
         return Err(io::Error::last_os_error());
@@ -75,10 +61,7 @@ fn getsockopt_mmap_offsets(fd: RawFd) -> io::Result<libc::xdp_mmap_offsets> {
     if usize::try_from(len).ok() != Some(size_of::<libc::xdp_mmap_offsets>()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "unexpected XDP_MMAP_OFFSETS length: got {len}, expected {}",
-                size_of::<libc::xdp_mmap_offsets>()
-            ),
+            format!("unexpected XDP_MMAP_OFFSETS length: got {len}, expected {}", size_of::<libc::xdp_mmap_offsets>()),
         ));
     }
     Ok(offsets)

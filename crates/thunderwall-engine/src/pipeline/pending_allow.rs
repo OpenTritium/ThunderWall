@@ -103,49 +103,29 @@ impl InspectionPipeline {
     /// after inspection, before processing another packet of the same flow.
     /// No payload or policy reference crosses the asynchronous boundary.
     pub fn defer_delivery(
-        &mut self,
-        offload: &FlowOffload,
-        count: NonZeroUsize,
+        &mut self, offload: &FlowOffload, count: NonZeroUsize,
     ) -> Option<impl ExactSizeIterator<Item = DeliveryReceipt> + use<>> {
         if offload.decision().action != RuleAction::Allow {
             return None;
         }
         let slot = self.store.flows.index_of(&offload.decision().flow_key)?;
         let flags = FlowFlags::from_raw(self.store.flows.get_by_idx(slot)?.hot.flags);
-        if !flags.is_enforce() || !flags.is_allow() || self.store.pending_allows.get(slot).is_some()
-        {
+        if !flags.is_enforce() || !flags.is_allow() || self.store.pending_allows.get(slot).is_some() {
             return None;
         }
         let id = self.store.pending_allows.next_id();
-        self.store.pending_allows.set(
-            slot,
-            &PendingAllow::Delivery {
-                id,
-                outstanding: count.get(),
-                offload: *offload,
-            },
-        );
+        self.store
+            .pending_allows
+            .set(slot, &PendingAllow::Delivery { id, outstanding: count.get(), offload: *offload });
         Some((0..count.get()).map(move |_| DeliveryReceipt { slot, id }))
     }
 
     /// Return a single ALLOW once all descriptors complete. Receipts surviving a
     /// reset, eviction, snapshot swap or same-key reuse no longer match.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "consume each non-cloneable receipt exactly once"
-    )]
+    #[expect(clippy::needless_pass_by_value, reason = "consume each non-cloneable receipt exactly once")]
     pub fn complete_delivery(&mut self, receipt: DeliveryReceipt) -> Option<FlowOffload> {
-        let pending = self
-            .store
-            .pending_allows
-            .slots
-            .get_mut(receipt.slot.as_usize())?;
-        let PendingAllow::Delivery {
-            id,
-            outstanding,
-            offload,
-        } = pending.as_mut()?
-        else {
+        let pending = self.store.pending_allows.slots.get_mut(receipt.slot.as_usize())?;
+        let PendingAllow::Delivery { id, outstanding, offload } = pending.as_mut()? else {
             return None;
         };
         if *id != receipt.id {

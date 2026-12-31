@@ -12,13 +12,7 @@ use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
 fn l4_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4: &[u8]) -> u16 {
     let mut sum = 0u32;
-    for &[hi, lo] in src
-        .octets()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .chain(dst.octets().as_chunks::<2>().0.iter())
-    {
+    for &[hi, lo] in src.octets().as_chunks::<2>().0.iter().chain(dst.octets().as_chunks::<2>().0.iter()) {
         sum += u32::from(u16::from_be_bytes([hi, lo]));
     }
     sum += u32::from(proto);
@@ -53,13 +47,7 @@ fn build_eth_ipv4(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4: &[u8]) -> Vec<u8>
     frame
 }
 
-fn build_udp_frame(
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
-) -> Vec<u8> {
+fn build_udp_frame(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
     let mut udp = Vec::with_capacity(8 + payload.len());
     udp.extend_from_slice(&src_port.to_be_bytes());
     udp.extend_from_slice(&dst_port.to_be_bytes());
@@ -73,14 +61,7 @@ fn build_udp_frame(
 
 #[expect(clippy::too_many_arguments)]
 fn build_tcp_frame(
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
-    src_port: u16,
-    dst_port: u16,
-    seq: u32,
-    ack: u32,
-    flags: u8,
-    payload: &[u8],
+    src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16, seq: u32, ack: u32, flags: u8, payload: &[u8],
 ) -> Vec<u8> {
     let mut tcp = Vec::with_capacity(20 + payload.len());
     tcp.extend_from_slice(&src_port.to_be_bytes());
@@ -101,11 +82,7 @@ fn build_tcp_frame(
 fn build_dns_msg(txid: u16, is_response: bool, rcode: u8, qname: &str, qtype: u16) -> Vec<u8> {
     let mut msg = Vec::new();
     msg.extend_from_slice(&txid.to_be_bytes());
-    let flags = if is_response {
-        0x8180 | u16::from(rcode & 0x0f)
-    } else {
-        0x0100
-    };
+    let flags = if is_response { 0x8180 | u16::from(rcode & 0x0f) } else { 0x0100 };
     msg.extend_from_slice(&flags.to_be_bytes());
     msg.extend_from_slice(&1u16.to_be_bytes());
     msg.extend_from_slice(&0u16.to_be_bytes());
@@ -136,10 +113,7 @@ fn pseudo_random(len: usize) -> Vec<u8> {
 #[test]
 fn dns_query_and_nxdomain_response_enrich_decision_telemetry() {
     let policy = PolicyCompiler::compile(&[], RuleAction::Allow).expect("empty policy compiles");
-    let cfg = PipelineConfig {
-        eager_fet_telemetry: true,
-        ..PipelineConfig::default()
-    };
+    let cfg = PipelineConfig { eager_fet_telemetry: true, ..PipelineConfig::default() };
     let mut pipe = InspectionPipeline::new(policy, &cfg);
     let mut report = PipelineReport::recording();
 
@@ -187,22 +161,13 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
     let policy = PolicyCompiler::compile(&[], RuleAction::Allow).expect("empty policy compiles");
     let mut eager_pipe = InspectionPipeline::new(
         policy.clone(),
-        &PipelineConfig {
-            eager_fet_telemetry: true,
-            ..PipelineConfig::default()
-        },
+        &PipelineConfig { eager_fet_telemetry: true, ..PipelineConfig::default() },
     );
     let mut lazy_pipe = InspectionPipeline::new(policy, &PipelineConfig::default());
     let mut report = PipelineReport::recording();
 
     let rand_payload = pseudo_random(180);
-    let udp_pkt = build_udp_frame(
-        [10, 1, 0, 21].into(),
-        [10, 1, 0, 2].into(),
-        42_000,
-        20_001,
-        &rand_payload,
-    );
+    let udp_pkt = build_udp_frame([10, 1, 0, 21].into(), [10, 1, 0, 2].into(), 42_000, 20_001, &rand_payload);
     let _ = eager_pipe.inspect_frame(&udp_pkt, 20, &mut report);
     let udp_dec = report.decisions().last().expect("UDP decision");
     assert!(udp_dec.flags.fet_yes());
@@ -215,16 +180,8 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
 
     // Random encrypted TCP flow sets fet_yes=true and enters PendingAllow until peer ACK.
     report.clear_decisions();
-    let tcp_enc = build_tcp_frame(
-        [10, 1, 0, 22].into(),
-        [10, 1, 0, 2].into(),
-        50_001,
-        443,
-        100,
-        1,
-        0x18,
-        &rand_payload,
-    );
+    let tcp_enc =
+        build_tcp_frame([10, 1, 0, 22].into(), [10, 1, 0, 2].into(), 50_001, 443, 100, 1, 0x18, &rand_payload);
     let _ = eager_pipe.inspect_frame(&tcp_enc, 21, &mut report);
     let tcp_dec = report.decisions().last().expect("TCP encrypted decision");
     assert!(tcp_dec.flags.fet_yes());
@@ -268,19 +225,10 @@ fn eager_fet_telemetry_flags_opaque_encrypted_and_tags_clear_http_and_pending_al
     .expect("shadow policy compiles");
     let mut shadow_pipe = InspectionPipeline::new(
         drop_policy,
-        &PipelineConfig {
-            eager_fet_telemetry: true,
-            ..PipelineConfig::default()
-        },
+        &PipelineConfig { eager_fet_telemetry: true, ..PipelineConfig::default() },
     );
     report.clear_decisions();
-    let udp2 = build_udp_frame(
-        [10, 1, 0, 21].into(),
-        [10, 1, 0, 2].into(),
-        42_001,
-        20_002,
-        &rand_payload,
-    );
+    let udp2 = build_udp_frame([10, 1, 0, 21].into(), [10, 1, 0, 2].into(), 42_001, 20_002, &rand_payload);
     let _ = shadow_pipe.inspect_frame(&udp2, 23, &mut report);
     assert!(report.decisions().last().unwrap().flags.fet_yes());
 }

@@ -11,17 +11,12 @@ use super::umem::{MmapRing, UmemRegion};
 use super::{getsockopt_mmap_offsets, setsockopt};
 use crate::afxdp_abi::{ValidatedAfXdpConfig, XdpBindMode, XdpDesc};
 use libc::{
-    AF_XDP, XDP_COPY, XDP_PGOFF_RX_RING, XDP_PGOFF_TX_RING, XDP_RX_RING, XDP_SHARED_UMEM,
-    XDP_TX_RING, XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING, XDP_UMEM_PGOFF_COMPLETION_RING,
-    XDP_UMEM_PGOFF_FILL_RING, XDP_UMEM_REG, XDP_USE_NEED_WAKEUP, XDP_ZEROCOPY,
+    AF_XDP, XDP_COPY, XDP_PGOFF_RX_RING, XDP_PGOFF_TX_RING, XDP_RX_RING, XDP_SHARED_UMEM, XDP_TX_RING,
+    XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING, XDP_UMEM_PGOFF_COMPLETION_RING, XDP_UMEM_PGOFF_FILL_RING,
+    XDP_UMEM_REG, XDP_USE_NEED_WAKEUP, XDP_ZEROCOPY,
 };
 
-fn bind_address(
-    ifindex: u32,
-    queue_id: u32,
-    mode: XdpBindMode,
-    shared_umem_fd: Option<RawFd>,
-) -> libc::sockaddr_xdp {
+fn bind_address(ifindex: u32, queue_id: u32, mode: XdpBindMode, shared_umem_fd: Option<RawFd>) -> libc::sockaddr_xdp {
     // A peer inherits copy/need-wakeup from the primary. Linux rejects these flags on peers.
     let (flags, fd) = if let Some(fd) = shared_umem_fd {
         (XDP_SHARED_UMEM, fd.cast_unsigned())
@@ -65,11 +60,7 @@ impl AfXdpSocket {
     /// # Errors
     /// Returns [`io::Error`] if interface lookup, socket creation, `setsockopt`, `mmap`, or `bind` fails.
     pub fn bind(
-        ifname: &str,
-        queue_id: u32,
-        cfg: &ValidatedAfXdpConfig,
-        umem: Arc<UmemRegion>,
-        shared_umem_fd: Option<RawFd>,
+        ifname: &str, queue_id: u32, cfg: &ValidatedAfXdpConfig, umem: Arc<UmemRegion>, shared_umem_fd: Option<RawFd>,
     ) -> io::Result<Self> {
         let ifindex = if_nametoindex(ifname)?;
 
@@ -82,11 +73,7 @@ impl AfXdpSocket {
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let sock_fd = fd.as_raw_fd();
 
-        let tag = if shared_umem_fd.is_some() {
-            "shared"
-        } else {
-            "primary"
-        };
+        let tag = if shared_umem_fd.is_some() { "shared" } else { "primary" };
         if shared_umem_fd.is_none() {
             let reg = libc::xdp_umem_reg {
                 addr: umem.as_u64(),
@@ -104,9 +91,8 @@ impl AfXdpSocket {
         let depth = ring_depth.get();
         setsockopt(sock_fd, XDP_UMEM_FILL_RING, &depth)
             .map_err(|e| io::Error::new(e.kind(), format!("{tag} XDP_UMEM_FILL_RING: {e}")))?;
-        setsockopt(sock_fd, XDP_UMEM_COMPLETION_RING, &depth).map_err(|e| {
-            io::Error::new(e.kind(), format!("{tag} XDP_UMEM_COMPLETION_RING: {e}"))
-        })?;
+        setsockopt(sock_fd, XDP_UMEM_COMPLETION_RING, &depth)
+            .map_err(|e| io::Error::new(e.kind(), format!("{tag} XDP_UMEM_COMPLETION_RING: {e}")))?;
         setsockopt(sock_fd, XDP_RX_RING, &depth)
             .map_err(|e| io::Error::new(e.kind(), format!("{tag} XDP_RX_RING: {e}")))?;
         setsockopt(sock_fd, XDP_TX_RING, &depth)
@@ -114,30 +100,14 @@ impl AfXdpSocket {
 
         let offsets = getsockopt_mmap_offsets(sock_fd)
             .map_err(|e| io::Error::new(e.kind(), format!("{tag} XDP_MMAP_OFFSETS: {e}")))?;
-        let fill =
-            MmapRing::mmap_socket_ring(sock_fd, XDP_UMEM_PGOFF_FILL_RING, ring_depth, offsets.fr)
-                .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap fill: {e}")))?;
-        let comp = MmapRing::mmap_socket_ring(
-            sock_fd,
-            XDP_UMEM_PGOFF_COMPLETION_RING,
-            ring_depth,
-            offsets.cr,
-        )
-        .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap comp: {e}")))?;
-        let rx = MmapRing::mmap_socket_ring(
-            sock_fd,
-            XDP_PGOFF_RX_RING.cast_unsigned(),
-            ring_depth,
-            offsets.rx,
-        )
-        .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap rx: {e}")))?;
-        let tx = MmapRing::mmap_socket_ring(
-            sock_fd,
-            XDP_PGOFF_TX_RING.cast_unsigned(),
-            ring_depth,
-            offsets.tx,
-        )
-        .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap tx: {e}")))?;
+        let fill = MmapRing::mmap_socket_ring(sock_fd, XDP_UMEM_PGOFF_FILL_RING, ring_depth, offsets.fr)
+            .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap fill: {e}")))?;
+        let comp = MmapRing::mmap_socket_ring(sock_fd, XDP_UMEM_PGOFF_COMPLETION_RING, ring_depth, offsets.cr)
+            .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap comp: {e}")))?;
+        let rx = MmapRing::mmap_socket_ring(sock_fd, XDP_PGOFF_RX_RING.cast_unsigned(), ring_depth, offsets.rx)
+            .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap rx: {e}")))?;
+        let tx = MmapRing::mmap_socket_ring(sock_fd, XDP_PGOFF_TX_RING.cast_unsigned(), ring_depth, offsets.tx)
+            .map_err(|e| io::Error::new(e.kind(), format!("{tag} mmap tx: {e}")))?;
 
         let addr = bind_address(ifindex, queue_id, cfg.bind_mode(), shared_umem_fd);
         let flags = addr.sxdp_flags;
@@ -156,21 +126,13 @@ impl AfXdpSocket {
             return Err(io::Error::new(
                 e.kind(),
                 format!(
-                    "{tag} bind(ifname={ifname}, ifidx={ifindex}, q={queue_id}, flags=0x{flags:x}, shared={umem_fd_arg}): {e}"
+                    "{tag} bind(ifname={ifname}, ifidx={ifindex}, q={queue_id}, \
+                     flags=0x{flags:x}, shared={umem_fd_arg}): {e}"
                 ),
             ));
         }
 
-        Ok(Self {
-            fd,
-            ifindex,
-            queue_id,
-            umem,
-            fill,
-            comp,
-            rx,
-            tx,
-        })
+        Ok(Self { fd, ifindex, queue_id, umem, fill, comp, rx, tx })
     }
 
     #[inline]
@@ -304,14 +266,7 @@ impl AfXdpSocket {
         if self.tx.needs_wakeup() && self.tx.prod_pending() > 0 {
             // SAFETY: Non-blocking zero-length `sendto` wakes the kernel `AF_XDP` TX worker.
             unsafe {
-                let _ = libc::sendto(
-                    self.fd.as_raw_fd(),
-                    ptr::null(),
-                    0,
-                    libc::MSG_DONTWAIT,
-                    ptr::null(),
-                    0,
-                );
+                let _ = libc::sendto(self.fd.as_raw_fd(), ptr::null(), 0, libc::MSG_DONTWAIT, ptr::null(), 0);
             }
         }
     }
@@ -323,10 +278,7 @@ mod tests {
 
     #[test]
     fn only_primary_socket_sets_bind_mode_and_wakeup() {
-        for (mode, flag) in [
-            (XdpBindMode::Copy, XDP_COPY),
-            (XdpBindMode::ZeroCopy, XDP_ZEROCOPY),
-        ] {
+        for (mode, flag) in [(XdpBindMode::Copy, XDP_COPY), (XdpBindMode::ZeroCopy, XDP_ZEROCOPY)] {
             let primary = bind_address(7, 3, mode, None);
             assert_eq!(i32::from(primary.sxdp_family), AF_XDP);
             assert_eq!(primary.sxdp_ifindex, 7);

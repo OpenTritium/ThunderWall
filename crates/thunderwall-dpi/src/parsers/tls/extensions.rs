@@ -3,8 +3,8 @@ use thunderwall_common::InlineStr;
 use super::ja4::Ja4Collector;
 use super::view::HandshakeView;
 use super::{
-    Alpn, EXT_ALPN, EXT_ECH, EXT_SERVER_NAME, EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_VERSIONS,
-    MAX_TLS_STR_BYTES, SniField, TlsScratch, is_grease,
+    Alpn, EXT_ALPN, EXT_ECH, EXT_SERVER_NAME, EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_VERSIONS, MAX_TLS_STR_BYTES,
+    SniField, TlsScratch, is_grease,
 };
 
 #[derive(Default)]
@@ -14,11 +14,7 @@ pub struct ParsedExtensions {
 }
 
 pub fn parse_extensions(
-    view: &HandshakeView<'_, '_>,
-    mut pos: usize,
-    exts_end: usize,
-    ja4: &mut Ja4Collector,
-    out: &mut ParsedExtensions,
+    view: &HandshakeView<'_, '_>, mut pos: usize, exts_end: usize, ja4: &mut Ja4Collector, out: &mut ParsedExtensions,
     scratch: &mut TlsScratch,
 ) -> bool {
     while pos < exts_end {
@@ -47,12 +43,7 @@ pub fn parse_extensions(
                 }
             }
             EXT_SUPPORTED_VERSIONS => {
-                if !parse_supported_versions_ext(
-                    view,
-                    ext_data,
-                    ext_len,
-                    &mut out.max_supported_ver,
-                ) {
+                if !parse_supported_versions_ext(view, ext_data, ext_len, &mut out.max_supported_ver) {
                     return false;
                 }
             }
@@ -70,12 +61,7 @@ pub fn parse_extensions(
     true
 }
 
-fn parse_sni_ext(
-    view: &HandshakeView<'_, '_>,
-    ext_data: usize,
-    ext_len: usize,
-    scratch: &mut TlsScratch,
-) -> bool {
+fn parse_sni_ext(view: &HandshakeView<'_, '_>, ext_data: usize, ext_len: usize, scratch: &mut TlsScratch) -> bool {
     if ext_len < 2 {
         return false;
     }
@@ -89,8 +75,7 @@ fn parse_sni_ext(
     let mut cursor = ext_data + 2;
     let list_end = cursor + list_len;
     while cursor < list_end {
-        let (Some(name_type), Some(name_len_u16)) = (view.byte_at(cursor), view.u16_at(cursor + 1))
-        else {
+        let (Some(name_type), Some(name_len_u16)) = (view.byte_at(cursor), view.u16_at(cursor + 1)) else {
             return false;
         };
         let name_start = cursor + 3;
@@ -115,11 +100,7 @@ fn parse_sni_ext(
 }
 
 fn parse_alpn_ext(
-    view: &HandshakeView<'_, '_>,
-    ext_data: usize,
-    ext_len: usize,
-    ja4: &mut Ja4Collector,
-    scratch: &mut TlsScratch,
+    view: &HandshakeView<'_, '_>, ext_data: usize, ext_len: usize, ja4: &mut Ja4Collector, scratch: &mut TlsScratch,
 ) -> bool {
     if ext_len < 2 {
         return false;
@@ -156,10 +137,7 @@ fn parse_alpn_ext(
 }
 
 fn parse_supported_versions_ext(
-    view: &HandshakeView<'_, '_>,
-    ext_data: usize,
-    ext_len: usize,
-    max_ver: &mut Option<u16>,
+    view: &HandshakeView<'_, '_>, ext_data: usize, ext_len: usize, max_ver: &mut Option<u16>,
 ) -> bool {
     if ext_len < 1 {
         return false;
@@ -185,12 +163,7 @@ fn parse_supported_versions_ext(
     true
 }
 
-fn parse_sigalgs_ext(
-    view: &HandshakeView<'_, '_>,
-    ext_data: usize,
-    ext_len: usize,
-    ja4: &mut Ja4Collector,
-) -> bool {
+fn parse_sigalgs_ext(view: &HandshakeView<'_, '_>, ext_data: usize, ext_len: usize, ja4: &mut Ja4Collector) -> bool {
     if ext_len < 2 {
         return false;
     }

@@ -6,12 +6,8 @@ pub mod support;
 
 use support::tcp_frame;
 use thunderwall_common::{PortRange, TcpFlags};
-use thunderwall_engine::{
-    FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport,
-};
-use thunderwall_policy::{
-    LiveDataSetKind, LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec,
-};
+use thunderwall_engine::{FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
+use thunderwall_policy::{LiveDataSetKind, LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
 use support::{CLIENT, SERVER};
 
@@ -39,13 +35,7 @@ fn rule(priority: u32, id: &str, port: u16, cel_expr: &str, action: RuleAction) 
 fn split_tcp_tls_need_more_blocks_lower_priority_allow_rule() {
     let policy = PolicyCompiler::compile(
         &[
-            rule(
-                10,
-                "drop-sni",
-                443,
-                r#"tls.sni == "blocked.example""#,
-                RuleAction::Drop,
-            ),
+            rule(10, "drop-sni", 443, r#"tls.sni == "blocked.example""#, RuleAction::Drop),
             rule(20, "allow-443", 443, "", RuleAction::Allow),
         ],
         RuleAction::Allow,
@@ -57,34 +47,13 @@ fn split_tcp_tls_need_more_blocks_lower_priority_allow_rule() {
     let hello = client_hello_record("blocked.example");
     let (seg1, seg2) = hello.split_at(5);
 
-    let f1 = tcp_frame(
-        CLIENT,
-        SERVER,
-        51001,
-        443,
-        1,
-        1,
-        TcpFlags::PSH.with(TcpFlags::ACK),
-        seg1,
-    );
+    let f1 = tcp_frame(CLIENT, SERVER, 51001, 443, 1, 1, TcpFlags::PSH.with(TcpFlags::ACK), seg1);
     let out1 = pipeline.inspect_frame(&f1, 1, &mut report);
-    assert!(
-        report.decisions().is_empty(),
-        "segment 1 must hold pending TLS ClientHello instead of committing rule #1"
-    );
+    assert!(report.decisions().is_empty(), "segment 1 must hold pending TLS ClientHello instead of committing rule #1");
     assert_eq!(report.pending_segments, 1);
     assert!(out1.offload().is_none());
 
-    let f2 = tcp_frame(
-        CLIENT,
-        SERVER,
-        51001,
-        443,
-        1 + seg1.len() as u32,
-        1,
-        TcpFlags::PSH.with(TcpFlags::ACK),
-        seg2,
-    );
+    let f2 = tcp_frame(CLIENT, SERVER, 51001, 443, 1 + seg1.len() as u32, 1, TcpFlags::PSH.with(TcpFlags::ACK), seg2);
     let out2 = pipeline.inspect_frame(&f2, 1, &mut report);
     assert_eq!(out2.verdict(), PacketVerdict::Drop);
     assert_eq!(report.decisions().len(), 1);
@@ -97,13 +66,7 @@ fn split_tcp_http_and_ssh_need_more_block_lower_priority_allow_rules() {
     // HTTP split across headers before terminating CRLFCRLF.
     let http_policy = PolicyCompiler::compile(
         &[
-            rule(
-                10,
-                "drop-http-host",
-                80,
-                r#"http.host == "blocked.example""#,
-                RuleAction::Drop,
-            ),
+            rule(10, "drop-http-host", 80, r#"http.host == "blocked.example""#, RuleAction::Drop),
             rule(20, "allow-80", 80, "", RuleAction::Allow),
         ],
         RuleAction::Allow,
@@ -114,34 +77,13 @@ fn split_tcp_http_and_ssh_need_more_block_lower_priority_allow_rules() {
 
     let req = b"GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n";
     let (h1, h2) = req.split_at(22);
-    let hp1 = tcp_frame(
-        CLIENT,
-        SERVER,
-        51002,
-        80,
-        1,
-        1,
-        TcpFlags::PSH.with(TcpFlags::ACK),
-        h1,
-    );
+    let hp1 = tcp_frame(CLIENT, SERVER, 51002, 80, 1, 1, TcpFlags::PSH.with(TcpFlags::ACK), h1);
     let ho1 = http_pipe.inspect_frame(&hp1, 1, &mut http_rep);
-    assert!(
-        http_rep.decisions().is_empty(),
-        "partial HTTP request must hold pending instead of matching allow-80"
-    );
+    assert!(http_rep.decisions().is_empty(), "partial HTTP request must hold pending instead of matching allow-80");
     assert_eq!(http_rep.pending_segments, 1);
     assert!(ho1.offload().is_none());
 
-    let hp2 = tcp_frame(
-        CLIENT,
-        SERVER,
-        51002,
-        80,
-        1 + h1.len() as u32,
-        1,
-        TcpFlags::PSH.with(TcpFlags::ACK),
-        h2,
-    );
+    let hp2 = tcp_frame(CLIENT, SERVER, 51002, 80, 1 + h1.len() as u32, 1, TcpFlags::PSH.with(TcpFlags::ACK), h2);
     let ho2 = http_pipe.inspect_frame(&hp2, 1, &mut http_rep);
     assert_eq!(ho2.verdict(), PacketVerdict::Drop);
     assert_eq!(http_rep.decisions().len(), 1);
@@ -150,10 +92,7 @@ fn split_tcp_http_and_ssh_need_more_block_lower_priority_allow_rules() {
 
     // SSH banner split mid-prefix before newline.
     let ssh_policy = PolicyCompiler::compile(
-        &[
-            rule(10, "drop-ssh", 22, "ssh.present", RuleAction::Drop),
-            rule(20, "allow-22", 22, "", RuleAction::Allow),
-        ],
+        &[rule(10, "drop-ssh", 22, "ssh.present", RuleAction::Drop), rule(20, "allow-22", 22, "", RuleAction::Allow)],
         RuleAction::Allow,
     )
     .expect("compile ssh policy");
@@ -162,34 +101,13 @@ fn split_tcp_http_and_ssh_need_more_block_lower_priority_allow_rules() {
 
     let banner = b"SSH-2.0-OpenSSH_9.6\r\n";
     let (s1, s2) = banner.split_at(5);
-    let sp1 = tcp_frame(
-        CLIENT,
-        SERVER,
-        51003,
-        22,
-        1,
-        1,
-        TcpFlags::PSH.with(TcpFlags::ACK),
-        s1,
-    );
+    let sp1 = tcp_frame(CLIENT, SERVER, 51003, 22, 1, 1, TcpFlags::PSH.with(TcpFlags::ACK), s1);
     let so1 = ssh_pipe.inspect_frame(&sp1, 1, &mut ssh_rep);
-    assert!(
-        ssh_rep.decisions().is_empty(),
-        "partial SSH banner must hold pending instead of matching allow-22"
-    );
+    assert!(ssh_rep.decisions().is_empty(), "partial SSH banner must hold pending instead of matching allow-22");
     assert_eq!(ssh_rep.pending_segments, 1);
     assert!(so1.offload().is_none());
 
-    let sp2 = tcp_frame(
-        CLIENT,
-        SERVER,
-        51003,
-        22,
-        1 + s1.len() as u32,
-        1,
-        TcpFlags::PSH.with(TcpFlags::ACK),
-        s2,
-    );
+    let sp2 = tcp_frame(CLIENT, SERVER, 51003, 22, 1 + s1.len() as u32, 1, TcpFlags::PSH.with(TcpFlags::ACK), s2);
     let so2 = ssh_pipe.inspect_frame(&sp2, 1, &mut ssh_rep);
     assert_eq!(so2.verdict(), PacketVerdict::Drop);
     assert_eq!(ssh_rep.decisions().len(), 1);
@@ -199,26 +117,14 @@ fn split_tcp_http_and_ssh_need_more_block_lower_priority_allow_rules() {
 
 #[test]
 fn domain_deny_override_clears_allow_matched_rule_index() {
-    let policy = PolicyCompiler::compile(
-        &[rule(10, "allow-443", 443, "", RuleAction::Allow)],
-        RuleAction::Allow,
-    )
-    .expect("compile policy");
+    let policy = PolicyCompiler::compile(&[rule(10, "allow-443", 443, "", RuleAction::Allow)], RuleAction::Allow)
+        .expect("compile policy");
     let mut pipeline = InspectionPipeline::new(policy, &PipelineConfig::default());
 
     let mut ds = LiveDataSetStore::new();
-    ds.apply_patch(
-        "domain_deny",
-        LiveDataSetKind::Domain,
-        &["blocked.example".to_owned()],
-        &[],
-        false,
-    )
-    .expect("seed domain_deny");
-    pipeline.install_snapshot(
-        pipeline.snapshot().with_datasets(ds),
-        FlowInvalidation::PendingAllows,
-    );
+    ds.apply_patch("domain_deny", LiveDataSetKind::Domain, &["blocked.example".to_owned()], &[], false)
+        .expect("seed domain_deny");
+    pipeline.install_snapshot(pipeline.snapshot().with_datasets(ds), FlowInvalidation::PendingAllows);
 
     let mut report = PipelineReport::default();
     let frame = tcp_frame(

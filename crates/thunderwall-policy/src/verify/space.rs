@@ -113,9 +113,7 @@ impl<A: IpSpaceAddr> RuleSpace<A> {
 }
 
 pub fn check_covered<A: IpSpaceAddr>(
-    target: &RuleSpace<A>,
-    earlier: &[&RuleSpace<A>],
-    cells_checked: &mut usize,
+    target: &RuleSpace<A>, earlier: &[&RuleSpace<A>], cells_checked: &mut usize,
 ) -> CoverOutcome {
     if earlier.is_empty() {
         return CoverOutcome::Uncovered;
@@ -152,9 +150,7 @@ pub fn check_covered<A: IpSpaceAddr>(
 }
 
 fn check_cell_invariant(
-    snapshot: &PolicySnapshot,
-    matching_indices: impl IntoIterator<Item = usize>,
-    expectation: InvariantExpectation,
+    snapshot: &PolicySnapshot, matching_indices: impl IntoIterator<Item = usize>, expectation: InvariantExpectation,
 ) -> Option<(Option<String>, bool)> {
     for rule_idx in matching_indices {
         let rule = &snapshot.rules()[rule_idx];
@@ -183,18 +179,11 @@ fn check_cell_invariant(
         InvariantExpectation::MustDrop => snapshot.default_action() == RuleAction::Drop,
         InvariantExpectation::MustAllow => snapshot.default_action() != RuleAction::Drop,
     };
-    if default_safe {
-        None
-    } else {
-        Some((None, false))
-    }
+    if default_safe { None } else { Some((None, false)) }
 }
 
 pub fn verify_invariant_space<A: IpSpaceAddr>(
-    snapshot: &PolicySnapshot,
-    target: &RuleSpace<A>,
-    matching: &[RuleSpace<A>],
-    expectation: InvariantExpectation,
+    snapshot: &PolicySnapshot, target: &RuleSpace<A>, matching: &[RuleSpace<A>], expectation: InvariantExpectation,
     cells_checked: &mut usize,
 ) -> InvariantResult {
     let src_others: Vec<&[(A, A)]> = matching.iter().map(|sp| sp.src.as_slice()).collect();
@@ -213,17 +202,10 @@ pub fn verify_invariant_space<A: IpSpaceAddr>(
                 for &port in &port_reps {
                     *cells_checked += 1;
                     if *cells_checked > MAX_VERIFICATION_CELLS {
-                        return InvariantResult::BudgetExceeded {
-                            cells_checked: *cells_checked,
-                        };
+                        return InvariantResult::BudgetExceeded { cells_checked: *cells_checked };
                     }
-                    let hits = matching
-                        .iter()
-                        .filter(|sp| sp.matches(src, dst, proto, port))
-                        .map(|sp| sp.rule_idx);
-                    if let Some((matched_rule_id, conditional)) =
-                        check_cell_invariant(snapshot, hits, expectation)
-                    {
+                    let hits = matching.iter().filter(|sp| sp.matches(src, dst, proto, port)).map(|sp| sp.rule_idx);
+                    if let Some((matched_rule_id, conditional)) = check_cell_invariant(snapshot, hits, expectation) {
                         return InvariantResult::Violated(PolicyCounterexample {
                             ips: A::pair(src, dst),
                             ip_proto: proto,
@@ -255,10 +237,7 @@ pub fn ports_to_ranges(ports: &[PortRange]) -> Vec<(u16, u16)> {
     merge_ranges(raw, |v| v.checked_add(1))
 }
 
-fn merge_ranges<T: Ord + Copy>(
-    mut ranges: Vec<(T, T)>,
-    next_val: fn(T) -> Option<T>,
-) -> Vec<(T, T)> {
+fn merge_ranges<T: Ord + Copy>(mut ranges: Vec<(T, T)>, next_val: fn(T) -> Option<T>) -> Vec<(T, T)> {
     if ranges.is_empty() {
         return ranges;
     }
@@ -281,11 +260,7 @@ fn merge_ranges<T: Ord + Copy>(
     merged
 }
 
-fn atomic_reps<T: Ord + Copy>(
-    target: &[(T, T)],
-    others: &[&[(T, T)]],
-    next_val: fn(T) -> Option<T>,
-) -> Vec<T> {
+fn atomic_reps<T: Ord + Copy>(target: &[(T, T)], others: &[&[(T, T)]], next_val: fn(T) -> Option<T>) -> Vec<T> {
     let mut cuts = Vec::new();
     for &(start, end) in target {
         cuts.push(start);
@@ -344,12 +319,8 @@ fn proto_class_reps(target: [u64; 4], rule_masks: &[[u64; 4]]) -> Vec<u8> {
         if !mask_contains(target, p) {
             continue;
         }
-        let sig: Vec<usize> = rule_masks
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| mask_contains(**m, p))
-            .map(|(i, _)| i)
-            .collect();
+        let sig: Vec<usize> =
+            rule_masks.iter().enumerate().filter(|(_, m)| mask_contains(**m, p)).map(|(i, _)| i).collect();
         if seen.insert(sig) {
             reps.push(p);
         }

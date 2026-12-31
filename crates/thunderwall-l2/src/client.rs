@@ -15,8 +15,7 @@ use thunderwall_common::IpCidr;
 use thunderwall_rpc::connection::ReconnectBackoff;
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target as OverrideTarget;
 use thunderwall_rpc::{
-    Action, FirewallControlClient, FirewallTelemetryClient, FlowEventBatch, FlowOverrideRequest,
-    TelemetrySubscribe,
+    Action, FirewallControlClient, FirewallTelemetryClient, FlowEventBatch, FlowOverrideRequest, TelemetrySubscribe,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -50,11 +49,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait ControlClient: Send + Sync + std::fmt::Debug {
     /// Issues a TTL drop override to `ThunderWall` Core 0.
     fn upsert_override(
-        &self,
-        target: OverrideTargetKind,
-        ttl: OverrideTtl,
-        send_rst: bool,
-        reason: String,
+        &self, target: OverrideTargetKind, ttl: OverrideTtl, send_rst: bool, reason: String,
     ) -> BoxFuture<'_, Result<OverrideResult, String>>;
 }
 
@@ -94,29 +89,16 @@ impl ConnectRpcClient {
     /// Returns an error if `RpcEndpoint::Url` is not a valid HTTP URI.
     pub fn new(cfg: RpcClientConfig) -> Result<Self, String> {
         let authority: Uri = match &cfg.endpoint {
-            RpcEndpoint::Uds(_) => "http://localhost"
-                .parse()
-                .map_err(|err| format!("invalid UDS authority URI: {err}"))?,
-            RpcEndpoint::Url(url) => url
-                .parse()
-                .map_err(|err| format!("invalid --rpc-url '{url}': {err}"))?,
+            RpcEndpoint::Uds(_) => {
+                "http://localhost".parse().map_err(|err| format!("invalid UDS authority URI: {err}"))?
+            }
+            RpcEndpoint::Url(url) => url.parse().map_err(|err| format!("invalid --rpc-url '{url}': {err}"))?,
         };
-        Ok(Self {
-            cfg,
-            conn_state: Arc::new(Mutex::new(CachedConn {
-                conn: None,
-                authority,
-            })),
-        })
+        Ok(Self { cfg, conn_state: Arc::new(Mutex::new(CachedConn { conn: None, authority })) })
     }
 
     fn client_config(&self) -> ClientConfig {
-        let authority = self
-            .conn_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .authority
-            .clone();
+        let authority = self.conn_state.lock().unwrap_or_else(PoisonError::into_inner).authority.clone();
         let mut cfg = ClientConfig::new(authority);
         if let Some(token) = &self.cfg.token {
             cfg = cfg.with_default_header("authorization", format!("Bearer {token}"));
@@ -125,38 +107,21 @@ impl ConnectRpcClient {
     }
 
     async fn get_or_connect(&self) -> Result<SharedHttp2Connection, String> {
-        if let Some(conn) = self
-            .conn_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .conn
-            .clone()
-        {
+        if let Some(conn) = self.conn_state.lock().unwrap_or_else(PoisonError::into_inner).conn.clone() {
             return Ok(conn);
         }
         let fresh = self.connect_fresh().await?;
-        let mut guard = self
-            .conn_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.conn_state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.conn = Some(fresh.clone());
         Ok(fresh)
     }
 
     fn invalidate_conn(&self) {
-        self.conn_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .conn = None;
+        self.conn_state.lock().unwrap_or_else(PoisonError::into_inner).conn = None;
     }
 
     async fn connect_fresh(&self) -> Result<SharedHttp2Connection, String> {
-        let authority = self
-            .conn_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .authority
-            .clone();
+        let authority = self.conn_state.lock().unwrap_or_else(PoisonError::into_inner).authority.clone();
         let conn = match &self.cfg.endpoint {
             RpcEndpoint::Uds(path) => Http2Connection::connect_unix(path, authority)
                 .await
@@ -169,11 +134,7 @@ impl ConnectRpcClient {
     }
 
     async fn send_override(
-        &self,
-        target: OverrideTargetKind,
-        ttl: OverrideTtl,
-        send_rst: bool,
-        reason: String,
+        &self, target: OverrideTargetKind, ttl: OverrideTtl, send_rst: bool, reason: String,
     ) -> Result<OverrideResult, String> {
         let rpc_target = match target {
             OverrideTargetKind::Ip(ip) => OverrideTarget::Ip(ip.to_string()),
@@ -196,19 +157,14 @@ impl ConnectRpcClient {
                 self.invalidate_conn();
                 let retry_conn = self.connect_fresh().await?;
                 {
-                    let mut guard = self
-                        .conn_state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut guard = self.conn_state.lock().unwrap_or_else(PoisonError::into_inner);
                     guard.conn = Some(retry_conn.clone());
                 }
                 let retry_client = FirewallControlClient::new(retry_conn, self.client_config());
                 retry_client
                     .upsert_flow_override(req)
                     .await
-                    .map_err(|retry_err| {
-                        format!("UpsertFlowOverride failed: {first_err}; retry: {retry_err}")
-                    })?
+                    .map_err(|retry_err| format!("UpsertFlowOverride failed: {first_err}; retry: {retry_err}"))?
             }
         };
         let receipt = resp.into_owned();
@@ -220,9 +176,7 @@ impl ConnectRpcClient {
         })
     }
 
-    async fn connect_telemetry_client(
-        &self,
-    ) -> Result<FirewallTelemetryClient<SharedHttp2Connection>, String> {
+    async fn connect_telemetry_client(&self) -> Result<FirewallTelemetryClient<SharedHttp2Connection>, String> {
         let conn = self.connect_fresh().await?;
         Ok(FirewallTelemetryClient::new(conn, self.client_config()))
     }
@@ -230,44 +184,24 @@ impl ConnectRpcClient {
 
 impl ControlClient for ConnectRpcClient {
     fn upsert_override(
-        &self,
-        target: OverrideTargetKind,
-        ttl: OverrideTtl,
-        send_rst: bool,
-        reason: String,
+        &self, target: OverrideTargetKind, ttl: OverrideTtl, send_rst: bool, reason: String,
     ) -> BoxFuture<'_, Result<OverrideResult, String>> {
         Box::pin(self.send_override(target, ttl, send_rst, reason))
     }
 }
 
 fn now_unix_sec() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
 #[derive(Debug)]
 enum DispatchJob {
-    Escalate {
-        ip: IpAddr,
-        ttl_sec: u32,
-        send_rst: bool,
-        score: u32,
-        reason: String,
-    },
-    Heuristic {
-        kind: HeuristicKind,
-        ip: IpAddr,
-        ttl_sec: u32,
-        send_rst: bool,
-        reason: String,
-    },
+    Escalate { ip: IpAddr, ttl_sec: u32, send_rst: bool, score: u32, reason: String },
+    Heuristic { kind: HeuristicKind, ip: IpAddr, ttl_sec: u32, send_rst: bool, reason: String },
 }
 
 fn spawn_override_dispatcher(
-    client: Arc<dyn ControlClient>,
-    capacity: usize,
+    client: Arc<dyn ControlClient>, capacity: usize,
 ) -> (mpsc::Sender<DispatchJob>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<DispatchJob>(capacity);
     let handle = tokio::spawn(async move {
@@ -279,27 +213,15 @@ fn spawn_override_dispatcher(
 }
 
 async fn send_validated_override(
-    client: &dyn ControlClient,
-    ip: IpAddr,
-    ttl_sec: u32,
-    send_rst: bool,
-    reason: String,
+    client: &dyn ControlClient, ip: IpAddr, ttl_sec: u32, send_rst: bool, reason: String,
 ) -> Result<OverrideResult, String> {
     let ttl = OverrideTtl::new(ttl_sec).map_err(|err| err.to_string())?;
-    client
-        .upsert_override(OverrideTargetKind::Ip(ip), ttl, send_rst, reason)
-        .await
+    client.upsert_override(OverrideTargetKind::Ip(ip), ttl, send_rst, reason).await
 }
 
 async fn dispatch_job(client: &dyn ControlClient, job: DispatchJob) {
     match job {
-        DispatchJob::Escalate {
-            ip,
-            ttl_sec,
-            send_rst,
-            score,
-            reason,
-        } => {
+        DispatchJob::Escalate { ip, ttl_sec, send_rst, score, reason } => {
             let reason_text = format!("tw-l2:auto:{reason}");
             match send_validated_override(client, ip, ttl_sec, send_rst, reason_text).await {
                 Ok(receipt) => {
@@ -324,13 +246,7 @@ async fn dispatch_job(client: &dyn ControlClient, job: DispatchJob) {
                 }
             }
         }
-        DispatchJob::Heuristic {
-            kind,
-            ip,
-            ttl_sec,
-            send_rst,
-            reason,
-        } => {
+        DispatchJob::Heuristic { kind, ip, ttl_sec, send_rst, reason } => {
             let reason_text = format!("tw-l2:heuristic:{}:{reason}", kind.as_str());
             match send_validated_override(client, ip, ttl_sec, send_rst, reason_text).await {
                 Ok(receipt) => {
@@ -364,13 +280,7 @@ fn enqueue_dispatch_job(tx: &mpsc::Sender<DispatchJob>, job: DispatchJob) {
     match tx.try_send(job) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full(dropped_job)) => match dropped_job {
-            DispatchJob::Escalate {
-                ip,
-                ttl_sec,
-                score,
-                reason,
-                ..
-            } => {
+            DispatchJob::Escalate { ip, ttl_sec, score, reason, .. } => {
                 tracing::warn!(
                     target: "thunderwall_l2::client",
                     kind = "escalate",
@@ -381,13 +291,7 @@ fn enqueue_dispatch_job(tx: &mpsc::Sender<DispatchJob>, job: DispatchJob) {
                     "L2_DISPATCH_DROPPED"
                 );
             }
-            DispatchJob::Heuristic {
-                kind,
-                ip,
-                ttl_sec,
-                reason,
-                ..
-            } => {
+            DispatchJob::Heuristic { kind, ip, ttl_sec, reason, .. } => {
                 tracing::warn!(
                     target: "thunderwall_l2::client",
                     kind = kind.as_str(),
@@ -408,9 +312,7 @@ fn enqueue_dispatch_job(tx: &mpsc::Sender<DispatchJob>, job: DispatchJob) {
                     "L2_DISPATCH_CLOSED"
                 );
             }
-            DispatchJob::Heuristic {
-                kind, ip, reason, ..
-            } => {
+            DispatchJob::Heuristic { kind, ip, reason, .. } => {
                 tracing::warn!(
                     target: "thunderwall_l2::client",
                     kind = kind.as_str(),
@@ -454,17 +356,14 @@ async fn shutdown_dispatcher(tx: mpsc::Sender<DispatchJob>, handle: tokio::task:
 /// the sidecar loop.
 #[expect(clippy::too_many_lines)]
 pub async fn run_telemetry_loop(
-    client: Arc<ConnectRpcClient>,
-    mut escalator: AutoEscalator,
-    mut heuristics: Option<HeuristicEngine>,
+    client: Arc<ConnectRpcClient>, mut escalator: AutoEscalator, mut heuristics: Option<HeuristicEngine>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     if *shutdown.borrow() {
         return;
     }
     let dispatch_client: Arc<ConnectRpcClient> = Arc::clone(&client);
-    let (dispatch_tx, dispatch_handle) =
-        spawn_override_dispatcher(dispatch_client, DISPATCH_QUEUE_CAP);
+    let (dispatch_tx, dispatch_handle) = spawn_override_dispatcher(dispatch_client, DISPATCH_QUEUE_CAP);
 
     let include_allow_verdicts = heuristics.as_ref().is_some_and(HeuristicEngine::is_enabled);
     let mut backoff = ReconnectBackoff::default();
@@ -622,22 +521,10 @@ mod tests {
 
     impl ControlClient for BlockingControlClient {
         fn upsert_override(
-            &self,
-            target: OverrideTargetKind,
-            ttl: OverrideTtl,
-            send_rst: bool,
-            reason: String,
+            &self, target: OverrideTargetKind, ttl: OverrideTtl, send_rst: bool, reason: String,
         ) -> BoxFuture<'_, Result<OverrideResult, String>> {
-            let started_tx = self
-                .first_started
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            let release_rx = self
-                .first_release
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
+            let started_tx = self.first_started.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let release_rx = self.first_release.lock().unwrap_or_else(PoisonError::into_inner).take();
 
             Box::pin(async move {
                 let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -650,18 +537,10 @@ mod tests {
                     let _ = rx.await;
                 }
 
-                self.seen
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((target, ttl, send_rst, reason));
+                self.seen.lock().unwrap_or_else(PoisonError::into_inner).push((target, ttl, send_rst, reason));
                 self.in_flight.fetch_sub(1, Ordering::SeqCst);
 
-                Ok(OverrideResult {
-                    accepted: true,
-                    override_id: 7,
-                    expire_unix_sec: 123,
-                    error_detail: String::new(),
-                })
+                Ok(OverrideResult { accepted: true, override_id: 7, expire_unix_sec: 123, error_detail: String::new() })
             })
         }
     }
@@ -704,20 +583,13 @@ mod tests {
             } else {
                 sample_escalate(u8::try_from(i + 2).expect("small index"))
             };
-            tx.try_send(job)
-                .expect("try_send should succeed while queue has capacity");
+            tx.try_send(job).expect("try_send should succeed while queue has capacity");
         }
 
         // Once the queue is full, overflow must fail immediately with TrySendError::Full.
         let overflow = tx.try_send(sample_escalate(99));
         assert!(
-            matches!(
-                overflow,
-                Err(mpsc::error::TrySendError::Full(DispatchJob::Escalate {
-                    score: 10,
-                    ..
-                }))
-            ),
+            matches!(overflow, Err(mpsc::error::TrySendError::Full(DispatchJob::Escalate { score: 10, .. }))),
             "expected TrySendError::Full on overflow, got {overflow:?}"
         );
         // Helper path must also drop cleanly without blocking or panicking.
@@ -736,10 +608,7 @@ mod tests {
         assert_eq!(seen.len(), 1 + cap);
         assert_eq!(seen[0].3, "tw-l2:auto:burst-1");
         assert_eq!(seen[1].3, "tw-l2:heuristic:dns_tunnel:hll-spike");
-        assert_eq!(
-            seen[1].0,
-            OverrideTargetKind::Ip("203.0.113.9".parse().unwrap())
-        );
+        assert_eq!(seen[1].0, OverrideTargetKind::Ip("203.0.113.9".parse().unwrap()));
     }
 
     #[tokio::test]
@@ -758,14 +627,9 @@ mod tests {
             .expect("started sender dropped");
 
         let start = tokio::time::Instant::now();
-        tokio::time::timeout(
-            DISPATCH_SHUTDOWN_TIMEOUT + Duration::from_secs(2),
-            shutdown_dispatcher(tx, handle),
-        )
-        .await
-        .expect("shutdown_dispatcher hung instead of timing out");
-        assert!(
-            start.elapsed() >= DISPATCH_SHUTDOWN_TIMEOUT.saturating_sub(Duration::from_millis(50))
-        );
+        tokio::time::timeout(DISPATCH_SHUTDOWN_TIMEOUT + Duration::from_secs(2), shutdown_dispatcher(tx, handle))
+            .await
+            .expect("shutdown_dispatcher hung instead of timing out");
+        assert!(start.elapsed() >= DISPATCH_SHUTDOWN_TIMEOUT.saturating_sub(Duration::from_millis(50)));
     }
 }

@@ -255,13 +255,9 @@ impl FactView for LiveFactView<'_, '_> {
             FieldId::DnsDo => self.dns.as_valid().is_some_and(|d| d.dnssec.has_do()),
             FieldId::DnsHasRrsig => self.dns.as_valid().is_some_and(|d| d.dnssec.has_rrsig()),
             FieldId::HttpHostConflict => self.http.is_some_and(|h| h.anomalies.has_host_conflict()),
-            FieldId::HttpClTeConflict => {
-                self.http.is_some_and(|h| h.anomalies.has_cl_te_conflict())
-            }
+            FieldId::HttpClTeConflict => self.http.is_some_and(|h| h.anomalies.has_cl_te_conflict()),
             FieldId::HttpInvalidCtl => self.http.is_some_and(|h| h.anomalies.has_invalid_ctl()),
-            FieldId::HttpPathTraversal => {
-                self.http.is_some_and(|h| h.anomalies.has_path_traversal())
-            }
+            FieldId::HttpPathTraversal => self.http.is_some_and(|h| h.anomalies.has_path_traversal()),
             FieldId::TlsHasSni => self.tls_sni.is_present(),
             FieldId::TlsHasEch => self.flags.tls_has_ech(),
             FieldId::FetYes => self.flags.fet_yes(),
@@ -280,47 +276,17 @@ impl FactView for LiveFactView<'_, '_> {
             FieldId::PluginMatched => self.plugin.is_some_and(|p| p.matched),
             FieldId::NdpPresent => self.ndp.is_some(),
             FieldId::NdpValidProto => self.ndp.is_some_and(|n| n.valid_proto),
-            FieldId::NdpRaManaged => self
-                .ndp
-                .is_some_and(|n| matches!(n.msg, NdpMessage::Ra { managed: true, .. })),
-            FieldId::NdpRaOther => self
-                .ndp
-                .is_some_and(|n| matches!(n.msg, NdpMessage::Ra { other: true, .. })),
-            FieldId::NdpNaRouter => self
-                .ndp
-                .is_some_and(|n| matches!(n.msg, NdpMessage::Na { router: true, .. })),
-            FieldId::NdpNaOverride => self.ndp.is_some_and(|n| {
-                matches!(
-                    n.msg,
-                    NdpMessage::Na {
-                        is_override: true,
-                        ..
-                    }
-                )
-            }),
-            FieldId::NdpHasSlaac => self.ndp.is_some_and(|n| {
-                matches!(
-                    n.msg,
-                    NdpMessage::Ra {
-                        has_slaac: true,
-                        ..
-                    }
-                )
-            }),
-            FieldId::NdpHasRdnss => self.ndp.is_some_and(|n| {
-                matches!(
-                    n.msg,
-                    NdpMessage::Ra {
-                        has_rdnss: true,
-                        ..
-                    }
-                )
-            }),
+            FieldId::NdpRaManaged => self.ndp.is_some_and(|n| matches!(n.msg, NdpMessage::Ra { managed: true, .. })),
+            FieldId::NdpRaOther => self.ndp.is_some_and(|n| matches!(n.msg, NdpMessage::Ra { other: true, .. })),
+            FieldId::NdpNaRouter => self.ndp.is_some_and(|n| matches!(n.msg, NdpMessage::Na { router: true, .. })),
+            FieldId::NdpNaOverride => {
+                self.ndp.is_some_and(|n| matches!(n.msg, NdpMessage::Na { is_override: true, .. }))
+            }
+            FieldId::NdpHasSlaac => self.ndp.is_some_and(|n| matches!(n.msg, NdpMessage::Ra { has_slaac: true, .. })),
+            FieldId::NdpHasRdnss => self.ndp.is_some_and(|n| matches!(n.msg, NdpMessage::Ra { has_rdnss: true, .. })),
             FieldId::NdpMacMismatch => self.ndp.is_some_and(|n| n.mac_mismatch),
             FieldId::TunnelPresent => self.tunnel.is_some_and(|t| t.depth > 0),
-            FieldId::TunnelHasGreKey => self
-                .tunnel
-                .is_some_and(|t| t.depth > 0 && t.gre_key.is_some()),
+            FieldId::TunnelHasGreKey => self.tunnel.is_some_and(|t| t.depth > 0 && t.gre_key.is_some()),
             _ => false,
         }
     }
@@ -329,14 +295,8 @@ impl FactView for LiveFactView<'_, '_> {
         match field {
             FieldId::DnsQtype => self.dns.as_valid().map_or(0, |d| u64::from(d.qtype)),
             FieldId::DnsRcode => self.dns.as_valid().map_or(0, |d| u64::from(d.rcode)),
-            FieldId::DnsLabelMaxLen => self
-                .dns
-                .as_valid()
-                .map_or(0, |d| u64::from(d.label_max_len)),
-            FieldId::DnsQnameLen => self
-                .dns
-                .as_valid()
-                .map_or(0, |d| u64::try_from(d.qname().len()).unwrap_or(0)),
+            FieldId::DnsLabelMaxLen => self.dns.as_valid().map_or(0, |d| u64::from(d.label_max_len)),
+            FieldId::DnsQnameLen => self.dns.as_valid().map_or(0, |d| u64::try_from(d.qname().len()).unwrap_or(0)),
             FieldId::QuicVersion => u64::from(self.quic.version),
             FieldId::WgKind => match self.wg_kind {
                 None => 0,
@@ -353,9 +313,7 @@ impl FactView for LiveFactView<'_, '_> {
             FieldId::TcpWscale => self.ja4t.and_then(|j| j.wscale).map_or(0, u64::from),
             FieldId::NdpType => self.ndp.map_or(0, |n| u64::from(n.msg.msg_type())),
             FieldId::NdpRouterLifetime => self.ndp.map_or(0, |n| match n.msg {
-                NdpMessage::Ra {
-                    router_lifetime, ..
-                } => u64::from(router_lifetime),
+                NdpMessage::Ra { router_lifetime, .. } => u64::from(router_lifetime),
                 _ => 0,
             }),
             FieldId::TunnelDepth => self.tunnel.map_or(0, |t| u64::from(t.depth)),
@@ -411,16 +369,11 @@ impl FactView for LiveFactView<'_, '_> {
 /// [`SniField::PresentUnparsed`] when an SNI entry was present but could not be parsed.
 #[inline]
 pub fn copy_tls_fields_to_view(
-    view: &mut LiveFactView<'_, '_>,
-    has_sni: bool,
-    sni: Option<&str>,
-    has_ech: bool,
-    alpn: Option<&str>,
+    view: &mut LiveFactView<'_, '_>, has_sni: bool, sni: Option<&str>, has_ech: bool, alpn: Option<&str>,
     ja4: Ja4Fingerprint,
 ) {
     view.tls_sni = if has_sni {
-        sni.and_then(InlineStr::try_from_str)
-            .map_or(SniField::PresentUnparsed, SniField::Valid)
+        sni.and_then(InlineStr::try_from_str).map_or(SniField::PresentUnparsed, SniField::Valid)
     } else {
         SniField::Absent
     };

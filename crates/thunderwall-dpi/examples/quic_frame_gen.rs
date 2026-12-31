@@ -4,7 +4,8 @@
 //!
 //! Usage:
 //! - `quic_frame_gen initial <v1|v2> <src_ip> <dst_ip> <sport> <sni> [dcid_hex] [scid_hex]`
-//! - `quic_frame_gen server-initial <v1|v2> <server_ip> <client_ip> <client_port> <client_scid_hex> <server_scid_hex> [odcid_hex]`
+//! - `quic_frame_gen server-initial <v1|v2> <server_ip> <client_ip> <client_port>
+//!   <client_scid_hex> <server_scid_hex> [odcid_hex]`
 //! - `quic_frame_gen short <src_ip> <dst_ip> <sport> <marker_ascii> [dcid_hex]`
 
 use std::env;
@@ -18,9 +19,9 @@ use thunderwall_common::{
     wire::{ETH_HDR_LEN, IPV4_MIN_HDR_LEN, UDP_HDR_LEN},
 };
 use thunderwall_dpi::{
-    Aes128, QuicCid, QuicCryptoReasm, QuicInitialKeys, QuicInitialOutcome, QuicLongKind,
-    QuicPacketClass, QuicVersion, TlsParseStatus, TlsScratch, classify_quic_packet,
-    hkdf_expand_label, hkdf_extract, parse_quic_long_header, parse_tls_client_hello_buffered,
+    Aes128, QuicCid, QuicCryptoReasm, QuicInitialKeys, QuicInitialOutcome, QuicLongKind, QuicPacketClass, QuicVersion,
+    TlsParseStatus, TlsScratch, classify_quic_packet, hkdf_expand_label, hkdf_extract, parse_quic_long_header,
+    parse_tls_client_hello_buffered,
 };
 
 const SRC_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x01, 0x01];
@@ -72,12 +73,7 @@ fn inc32(block: &mut [u8; 16]) {
     block[12..16].copy_from_slice(&ctr.wrapping_add(1).to_be_bytes());
 }
 
-fn aes128_gcm_encrypt_in_place(
-    key: &[u8; 16],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    buf: &mut [u8],
-) -> [u8; AEAD_TAG_LEN] {
+fn aes128_gcm_encrypt_in_place(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; AEAD_TAG_LEN] {
     let cipher = Aes128::new(key);
     let subkey = u128::from_be_bytes(cipher.encrypt_block([0u8; 16]));
     let mut j0 = [0u8; 16];
@@ -166,8 +162,7 @@ fn build_client_hello(host: &str) -> Result<Vec<u8>, String> {
     for ext in &exts {
         ext_buf.extend_from_slice(ext);
     }
-    let ext_len =
-        u16::try_from(ext_buf.len()).map_err(|_| "TLS extensions too large".to_owned())?;
+    let ext_len = u16::try_from(ext_buf.len()).map_err(|_| "TLS extensions too large".to_owned())?;
 
     let mut body = Vec::with_capacity(48 + ext_buf.len());
     body.extend_from_slice(&0x0303u16.to_be_bytes());
@@ -199,22 +194,10 @@ fn crypto_frame(offset: usize, data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn derive_initial_keys_for_label(
-    version: QuicVersion,
-    odcid: &[u8],
-    dir_label: &[u8],
-) -> QuicInitialKeys {
+fn derive_initial_keys_for_label(version: QuicVersion, odcid: &[u8], dir_label: &[u8]) -> QuicInitialKeys {
     let (key_label, iv_label, hp_label) = match version {
-        QuicVersion::V1 => (
-            b"quic key".as_slice(),
-            b"quic iv".as_slice(),
-            b"quic hp".as_slice(),
-        ),
-        QuicVersion::V2 => (
-            b"quicv2 key".as_slice(),
-            b"quicv2 iv".as_slice(),
-            b"quicv2 hp".as_slice(),
-        ),
+        QuicVersion::V1 => (b"quic key".as_slice(), b"quic iv".as_slice(), b"quic hp".as_slice()),
+        QuicVersion::V2 => (b"quicv2 key".as_slice(), b"quicv2 iv".as_slice(), b"quicv2 hp".as_slice()),
     };
     let initial_secret = hkdf_extract(version.initial_salt(), odcid);
     let mut dir_secret = [0u8; 32];
@@ -229,29 +212,17 @@ fn derive_initial_keys_for_label(
 }
 
 fn seal_initial_packet_with_keys(
-    version: QuicVersion,
-    dcid: &[u8],
-    scid: &[u8],
-    keys: &QuicInitialKeys,
-    pn: u64,
-    pn_len: usize,
-    frames: &[u8],
+    version: QuicVersion, dcid: &[u8], scid: &[u8], keys: &QuicInitialKeys, pn: u64, pn_len: usize, frames: &[u8],
 ) -> Result<Vec<u8>, String> {
     let type_bits = match version {
         QuicVersion::V1 => 0u8,
         QuicVersion::V2 => 1u8,
     };
     if dcid.len() > MAX_CID_LEN {
-        return Err(format!(
-            "DCID length must be 0..={MAX_CID_LEN}, got {}",
-            dcid.len()
-        ));
+        return Err(format!("DCID length must be 0..={MAX_CID_LEN}, got {}", dcid.len()));
     }
     if scid.len() > MAX_CID_LEN {
-        return Err(format!(
-            "SCID length must be 0..={MAX_CID_LEN}, got {}",
-            scid.len()
-        ));
+        return Err(format!("SCID length must be 0..={MAX_CID_LEN}, got {}", scid.len()));
     }
     if !(1..=4).contains(&pn_len) {
         return Err(format!("packet number length must be 1..=4, got {pn_len}"));
@@ -274,9 +245,7 @@ fn seal_initial_packet_with_keys(
     }
     let length = pn_len + payload.len() + AEAD_TAG_LEN;
     if length >= (1 << 14) {
-        return Err(format!(
-            "QUIC Initial length field exceeds 2-byte varint: {length}"
-        ));
+        return Err(format!("QUIC Initial length field exceeds 2-byte varint: {length}"));
     }
     hdr_prefix.extend_from_slice(&((length as u16) | 0x4000).to_be_bytes());
 
@@ -309,45 +278,29 @@ fn seal_initial_packet_with_keys(
 }
 
 fn seal_initial_packet(
-    version: QuicVersion,
-    dcid: &[u8],
-    scid: &[u8],
-    pn: u64,
-    pn_len: usize,
-    frames: &[u8],
+    version: QuicVersion, dcid: &[u8], scid: &[u8], pn: u64, pn_len: usize, frames: &[u8],
 ) -> Result<Vec<u8>, String> {
     if dcid.is_empty() {
         return Err(format!("DCID length must be 1..={MAX_CID_LEN}, got 0"));
     }
-    let dcid_cid = QuicCid::parse(dcid)
-        .ok_or_else(|| format!("DCID length must be 1..={MAX_CID_LEN}, got {}", dcid.len()))?;
+    let dcid_cid =
+        QuicCid::parse(dcid).ok_or_else(|| format!("DCID length must be 1..={MAX_CID_LEN}, got {}", dcid.len()))?;
     let keys = QuicInitialKeys::derive(version, dcid_cid);
     seal_initial_packet_with_keys(version, dcid, scid, &keys, pn, pn_len, frames)
 }
 
 fn build_eth_ipv4_udp(
-    src_ip: Ipv4Addr,
-    dst_ip: Ipv4Addr,
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
+    src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16, payload: &[u8],
 ) -> Result<Vec<u8>, String> {
-    build_eth_ipv4_udp_macs(
-        SRC_MAC, DST_MAC, src_ip, dst_ip, src_port, dst_port, payload,
-    )
+    build_eth_ipv4_udp_macs(SRC_MAC, DST_MAC, src_ip, dst_ip, src_port, dst_port, payload)
 }
 
 fn build_eth_ipv4_udp_macs(
-    src_mac: [u8; 6],
-    dst_mac: [u8; 6],
-    src_ip: Ipv4Addr,
-    dst_ip: Ipv4Addr,
-    src_port: u16,
-    dst_port: u16,
+    src_mac: [u8; 6], dst_mac: [u8; 6], src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16,
     payload: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let udp_len = u16::try_from(UDP_HDR_LEN + payload.len())
-        .map_err(|_| "UDP payload exceeds u16 length".to_owned())?;
+    let udp_len =
+        u16::try_from(UDP_HDR_LEN + payload.len()).map_err(|_| "UDP payload exceeds u16 length".to_owned())?;
     let ip_len = u16::try_from(IPV4_MIN_HDR_LEN + usize::from(udp_len))
         .map_err(|_| "IPv4 packet exceeds u16 length".to_owned())?;
 
@@ -383,31 +336,20 @@ fn build_eth_ipv4_udp_macs(
 }
 
 fn verify_initial_payload(
-    expected_version: QuicVersion,
-    expected_sni: &str,
-    quic_payload: &[u8],
+    expected_version: QuicVersion, expected_sni: &str, quic_payload: &[u8],
 ) -> Result<(), String> {
     let mut reasm = QuicCryptoReasm::new();
     let mut scratch = TlsScratch::new();
     match reasm.process_initial(quic_payload, &mut scratch) {
         QuicInitialOutcome::Complete(facts) => {
             if facts.version != expected_version {
-                return Err(format!(
-                    "QUIC version mismatch: expected {expected_version:?}, got {:?}",
-                    facts.version
-                ));
+                return Err(format!("QUIC version mismatch: expected {expected_version:?}, got {:?}", facts.version));
             }
             if facts.sni != Some(expected_sni) {
-                return Err(format!(
-                    "QUIC SNI mismatch: expected {expected_sni:?}, got {:?}",
-                    facts.sni
-                ));
+                return Err(format!("QUIC SNI mismatch: expected {expected_sni:?}, got {:?}", facts.sni));
             }
             if facts.alpn != Some("h3") {
-                return Err(format!(
-                    "QUIC ALPN mismatch: expected \"h3\", got {:?}",
-                    facts.alpn
-                ));
+                return Err(format!("QUIC ALPN mismatch: expected \"h3\", got {:?}", facts.alpn));
             }
             if facts.ja4.as_bytes()[0] != b'q' {
                 return Err("QUIC JA4 fingerprint did not start with 'q'".to_owned());
@@ -419,8 +361,7 @@ fn verify_initial_payload(
     }
 
     let crypto = reasm.contiguous_bytes();
-    let rec_len =
-        u16::try_from(crypto.len()).map_err(|_| "reassembled ClientHello too large".to_owned())?;
+    let rec_len = u16::try_from(crypto.len()).map_err(|_| "reassembled ClientHello too large".to_owned())?;
     let mut tls_record = Vec::with_capacity(5 + crypto.len());
     tls_record.extend_from_slice(&[0x16, 0x03, 0x01]);
     tls_record.extend_from_slice(&rec_len.to_be_bytes());
@@ -430,36 +371,25 @@ fn verify_initial_payload(
     match parse_tls_client_hello_buffered(&tls_record, &mut tls_scratch) {
         TlsParseStatus::Complete(tls) => {
             if tls.sni != Some(expected_sni) {
-                return Err(format!(
-                    "TLS ClientHello SNI mismatch: expected {expected_sni:?}, got {:?}",
-                    tls.sni
-                ));
+                return Err(format!("TLS ClientHello SNI mismatch: expected {expected_sni:?}, got {:?}", tls.sni));
             }
             if tls.alpn != Some("h3") {
-                return Err(format!(
-                    "TLS ClientHello ALPN mismatch: expected \"h3\", got {:?}",
-                    tls.alpn
-                ));
+                return Err(format!("TLS ClientHello ALPN mismatch: expected \"h3\", got {:?}", tls.alpn));
             }
         }
         other => {
-            return Err(format!(
-                "TLS ClientHello self-verification failed: {other:?}"
-            ));
+            return Err(format!("TLS ClientHello self-verification failed: {other:?}"));
         }
     }
     Ok(())
 }
 
 fn parse_ipv4(raw: &str) -> Result<Ipv4Addr, String> {
-    raw.parse::<Ipv4Addr>()
-        .map_err(|_| format!("invalid IPv4 address: {raw}"))
+    raw.parse::<Ipv4Addr>().map_err(|_| format!("invalid IPv4 address: {raw}"))
 }
 
 fn parse_port(raw: &str) -> Result<u16, String> {
-    let port = raw
-        .parse::<u16>()
-        .map_err(|_| format!("invalid UDP source port: {raw}"))?;
+    let port = raw.parse::<u16>().map_err(|_| format!("invalid UDP source port: {raw}"))?;
     if port == 0 {
         return Err("UDP source port must be 1..=65535".to_owned());
     }
@@ -485,16 +415,13 @@ fn parse_cid_hex(raw: &str, label: &str, allow_empty_dash: bool) -> Result<Vec<u
     }
     let byte_len = raw.len() / 2;
     if byte_len > MAX_CID_LEN {
-        return Err(format!(
-            "{label} must decode to 1..={MAX_CID_LEN} bytes, got {byte_len}"
-        ));
+        return Err(format!("{label} must decode to 1..={MAX_CID_LEN} bytes, got {byte_len}"));
     }
     let mut out = Vec::with_capacity(byte_len);
     let (pairs, _) = raw.as_bytes().as_chunks::<2>();
     for pair in pairs {
         let s = std::str::from_utf8(pair).map_err(|_| format!("{label} must be ASCII hex"))?;
-        let byte =
-            u8::from_str_radix(s, 16).map_err(|_| format!("invalid hex byte in {label}: {s}"))?;
+        let byte = u8::from_str_radix(s, 16).map_err(|_| format!("invalid hex byte in {label}: {s}"))?;
         out.push(byte);
     }
     Ok(out)
@@ -512,17 +439,14 @@ fn parse_version(raw: &str) -> Result<QuicVersion, String> {
     match raw {
         "v1" => Ok(QuicVersion::V1),
         "v2" => Ok(QuicVersion::V2),
-        other => Err(format!(
-            "unsupported QUIC version selector: {other} (expected v1 or v2)"
-        )),
+        other => Err(format!("unsupported QUIC version selector: {other} (expected v1 or v2)")),
     }
 }
 
 fn run_initial(args: &[String]) -> Result<String, String> {
     if !(5..=7).contains(&args.len()) {
         return Err(
-            "usage: quic_frame_gen initial <v1|v2> <src_ip> <dst_ip> <sport> <sni> [dcid_hex] [scid_hex]"
-                .to_owned(),
+            "usage: quic_frame_gen initial <v1|v2> <src_ip> <dst_ip> <sport> <sni> [dcid_hex] [scid_hex]".to_owned()
         );
     }
     let version = parse_version(&args[0])?;
@@ -535,16 +459,11 @@ fn run_initial(args: &[String]) -> Result<String, String> {
     } else {
         DEFAULT_DCID.to_vec()
     };
-    let scid = if let Some(raw_scid) = args.get(6) {
-        parse_cid_hex(raw_scid, "scid_hex", true)?
-    } else {
-        Vec::new()
-    };
+    let scid = if let Some(raw_scid) = args.get(6) { parse_cid_hex(raw_scid, "scid_hex", true)? } else { Vec::new() };
 
     let ch = build_client_hello(sni)?;
     let frames = crypto_frame(0, &ch);
-    let quic_payload =
-        seal_initial_packet(version, &dcid, &scid, INITIAL_PN, INITIAL_PN_LEN, &frames)?;
+    let quic_payload = seal_initial_packet(version, &dcid, &scid, INITIAL_PN, INITIAL_PN_LEN, &frames)?;
     verify_initial_payload(version, sni, &quic_payload)?;
     let frame = build_eth_ipv4_udp(src_ip, dst_ip, sport, QUIC_DST_PORT, &quic_payload)?;
     Ok(encode_hex_lower(&frame))
@@ -552,10 +471,9 @@ fn run_initial(args: &[String]) -> Result<String, String> {
 
 fn run_server_initial(args: &[String]) -> Result<String, String> {
     if args.len() != 6 && args.len() != 7 {
-        return Err(
-            "usage: quic_frame_gen server-initial <v1|v2> <server_ip> <client_ip> <client_port> <client_scid_hex> <server_scid_hex> [odcid_hex]"
-                .to_owned(),
-        );
+        return Err("usage: quic_frame_gen server-initial <v1|v2> <server_ip> <client_ip> <client_port> \
+             <client_scid_hex> <server_scid_hex> [odcid_hex]"
+            .to_owned());
     }
     let version = parse_version(&args[0])?;
     let server_ip = parse_ipv4(&args[1])?;
@@ -589,33 +507,21 @@ fn run_server_initial(args: &[String]) -> Result<String, String> {
     {
         return Err("server Initial self-verification failed: header mismatch".to_owned());
     }
-    let frame = build_eth_ipv4_udp_macs(
-        DST_MAC,
-        SRC_MAC,
-        server_ip,
-        client_ip,
-        QUIC_DST_PORT,
-        client_port,
-        &quic_payload,
-    )?;
+    let frame =
+        build_eth_ipv4_udp_macs(DST_MAC, SRC_MAC, server_ip, client_ip, QUIC_DST_PORT, client_port, &quic_payload)?;
     Ok(encode_hex_lower(&frame))
 }
 
 fn run_short(args: &[String]) -> Result<String, String> {
     if args.len() != 4 && args.len() != 5 {
-        return Err(
-            "usage: quic_frame_gen short <src_ip> <dst_ip> <sport> <marker_ascii> [dcid_hex]"
-                .to_owned(),
-        );
+        return Err("usage: quic_frame_gen short <src_ip> <dst_ip> <sport> <marker_ascii> [dcid_hex]".to_owned());
     }
     let src_ip = parse_ipv4(&args[0])?;
     let dst_ip = parse_ipv4(&args[1])?;
     let sport = parse_port(&args[2])?;
     let marker = args[3].as_str();
     if marker.is_empty() || !marker.is_ascii() || marker.len() > MAX_SHORT_MARKER_LEN {
-        return Err(format!(
-            "marker_ascii must be non-empty ASCII up to {MAX_SHORT_MARKER_LEN} bytes"
-        ));
+        return Err(format!("marker_ascii must be non-empty ASCII up to {MAX_SHORT_MARKER_LEN} bytes"));
     }
     let dcid = if let Some(raw_dcid) = args.get(4) {
         parse_cid_hex(raw_dcid, "dcid_hex", false)?
@@ -637,18 +543,20 @@ fn run_short(args: &[String]) -> Result<String, String> {
 
 fn run(args: &[String]) -> Result<String, String> {
     let Some((mode, rest)) = args.split_first() else {
-        return Err(
-            "usage:\n  quic_frame_gen initial <v1|v2> <src_ip> <dst_ip> <sport> <sni> [dcid_hex] [scid_hex]\n  quic_frame_gen server-initial <v1|v2> <server_ip> <client_ip> <client_port> <client_scid_hex> <server_scid_hex> [odcid_hex]\n  quic_frame_gen short <src_ip> <dst_ip> <sport> <marker_ascii> [dcid_hex]"
-                .to_owned(),
-        );
+        return Err(concat!(
+            "usage:\n",
+            "  quic_frame_gen initial <v1|v2> <src_ip> <dst_ip> <sport> <sni> [dcid_hex] [scid_hex]\n",
+            "  quic_frame_gen server-initial <v1|v2> <server_ip> <client_ip> <client_port> ",
+            "<client_scid_hex> <server_scid_hex> [odcid_hex]\n",
+            "  quic_frame_gen short <src_ip> <dst_ip> <sport> <marker_ascii> [dcid_hex]"
+        )
+        .to_owned());
     };
     match mode.as_str() {
         "initial" => run_initial(rest),
         "server-initial" => run_server_initial(rest),
         "short" => run_short(rest),
-        other => Err(format!(
-            "unknown mode: {other} (expected initial, server-initial, or short)"
-        )),
+        other => Err(format!("unknown mode: {other} (expected initial, server-initial, or short)")),
     }
 }
 

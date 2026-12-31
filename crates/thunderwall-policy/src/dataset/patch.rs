@@ -27,9 +27,7 @@ fn normalize(kind: LiveDataSetKind, mut raw: String) -> Result<Box<str>, String>
         }
     }
     if !raw.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(format!(
-            "dataset entry {raw:?} contains non-ASCII or whitespace"
-        ));
+        return Err(format!("dataset entry {raw:?} contains non-ASCII or whitespace"));
     }
     raw.make_ascii_lowercase();
     Ok(raw.into_boxed_str())
@@ -58,9 +56,7 @@ impl LiveDataSetPatch {
     /// # Errors
     /// Rejects empty set names and invalid entries, including deletes.
     pub fn new(
-        set_id: impl Into<Arc<str>>,
-        kind: LiveDataSetKind,
-        upserts: impl IntoIterator<Item = String>,
+        set_id: impl Into<Arc<str>>, kind: LiveDataSetKind, upserts: impl IntoIterator<Item = String>,
         deletes: impl IntoIterator<Item = String>,
     ) -> Result<Self, String> {
         let set_id = set_id.into();
@@ -73,17 +69,8 @@ impl LiveDataSetPatch {
                 normalize(kind, name)
             })
             .collect::<Result<_, _>>()?;
-        let removals = deletes
-            .into_iter()
-            .map(|name| normalize(kind, name))
-            .collect::<Result<_, _>>()?;
-        Ok(Self {
-            set_id,
-            kind,
-            additions,
-            removals,
-            accepted,
-        })
+        let removals = deletes.into_iter().map(|name| normalize(kind, name)).collect::<Result<_, _>>()?;
+        Ok(Self { set_id, kind, additions, removals, accepted })
     }
 
     pub fn set_id(&self) -> &str {
@@ -103,19 +90,9 @@ impl LiveDataSetStore {
     /// Returns an error without mutating the store on malformed input,
     /// incremental type changes or a capacity violation.
     pub fn apply_patch(
-        &mut self,
-        set_id: &str,
-        kind: LiveDataSetKind,
-        upserts: &[String],
-        deletes: &[String],
-        replace_all: bool,
+        &mut self, set_id: &str, kind: LiveDataSetKind, upserts: &[String], deletes: &[String], replace_all: bool,
     ) -> Result<(u32, u32), String> {
-        let patch = LiveDataSetPatch::new(
-            set_id,
-            kind,
-            upserts.iter().cloned(),
-            deletes.iter().cloned(),
-        )?;
+        let patch = LiveDataSetPatch::new(set_id, kind, upserts.iter().cloned(), deletes.iter().cloned())?;
         let summary = self.apply_prepared(patch, replace_all)?;
         Ok((summary.applied_upserts, summary.applied_deletes))
     }
@@ -123,34 +100,19 @@ impl LiveDataSetStore {
     /// Applies a normalized patch without copying or parsing any keys.
     /// # Errors
     /// A capacity violation or incremental kind mismatch leaves the store intact.
-    pub fn apply_prepared(
-        &mut self,
-        patch: LiveDataSetPatch,
-        replace_all: bool,
-    ) -> Result<LivePatchSummary, String> {
-        let LiveDataSetPatch {
-            set_id,
-            kind,
-            mut additions,
-            mut removals,
-            accepted,
-        } = patch;
+    pub fn apply_prepared(&mut self, patch: LiveDataSetPatch, replace_all: bool) -> Result<LivePatchSummary, String> {
+        let LiveDataSetPatch { set_id, kind, mut additions, mut removals, accepted } = patch;
         let old = self.get(&set_id);
         if !replace_all && old.is_some_and(|set| set.kind != kind) {
-            return Err(format!(
-                "dataset '{set_id}' kind mismatch for incremental patch"
-            ));
+            return Err(format!("dataset '{set_id}' kind mismatch for incremental patch"));
         }
         let existing = |name: &str| old.is_some_and(|set| set.kind == kind && set.contains(name));
         let old_len = old.map_or(0, |set| set.len);
 
         // Prune against the replacement before explicit deletes. Only keys in
         // the request need looking up, even when replacing a very large set.
-        let mut removed_count = if replace_all {
-            old_len - additions.iter().filter(|name| existing(name)).count()
-        } else {
-            0
-        };
+        let mut removed_count =
+            if replace_all { old_len - additions.iter().filter(|name| existing(name)).count() } else { 0 };
         removals.retain(|name| {
             let in_request = additions.remove(name);
             let from_store = !replace_all && existing(name);
@@ -160,18 +122,11 @@ impl LiveDataSetStore {
         if !replace_all {
             additions.retain(|name| !existing(name));
         }
-        let retained = if replace_all {
-            0
-        } else {
-            old_len - removals.len()
-        };
+        let retained = if replace_all { 0 } else { old_len - removals.len() };
         let next_len = retained + additions.len();
         let total = self.total_entries - old_len + next_len;
         if total > self.max_total_entries {
-            return Err(format!(
-                "dataset store capacity exceeded: {total} > {}",
-                self.max_total_entries
-            ));
+            return Err(format!("dataset store capacity exceeded: {total} > {}", self.max_total_entries));
         }
         let summary = LivePatchSummary {
             applied_upserts: accepted,

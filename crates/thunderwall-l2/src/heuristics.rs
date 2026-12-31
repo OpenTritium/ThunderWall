@@ -62,10 +62,7 @@ impl ExactSetThreshold {
             return Err(format!("threshold must be in 1..={}, got 0", Self::MAX));
         };
         if value > Self::MAX {
-            return Err(format!(
-                "threshold must be in 1..={}, got {value}",
-                Self::MAX
-            ));
+            return Err(format!("threshold must be in 1..={}, got {value}", Self::MAX));
         }
         Ok(Self(nz))
     }
@@ -244,16 +241,12 @@ impl Hll64 {
 
     /// Creates an empty 64-register `HyperLogLog` sketch.
     pub const fn new() -> Self {
-        Self {
-            registers: [0u8; Self::REGISTERS],
-        }
+        Self { registers: [0u8; Self::REGISTERS] }
     }
 
     /// Inserts an ASCII-lowercased string element into the sketch.
     pub fn add_str(&mut self, value: &str) {
-        self.add_hash(thunderwall_common::hash::fnv1a_64_ascii_lower(
-            value.as_bytes(),
-        ));
+        self.add_hash(thunderwall_common::hash::fnv1a_64_ascii_lower(value.as_bytes()));
     }
 
     /// Inserts a pre-hashed 64-bit value after `SplitMix64` avalanche mixing.
@@ -295,11 +288,7 @@ impl Hll64 {
         let raw = if zeros > 0 {
             m * (m / (zeros as f64)).ln()
         } else {
-            let sum: f64 = self
-                .registers
-                .iter()
-                .map(|&r| 2.0_f64.powi(-i32::from(r)))
-                .sum();
+            let sum: f64 = self.registers.iter().map(|&r| 2.0_f64.powi(-i32::from(r))).sum();
             Self::ALPHA * m * m / sum
         };
         raw.round().clamp(0.0, f64::from(u32::MAX)) as u32
@@ -341,18 +330,12 @@ pub fn extract_heuristic_signal(event: &FlowEvent) -> Option<HeuristicSignal<'_>
     let dns_qtype = u16::try_from(verdict.dns_qtype).unwrap_or(0);
     let dns_label_max_len = u8::try_from(verdict.dns_label_max_len).unwrap_or(u8::MAX);
     let dns_rcode = u8::try_from(verdict.dns_rcode).unwrap_or(0);
-    let app_proto = verdict
-        .app_proto
-        .parse::<u16>()
-        .ok()
-        .map_or(AppProtoId::Unknown, AppProtoId::from_u16);
-    let dns_kind = verdict.dns_valid_proto.then_some(
-        if app_proto == AppProtoId::DnsResponse || src_port == 53 {
-            DnsMessageKind::Response
-        } else {
-            DnsMessageKind::Query
-        },
-    );
+    let app_proto = verdict.app_proto.parse::<u16>().ok().map_or(AppProtoId::Unknown, AppProtoId::from_u16);
+    let dns_kind = verdict.dns_valid_proto.then_some(if app_proto == AppProtoId::DnsResponse || src_port == 53 {
+        DnsMessageKind::Response
+    } else {
+        DnsMessageKind::Query
+    });
     Some(HeuristicSignal {
         ips: packet.ips,
         src_port,
@@ -417,12 +400,7 @@ struct PtBucket {
 }
 
 fn observe_distinct<K: Copy + Eq + std::hash::Hash>(
-    table: &mut LruCache<K, DualBucket<Set32>>,
-    window_sec: u64,
-    key: K,
-    sample: u64,
-    threshold: u32,
-    now_sec: u64,
+    table: &mut LruCache<K, DualBucket<Set32>>, window_sec: u64, key: K, sample: u64, threshold: u32, now_sec: u64,
 ) -> Option<u32> {
     let bucket = now_sec / window_sec;
     let entry = table.get_or_insert_mut(key, || DualBucket::new(bucket, now_sec));
@@ -534,20 +512,11 @@ impl HeuristicEngine {
     }
 
     fn is_cooling_down(&self, ip: IpAddr, kind: HeuristicKind, now_sec: u64) -> bool {
-        self.cooldowns
-            .peek(&(ip, kind))
-            .is_some_and(|&until| until > now_sec)
+        self.cooldowns.peek(&(ip, kind)).is_some_and(|&until| until > now_sec)
     }
 
-    fn emit_action(
-        &mut self,
-        kind: HeuristicKind,
-        ip: IpAddr,
-        reason: String,
-        now_sec: u64,
-    ) -> HeuristicAction {
-        self.cooldowns
-            .put((ip, kind), now_sec.saturating_add(self.config.cooldown_sec));
+    fn emit_action(&mut self, kind: HeuristicKind, ip: IpAddr, reason: String, now_sec: u64) -> HeuristicAction {
+        self.cooldowns.put((ip, kind), now_sec.saturating_add(self.config.cooldown_sec));
         HeuristicAction {
             kind,
             ip,
@@ -565,11 +534,7 @@ impl HeuristicEngine {
         }
         let is_response = dns_kind == DnsMessageKind::Response;
         // Attribute DNS responses (e.g., NXDOMAIN) to the client `dst_ip`, never the resolver.
-        let client_ip = if is_response {
-            sig.ips.dst()
-        } else {
-            sig.ips.src()
-        };
+        let client_ip = if is_response { sig.ips.dst() } else { sig.ips.src() };
         if self.allowlist.is_protected_ip(client_ip)
             || self.is_cooling_down(client_ip, HeuristicKind::DnsTunnel, now_sec)
         {
@@ -585,9 +550,7 @@ impl HeuristicEngine {
         let etld1_hash = thunderwall_common::hash::fnv1a_64_ascii_lower(sig.dns_etld1.as_bytes());
         let key = (client_ip, etld1_hash);
         let bucket = now_sec / self.config.window_sec;
-        let entry = self
-            .dns_entries
-            .get_or_insert_mut(key, || DualBucket::new(bucket, now_sec));
+        let entry = self.dns_entries.get_or_insert_mut(key, || DualBucket::new(bucket, now_sec));
         if !entry.advance(bucket, now_sec) {
             return None;
         }
@@ -614,41 +577,29 @@ impl HeuristicEngine {
             return None;
         }
         if u64::from(est_unique).saturating_mul(100)
-            < u64::from(eff_queries)
-                .saturating_mul(u64::from(self.config.dns_tunnel_min_unique_ratio_pct))
+            < u64::from(eff_queries).saturating_mul(u64::from(self.config.dns_tunnel_min_unique_ratio_pct))
         {
             return None;
         }
 
         let eff_long = entry.cur.long_labels.saturating_add(entry.prev.long_labels);
-        let eff_suspect = entry
-            .cur
-            .suspect_qtypes
-            .saturating_add(entry.prev.suspect_qtypes);
+        let eff_suspect = entry.cur.suspect_qtypes.saturating_add(entry.prev.suspect_qtypes);
         let eff_nxdomain = entry.cur.nxdomain.saturating_add(entry.prev.nxdomain);
 
-        let high_long =
-            u64::from(eff_long).saturating_mul(100) >= u64::from(eff_queries).saturating_mul(50);
-        let high_suspect =
-            u64::from(eff_suspect).saturating_mul(100) >= u64::from(eff_queries).saturating_mul(50);
-        let high_nxdomain = u64::from(eff_nxdomain).saturating_mul(100)
-            >= u64::from(eff_queries).saturating_mul(40);
+        let high_long = u64::from(eff_long).saturating_mul(100) >= u64::from(eff_queries).saturating_mul(50);
+        let high_suspect = u64::from(eff_suspect).saturating_mul(100) >= u64::from(eff_queries).saturating_mul(50);
+        let high_nxdomain = u64::from(eff_nxdomain).saturating_mul(100) >= u64::from(eff_queries).saturating_mul(40);
         if !(high_long || high_suspect || high_nxdomain) {
             return None;
         }
 
         entry.clear();
-        let reason = format!(
-            "q={eff_queries},uniq={est_unique},long={eff_long},suspect={eff_suspect},nx={eff_nxdomain}"
-        );
+        let reason =
+            format!("q={eff_queries},uniq={est_unique},long={eff_long},suspect={eff_suspect},nx={eff_nxdomain}");
         Some(self.emit_action(HeuristicKind::DnsTunnel, client_ip, reason, now_sec))
     }
 
-    fn observe_hysteria2(
-        &mut self,
-        sig: &HeuristicSignal<'_>,
-        now_sec: u64,
-    ) -> Option<HeuristicAction> {
+    fn observe_hysteria2(&mut self, sig: &HeuristicSignal<'_>, now_sec: u64) -> Option<HeuristicAction> {
         if sig.ip_proto != IpProto::UDP
             || !sig.fet_yes
             || sig.has_tls_sni
@@ -692,9 +643,7 @@ impl HeuristicEngine {
             return None;
         }
         let bucket = now_sec / self.config.window_sec;
-        let entry = self
-            .pt_entries
-            .get_or_insert_mut(sig.ips.src(), || DualBucket::new(bucket, now_sec));
+        let entry = self.pt_entries.get_or_insert_mut(sig.ips.src(), || DualBucket::new(bucket, now_sec));
         if !entry.advance(bucket, now_sec) {
             return None;
         }
@@ -702,9 +651,7 @@ impl HeuristicEngine {
         entry.cur.ports.insert(u64::from(sig.dst_port));
         let distinct_peers = entry.cur.peers.union_len(&entry.prev.peers);
         let distinct_ports = entry.cur.ports.union_len(&entry.prev.ports);
-        if distinct_peers < self.config.pt_min_peers.get()
-            || distinct_ports < self.config.pt_min_ports.get()
-        {
+        if distinct_peers < self.config.pt_min_peers.get() || distinct_ports < self.config.pt_min_ports.get() {
             return None;
         }
         entry.clear();
@@ -712,11 +659,7 @@ impl HeuristicEngine {
         Some(self.emit_action(HeuristicKind::Pt, sig.ips.src(), reason, now_sec))
     }
 
-    fn observe_opaque_tcp(
-        &mut self,
-        sig: &HeuristicSignal<'_>,
-        now_sec: u64,
-    ) -> Option<HeuristicAction> {
+    fn observe_opaque_tcp(&mut self, sig: &HeuristicSignal<'_>, now_sec: u64) -> Option<HeuristicAction> {
         if sig.ip_proto != IpProto::TCP
             || !sig.fet_yes
             || sig.has_tls_sni
@@ -743,11 +686,7 @@ impl HeuristicEngine {
         Some(self.emit_action(HeuristicKind::VlessMtproto, sig.ips.src(), reason, now_sec))
     }
 
-    fn observe_stratum(
-        &mut self,
-        sig: &HeuristicSignal<'_>,
-        now_sec: u64,
-    ) -> Option<HeuristicAction> {
+    fn observe_stratum(&mut self, sig: &HeuristicSignal<'_>, now_sec: u64) -> Option<HeuristicAction> {
         if sig.ip_proto != IpProto::TCP
             || !STRATUM_PORTS.contains(&sig.dst_port)
             || sig.has_tls_sni
@@ -789,12 +728,7 @@ mod tests {
         assert!(!HeuristicMode::Enforce.is_shadow_only());
 
         assert_eq!(ExactSetThreshold::try_new(1).expect("1").get(), 1);
-        assert_eq!(
-            ExactSetThreshold::try_new(ExactSetThreshold::MAX)
-                .expect("32")
-                .get(),
-            32
-        );
+        assert_eq!(ExactSetThreshold::try_new(ExactSetThreshold::MAX).expect("32").get(), 32);
         assert!(ExactSetThreshold::try_new(0).is_err());
         assert!(ExactSetThreshold::try_new(ExactSetThreshold::MAX + 1).is_err());
 

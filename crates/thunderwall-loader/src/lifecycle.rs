@@ -17,10 +17,7 @@ pub enum LifecycleAction {
     /// Wait for the opposite peer to confirm.
     None,
     /// Both peers confirmed close (`FIN`/`RST`); shrink L0 entry to `AllowFlowState::CLOSING` + `ttl_sec`.
-    MarkClosing {
-        flow_key: CanonicalFlowKey,
-        ttl_sec: u32,
-    },
+    MarkClosing { flow_key: CanonicalFlowKey, ttl_sec: u32 },
     /// Both peers confirmed a new TCP handshake (`SYN` + `SYN-ACK`) on an old 5-tuple;
     /// remove from `ALLOW_FLOW_MAP` and reset L1 flow state for fresh DPI.
     ResetToProbing { flow_key: CanonicalFlowKey },
@@ -49,18 +46,12 @@ pub struct LifecycleTracker {
 impl LifecycleTracker {
     /// Creates a bounded tracker retaining at most `capacity` unconfirmed entries.
     pub fn new(capacity: usize) -> Self {
-        Self {
-            entries: (capacity > 0).then(|| FixedLruMap::new(capacity)),
-        }
+        Self { entries: (capacity > 0).then(|| FixedLruMap::new(capacity)) }
     }
 
     /// Processes a TCP control packet (`SYN`, `FIN`, or `RST`) observed on an offloaded flow.
     pub fn on_tcp_ctrl(
-        &mut self,
-        flow_key: CanonicalFlowKey,
-        is_forward: bool,
-        tcp_flags: TcpFlags,
-        now_sec: u32,
+        &mut self, flow_key: CanonicalFlowKey, is_forward: bool, tcp_flags: TcpFlags, now_sec: u32,
     ) -> LifecycleAction {
         let incoming = if tcp_flags.is_rst() || tcp_flags.is_fin() {
             Some(PendingKind::Close)
@@ -73,20 +64,14 @@ impl LifecycleTracker {
             return LifecycleAction::None;
         };
 
-        if let Some(prev) = self
-            .entries
-            .as_ref()
-            .and_then(|m| m.get(&flow_key).copied())
+        if let Some(prev) = self.entries.as_ref().and_then(|m| m.get(&flow_key).copied())
             && prev.expire_sec >= now_sec
             && prev.is_forward != is_forward
             && prev.kind == kind
         {
             self.remove(&flow_key);
             return match kind {
-                PendingKind::Close => LifecycleAction::MarkClosing {
-                    flow_key,
-                    ttl_sec: CLOSING_TTL_SEC,
-                },
+                PendingKind::Close => LifecycleAction::MarkClosing { flow_key, ttl_sec: CLOSING_TTL_SEC },
                 PendingKind::Syn => LifecycleAction::ResetToProbing { flow_key },
             };
         }
@@ -98,11 +83,7 @@ impl LifecycleTracker {
 
         self.record(
             flow_key,
-            PendingCtrl {
-                kind,
-                is_forward,
-                expire_sec: now_sec.saturating_add(PENDING_CTRL_TTL_SEC),
-            },
+            PendingCtrl { kind, is_forward, expire_sec: now_sec.saturating_add(PENDING_CTRL_TTL_SEC) },
             now_sec,
         );
         LifecycleAction::None
@@ -145,33 +126,16 @@ mod tests {
     use super::*;
 
     fn key(port: u16) -> CanonicalFlowKey {
-        CanonicalFlowKey::from_ipv4(
-            [10, 0, 0, 1].into(),
-            [93, 184, 216, 34].into(),
-            port,
-            443,
-            6,
-            0,
-        )
-        .0
+        CanonicalFlowKey::from_ipv4([10, 0, 0, 1].into(), [93, 184, 216, 34].into(), port, 443, 6, 0).0
     }
 
     #[test]
     fn spoofed_one_sided_fin_or_rst_does_not_close_flow() {
         let mut tr = LifecycleTracker::new(16);
         let k = key(50000);
-        assert_eq!(
-            tr.on_tcp_ctrl(k, true, TcpFlags::FIN, 10),
-            LifecycleAction::None
-        );
-        assert_eq!(
-            tr.on_tcp_ctrl(k, true, TcpFlags::FIN.with(TcpFlags::ACK), 11),
-            LifecycleAction::None
-        );
-        assert_eq!(
-            tr.on_tcp_ctrl(k, true, TcpFlags::RST, 12),
-            LifecycleAction::None
-        );
+        assert_eq!(tr.on_tcp_ctrl(k, true, TcpFlags::FIN, 10), LifecycleAction::None);
+        assert_eq!(tr.on_tcp_ctrl(k, true, TcpFlags::FIN.with(TcpFlags::ACK), 11), LifecycleAction::None);
+        assert_eq!(tr.on_tcp_ctrl(k, true, TcpFlags::RST, 12), LifecycleAction::None);
         assert_eq!(tr.len(), 1);
     }
 
@@ -183,10 +147,7 @@ mod tests {
         assert_eq!(tr.on_tcp_ctrl(k, true, fin_ack, 10), LifecycleAction::None);
         assert_eq!(
             tr.on_tcp_ctrl(k, false, fin_ack, 11),
-            LifecycleAction::MarkClosing {
-                flow_key: k,
-                ttl_sec: CLOSING_TTL_SEC,
-            }
+            LifecycleAction::MarkClosing { flow_key: k, ttl_sec: CLOSING_TTL_SEC }
         );
         assert!(tr.is_empty());
     }
@@ -201,14 +162,8 @@ mod tests {
         assert!(tr.is_empty());
 
         // Client pure SYN followed by server SYN-ACK confirms 5-tuple reuse.
-        assert_eq!(
-            tr.on_tcp_ctrl(k, true, TcpFlags::SYN, 10),
-            LifecycleAction::None
-        );
-        assert_eq!(
-            tr.on_tcp_ctrl(k, false, syn_ack, 11),
-            LifecycleAction::ResetToProbing { flow_key: k }
-        );
+        assert_eq!(tr.on_tcp_ctrl(k, true, TcpFlags::SYN, 10), LifecycleAction::None);
+        assert_eq!(tr.on_tcp_ctrl(k, false, syn_ack, 11), LifecycleAction::ResetToProbing { flow_key: k });
         assert!(tr.is_empty());
     }
 
@@ -218,25 +173,16 @@ mod tests {
         let k = key(50003);
         let fin_ack = TcpFlags::FIN.with(TcpFlags::ACK);
         let syn_ack = TcpFlags::SYN.with(TcpFlags::ACK);
-        assert_eq!(
-            tr.on_tcp_ctrl(k, true, TcpFlags::FIN, 10),
-            LifecycleAction::None
-        );
+        assert_eq!(tr.on_tcp_ctrl(k, true, TcpFlags::FIN, 10), LifecycleAction::None);
         // Opposite SYN-ACK must NOT confirm a pending FIN.
         assert_eq!(tr.on_tcp_ctrl(k, false, syn_ack, 11), LifecycleAction::None);
         // Wait past 10s TTL: stale FIN must NOT confirm a later FIN.
-        assert_eq!(
-            tr.on_tcp_ctrl(k, true, TcpFlags::FIN, 10),
-            LifecycleAction::None
-        );
+        assert_eq!(tr.on_tcp_ctrl(k, true, TcpFlags::FIN, 10), LifecycleAction::None);
         assert_eq!(tr.on_tcp_ctrl(k, false, fin_ack, 25), LifecycleAction::None);
         // New peer FIN armed at t=25 IS confirmed by reply at t=26.
         assert_eq!(
             tr.on_tcp_ctrl(k, true, fin_ack, 26),
-            LifecycleAction::MarkClosing {
-                flow_key: k,
-                ttl_sec: CLOSING_TTL_SEC,
-            }
+            LifecycleAction::MarkClosing { flow_key: k, ttl_sec: CLOSING_TTL_SEC }
         );
     }
 
@@ -246,23 +192,11 @@ mod tests {
         let k1 = key(1001);
         let k2 = key(1002);
         let k3 = key(1003);
-        assert_eq!(
-            tr.on_tcp_ctrl(k1, true, TcpFlags::FIN, 10),
-            LifecycleAction::None
-        );
-        assert_eq!(
-            tr.on_tcp_ctrl(k2, true, TcpFlags::FIN, 10),
-            LifecycleAction::None
-        );
-        assert_eq!(
-            tr.on_tcp_ctrl(k3, true, TcpFlags::FIN, 11),
-            LifecycleAction::None
-        );
+        assert_eq!(tr.on_tcp_ctrl(k1, true, TcpFlags::FIN, 10), LifecycleAction::None);
+        assert_eq!(tr.on_tcp_ctrl(k2, true, TcpFlags::FIN, 10), LifecycleAction::None);
+        assert_eq!(tr.on_tcp_ctrl(k3, true, TcpFlags::FIN, 11), LifecycleAction::None);
         assert_eq!(tr.len(), 2);
         // k1 was evicted as oldest, so opposite FIN for k1 does not confirm.
-        assert_eq!(
-            tr.on_tcp_ctrl(k1, false, TcpFlags::FIN, 12),
-            LifecycleAction::None
-        );
+        assert_eq!(tr.on_tcp_ctrl(k1, false, TcpFlags::FIN, 12), LifecycleAction::None);
     }
 }

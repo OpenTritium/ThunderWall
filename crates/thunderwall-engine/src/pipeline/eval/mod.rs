@@ -174,13 +174,7 @@ impl<'a, 'q> EvalInput<'a, 'q> {
                 },
                 None,
             ),
-            Self::TcpStream {
-                payload,
-                flow_slot,
-                overlap,
-                truncated,
-                ja4t,
-            } => (
+            Self::TcpStream { payload, flow_slot, overlap, truncated, ja4t } => (
                 EvalSpec {
                     transport: TransportKind::TcpStream,
                     payload,
@@ -208,12 +202,7 @@ impl<'a, 'q> EvalInput<'a, 'q> {
                 },
                 None,
             ),
-            Self::UdpQuic {
-                payload,
-                quic_ctx,
-                is_short_header,
-                migrated,
-            } => (
+            Self::UdpQuic { payload, quic_ctx, is_short_header, migrated } => (
                 EvalSpec {
                     transport: TransportKind::Udp,
                     payload,
@@ -280,10 +269,7 @@ struct EvalRunner<'r, 'p, 'd, 'a, 'q> {
 
 impl EvalRunner<'_, '_, '_, '_, '_> {
     const fn pending_suppressed(&self, pass: &PassFlags) -> bool {
-        self.state.cur_overlap
-            || self.state.cur_truncated
-            || pass.newly_flagged_overlap
-            || pass.newly_flagged_truncated
+        self.state.cur_overlap || self.state.cur_truncated || pass.newly_flagged_overlap || pass.newly_flagged_truncated
     }
 
     fn mark_need_more(&self, pass: &mut PassFlags, facts: FactMask) {
@@ -295,11 +281,7 @@ impl EvalRunner<'_, '_, '_, '_, '_> {
 }
 
 pub fn evaluate_packet(
-    ctx: &mut EvalCtx<'_>,
-    pkt: &ParsedIp<'_>,
-    meta: &PacketMeta,
-    input: EvalInput<'_, '_>,
-    report: &mut PipelineReport,
+    ctx: &mut EvalCtx<'_>, pkt: &ParsedIp<'_>, meta: &PacketMeta, input: EvalInput<'_, '_>, report: &mut PipelineReport,
 ) -> EvalResult {
     let (spec, quic_ctx) = input.into_parts();
     let mut state = EvalState {
@@ -328,11 +310,9 @@ pub fn evaluate_packet(
 
     let (outcome, need_more) = loop {
         let mut pass = PassFlags::default();
-        let outcome = ctx
-            .policy
-            .eval_lazy_checked(meta, &mut view, initial_bits, |missing, v| {
-                runner.provide_missing(missing, initial_bits, v, &mut pass)
-            });
+        let outcome = ctx.policy.eval_lazy_checked(meta, &mut view, initial_bits, |missing, v| {
+            runner.provide_missing(missing, initial_bits, v, &mut pass)
+        });
         runner.state.total_facts_requested |= outcome.facts_requested;
         initial_bits |= pass.pass_attempted;
 
@@ -354,24 +334,12 @@ pub fn evaluate_packet(
         break (outcome, pass.need_more);
     };
 
-    runner.finish(
-        ctx.policy,
-        ctx.eager_tls_fingerprints,
-        ctx.eager_fet_telemetry,
-        &mut view,
-        outcome,
-        need_more,
-    )
+    runner.finish(ctx.policy, ctx.eager_tls_fingerprints, ctx.eager_fet_telemetry, &mut view, outcome, need_more)
 }
 
 pub fn tunnel_identity_hash(tunnel: Option<&TunnelMeta>) -> u64 {
     let Some(tunnel) = tunnel else {
         return 0;
     };
-    tunnel_identity(
-        tunnel.outer_ips,
-        tunnel.outer_proto,
-        tunnel.depth,
-        tunnel.gre_key,
-    )
+    tunnel_identity(tunnel.outer_ips, tunnel.outer_proto, tunnel.depth, tunnel.gre_key)
 }

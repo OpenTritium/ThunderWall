@@ -26,10 +26,7 @@ pub struct FileWatchConfig {
 impl FileWatchConfig {
     /// Creates a config watching `dirs` with a default 1-second poll interval.
     pub fn new(dirs: impl IntoIterator<Item = PathBuf>) -> Self {
-        Self {
-            dirs: dirs.into_iter().collect(),
-            poll_interval: Duration::from_secs(1),
-        }
+        Self { dirs: dirs.into_iter().collect(), poll_interval: Duration::from_secs(1) }
     }
 }
 
@@ -66,10 +63,7 @@ impl DirSnapshot {
     ///
     /// # Errors
     /// Returns an I/O error if a directory or selected file cannot be read.
-    pub fn capture_matching(
-        config: &FileWatchConfig,
-        include: impl Fn(&OsStr) -> bool,
-    ) -> io::Result<Self> {
+    pub fn capture_matching(config: &FileWatchConfig, include: impl Fn(&OsStr) -> bool) -> io::Result<Self> {
         let mut entries = BTreeMap::new();
         for dir in &config.dirs {
             for entry_res in fs::read_dir(dir)? {
@@ -107,11 +101,7 @@ impl DirSnapshot {
             }
         }
 
-        FileChangeSet {
-            added,
-            modified,
-            removed,
-        }
+        FileChangeSet { added, modified, removed }
     }
 
     /// Returns the tracked file entries in deterministic sorted path order.
@@ -171,18 +161,11 @@ fn capture_file_stamp(path: &Path) -> io::Result<Option<FileStamp>> {
         return Ok(None);
     }
 
-    let modified_unix_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
+    let modified_unix_ns =
+        meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
 
     let content_fnv1a64 = hash_reader_fnv1a64(&mut file)?;
-    Ok(Some(FileStamp {
-        len: meta.len(),
-        modified_unix_ns,
-        content_fnv1a64,
-    }))
+    Ok(Some(FileStamp { len: meta.len(), modified_unix_ns, content_fnv1a64 }))
 }
 
 fn hash_reader_fnv1a64(reader: &mut impl Read) -> io::Result<u64> {
@@ -211,10 +194,7 @@ mod tests {
         fn new(label: &str) -> Self {
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "thunderwall-api-watch-{label}-{}-{id}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir().join(format!("thunderwall-api-watch-{label}-{}-{id}", std::process::id()));
             fs::create_dir_all(&path).expect("create temp dir");
             Self { path }
         }
@@ -235,10 +215,7 @@ mod tests {
         let bytes = vec![0xAB; READ_BUF_LEN * 2 + 3];
         for len in [0, 1, READ_BUF_LEN, READ_BUF_LEN + 1, bytes.len()] {
             let input = &bytes[..len];
-            assert_eq!(
-                hash_reader_fnv1a64(&mut &input[..]).unwrap(),
-                thunderwall_common::hash::fnv1a_64(input)
-            );
+            assert_eq!(hash_reader_fnv1a64(&mut &input[..]).unwrap(), thunderwall_common::hash::fnv1a_64(input));
         }
     }
 
@@ -275,13 +252,7 @@ mod tests {
         let add_diff = snap_ignored.diff(&snap1);
         let mut expected_added = vec![ds_path.clone(), rule_path.clone()];
         expected_added.sort();
-        assert_eq!(
-            add_diff,
-            FileChangeSet {
-                added: expected_added,
-                ..FileChangeSet::default()
-            }
-        );
+        assert_eq!(add_diff, FileChangeSet { added: expected_added, ..FileChangeSet::default() });
 
         // Unchanged poll tick produces an empty diff.
         let snap1_again = DirSnapshot::capture(&cfg).unwrap();
@@ -292,31 +263,16 @@ mod tests {
         fs::write(&rule_path, b"PARTIAL").unwrap();
         let snap2 = DirSnapshot::capture(&cfg).unwrap();
         assert_ne!(snap2.entries()[&rule_path].content_fnv1a64, prev_hash);
-        assert_eq!(
-            snap2.entries()[&rule_path].len,
-            snap1.entries()[&rule_path].len
-        );
+        assert_eq!(snap2.entries()[&rule_path].len, snap1.entries()[&rule_path].len);
         let mod_diff = snap1.diff(&snap2);
-        assert_eq!(
-            mod_diff,
-            FileChangeSet {
-                modified: vec![rule_path.clone()],
-                ..FileChangeSet::default()
-            }
-        );
+        assert_eq!(mod_diff, FileChangeSet { modified: vec![rule_path.clone()], ..FileChangeSet::default() });
 
         // Deletion must be reported in `removed`.
         fs::remove_file(&ds_path).unwrap();
         let snap3 = DirSnapshot::capture(&cfg).unwrap();
         assert_eq!(snap3.len(), 1);
         let del_diff = snap2.diff(&snap3);
-        assert_eq!(
-            del_diff,
-            FileChangeSet {
-                removed: vec![ds_path],
-                ..FileChangeSet::default()
-            }
-        );
+        assert_eq!(del_diff, FileChangeSet { removed: vec![ds_path], ..FileChangeSet::default() });
     }
 
     #[test]

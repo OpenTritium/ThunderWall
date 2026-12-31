@@ -3,9 +3,9 @@ use std::time::Instant;
 
 use thunderwall_common::IpVersion;
 use thunderwall_wasm::{
-    ABI_VERSION, FlowPluginState, INPUT_HEADER_LEN, OUTPUT_FACTS_LEN, PluginError, PluginFacts,
-    PluginFilter, PluginInputMeta, PluginName, PluginRegistry, PluginStatus, SandboxConfig,
-    WasmFuel, WasmPluginRuntime, decode_output_facts, encode_input_header,
+    ABI_VERSION, FlowPluginState, INPUT_HEADER_LEN, OUTPUT_FACTS_LEN, PluginError, PluginFacts, PluginFilter,
+    PluginInputMeta, PluginName, PluginRegistry, PluginStatus, SandboxConfig, WasmFuel, WasmPluginRuntime,
+    decode_output_facts, encode_input_header,
 };
 
 #[test]
@@ -21,9 +21,7 @@ fn plugin_header_keeps_both_ip_versions_at_the_v1_offset() {
         };
         assert_eq!(
             encode_input_header(&input, 257),
-            [
-                0x34, 0x12, 0xbb, 1, 6, byte, 1, 0, 1, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-            ]
+            [0x34, 0x12, 0xbb, 1, 6, byte, 1, 0, 1, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
     }
 }
@@ -236,35 +234,17 @@ fn build_zerotier_hello(cipher: u8, hops: u8, proto_ver: u8, client_ver: [u8; 3]
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn real_wat_plugins_detect_zerotier_socks5_and_h2c() {
     let rt = WasmPluginRuntime::new(SandboxConfig::default()).expect("runtime");
 
     // 1. ZeroTier HELLO (both default port 9993 and non-standard UDP 41234).
-    let zt_mod = rt
-        .compile_wasm(
-            plugin_name("zerotier_hello"),
-            &compile_wat(ZEROTIER_HELLO_WAT),
-        )
-        .expect("compile zt");
+    let zt_mod = rt.compile_wasm(plugin_name("zerotier_hello"), &compile_wat(ZEROTIER_HELLO_WAT)).expect("compile zt");
     let mut zt = zt_mod
-        .instantiate(
-            &rt,
-            PluginFilter {
-                ip_proto: Some(17),
-                ..PluginFilter::default()
-            },
-        )
+        .instantiate(&rt, PluginFilter { ip_proto: Some(17), ..PluginFilter::default() })
         .expect("instantiate zt");
     let zt_hello = build_zerotier_hello(0, 1, 12, [1, 14, 2]);
     for dst_port in [9993u16, 41234u16] {
-        let meta = PluginInputMeta {
-            src_port: 50001,
-            dst_port,
-            ip_proto: 17,
-
-            ..PluginInputMeta::new(IpVersion::V4)
-        };
+        let meta = PluginInputMeta { src_port: 50001, dst_port, ip_proto: 17, ..PluginInputMeta::new(IpVersion::V4) };
         let (st, facts) = zt.inspect(&meta, &zt_hello).expect("zt inspect");
         assert_eq!(st, PluginStatus::Matched);
         assert!(facts.matched);
@@ -275,77 +255,32 @@ fn real_wat_plugins_detect_zerotier_socks5_and_h2c() {
         assert_eq!(facts.detail(), "hello");
     }
     let zt_enc = build_zerotier_hello(1, 0, 12, [1, 14, 2]);
-    let udp_meta = PluginInputMeta {
-        src_port: 50001,
-        dst_port: 9993,
-        ip_proto: 17,
-
-        ..PluginInputMeta::new(IpVersion::V4)
-    };
-    assert_eq!(
-        zt.inspect(&udp_meta, &zt_enc).unwrap().0,
-        PluginStatus::NotMatched
-    );
-    assert_eq!(
-        zt.inspect(&udp_meta, &[0x42; 64]).unwrap().0,
-        PluginStatus::NotMatched
-    );
+    let udp_meta =
+        PluginInputMeta { src_port: 50001, dst_port: 9993, ip_proto: 17, ..PluginInputMeta::new(IpVersion::V4) };
+    assert_eq!(zt.inspect(&udp_meta, &zt_enc).unwrap().0, PluginStatus::NotMatched);
+    assert_eq!(zt.inspect(&udp_meta, &[0x42; 64]).unwrap().0, PluginStatus::NotMatched);
 
     // 2. SOCKS5 greeting.
-    let socks_mod = rt
-        .compile_wasm(
-            plugin_name("socks5_greeting"),
-            &compile_wat(SOCKS5_GREETING_WAT),
-        )
-        .expect("compile socks5");
+    let socks_mod =
+        rt.compile_wasm(plugin_name("socks5_greeting"), &compile_wat(SOCKS5_GREETING_WAT)).expect("compile socks5");
     let mut socks = socks_mod
-        .instantiate(
-            &rt,
-            PluginFilter {
-                ip_proto: Some(6),
-                ..PluginFilter::default()
-            },
-        )
+        .instantiate(&rt, PluginFilter { ip_proto: Some(6), ..PluginFilter::default() })
         .expect("instantiate socks5");
-    let tcp_meta = PluginInputMeta {
-        src_port: 51000,
-        dst_port: 1080,
-        ip_proto: 6,
-
-        ..PluginInputMeta::new(IpVersion::V4)
-    };
-    let (st, sf) = socks
-        .inspect(&tcp_meta, &[0x05, 0x02, 0x00, 0x02])
-        .expect("socks inspect");
+    let tcp_meta =
+        PluginInputMeta { src_port: 51000, dst_port: 1080, ip_proto: 6, ..PluginInputMeta::new(IpVersion::V4) };
+    let (st, sf) = socks.inspect(&tcp_meta, &[0x05, 0x02, 0x00, 0x02]).expect("socks inspect");
     assert_eq!(st, PluginStatus::Matched);
     assert_eq!(sf.proto_name(), "socks5");
     assert_eq!(sf.detail(), "greeting");
     assert_eq!(sf.tag_id, 5);
     assert_eq!(sf.aux_u32, 2);
-    assert_eq!(
-        socks
-            .inspect(&tcp_meta, b"GET / HTTP/1.1\r\n\r\n")
-            .unwrap()
-            .0,
-        PluginStatus::NotMatched
-    );
-    assert_eq!(
-        socks.inspect(&tcp_meta, &[0x05, 0x02, 0x00]).unwrap().0,
-        PluginStatus::NotMatched
-    );
+    assert_eq!(socks.inspect(&tcp_meta, b"GET / HTTP/1.1\r\n\r\n").unwrap().0, PluginStatus::NotMatched);
+    assert_eq!(socks.inspect(&tcp_meta, &[0x05, 0x02, 0x00]).unwrap().0, PluginStatus::NotMatched);
 
     // 3. Plaintext h2c connection preface.
-    let h2c_mod = rt
-        .compile_wasm(plugin_name("h2c_preface"), &compile_wat(H2C_PREFACE_WAT))
-        .expect("compile h2c");
+    let h2c_mod = rt.compile_wasm(plugin_name("h2c_preface"), &compile_wat(H2C_PREFACE_WAT)).expect("compile h2c");
     let mut h2c = h2c_mod
-        .instantiate(
-            &rt,
-            PluginFilter {
-                ip_proto: Some(6),
-                ..PluginFilter::default()
-            },
-        )
+        .instantiate(&rt, PluginFilter { ip_proto: Some(6), ..PluginFilter::default() })
         .expect("instantiate h2c");
     let mut preface_plus = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
     preface_plus.extend_from_slice(&[0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00]); // empty SETTINGS frame
@@ -354,40 +289,22 @@ fn real_wat_plugins_detect_zerotier_socks5_and_h2c() {
     assert_eq!(hf.proto_name(), "h2c");
     assert_eq!(hf.detail(), "preface");
     assert_eq!(hf.tag_id, 2);
-    assert_eq!(
-        h2c.inspect(&tcp_meta, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
-            .unwrap()
-            .0,
-        PluginStatus::NotMatched
-    );
-    assert_eq!(
-        h2c.inspect(&tcp_meta, b"\x16\x03\x01\x00\x20").unwrap().0,
-        PluginStatus::NotMatched
-    );
+    assert_eq!(h2c.inspect(&tcp_meta, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap().0, PluginStatus::NotMatched);
+    assert_eq!(h2c.inspect(&tcp_meta, b"\x16\x03\x01\x00\x20").unwrap().0, PluginStatus::NotMatched);
 }
 
 #[test]
 fn aot_cwasm_precompile_and_load_roundtrip_works() {
     let rt1 = WasmPluginRuntime::new(SandboxConfig::default()).expect("rt1");
-    let cwasm = rt1
-        .precompile_to_cwasm(&compile_wat(ZEROTIER_HELLO_WAT))
-        .expect("precompile cwasm");
+    let cwasm = rt1.precompile_to_cwasm(&compile_wat(ZEROTIER_HELLO_WAT)).expect("precompile cwasm");
     assert_ne!(cwasm, [] as [u8; 0]);
 
     let rt2 = WasmPluginRuntime::new(SandboxConfig::default()).expect("rt2");
     // SAFETY: `cwasm` was just produced by `rt1` with identical Wasmtime build and config.
     let loaded = unsafe { rt2.load_cwasm(plugin_name("zt_aot"), &cwasm) }.expect("load cwasm");
-    let mut inst = loaded
-        .instantiate(&rt2, PluginFilter::default())
-        .expect("instantiate aot");
-    let meta = PluginInputMeta {
-        ip_proto: 17,
-        dst_port: 41000,
-        ..PluginInputMeta::new(IpVersion::V4)
-    };
-    let (st, facts) = inst
-        .inspect(&meta, &build_zerotier_hello(0, 0, 12, [1, 14, 0]))
-        .expect("aot inspect");
+    let mut inst = loaded.instantiate(&rt2, PluginFilter::default()).expect("instantiate aot");
+    let meta = PluginInputMeta { ip_proto: 17, dst_port: 41000, ..PluginInputMeta::new(IpVersion::V4) };
+    let (st, facts) = inst.inspect(&meta, &build_zerotier_hello(0, 0, 12, [1, 14, 0])).expect("aot inspect");
     assert_eq!(st, PluginStatus::Matched);
     assert_eq!(facts.proto_name(), "zerotier");
     assert_eq!(facts.aux_u32, 0x0001_0e00);
@@ -399,33 +316,16 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
     let rt = WasmPluginRuntime::new(SandboxConfig::default()).expect("rt");
 
     // 1. Fuel exhaustion stops infinite loop deterministically.
-    let spin_mod = rt
-        .compile_wasm(plugin_name("spin"), &compile_wat(INFINITE_LOOP_WAT))
-        .expect("compile spin");
+    let spin_mod = rt.compile_wasm(plugin_name("spin"), &compile_wat(INFINITE_LOOP_WAT)).expect("compile spin");
     let mut spin = spin_mod
-        .instantiate(
-            &rt,
-            PluginFilter {
-                fuel_per_call: fuel(5_000),
-                ..PluginFilter::default()
-            },
-        )
+        .instantiate(&rt, PluginFilter { fuel_per_call: fuel(5_000), ..PluginFilter::default() })
         .expect("instantiate spin");
-    assert_eq!(
-        spin.inspect(&PluginInputMeta::new(IpVersion::V4), b"abc"),
-        Err(PluginError::FuelExhausted)
-    );
+    assert_eq!(spin.inspect(&PluginInputMeta::new(IpVersion::V4), b"abc"), Err(PluginError::FuelExhausted));
 
     // 2. Memory bomb cannot grow beyond StoreLimits (256 KiB).
-    let bomb_mod = rt
-        .compile_wasm(plugin_name("bomb"), &compile_wat(MEMORY_BOMB_WAT))
-        .expect("compile bomb");
-    let mut bomb = bomb_mod
-        .instantiate(&rt, PluginFilter::default())
-        .expect("instantiate bomb");
-    let (st, bf) = bomb
-        .inspect(&PluginInputMeta::new(IpVersion::V4), b"")
-        .expect("bomb returns -1 cleanly");
+    let bomb_mod = rt.compile_wasm(plugin_name("bomb"), &compile_wat(MEMORY_BOMB_WAT)).expect("compile bomb");
+    let mut bomb = bomb_mod.instantiate(&rt, PluginFilter::default()).expect("instantiate bomb");
+    let (st, bf) = bomb.inspect(&PluginInputMeta::new(IpVersion::V4), b"").expect("bomb returns -1 cleanly");
     assert_eq!(st, PluginStatus::Matched);
     assert_eq!(bf.aux_u32, u32::MAX); // i32 -1 from failed memory.grow
 
@@ -449,13 +349,11 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
       (func (export "tw_inspect") (param i32) (result i32) (i32.const 0))
     )"#;
     assert_eq!(
-        rt.compile_wasm(plugin_name("wasi"), &compile_wat(wasi_wat))
-            .unwrap_err(),
+        rt.compile_wasm(plugin_name("wasi"), &compile_wat(wasi_wat)).unwrap_err(),
         PluginError::ImportsNotAllowed { count: 1 }
     );
     assert_eq!(
-        rt.compile_wasm(plugin_name("host"), &compile_wat(host_wat))
-            .unwrap_err(),
+        rt.compile_wasm(plugin_name("host"), &compile_wat(host_wat)).unwrap_err(),
         PluginError::ImportsNotAllowed { count: 1 }
     );
 
@@ -484,9 +382,7 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
       (func (export "tw_inspect") (param i32) (result i32) (i32.const 0))
     )"#;
     assert!(matches!(
-        rt.compile_wasm(plugin_name("oob"), &compile_wat(oob_ptr))
-            .unwrap()
-            .instantiate(&rt, PluginFilter::default()),
+        rt.compile_wasm(plugin_name("oob"), &compile_wat(oob_ptr)).unwrap().instantiate(&rt, PluginFilter::default()),
         Err(PluginError::BoundsError(_))
     ));
 
@@ -518,10 +414,7 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
         .unwrap()
         .instantiate(&rt, PluginFilter::default())
         .unwrap();
-    assert_eq!(
-        bad_st.inspect(&PluginInputMeta::new(IpVersion::V4), b""),
-        Err(PluginError::InvalidStatus(99))
-    );
+    assert_eq!(bad_st.inspect(&PluginInputMeta::new(IpVersion::V4), b""), Err(PluginError::InvalidStatus(99)));
 
     // 5. Output decoding sanitizes non-printable ASCII and oversized lengths.
     let mut raw = [0u8; OUTPUT_FACTS_LEN];
@@ -540,7 +433,6 @@ fn fuel_limit_memory_bomb_imports_and_abi_errors_are_enforced() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
     let rt = WasmPluginRuntime::new(SandboxConfig::default()).expect("rt");
     let mut reg = PluginRegistry::new();
@@ -551,11 +443,7 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
             .unwrap()
             .instantiate(
                 &rt,
-                PluginFilter {
-                    ip_proto: Some(17),
-                    fuel_per_call: fuel(2_000),
-                    ..PluginFilter::default()
-                },
+                PluginFilter { ip_proto: Some(17), fuel_per_call: fuel(2_000), ..PluginFilter::default() },
             )
             .unwrap(),
     )
@@ -564,13 +452,7 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
     reg.register(
         rt.compile_wasm(plugin_name("zt"), &compile_wat(ZEROTIER_HELLO_WAT))
             .unwrap()
-            .instantiate(
-                &rt,
-                PluginFilter {
-                    ip_proto: Some(17),
-                    ..PluginFilter::default()
-                },
-            )
+            .instantiate(&rt, PluginFilter { ip_proto: Some(17), ..PluginFilter::default() })
             .unwrap(),
     )
     .unwrap();
@@ -578,44 +460,25 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
     reg.register(
         rt.compile_wasm(plugin_name("socks5"), &compile_wat(SOCKS5_GREETING_WAT))
             .unwrap()
-            .instantiate(
-                &rt,
-                PluginFilter {
-                    ip_proto: Some(6),
-                    prefix: vec![0x05],
-                    ..PluginFilter::default()
-                },
-            )
+            .instantiate(&rt, PluginFilter { ip_proto: Some(6), prefix: vec![0x05], ..PluginFilter::default() })
             .unwrap(),
     )
     .unwrap();
     // Slot 3: NeedMore on call 0, Matched on call 1.
     reg.register(
-        rt.compile_wasm(
-            plugin_name("two_step"),
-            &compile_wat(NEED_MORE_THEN_MATCH_WAT),
-        )
-        .unwrap()
-        .instantiate(
-            &rt,
-            PluginFilter {
-                ip_proto: Some(6),
-                ports: vec![7777],
-                max_calls_per_flow: 2,
-                ..PluginFilter::default()
-            },
-        )
-        .unwrap(),
+        rt.compile_wasm(plugin_name("two_step"), &compile_wat(NEED_MORE_THEN_MATCH_WAT))
+            .unwrap()
+            .instantiate(
+                &rt,
+                PluginFilter { ip_proto: Some(6), ports: vec![7777], max_calls_per_flow: 2, ..PluginFilter::default() },
+            )
+            .unwrap(),
     )
     .unwrap();
 
     // UDP flow: spin fails & gets marked finished, zt matches & sets done=1.
     let mut udp_state = FlowPluginState::default();
-    let udp_meta = PluginInputMeta {
-        ip_proto: 17,
-        dst_port: 9993,
-        ..PluginInputMeta::new(IpVersion::V4)
-    };
+    let udp_meta = PluginInputMeta { ip_proto: 17, dst_port: 9993, ..PluginInputMeta::new(IpVersion::V4) };
     let zt_pkt = build_zerotier_hello(0, 0, 12, [1, 14, 2]);
     let m1 = reg.inspect_flow(&mut udp_state, &udp_meta, &zt_pkt);
     assert_eq!(m1.len(), 1);
@@ -624,24 +487,14 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
     assert_eq!(udp_state.call_counts[1], 1);
     assert_eq!(udp_state.finished_mask & 0b0011, 0b0011);
     // Second packet on same flow skips both finished plugins (zero extra calls).
-    assert_eq!(
-        reg.inspect_flow(&mut udp_state, &udp_meta, &zt_pkt),
-        [] as [thunderwall_wasm::PluginMatch; 0]
-    );
+    assert_eq!(reg.inspect_flow(&mut udp_state, &udp_meta, &zt_pkt), [] as [thunderwall_wasm::PluginMatch; 0]);
     assert_eq!(udp_state.call_counts[0], 1);
     assert_eq!(udp_state.call_counts[1], 1);
 
     // TCP flow on port 7777: socks5 prefix misses (0 calls), two_step returns NeedMore then Match.
     let mut tcp_state = FlowPluginState::default();
-    let tcp_meta = PluginInputMeta {
-        ip_proto: 6,
-        dst_port: 7777,
-        ..PluginInputMeta::new(IpVersion::V4)
-    };
-    assert_eq!(
-        reg.inspect_flow(&mut tcp_state, &tcp_meta, b"abcd"),
-        [] as [thunderwall_wasm::PluginMatch; 0]
-    );
+    let tcp_meta = PluginInputMeta { ip_proto: 6, dst_port: 7777, ..PluginInputMeta::new(IpVersion::V4) };
+    assert_eq!(reg.inspect_flow(&mut tcp_state, &tcp_meta, b"abcd"), [] as [thunderwall_wasm::PluginMatch; 0]);
     assert_eq!(tcp_state.call_counts[2], 0);
     assert_eq!(tcp_state.call_counts[3], 1);
     let m2 = reg.inspect_flow(&mut tcp_state, &tcp_meta, b"efgh");
@@ -657,10 +510,7 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
         .instantiate(&rt, PluginFilter::default())
         .unwrap();
     let mut socks_inst = rt
-        .compile_wasm(
-            plugin_name("socks_bench"),
-            &compile_wat(SOCKS5_GREETING_WAT),
-        )
+        .compile_wasm(plugin_name("socks_bench"), &compile_wat(SOCKS5_GREETING_WAT))
         .unwrap()
         .instantiate(&rt, PluginFilter::default())
         .unwrap();
@@ -672,26 +522,13 @@ fn registry_prefilter_done_need_more_isolation_and_warm_latency() {
 
     let socks_pkt = [0x05u8, 0x02, 0x00, 0x02];
     let h2c_pkt = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    let tcp_bench_meta = PluginInputMeta {
-        ip_proto: 6,
-        dst_port: 8080,
-        ..PluginInputMeta::new(IpVersion::V4)
-    };
+    let tcp_bench_meta = PluginInputMeta { ip_proto: 6, dst_port: 8080, ..PluginInputMeta::new(IpVersion::V4) };
 
     // Warmup
     for _ in 0..100 {
-        assert_eq!(
-            zt_inst.inspect(&udp_meta, &zt_pkt).unwrap().0,
-            PluginStatus::Matched
-        );
-        assert_eq!(
-            socks_inst.inspect(&tcp_bench_meta, &socks_pkt).unwrap().0,
-            PluginStatus::Matched
-        );
-        assert_eq!(
-            h2c_inst.inspect(&tcp_bench_meta, h2c_pkt).unwrap().0,
-            PluginStatus::Matched
-        );
+        assert_eq!(zt_inst.inspect(&udp_meta, &zt_pkt).unwrap().0, PluginStatus::Matched);
+        assert_eq!(socks_inst.inspect(&tcp_bench_meta, &socks_pkt).unwrap().0, PluginStatus::Matched);
+        assert_eq!(h2c_inst.inspect(&tcp_bench_meta, h2c_pkt).unwrap().0, PluginStatus::Matched);
     }
 
     let iters = 10_000usize;
@@ -765,14 +602,7 @@ fn eth_ipv4_udp_frame(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, payload: &
     f
 }
 
-fn eth_ipv4_tcp_frame(
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
-    sp: u16,
-    dp: u16,
-    seq: u32,
-    payload: &[u8],
-) -> Vec<u8> {
+fn eth_ipv4_tcp_frame(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
     let tcp_len = 20 + payload.len();
     let ip_len = 20 + tcp_len;
     let mut f = Vec::new();
@@ -822,39 +652,21 @@ fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
     reg.register(
         rt.compile_wasm(plugin_name("zerotier"), &compile_wat(ZEROTIER_HELLO_WAT))
             .unwrap()
-            .instantiate(
-                &rt,
-                PluginFilter {
-                    ip_proto: Some(17),
-                    ..PluginFilter::default()
-                },
-            )
+            .instantiate(&rt, PluginFilter { ip_proto: Some(17), ..PluginFilter::default() })
             .unwrap(),
     )
     .unwrap();
     reg.register(
         rt.compile_wasm(plugin_name("socks5"), &compile_wat(SOCKS5_GREETING_WAT))
             .unwrap()
-            .instantiate(
-                &rt,
-                PluginFilter {
-                    ip_proto: Some(6),
-                    ..PluginFilter::default()
-                },
-            )
+            .instantiate(&rt, PluginFilter { ip_proto: Some(6), ..PluginFilter::default() })
             .unwrap(),
     )
     .unwrap();
     reg.register(
         rt.compile_wasm(plugin_name("h2c"), &compile_wat(H2C_PREFACE_WAT))
             .unwrap()
-            .instantiate(
-                &rt,
-                PluginFilter {
-                    ip_proto: Some(6),
-                    ..PluginFilter::default()
-                },
-            )
+            .instantiate(&rt, PluginFilter { ip_proto: Some(6), ..PluginFilter::default() })
             .unwrap(),
     )
     .unwrap();
@@ -903,10 +715,7 @@ fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
     let policy = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
     let cfg = PipelineConfig::default();
     let mut pipeline = InspectionPipeline::new(policy, &cfg);
-    pipeline.set_plugin_dispatcher(Some(Box::new(WasmPluginDispatcher::new(
-        reg,
-        cfg.flow_capacity,
-    ))));
+    pipeline.set_plugin_dispatcher(Some(Box::new(WasmPluginDispatcher::new(reg, cfg.flow_capacity))));
     let mut rep = PipelineReport::default();
 
     let c = Ipv4Addr::new(10, 200, 0, 10);
@@ -914,46 +723,25 @@ fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
 
     // ZeroTier HELLO on non-standard port 41234 drops + offloads; encrypted data forwards.
     let zt_out = pipeline.inspect_frame(
-        &eth_ipv4_udp_frame(
-            c,
-            s,
-            50001,
-            41234,
-            &build_zerotier_hello(0, 1, 12, [1, 14, 2]),
-        ),
+        &eth_ipv4_udp_frame(c, s, 50001, 41234, &build_zerotier_hello(0, 1, 12, [1, 14, 2])),
         100,
         &mut rep,
     );
     assert_eq!(zt_out.verdict(), PacketVerdict::Drop);
-    assert_eq!(
-        zt_out.offload().expect("zt offload").decision().action,
-        RuleAction::Drop
-    );
+    assert_eq!(zt_out.offload().expect("zt offload").decision().action, RuleAction::Drop);
 
     let zt_enc_out = pipeline.inspect_frame(
-        &eth_ipv4_udp_frame(
-            c,
-            s,
-            50002,
-            41234,
-            &build_zerotier_hello(1, 0, 12, [1, 14, 2]),
-        ),
+        &eth_ipv4_udp_frame(c, s, 50002, 41234, &build_zerotier_hello(1, 0, 12, [1, 14, 2])),
         100,
         &mut rep,
     );
     assert_eq!(zt_enc_out.verdict(), PacketVerdict::Forward);
 
     // SOCKS5 greeting drops + offloads; HTTP/1.1 forwards.
-    let s5_out = pipeline.inspect_frame(
-        &eth_ipv4_tcp_frame(c, s, 51001, 1080, 1, &[0x05, 0x02, 0x00, 0x02]),
-        100,
-        &mut rep,
-    );
+    let s5_out =
+        pipeline.inspect_frame(&eth_ipv4_tcp_frame(c, s, 51001, 1080, 1, &[0x05, 0x02, 0x00, 0x02]), 100, &mut rep);
     assert_eq!(s5_out.verdict(), PacketVerdict::Drop);
-    assert_eq!(
-        s5_out.offload().expect("s5 offload").decision().action,
-        RuleAction::Drop
-    );
+    assert_eq!(s5_out.offload().expect("s5 offload").decision().action, RuleAction::Drop);
 
     let http_out = pipeline.inspect_frame(
         &eth_ipv4_tcp_frame(c, s, 51002, 1080, 1, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"),
@@ -969,10 +757,7 @@ fn end_to_end_pipeline_drops_zerotier_socks5_and_h2c_via_wasm_plugins() {
         &mut rep,
     );
     assert_eq!(h2c_out.verdict(), PacketVerdict::Drop);
-    assert_eq!(
-        h2c_out.offload().expect("h2c offload").decision().action,
-        RuleAction::Drop
-    );
+    assert_eq!(h2c_out.offload().expect("h2c offload").decision().action, RuleAction::Drop);
 
     let tls_out = pipeline.inspect_frame(
         &eth_ipv4_tcp_frame(c, s, 52002, 8080, 1, b"\x16\x03\x01\x00\x20hello_tls"),

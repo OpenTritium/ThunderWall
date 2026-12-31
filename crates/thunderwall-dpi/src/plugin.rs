@@ -22,14 +22,7 @@ pub struct AppPluginInput {
 impl AppPluginInput {
     /// Empty metadata for a packet with a known address family.
     pub const fn new(ip_version: IpVersion) -> Self {
-        Self {
-            src_port: 0,
-            dst_port: 0,
-            ip_proto: 0,
-            ip_version,
-            is_reverse: false,
-            call_index: 0,
-        }
+        Self { src_port: 0, dst_port: 0, ip_proto: 0, ip_version, is_reverse: false, call_index: 0 }
     }
 }
 
@@ -75,10 +68,7 @@ impl AppPluginFacts {
 pub trait AppPluginDispatcher: fmt::Debug {
     /// Inspects one packet or contiguous TCP prefix for optional plugin facts.
     fn inspect_packet(
-        &mut self,
-        flow_slot: Option<usize>,
-        input: &AppPluginInput,
-        payload: &[u8],
+        &mut self, flow_slot: Option<usize>, input: &AppPluginInput, payload: &[u8],
     ) -> (AppPluginStatus, AppPluginFacts);
 
     /// Clears per-flow plugin state when a `FlowSlab` slot is evicted or explicitly reset.
@@ -101,10 +91,7 @@ mod tests {
             tag_id: 7,
             aux_u32: 99,
             proto_name: InlineStr::try_from_printable_ascii(b"zerotier").expect("valid proto"),
-            detail: InlineStr::from_printable_ascii_clamped(
-                b"01234567890123456789012345678901234",
-                99,
-            ),
+            detail: InlineStr::from_printable_ascii_clamped(b"01234567890123456789012345678901234", 99),
         };
         assert_eq!(populated.proto_name(), "zerotier");
         assert_eq!(populated.detail().len(), AppPluginFacts::MAX_DETAIL_LEN);

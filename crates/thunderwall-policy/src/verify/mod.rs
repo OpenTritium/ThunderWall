@@ -23,8 +23,8 @@ use crate::compiler::{PolicySnapshot, WILDCARD_RULE_WARN_THRESHOLD};
 
 use expr_eq::{ExprScratch, is_const_false};
 use space::{
-    CoverOutcome, IpSpaceAddr, RuleSpace, check_covered, cidrs_to_ranges, ports_to_ranges,
-    protos_to_mask, verify_invariant_space,
+    CoverOutcome, IpSpaceAddr, RuleSpace, check_covered, cidrs_to_ranges, ports_to_ranges, protos_to_mask,
+    verify_invariant_space,
 };
 
 /// Upper bound on atomic header-space cells evaluated per rule or invariant check.
@@ -64,25 +64,15 @@ impl PolicyAnalysis {
         let mut warnings = Vec::new();
         let wildcards = self.wildcard_l3_l4_rules;
         if wildcards > WILDCARD_RULE_WARN_THRESHOLD {
-            warnings.push(format!(
-                "WARN POLICY_WILDCARD count={wildcards} threshold={WILDCARD_RULE_WARN_THRESHOLD}"
-            ));
+            warnings.push(format!("WARN POLICY_WILDCARD count={wildcards} threshold={WILDCARD_RULE_WARN_THRESHOLD}"));
         }
         if self.truncated {
             warnings.push("WARN POLICY_ANALYSIS_TRUNCATED verification budget exceeded".to_owned());
         }
         let shadowed = &self.shadowed;
         if !shadowed.is_empty() {
-            let ids: Vec<&str> = shadowed
-                .iter()
-                .take(8)
-                .map(|item| item.rule_id.as_str())
-                .collect();
-            warnings.push(format!(
-                "WARN POLICY_SHADOWED count={} rules={}",
-                shadowed.len(),
-                ids.join(",")
-            ));
+            let ids: Vec<&str> = shadowed.iter().take(8).map(|item| item.rule_id.as_str()).collect();
+            warnings.push(format!("WARN POLICY_SHADOWED count={} rules={}", shadowed.len(), ids.join(",")));
         }
         warnings
     }
@@ -122,11 +112,7 @@ pub struct PolicyCounterexample {
 impl fmt::Display for PolicyCounterexample {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let rule = self.matched_rule_id.as_deref().unwrap_or("<default>");
-        let qual = if self.conditional {
-            "conditional"
-        } else {
-            "unconditional"
-        };
+        let qual = if self.conditional { "conditional" } else { "unconditional" };
         write!(
             f,
             "v{} {} -> {} proto={} dport={} matched={rule} ({qual})",
@@ -158,10 +144,8 @@ impl PolicySnapshot {
 
     /// Runs full static analysis (unreachable/shadowed rules plus wildcard count) on this snapshot.
     pub fn analyze(&self) -> PolicyAnalysis {
-        let spaces_v4: Vec<Option<RuleSpace<u32>>> =
-            self.rules().iter().map(RuleSpace::from_rule).collect();
-        let spaces_v6: Vec<Option<RuleSpace<u128>>> =
-            self.rules().iter().map(RuleSpace::from_rule).collect();
+        let spaces_v4: Vec<Option<RuleSpace<u32>>> = self.rules().iter().map(RuleSpace::from_rule).collect();
+        let spaces_v6: Vec<Option<RuleSpace<u128>>> = self.rules().iter().map(RuleSpace::from_rule).collect();
 
         let mut shadowed = Vec::new();
         let mut scratch = ExprScratch::default();
@@ -218,10 +202,7 @@ impl PolicySnapshot {
                 continue;
             }
             if !reachable {
-                let ids = blockers
-                    .into_iter()
-                    .map(|bi| self.rules()[bi].id.clone())
-                    .collect();
+                let ids = blockers.into_iter().map(|bi| self.rules()[bi].id.clone()).collect();
                 shadowed.push(ShadowedRule {
                     rule_index: rule.index,
                     rule_id: rule.id.clone(),
@@ -231,21 +212,13 @@ impl PolicySnapshot {
             }
         }
 
-        PolicyAnalysis {
-            shadowed,
-            wildcard_l3_l4_rules: self.wildcard_l3_l4_rule_count(),
-            truncated,
-        }
+        PolicyAnalysis { shadowed, wildcard_l3_l4_rules: self.wildcard_l3_l4_rule_count(), truncated }
     }
 
     // Keep candidate order identical across both address families. Reject disjoint
     // protocols and ports before comparing CEL, then check address ranges.
     fn earlier_blockers<'a, A: IpSpaceAddr>(
-        &self,
-        idx: usize,
-        target: &RuleSpace<A>,
-        spaces: &'a [Option<RuleSpace<A>>],
-        scratch: &mut ExprScratch,
+        &self, idx: usize, target: &RuleSpace<A>, spaces: &'a [Option<RuleSpace<A>>], scratch: &mut ExprScratch,
     ) -> Vec<&'a RuleSpace<A>> {
         let rule = &self.rules()[idx];
         self.rules()[..idx]
@@ -278,9 +251,7 @@ impl PolicySnapshot {
     }
 
     fn verify_invariant_family<A: IpSpaceAddr>(
-        &self,
-        inv: &PolicyInvariant,
-        cells_checked: &mut usize,
+        &self, inv: &PolicyInvariant, cells_checked: &mut usize,
     ) -> InvariantResult {
         let src = cidrs_to_ranges::<A>(&inv.src_cidrs);
         let dst = cidrs_to_ranges::<A>(&inv.dst_cidrs);

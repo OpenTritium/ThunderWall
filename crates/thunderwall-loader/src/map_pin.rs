@@ -34,16 +34,13 @@ pub fn maps_pin_dir(pin_dir: &Path) -> PathBuf {
 /// Returns an error if `<pin_dir>/maps` cannot be created or if `aya` fails to create, reuse,
 /// validate, or pin any map or load the eBPF object.
 pub fn load_ebpf_with_pinned_maps(
-    obj_bytes: &[u8],
-    pin_dir: &Path,
+    obj_bytes: &[u8], pin_dir: &Path,
 ) -> Result<(Ebpf, MapPinStats), Box<dyn std::error::Error>> {
     let maps_dir = maps_pin_dir(pin_dir);
     std::fs::create_dir_all(&maps_dir)?;
 
-    let pin_paths: Vec<(&'static str, PathBuf)> = PinnedMap::ALL
-        .iter()
-        .map(|map| (map.name(), maps_dir.join(map.name())))
-        .collect();
+    let pin_paths: Vec<(&'static str, PathBuf)> =
+        PinnedMap::ALL.iter().map(|map| (map.name(), maps_dir.join(map.name()))).collect();
     let reused = pin_paths.iter().filter(|(_, path)| path.exists()).count();
     let created = PinnedMap::ALL.len() - reused;
 
@@ -52,14 +49,7 @@ pub fn load_ebpf_with_pinned_maps(
         loader.map_pin_path(name, path.as_path());
     }
     let bpf = loader.load(obj_bytes)?;
-    Ok((
-        bpf,
-        MapPinStats {
-            pinned: PinnedMap::ALL.len(),
-            reused,
-            created,
-        },
-    ))
+    Ok((bpf, MapPinStats { pinned: PinnedMap::ALL.len(), reused, created }))
 }
 
 /// Looks up a required read-only eBPF map by ELF name or returns an actionable error.
@@ -67,8 +57,7 @@ pub fn load_ebpf_with_pinned_maps(
 /// # Errors
 /// Returns an error if `map` is absent from the loaded eBPF object.
 pub fn required_map(bpf: &Ebpf, map: PinnedMap) -> Result<&aya::maps::Map, String> {
-    bpf.map(map.name())
-        .ok_or_else(|| format!("missing required eBPF map '{map}'"))
+    bpf.map(map.name()).ok_or_else(|| format!("missing required eBPF map '{map}'"))
 }
 
 /// Looks up a required mutable eBPF map by ELF name or returns an actionable error.
@@ -76,8 +65,7 @@ pub fn required_map(bpf: &Ebpf, map: PinnedMap) -> Result<&aya::maps::Map, Strin
 /// # Errors
 /// Returns an error if `map` is absent from the loaded eBPF object.
 pub fn required_map_mut(bpf: &mut Ebpf, map: PinnedMap) -> Result<&mut aya::maps::Map, String> {
-    bpf.map_mut(map.name())
-        .ok_or_else(|| format!("missing required eBPF map '{map}'"))
+    bpf.map_mut(map.name()).ok_or_else(|| format!("missing required eBPF map '{map}'"))
 }
 
 /// Takes ownership of a required eBPF map by ELF name or returns an actionable error.
@@ -88,8 +76,7 @@ pub fn required_map_mut(bpf: &mut Ebpf, map: PinnedMap) -> Result<&mut aya::maps
 /// # Errors
 /// Returns an error if `map` is absent from the loaded eBPF object.
 pub fn take_required_map(bpf: &mut Ebpf, map: PinnedMap) -> Result<aya::maps::Map, String> {
-    bpf.take_map(map.name())
-        .ok_or_else(|| format!("missing required eBPF map '{map}'"))
+    bpf.take_map(map.name()).ok_or_else(|| format!("missing required eBPF map '{map}'"))
 }
 
 /// Removes all registered pinned map files under `<pin_dir>/maps`, ignoring missing files/directory.
@@ -115,28 +102,17 @@ pub fn unpin_all_maps(pin_dir: &Path) -> usize {
 /// drives `override_active_mask`, `ConfigFlags::IP_TAG_ACTIVE`, `ConfigFlags::STAGE0_BYPASS_ACTIVE`,
 /// and preserves `ConfigFlags::RATE_LIMIT_ACTIVE` across hot restarts.
 pub fn merge_global_cfg(
-    existing: Option<PodGlobalCfg>,
-    cli: PodGlobalCfg,
-    rehydrated_override_mask: OverrideMask,
-    has_ip_tag: bool,
-    has_bypass_cidr: bool,
-    has_bypass_flow: bool,
+    existing: Option<PodGlobalCfg>, cli: PodGlobalCfg, rehydrated_override_mask: OverrideMask, has_ip_tag: bool,
+    has_bypass_cidr: bool, has_bypass_flow: bool,
 ) -> PodGlobalCfg {
     let mut flags = cli.flags;
     flags.set(ConfigFlags::IP_TAG_ACTIVE, has_ip_tag);
-    flags.set(
-        ConfigFlags::STAGE0_BYPASS_ACTIVE,
-        has_bypass_cidr || has_bypass_flow,
-    );
+    flags.set(ConfigFlags::STAGE0_BYPASS_ACTIVE, has_bypass_cidr || has_bypass_flow);
     flags.set(
         ConfigFlags::RATE_LIMIT_ACTIVE,
         existing.is_some_and(|prev| prev.flags.intersects(ConfigFlags::RATE_LIMIT_ACTIVE)),
     );
-    PodGlobalCfg(GlobalCfg {
-        override_active_mask: rehydrated_override_mask,
-        flags,
-        ..cli.0
-    })
+    PodGlobalCfg(GlobalCfg { override_active_mask: rehydrated_override_mask, flags, ..cli.0 })
 }
 
 #[cfg(test)]
@@ -149,14 +125,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "thunderwall-map-pin-{label}-{}-{nanos}",
-            std::process::id()
-        ));
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let dir = std::env::temp_dir().join(format!("thunderwall-map-pin-{label}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -173,12 +143,7 @@ mod tests {
         let actual: BTreeSet<_> = object
             .maps
             .iter()
-            .filter(|(_, map)| {
-                matches!(
-                    map.section_kind(),
-                    EbpfSectionKind::Maps | EbpfSectionKind::BtfMaps
-                )
-            })
+            .filter(|(_, map)| matches!(map.section_kind(), EbpfSectionKind::Maps | EbpfSectionKind::BtfMaps))
             .map(|(name, _)| name.as_str())
             .collect();
         let expected: BTreeSet<_> = PinnedMap::ALL.iter().map(|map| map.name()).collect();
@@ -225,10 +190,7 @@ mod tests {
             false,
             true,
         );
-        assert_eq!(
-            hot.override_active_mask,
-            OverrideMap::Ipv4.mask() | OverrideMap::Cidr.mask()
-        );
+        assert_eq!(hot.override_active_mask, OverrideMap::Ipv4.mask() | OverrideMap::Cidr.mask());
         assert_eq!(hot.default_fail_mode, 2);
         assert_eq!(hot.ifindex_a, 11);
         assert_eq!(hot.ifindex_b, 12);
@@ -242,19 +204,9 @@ mod tests {
         );
 
         // Clearing active maps clears tag/bypass bits while still preserving rate-limit.
-        let cleared = merge_global_cfg(
-            Some(existing),
-            cli,
-            OverrideMask::EMPTY,
-            false,
-            false,
-            false,
-        );
+        let cleared = merge_global_cfg(Some(existing), cli, OverrideMask::EMPTY, false, false, false);
         assert_eq!(cleared.override_active_mask, OverrideMask::EMPTY);
-        assert_eq!(
-            cleared.flags,
-            ConfigFlags::ALLOW_STP_A | ConfigFlags::RATE_LIMIT_ACTIVE
-        );
+        assert_eq!(cleared.flags, ConfigFlags::ALLOW_STP_A | ConfigFlags::RATE_LIMIT_ACTIVE);
     }
 
     #[test]

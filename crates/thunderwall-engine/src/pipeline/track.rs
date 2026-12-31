@@ -12,16 +12,13 @@ use thunderwall_io::parse::{L4Header, ParsedIp};
 use thunderwall_policy::{RuleAction, RuleMode};
 
 use super::InspectionPipeline;
-use super::eval::{
-    EvalCtx, EvalInput, evaluate_packet, expected_ack_for, peer_confirms_allow,
-    record_flow_decision,
-};
+use super::eval::{EvalCtx, EvalInput, evaluate_packet, expected_ack_for, peer_confirms_allow, record_flow_decision};
 use super::fact_view::DnsView;
 use super::pending_dns::PendingDnsKey;
 use super::quic::{UdpQuicCtx, peer_confirms_quic_allow};
 use super::types::{
-    DecisionFlags, EvalResult, FlowDecision, FlowFlags, FlowOffload, PacketOutcome, PendingAllow,
-    PendingTcpAllow, PipelineReport, server_endpoint_from_meta,
+    DecisionFlags, EvalResult, FlowDecision, FlowFlags, FlowOffload, PacketOutcome, PendingAllow, PendingTcpAllow,
+    PipelineReport, server_endpoint_from_meta,
 };
 
 enum Stage2Acquire {
@@ -30,22 +27,11 @@ enum Stage2Acquire {
 }
 
 pub fn track_other(
-    pipeline: &mut InspectionPipeline,
-    pkt: &ParsedIp<'_>,
-    meta: &PacketMeta,
-    now_sec: MonotonicSec,
+    pipeline: &mut InspectionPipeline, pkt: &ParsedIp<'_>, meta: &PacketMeta, now_sec: MonotonicSec,
     report: &mut PipelineReport,
 ) -> PacketOutcome {
     let mut ctx = eval_ctx!(pipeline, now_sec);
-    let decision = match evaluate_packet(
-        &mut ctx,
-        pkt,
-        meta,
-        EvalInput::OtherL3 {
-            payload: pkt.l4_payload,
-        },
-        report,
-    ) {
+    let decision = match evaluate_packet(&mut ctx, pkt, meta, EvalInput::OtherL3 { payload: pkt.l4_payload }, report) {
         EvalResult::Decided { decision, .. } => Some(decision),
         EvalResult::Pending { .. } => None,
     };
@@ -53,12 +39,8 @@ pub fn track_other(
 }
 
 pub fn track_udp(
-    pipeline: &mut InspectionPipeline,
-    pkt: &ParsedIp<'_>,
-    meta: &PacketMeta,
-    cur_tunnel_hash: u64,
-    now_sec: MonotonicSec,
-    report: &mut PipelineReport,
+    pipeline: &mut InspectionPipeline, pkt: &ParsedIp<'_>, meta: &PacketMeta, cur_tunnel_hash: u64,
+    now_sec: MonotonicSec, report: &mut PipelineReport,
 ) -> PacketOutcome {
     if pkt.dst_port() == 53 || pkt.src_port() == 53 {
         let decision = pipeline.process_udp_dns(pkt, meta, now_sec, report);
@@ -67,11 +49,7 @@ pub fn track_udp(
 
     let short_hdr = is_quic_short_header(pkt.l4_payload);
     let migrated_entry = if short_hdr && pkt.tunnel.is_none() {
-        pipeline.store.quic_cids.lookup_short_header(
-            server_endpoint_from_meta(meta),
-            pkt.l4_payload,
-            now_sec,
-        )
+        pipeline.store.quic_cids.lookup_short_header(server_endpoint_from_meta(meta), pkt.l4_payload, now_sec)
     } else {
         None
     };
@@ -104,31 +82,15 @@ pub fn track_udp(
     outcome
 }
 
-#[expect(clippy::too_many_lines)]
 pub fn track_tcp(
-    pipeline: &mut InspectionPipeline,
-    pkt: &ParsedIp<'_>,
-    meta: &PacketMeta,
-    cur_tunnel_hash: u64,
-    now_sec: MonotonicSec,
-    report: &mut PipelineReport,
+    pipeline: &mut InspectionPipeline, pkt: &ParsedIp<'_>, meta: &PacketMeta, cur_tunnel_hash: u64,
+    now_sec: MonotonicSec, report: &mut PipelineReport,
 ) -> PacketOutcome {
-    let L4Header::Tcp {
-        flags: tcp_flags,
-        window: tcp_window,
-        options: tcp_options,
-        seq: tcp_seq,
-        ..
-    } = pkt.l4
-    else {
+    let L4Header::Tcp { flags: tcp_flags, window: tcp_window, options: tcp_options, seq: tcp_seq, .. } = pkt.l4 else {
         return PacketOutcome::Forward;
     };
     let is_pure_syn = tcp_flags.is_syn() && !tcp_flags.is_ack() && !tcp_flags.is_rst();
-    let wants_ja4t = pipeline
-        .snapshot
-        .policy
-        .all_needed_facts()
-        .intersects(FactMask::JA4T);
+    let wants_ja4t = pipeline.snapshot.policy.all_needed_facts().intersects(FactMask::JA4T);
 
     // Existing decisions (including peer confirmations) were handled by
     // reuse_decision. Never allocate for an empty segment unless JA4T needs a SYN.
@@ -179,14 +141,7 @@ pub fn track_tcp(
         return PacketOutcome::Forward;
     }
 
-    let stage2_idx = match pipeline.ensure_tcp_stage2_slot(
-        flow_idx,
-        existing_stage2_idx,
-        pkt,
-        meta,
-        now_sec,
-        report,
-    ) {
+    let stage2_idx = match pipeline.ensure_tcp_stage2_slot(flow_idx, existing_stage2_idx, pkt, meta, now_sec, report) {
         Stage2Acquire::Ready(idx) => idx,
         Stage2Acquire::Exhausted(decision) => {
             return PacketOutcome::tracked(decision);
@@ -208,17 +163,10 @@ pub fn track_tcp(
                 pool_failed = true;
             }
         }
-        pipeline
-            .store
-            .reasm
-            .copy_contiguous(stream, &mut pipeline.scratch)
+        pipeline.store.reasm.copy_contiguous(stream, &mut pipeline.scratch)
     };
 
-    let eval_payload = if pool_failed && copied == 0 {
-        pkt.l4_payload
-    } else {
-        &pipeline.scratch[..copied]
-    };
+    let eval_payload = if pool_failed && copied == 0 { pkt.l4_payload } else { &pipeline.scratch[..copied] };
 
     let mut ctx = eval_ctx!(pipeline, now_sec);
     let outcome = evaluate_packet(
@@ -246,27 +194,16 @@ pub fn track_tcp(
 
 impl InspectionPipeline {
     fn process_udp_dns(
-        &mut self,
-        pkt: &ParsedIp<'_>,
-        meta: &PacketMeta,
-        now_sec: MonotonicSec,
-        report: &mut PipelineReport,
+        &mut self, pkt: &ParsedIp<'_>, meta: &PacketMeta, now_sec: MonotonicSec, report: &mut PipelineReport,
     ) -> Option<FlowDecision> {
         let dns_view = DnsView::from_parsed(parse_dns(pkt.l4_payload));
         if let Some(dns) = dns_view.as_valid() {
             if dns.is_response() {
                 self.record_dns_response(meta, dns, now_sec, report);
             } else {
-                let key = PendingDnsKey {
-                    client_ip: meta.ips.src(),
-                    src_port: meta.src_port,
-                    txid: dns.txid,
-                };
+                let key = PendingDnsKey { client_ip: meta.ips.src(), src_port: meta.src_port, txid: dns.txid };
                 let qname_hash = DomainHash::from_domain(dns.qname());
-                if self
-                    .pending_dns
-                    .insert(key, qname_hash, now_sec.saturating_add(10), now_sec)
-                {
+                if self.pending_dns.insert(key, qname_hash, now_sec.saturating_add(10), now_sec) {
                     report.pending_dns_evictions += 1;
                 }
             }
@@ -276,10 +213,7 @@ impl InspectionPipeline {
             &mut ctx,
             pkt,
             meta,
-            EvalInput::UdpDns {
-                payload: pkt.l4_payload,
-                dns: &dns_view,
-            },
+            EvalInput::UdpDns { payload: pkt.l4_payload, dns: &dns_view },
             report,
         ) {
             EvalResult::Decided { decision, .. } => Some(decision),
@@ -288,22 +222,12 @@ impl InspectionPipeline {
     }
 
     fn record_dns_response(
-        &mut self,
-        meta: &PacketMeta,
-        dns: &DnsFacts,
-        now_sec: MonotonicSec,
-        report: &mut PipelineReport,
+        &mut self, meta: &PacketMeta, dns: &DnsFacts, now_sec: MonotonicSec, report: &mut PipelineReport,
     ) {
-        if !self.trusted_dns_servers.is_empty()
-            && !self.trusted_dns_servers.contains(&meta.ips.src())
-        {
+        if !self.trusted_dns_servers.is_empty() && !self.trusted_dns_servers.contains(&meta.ips.src()) {
             return;
         }
-        let key = PendingDnsKey {
-            client_ip: meta.ips.dst(),
-            src_port: meta.dst_port,
-            txid: dns.txid,
-        };
+        let key = PendingDnsKey { client_ip: meta.ips.dst(), src_port: meta.dst_port, txid: dns.txid };
         let Some(pending) = self.pending_dns.remove(&key) else {
             return;
         };
@@ -331,37 +255,20 @@ impl InspectionPipeline {
         }
     }
 
-    fn apply_tcp_decision(
-        &mut self,
-        flow_idx: FlowIdx,
-        pkt: &ParsedIp<'_>,
-        decision: &FlowDecision,
-    ) {
+    fn apply_tcp_decision(&mut self, flow_idx: FlowIdx, pkt: &ParsedIp<'_>, decision: &FlowDecision) {
         self.store.finish_reassembly(flow_idx);
-        let entry = self
-            .store
-            .flows
-            .get_by_idx_mut(flow_idx)
-            .expect("flow slot must remain live");
+        let entry = self.store.flows.get_by_idx_mut(flow_idx).expect("flow slot must remain live");
         let allow = decision.mode == RuleMode::Enforce && decision.action == RuleAction::Allow;
         let keepalive_http = decision.facts_requested.intersects(FactMask::HTTP);
         let keepalive_dns = (pkt.dst_port() == 53 || pkt.src_port() == 53)
-            && self
-                .snapshot
-                .policy
-                .all_needed_facts()
-                .intersects(FactMask::DNS);
+            && self.snapshot.policy.all_needed_facts().intersects(FactMask::DNS);
         if allow && (keepalive_http || keepalive_dns) {
             // Inspect subsequent requests in L1. HTTP/1.x inspects only the
             // initiator, TCP DNS also needs responses. Pipelined HTTP requests
             // within a segment and body framing remain outside the head parser.
             self.store.pending_allows.clear(flow_idx);
-            entry.hot.flags = if keepalive_http {
-                FlowFlags::keepalive_http(pkt.is_forward)
-            } else {
-                FlowFlags::EMPTY
-            }
-            .raw();
+            entry.hot.flags =
+                if keepalive_http { FlowFlags::keepalive_http(pkt.is_forward) } else { FlowFlags::EMPTY }.raw();
             entry.hot.matched_rule_index = decision.matched_rule_index;
             return;
         }
@@ -370,9 +277,7 @@ impl InspectionPipeline {
         if allow && pkt.tunnel.is_none() {
             // Iron rule #1: defer TCP ALLOW offload until a valid opposite-direction segment
             // acknowledges this deciding packet (or sends reverse payload) without RST.
-            entry.hot.flags = FlowFlags::from_raw(entry.hot.flags)
-                .with_allow_pending()
-                .raw();
+            entry.hot.flags = FlowFlags::from_raw(entry.hot.flags).with_allow_pending().raw();
             self.store.pending_allows.set(
                 flow_idx,
                 &PendingAllow::Tcp(PendingTcpAllow {
@@ -389,11 +294,7 @@ impl InspectionPipeline {
     /// Reuse a resolved flow by slot. The matching tunnel and direction
     /// were checked before dispatch. Only a pending grant can emit a new hint.
     pub(super) fn reuse_decision(
-        &mut self,
-        idx: FlowIdx,
-        flags: FlowFlags,
-        pkt: &ParsedIp<'_>,
-        now: MonotonicSec,
+        &mut self, idx: FlowIdx, flags: FlowFlags, pkt: &ParsedIp<'_>, now: MonotonicSec,
     ) -> PacketOutcome {
         self.store.flows.touch(idx, now);
         if flags.is_enforce() && flags.is_drop() {
@@ -426,23 +327,14 @@ impl InspectionPipeline {
         }
         let decision = *pending.decision();
         self.store.pending_allows.clear(idx);
-        let entry = self
-            .store
-            .flows
-            .get_by_idx_mut(idx)
-            .expect("pending flow must remain live");
+        let entry = self.store.flows.get_by_idx_mut(idx).expect("pending flow must remain live");
         entry.hot.flags = flags.without_allow_pending().raw();
         PacketOutcome::Offload(FlowOffload::confirmed(decision))
     }
 
     fn ensure_tcp_stage2_slot(
-        &mut self,
-        flow_idx: FlowIdx,
-        existing_stage2_idx: Option<Stage2Idx>,
-        pkt: &ParsedIp<'_>,
-        meta: &PacketMeta,
-        now_sec: MonotonicSec,
-        report: &mut PipelineReport,
+        &mut self, flow_idx: FlowIdx, existing_stage2_idx: Option<Stage2Idx>, pkt: &ParsedIp<'_>, meta: &PacketMeta,
+        now_sec: MonotonicSec, report: &mut PipelineReport,
     ) -> Stage2Acquire {
         if let Some(s2_idx) = existing_stage2_idx {
             return Stage2Acquire::Ready(s2_idx);
@@ -474,11 +366,7 @@ impl InspectionPipeline {
     }
 
     fn eval_syn_default_deny(
-        &mut self,
-        pkt: &ParsedIp<'_>,
-        meta: &PacketMeta,
-        now_sec: MonotonicSec,
-        report: &mut PipelineReport,
+        &mut self, pkt: &ParsedIp<'_>, meta: &PacketMeta, now_sec: MonotonicSec, report: &mut PipelineReport,
     ) -> PacketOutcome {
         let mut candidates = self.snapshot.policy.index().candidates(meta);
         let mut can_pass = false;
@@ -513,16 +401,8 @@ impl InspectionPipeline {
             return PacketOutcome::Decided(decision);
         }
         let mut ctx = eval_ctx!(self, now_sec);
-        let eval = evaluate_packet(
-            &mut ctx,
-            pkt,
-            meta,
-            EvalInput::TcpNoPayload {
-                flow_slot: None,
-                ja4t: None,
-            },
-            report,
-        );
+        let eval =
+            evaluate_packet(&mut ctx, pkt, meta, EvalInput::TcpNoPayload { flow_slot: None, ja4t: None }, report);
         if let EvalResult::Decided { decision, .. } = eval
             && decision.mode == RuleMode::Enforce
             && decision.action == RuleAction::Drop

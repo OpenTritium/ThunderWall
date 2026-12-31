@@ -1,8 +1,7 @@
 use super::*;
 use crate::crypto::{Aes128, aes128_gcm_encrypt_in_place, hkdf_expand_label, hkdf_extract};
 use crate::parsers::tls::{
-    Ja4Transport, TlsParseStatus, TlsScratch, parse_client_hello_body,
-    parse_tls_client_hello_buffered,
+    Ja4Transport, TlsParseStatus, TlsScratch, parse_client_hello_body, parse_tls_client_hello_buffered,
 };
 
 use crate::hex::encode as hex_encode;
@@ -70,12 +69,8 @@ fn sigalgs_ext(algs: &[u16]) -> Vec<u8> {
 }
 
 fn build_client_hello(host: &str, key_share_len: usize, with_ech: bool) -> Vec<u8> {
-    let mut exts = vec![
-        sni_ext(host),
-        alpn_ext(&["h3"]),
-        supported_versions_ext(&[0x0304]),
-        sigalgs_ext(&[0x0403, 0x0804]),
-    ];
+    let mut exts =
+        vec![sni_ext(host), alpn_ext(&["h3"]), supported_versions_ext(&[0x0304]), sigalgs_ext(&[0x0403, 0x0804])];
     if with_ech {
         exts.push(ext(0xfe0d, &[0x00, 0x01, 0x02, 0x03]));
     }
@@ -120,13 +115,7 @@ fn crypto_frame(offset: usize, data: &[u8]) -> Vec<u8> {
 
 #[allow(clippy::too_many_arguments)]
 fn seal_initial_packet(
-    version: QuicVersion,
-    dcid: &[u8],
-    scid: &[u8],
-    token: &[u8],
-    pn: u64,
-    pn_len: usize,
-    frames: &[u8],
+    version: QuicVersion, dcid: &[u8], scid: &[u8], token: &[u8], pn: u64, pn_len: usize, frames: &[u8],
     pad_to_1200: bool,
 ) -> Vec<u8> {
     let type_bits = match version {
@@ -181,10 +170,8 @@ fn seal_initial_packet(
     packet.extend_from_slice(&payload);
     packet.extend_from_slice(&tag);
 
-    let sample: [u8; HP_SAMPLE_LEN] = packet
-        [pn_offset + HP_SAMPLE_OFFSET..pn_offset + HP_SAMPLE_OFFSET + HP_SAMPLE_LEN]
-        .try_into()
-        .unwrap();
+    let sample: [u8; HP_SAMPLE_LEN] =
+        packet[pn_offset + HP_SAMPLE_OFFSET..pn_offset + HP_SAMPLE_OFFSET + HP_SAMPLE_LEN].try_into().unwrap();
     let mask = Aes128::new(&keys.hp).encrypt_block(sample);
     packet[0] ^= mask[0] & 0x0f;
     for i in 0..pn_len {
@@ -199,32 +186,20 @@ fn rfc_9001_and_rfc_9369_appendix_a1_key_derivation() {
     let dcid_cid = QuicCid::parse(&dcid).unwrap();
 
     let initial_v1 = hkdf_extract(&QUIC_V1_INITIAL_SALT, &dcid);
-    assert_eq!(
-        hex_encode(&initial_v1),
-        "7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44"
-    );
+    assert_eq!(hex_encode(&initial_v1), "7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44");
     let mut client_v1 = [0u8; 32];
     hkdf_expand_label(&initial_v1, b"client in", &mut client_v1);
-    assert_eq!(
-        hex_encode(&client_v1),
-        "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea"
-    );
+    assert_eq!(hex_encode(&client_v1), "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea");
     let keys_v1 = QuicInitialKeys::derive(QuicVersion::V1, dcid_cid);
     assert_eq!(hex_encode(&keys_v1.key), "1f369613dd76d5467730efcbe3b1a22d");
     assert_eq!(hex_encode(&keys_v1.iv), "fa044b2f42a3fd3b46fb255c");
     assert_eq!(hex_encode(&keys_v1.hp), "9f50449e04a0e810283a1e9933adedd2");
 
     let initial_v2 = hkdf_extract(&QUIC_V2_INITIAL_SALT, &dcid);
-    assert_eq!(
-        hex_encode(&initial_v2),
-        "2062e8b3cd8d52092614b8071d0aa1fb7c2e3ac193f78b280e72d8f5751f6aba"
-    );
+    assert_eq!(hex_encode(&initial_v2), "2062e8b3cd8d52092614b8071d0aa1fb7c2e3ac193f78b280e72d8f5751f6aba");
     let mut client_v2 = [0u8; 32];
     hkdf_expand_label(&initial_v2, b"client in", &mut client_v2);
-    assert_eq!(
-        hex_encode(&client_v2),
-        "14ec9d6eb9fd7af83bf5a668bc17a7e283766aade7ecd0891f70f9ff7f4bf47b"
-    );
+    assert_eq!(hex_encode(&client_v2), "14ec9d6eb9fd7af83bf5a668bc17a7e283766aade7ecd0891f70f9ff7f4bf47b");
     let keys_v2 = QuicInitialKeys::derive(QuicVersion::V2, dcid_cid);
     assert_eq!(hex_encode(&keys_v2.key), "8b1a0bc121284290a29e0971b5cd045d");
     assert_eq!(hex_encode(&keys_v2.iv), "91f73e2351d8fa91660e909f");
@@ -244,23 +219,11 @@ fn classifies_v1_and_v2_long_headers_and_zero_rtt() {
     ] {
         let mut p1 = vec![0xc0 | (pkt_type << 4)];
         p1.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
-        assert_eq!(
-            classify_quic_packet(&p1),
-            QuicPacketClass::Long {
-                kind: expected_v1,
-                version: QuicVersion::V1,
-            }
-        );
+        assert_eq!(classify_quic_packet(&p1), QuicPacketClass::Long { kind: expected_v1, version: QuicVersion::V1 });
 
         let mut p2 = vec![0xc0 | (pkt_type << 4)];
         p2.extend_from_slice(&QUIC_VERSION_2.to_be_bytes());
-        assert_eq!(
-            classify_quic_packet(&p2),
-            QuicPacketClass::Long {
-                kind: expected_v2,
-                version: QuicVersion::V2,
-            }
-        );
+        assert_eq!(classify_quic_packet(&p2), QuicPacketClass::Long { kind: expected_v2, version: QuicVersion::V2 });
     }
 
     // Verify process_initial surfaces ZeroRtt for both v1 (type=1) and v2 (type=2).
@@ -268,43 +231,22 @@ fn classifies_v1_and_v2_long_headers_and_zero_rtt() {
     let mut scratch = TlsScratch::new();
     let v1_0rtt = [0xd0, 0x00, 0x00, 0x00, 0x01, 0x00];
     let v2_0rtt = [0xe0, 0x6b, 0x33, 0x43, 0xcf, 0x00];
-    assert_eq!(
-        reasm.process_initial(&v1_0rtt, &mut scratch),
-        QuicInitialOutcome::ZeroRtt
-    );
-    assert_eq!(
-        reasm.process_initial(&v2_0rtt, &mut scratch),
-        QuicInitialOutcome::ZeroRtt
-    );
+    assert_eq!(reasm.process_initial(&v1_0rtt, &mut scratch), QuicInitialOutcome::ZeroRtt);
+    assert_eq!(reasm.process_initial(&v2_0rtt, &mut scratch), QuicInitialOutcome::ZeroRtt);
 
     assert_eq!(classify_quic_packet(&[]), QuicPacketClass::NotQuic);
-    assert_eq!(
-        classify_quic_packet(&[0x00, 0x01]),
-        QuicPacketClass::NotQuic
-    );
+    assert_eq!(classify_quic_packet(&[0x00, 0x01]), QuicPacketClass::NotQuic);
     assert_eq!(classify_quic_packet(&[0x40]), QuicPacketClass::ShortOrOther);
-    assert_eq!(
-        classify_quic_packet(&[0x80, 0x00, 0x00, 0x00, 0x00]),
-        QuicPacketClass::ShortOrOther
-    );
-    assert_eq!(
-        classify_quic_packet(&[0xc0, 0xde, 0xad, 0xbe, 0xef]),
-        QuicPacketClass::ShortOrOther
-    );
+    assert_eq!(classify_quic_packet(&[0x80, 0x00, 0x00, 0x00, 0x00]), QuicPacketClass::ShortOrOther);
+    assert_eq!(classify_quic_packet(&[0xc0, 0xde, 0xad, 0xbe, 0xef]), QuicPacketClass::ShortOrOther);
 }
 
 #[test]
 fn decodes_varints_across_all_widths_and_rejects_truncated() {
     assert_eq!(decode_varint(&[0x25]), Some((37, 1)));
     assert_eq!(decode_varint(&[0x7b, 0xbd]), Some((15_293, 2)));
-    assert_eq!(
-        decode_varint(&[0x9d, 0x7f, 0x3e, 0x7d]),
-        Some((494_878_333, 4))
-    );
-    assert_eq!(
-        decode_varint(&[0xc2, 0x19, 0x7c, 0x5e, 0xff, 0x14, 0xe8, 0x8c]),
-        Some((151_288_809_941_952_652, 8))
-    );
+    assert_eq!(decode_varint(&[0x9d, 0x7f, 0x3e, 0x7d]), Some((494_878_333, 4)));
+    assert_eq!(decode_varint(&[0xc2, 0x19, 0x7c, 0x5e, 0xff, 0x14, 0xe8, 0x8c]), Some((151_288_809_941_952_652, 8)));
     assert_eq!(decode_varint(&[]), None);
     assert_eq!(decode_varint(&[0x40]), None);
     assert_eq!(decode_varint(&[0x80, 0x00, 0x00]), None);
@@ -321,17 +263,14 @@ fn decrypts_v1_rfc9001_dcid_and_v2_initial_packets_with_all_pn_lengths() {
     tls_rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
     tls_rec.extend_from_slice(&hs);
     let mut tls_scratch = TlsScratch::default();
-    let TlsParseStatus::Complete(tls_facts) =
-        parse_tls_client_hello_buffered(&tls_rec, &mut tls_scratch)
-    else {
+    let TlsParseStatus::Complete(tls_facts) = parse_tls_client_hello_buffered(&tls_rec, &mut tls_scratch) else {
         panic!("expected Complete TLS");
     };
     let mut expected_ja4 = *tls_facts.ja4.as_bytes();
     expected_ja4[0] = b'q';
 
     // Direct handshake-body parse with Quic transport matches without a record wrapper.
-    let TlsParseStatus::Complete(direct_facts) =
-        parse_client_hello_body(&hs, Ja4Transport::Quic, &mut tls_scratch)
+    let TlsParseStatus::Complete(direct_facts) = parse_client_hello_body(&hs, Ja4Transport::Quic, &mut tls_scratch)
     else {
         panic!("expected Complete direct body parse");
     };
@@ -374,10 +313,7 @@ fn decrypts_v1_rfc9001_dcid_and_v2_initial_packets_with_all_pn_lengths() {
     bad[800] ^= 0x01;
     let mut reasm = QuicCryptoReasm::new();
     let mut scratch = TlsScratch::new();
-    assert_eq!(
-        reasm.process_initial(&bad, &mut scratch),
-        QuicInitialOutcome::DecryptFailed
-    );
+    assert_eq!(reasm.process_initial(&bad, &mut scratch), QuicInitialOutcome::DecryptFailed);
 }
 
 #[test]
@@ -387,35 +323,16 @@ fn reassembles_oversized_pq_client_hello_across_two_initial_packets_out_of_order
     assert!(hs.len() > 1800);
 
     let split = 980usize;
-    let pkt1 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[1, 2, 3, 4],
-        &[],
-        0,
-        2,
-        &crypto_frame(0, &hs[..split]),
-        true,
-    );
-    let pkt2 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[1, 2, 3, 4],
-        &[],
-        1,
-        2,
-        &crypto_frame(split, &hs[split..]),
-        true,
-    );
+    let pkt1 =
+        seal_initial_packet(QuicVersion::V1, &dcid, &[1, 2, 3, 4], &[], 0, 2, &crypto_frame(0, &hs[..split]), true);
+    let pkt2 =
+        seal_initial_packet(QuicVersion::V1, &dcid, &[1, 2, 3, 4], &[], 1, 2, &crypto_frame(split, &hs[split..]), true);
 
     let mut reasm = QuicCryptoReasm::new();
     let mut scratch = TlsScratch::new();
 
     // Out-of-order: second fragment arrives first -> NeedMore.
-    assert_eq!(
-        reasm.process_initial(&pkt2, &mut scratch),
-        QuicInitialOutcome::NeedMore
-    );
+    assert_eq!(reasm.process_initial(&pkt2, &mut scratch), QuicInitialOutcome::NeedMore);
     assert_eq!(reasm.contiguous_len(), 0);
 
     // First fragment arrives second -> Complete with exact facts and q13d JA4.
@@ -434,8 +351,7 @@ fn reassembles_oversized_pq_client_hello_across_two_initial_packets_out_of_order
     let mut coalesced = pkt1;
     coalesced.extend_from_slice(&pkt2);
     reasm.reset();
-    let QuicInitialOutcome::Complete(cfacts) = reasm.process_initial(&coalesced, &mut scratch)
-    else {
+    let QuicInitialOutcome::Complete(cfacts) = reasm.process_initial(&coalesced, &mut scratch) else {
         panic!("expected Complete for coalesced Initial packets");
     };
     assert_eq!(cfacts.ja4, first_ja4);
@@ -448,60 +364,28 @@ fn detects_conflicting_crypto_overlap_and_allows_identical_retransmit() {
     // Identical overlapping retransmission is allowed.
     assert_eq!(reasm.push_crypto(6, b"world!"), Ok(12));
     // Conflicting byte at offset 10 triggers OverlapDetected and latches.
-    assert_eq!(
-        reasm.push_crypto(8, b"rlX!"),
-        Err(QuicError::OverlapDetected)
-    );
+    assert_eq!(reasm.push_crypto(8, b"rlX!"), Err(QuicError::OverlapDetected));
     assert!(reasm.has_overlap());
-    assert_eq!(
-        reasm.push_crypto(20, b"more"),
-        Err(QuicError::OverlapDetected)
-    );
+    assert_eq!(reasm.push_crypto(20, b"more"), Err(QuicError::OverlapDetected));
 
     // End-to-end encrypted conflicting overlap across two Initial packets.
     let dcid = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
     let hs = build_client_hello("evil.example.com", 0, false);
     let mut tampered_hs = hs.clone();
     tampered_hs[20] ^= 0xff;
-    let pkt1 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[],
-        &[],
-        0,
-        2,
-        &crypto_frame(0, &hs[..100]),
-        true,
-    );
-    let pkt2 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[],
-        &[],
-        1,
-        2,
-        &crypto_frame(10, &tampered_hs[10..100]),
-        true,
-    );
+    let pkt1 = seal_initial_packet(QuicVersion::V1, &dcid, &[], &[], 0, 2, &crypto_frame(0, &hs[..100]), true);
+    let pkt2 =
+        seal_initial_packet(QuicVersion::V1, &dcid, &[], &[], 1, 2, &crypto_frame(10, &tampered_hs[10..100]), true);
     reasm.reset();
     let mut scratch = TlsScratch::new();
-    assert_eq!(
-        reasm.process_initial(&pkt1, &mut scratch),
-        QuicInitialOutcome::NeedMore
-    );
-    assert_eq!(
-        reasm.process_initial(&pkt2, &mut scratch),
-        QuicInitialOutcome::OverlapDetected
-    );
+    assert_eq!(reasm.process_initial(&pkt1, &mut scratch), QuicInitialOutcome::NeedMore);
+    assert_eq!(reasm.process_initial(&pkt2, &mut scratch), QuicInitialOutcome::OverlapDetected);
 }
 
 #[test]
 fn enforces_packet_and_buffer_limits_and_rejects_malformed_frames() {
     let mut reasm = QuicCryptoReasm::new();
-    assert_eq!(
-        reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 2, b"abcd"),
-        Err(QuicError::Truncated)
-    );
+    assert_eq!(reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 2, b"abcd"), Err(QuicError::Truncated));
     assert!(reasm.is_truncated());
 
     // 5th Initial packet must return Truncated.
@@ -510,15 +394,9 @@ fn enforces_packet_and_buffer_limits_and_rejects_malformed_frames() {
     reasm.reset();
     let mut scratch = TlsScratch::new();
     for _ in 0..QuicCryptoReasm::MAX_PACKETS {
-        assert_eq!(
-            reasm.process_initial(&pkt, &mut scratch),
-            QuicInitialOutcome::NeedMore
-        );
+        assert_eq!(reasm.process_initial(&pkt, &mut scratch), QuicInitialOutcome::NeedMore);
     }
-    assert_eq!(
-        reasm.process_initial(&pkt, &mut scratch),
-        QuicInitialOutcome::Truncated
-    );
+    assert_eq!(reasm.process_initial(&pkt, &mut scratch), QuicInitialOutcome::Truncated);
 
     // Malformed ACK with absurd range count must fail cleanly without looping.
     let mut bad_ack = vec![0x02, 0x00, 0x00];
@@ -526,45 +404,26 @@ fn enforces_packet_and_buffer_limits_and_rejects_malformed_frames() {
     bad_ack.push(0x00);
     let bad_ack_pkt = seal_initial_packet(QuicVersion::V1, &dcid, &[], &[], 0, 1, &bad_ack, true);
     reasm.reset();
-    assert_eq!(
-        reasm.process_initial(&bad_ack_pkt, &mut scratch),
-        QuicInitialOutcome::DecryptFailed
-    );
+    assert_eq!(reasm.process_initial(&bad_ack_pkt, &mut scratch), QuicInitialOutcome::DecryptFailed);
 
     // Malformed CRYPTO frame claiming 2048 bytes beyond the 1200B padded payload.
     let bad_crypto = [0x06, 0x00, 0x48, 0x00];
-    let bad_crypto_pkt =
-        seal_initial_packet(QuicVersion::V1, &dcid, &[], &[], 0, 1, &bad_crypto, true);
+    let bad_crypto_pkt = seal_initial_packet(QuicVersion::V1, &dcid, &[], &[], 0, 1, &bad_crypto, true);
     reasm.reset();
-    assert_eq!(
-        reasm.process_initial(&bad_crypto_pkt, &mut scratch),
-        QuicInitialOutcome::DecryptFailed
-    );
+    assert_eq!(reasm.process_initial(&bad_crypto_pkt, &mut scratch), QuicInitialOutcome::DecryptFailed);
 
     // Unknown frame type inside Initial payload must be rejected cleanly.
     let bad_frame_pkt = seal_initial_packet(QuicVersion::V1, &dcid, &[], &[], 0, 1, &[0x1e], true);
     reasm.reset();
-    assert_eq!(
-        reasm.process_initial(&bad_frame_pkt, &mut scratch),
-        QuicInitialOutcome::DecryptFailed
-    );
+    assert_eq!(reasm.process_initial(&bad_frame_pkt, &mut scratch), QuicInitialOutcome::DecryptFailed);
 
     // Non-empty Retry token is properly accounted for in header parsing and AAD.
     let hs = build_client_hello("retry.example.com", 0, false);
     let token = [0x7eu8; 32];
-    let retry_pkt = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[0x01, 0x02],
-        &token,
-        3,
-        2,
-        &crypto_frame(0, &hs),
-        true,
-    );
+    let retry_pkt =
+        seal_initial_packet(QuicVersion::V1, &dcid, &[0x01, 0x02], &token, 3, 2, &crypto_frame(0, &hs), true);
     reasm.reset();
-    let QuicInitialOutcome::Complete(rfacts) = reasm.process_initial(&retry_pkt, &mut scratch)
-    else {
+    let QuicInitialOutcome::Complete(rfacts) = reasm.process_initial(&retry_pkt, &mut scratch) else {
         panic!("expected Complete for Initial packet carrying Retry token");
     };
     assert_eq!(rfacts.sni, Some("retry.example.com"));
@@ -577,29 +436,19 @@ fn short_header_and_long_header_prefix_validation() {
     assert_eq!(QuicCid::EMPTY.len(), 0);
     assert!(QuicCid::EMPTY.is_empty());
     assert!(QuicCid::parse(&[0; 21]).is_none());
-    assert!(
-        QuicCid::parse(&[1, 2, 3])
-            .unwrap()
-            .try_into_tracked()
-            .is_none()
-    );
+    assert!(QuicCid::parse(&[1, 2, 3]).unwrap().try_into_tracked().is_none());
     let tracked = TrackedQuicCid::parse(&[1, 2, 3, 4]).unwrap();
     assert_eq!(tracked.len(), 4);
     assert!(!tracked.is_empty());
     assert_eq!(tracked.len_bucket(), 0);
     let tracked_max = TrackedQuicCid::parse(&[9; 20]).unwrap();
-    assert_eq!(
-        tracked_max.len_bucket(),
-        TrackedQuicCid::NUM_LEN_BUCKETS - 1
-    );
+    assert_eq!(tracked_max.len_bucket(), TrackedQuicCid::NUM_LEN_BUCKETS - 1);
 
     // Short header requires form=0, fixed=1 (0x40..=0x7f) and >= 21 bytes.
     let mut short_ok = vec![0x40u8; MIN_QUIC_SHORT_HEADER_BYTES];
     short_ok[0] = 0x5f;
     assert!(is_quic_short_header(&short_ok));
-    assert!(!is_quic_short_header(
-        &short_ok[..MIN_QUIC_SHORT_HEADER_BYTES - 1]
-    ));
+    assert!(!is_quic_short_header(&short_ok[..MIN_QUIC_SHORT_HEADER_BYTES - 1]));
 
     let mut bad_fixed = vec![0x00u8; MIN_QUIC_SHORT_HEADER_BYTES];
     assert!(!is_quic_short_header(&bad_fixed));
@@ -636,17 +485,11 @@ fn short_header_and_long_header_prefix_validation() {
     let mut v1_retry = vec![0xf0];
     v1_retry.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
     v1_retry.extend_from_slice(&[0, 0]);
-    assert_eq!(
-        parse_quic_long_header(&v1_retry).expect("v1 Retry").kind,
-        QuicLongKind::Retry
-    );
+    assert_eq!(parse_quic_long_header(&v1_retry).expect("v1 Retry").kind, QuicLongKind::Retry);
     let mut v1_0rtt = vec![0xd0];
     v1_0rtt.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
     v1_0rtt.extend_from_slice(&[0, 0]);
-    assert_eq!(
-        parse_quic_long_header(&v1_0rtt).expect("v1 0-RTT").kind,
-        QuicLongKind::ZeroRtt
-    );
+    assert_eq!(parse_quic_long_header(&v1_0rtt).expect("v1 0-RTT").kind, QuicLongKind::ZeroRtt);
 
     // Negative cases: unknown version, version negotiation (0), CID len > 20, truncated.
     let mut unknown_ver = vec![0xc0, 0xde, 0xad, 0xbe, 0xef, 0, 0];
@@ -680,16 +523,8 @@ fn retry_dcid_change_resets_crypto_only_after_authentication_and_at_most_once() 
     let hs2 = build_client_hello("retry-ok.example.com", 1600, false);
     let split = 900usize;
 
-    let frag1_d1 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid1,
-        &[1, 2, 3, 4],
-        &[],
-        0,
-        2,
-        &crypto_frame(0, &hs1[..split]),
-        true,
-    );
+    let frag1_d1 =
+        seal_initial_packet(QuicVersion::V1, &dcid1, &[1, 2, 3, 4], &[], 0, 2, &crypto_frame(0, &hs1[..split]), true);
     let frag2_d1 = seal_initial_packet(
         QuicVersion::V1,
         &dcid1,
@@ -716,16 +551,9 @@ fn retry_dcid_change_resets_crypto_only_after_authentication_and_at_most_once() 
     let mut scratch = TlsScratch::new();
 
     // Negative (anti-spoof): forged Initial with a new DCID must NOT wipe buffered state.
-    assert_eq!(
-        reasm.process_initial(&frag1_d1, &mut scratch),
-        QuicInitialOutcome::NeedMore
-    );
-    assert_eq!(
-        reasm.process_initial(&forged_d2, &mut scratch),
-        QuicInitialOutcome::DecryptFailed
-    );
-    let QuicInitialOutcome::Complete(orig_facts) = reasm.process_initial(&frag2_d1, &mut scratch)
-    else {
+    assert_eq!(reasm.process_initial(&frag1_d1, &mut scratch), QuicInitialOutcome::NeedMore);
+    assert_eq!(reasm.process_initial(&forged_d2, &mut scratch), QuicInitialOutcome::DecryptFailed);
+    let QuicInitialOutcome::Complete(orig_facts) = reasm.process_initial(&frag2_d1, &mut scratch) else {
         panic!("expected original DCID1 handshake to survive forged DCID2 packet");
     };
     assert_eq!(orig_facts.sni, Some("first.example.com"));
@@ -752,18 +580,11 @@ fn retry_dcid_change_resets_crypto_only_after_authentication_and_at_most_once() 
         true,
     );
     reasm.reset();
-    assert_eq!(
-        reasm.process_initial(&frag1_d1, &mut scratch),
-        QuicInitialOutcome::NeedMore
-    );
-    assert_eq!(
-        reasm.process_initial(&frag1_d2, &mut scratch),
-        QuicInitialOutcome::NeedMore
-    );
+    assert_eq!(reasm.process_initial(&frag1_d1, &mut scratch), QuicInitialOutcome::NeedMore);
+    assert_eq!(reasm.process_initial(&frag1_d2, &mut scratch), QuicInitialOutcome::NeedMore);
     assert!(!reasm.has_overlap());
     assert_eq!(reasm.packet_count(), 1);
-    let QuicInitialOutcome::Complete(retry_facts) = reasm.process_initial(&frag2_d2, &mut scratch)
-    else {
+    let QuicInitialOutcome::Complete(retry_facts) = reasm.process_initial(&frag2_d2, &mut scratch) else {
         panic!("expected Complete after authenticated Retry DCID2 ClientHello");
     };
     assert_eq!(retry_facts.sni, Some("retry-ok.example.com"));
@@ -777,16 +598,8 @@ fn retry_dcid_change_rejects_second_dcid_change() {
     let dcid3 = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04];
     let hs = build_client_hello("retry-cap.example.com", 1600, false);
     let split = 900usize;
-    let frag1_d1 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid1,
-        &[1, 2, 3, 4],
-        &[],
-        0,
-        2,
-        &crypto_frame(0, &hs[..split]),
-        true,
-    );
+    let frag1_d1 =
+        seal_initial_packet(QuicVersion::V1, &dcid1, &[1, 2, 3, 4], &[], 0, 2, &crypto_frame(0, &hs[..split]), true);
     let frag1_d2 = seal_initial_packet(
         QuicVersion::V1,
         &dcid2,
@@ -809,45 +622,24 @@ fn retry_dcid_change_rejects_second_dcid_change() {
     );
     let mut reasm = QuicCryptoReasm::new();
     let mut scratch = TlsScratch::new();
-    assert_eq!(
-        reasm.process_initial(&frag1_d1, &mut scratch),
-        QuicInitialOutcome::NeedMore
-    );
-    assert_eq!(
-        reasm.process_initial(&frag1_d2, &mut scratch),
-        QuicInitialOutcome::NeedMore
-    );
-    assert_eq!(
-        reasm.process_initial(&frag1_d3, &mut scratch),
-        QuicInitialOutcome::DecryptFailed
-    );
+    assert_eq!(reasm.process_initial(&frag1_d1, &mut scratch), QuicInitialOutcome::NeedMore);
+    assert_eq!(reasm.process_initial(&frag1_d2, &mut scratch), QuicInitialOutcome::NeedMore);
+    assert_eq!(reasm.process_initial(&frag1_d3, &mut scratch), QuicInitialOutcome::DecryptFailed);
 }
 
 #[test]
 fn push_crypto_reports_overlap_before_truncated() {
     let mut reasm = QuicCryptoReasm::new();
-    assert_eq!(
-        reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 4, b"abcd"),
-        Ok(0)
-    );
+    assert_eq!(reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 4, b"abcd"), Ok(0));
     // Conflicting byte inside QuicCryptoReasm::MAX_BYTES padded past the limit must still surface OverlapDetected.
-    assert_eq!(
-        reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 4, b"abXdYYYY"),
-        Err(QuicError::OverlapDetected)
-    );
+    assert_eq!(reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 4, b"abXdYYYY"), Err(QuicError::OverlapDetected));
     assert!(reasm.has_overlap());
     assert!(!reasm.is_truncated());
 
     // Non-conflicting oversized write still reports Truncated.
     reasm.reset();
-    assert_eq!(
-        reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 4, b"abcd"),
-        Ok(0)
-    );
-    assert_eq!(
-        reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 4, b"abcdYYYY"),
-        Err(QuicError::Truncated)
-    );
+    assert_eq!(reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 4, b"abcd"), Ok(0));
+    assert_eq!(reasm.push_crypto(QuicCryptoReasm::MAX_BYTES - 4, b"abcdYYYY"), Err(QuicError::Truncated));
     assert!(reasm.is_truncated());
     assert!(!reasm.has_overlap());
 }
@@ -857,43 +649,22 @@ fn coalesced_partial_initial_plus_zero_rtt_returns_zero_rtt() {
     let dcid = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
     let hs = build_client_hello("coalesced.example.com", 1600, false);
     let split = 900usize;
-    let partial_initial = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[1, 2, 3, 4],
-        &[],
-        0,
-        2,
-        &crypto_frame(0, &hs[..split]),
-        true,
-    );
+    let partial_initial =
+        seal_initial_packet(QuicVersion::V1, &dcid, &[1, 2, 3, 4], &[], 0, 2, &crypto_frame(0, &hs[..split]), true);
     let mut coalesced = partial_initial;
     coalesced.extend_from_slice(&[0xd0, 0x00, 0x00, 0x00, 0x01, 0x00]);
 
     let mut reasm = QuicCryptoReasm::new();
     let mut scratch = TlsScratch::new();
-    assert_eq!(
-        reasm.process_initial(&coalesced, &mut scratch),
-        QuicInitialOutcome::ZeroRtt
-    );
+    assert_eq!(reasm.process_initial(&coalesced, &mut scratch), QuicInitialOutcome::ZeroRtt);
 
     // Complete Initial coalesced with 0-RTT still yields Complete.
     let complete_hs = build_client_hello("done.example.com", 0, false);
-    let mut complete_coalesced = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid,
-        &[],
-        &[],
-        0,
-        2,
-        &crypto_frame(0, &complete_hs),
-        true,
-    );
+    let mut complete_coalesced =
+        seal_initial_packet(QuicVersion::V1, &dcid, &[], &[], 0, 2, &crypto_frame(0, &complete_hs), true);
     complete_coalesced.extend_from_slice(&[0xd0, 0x00, 0x00, 0x00, 0x01, 0x00]);
     reasm.reset();
-    let QuicInitialOutcome::Complete(facts) =
-        reasm.process_initial(&complete_coalesced, &mut scratch)
-    else {
+    let QuicInitialOutcome::Complete(facts) = reasm.process_initial(&complete_coalesced, &mut scratch) else {
         panic!("expected Complete when Initial already holds full ClientHello");
     };
     assert_eq!(facts.sni, Some("done.example.com"));
@@ -907,19 +678,13 @@ fn accepts_connection_close_frame_and_rejects_truncated_close() {
     let pkt = seal_initial_packet(QuicVersion::V1, &dcid, &[], &[], 0, 1, &close_frame, true);
     let mut reasm = QuicCryptoReasm::new();
     let mut scratch = TlsScratch::new();
-    assert_eq!(
-        reasm.process_initial(&pkt, &mut scratch),
-        QuicInitialOutcome::NeedMore
-    );
+    assert_eq!(reasm.process_initial(&pkt, &mut scratch), QuicInitialOutcome::NeedMore);
 
     // Truncated reason phrase (unpadded) must still return DecryptFailed.
     let bad_close = [0x1c, 0x01, 0x06, 0x32, b'x', b'y'];
     let bad_pkt = seal_initial_packet(QuicVersion::V1, &dcid, &[], &[], 1, 1, &bad_close, false);
     reasm.reset();
-    assert_eq!(
-        reasm.process_initial(&bad_pkt, &mut scratch),
-        QuicInitialOutcome::DecryptFailed
-    );
+    assert_eq!(reasm.process_initial(&bad_pkt, &mut scratch), QuicInitialOutcome::DecryptFailed);
 }
 
 #[test]
@@ -930,16 +695,8 @@ fn malformed_trailing_frame_with_changed_dcid_preserves_state_and_retry_budget()
     let hs2 = build_client_hello("retry-valid.example.com", 1600, false);
     let split = 900usize;
 
-    let frag1_d1 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid1,
-        &[1, 2, 3, 4],
-        &[],
-        0,
-        2,
-        &crypto_frame(0, &hs1[..split]),
-        true,
-    );
+    let frag1_d1 =
+        seal_initial_packet(QuicVersion::V1, &dcid1, &[1, 2, 3, 4], &[], 0, 2, &crypto_frame(0, &hs1[..split]), true);
     let frag2_d1 = seal_initial_packet(
         QuicVersion::V1,
         &dcid1,
@@ -952,16 +709,8 @@ fn malformed_trailing_frame_with_changed_dcid_preserves_state_and_retry_budget()
     );
     let mut bad_retry_frames = crypto_frame(0, &hs2[..100]);
     bad_retry_frames.push(0x1e); // malformed/unknown trailing frame
-    let bad_retry_d2 = seal_initial_packet(
-        QuicVersion::V1,
-        &dcid2,
-        &[1, 2, 3, 4],
-        &[0x77; 8],
-        0,
-        2,
-        &bad_retry_frames,
-        true,
-    );
+    let bad_retry_d2 =
+        seal_initial_packet(QuicVersion::V1, &dcid2, &[1, 2, 3, 4], &[0x77; 8], 0, 2, &bad_retry_frames, true);
     let frag1_d2 = seal_initial_packet(
         QuicVersion::V1,
         &dcid2,
@@ -987,14 +736,8 @@ fn malformed_trailing_frame_with_changed_dcid_preserves_state_and_retry_budget()
     let mut scratch = TlsScratch::new();
 
     // Case 1: malformed DCID2 packet leaves DCID1 in-progress handshake intact.
-    assert_eq!(
-        reasm.process_initial(&frag1_d1, &mut scratch),
-        QuicInitialOutcome::NeedMore
-    );
-    assert_eq!(
-        reasm.process_initial(&bad_retry_d2, &mut scratch),
-        QuicInitialOutcome::DecryptFailed
-    );
+    assert_eq!(reasm.process_initial(&frag1_d1, &mut scratch), QuicInitialOutcome::NeedMore);
+    assert_eq!(reasm.process_initial(&bad_retry_d2, &mut scratch), QuicInitialOutcome::DecryptFailed);
     assert_eq!(reasm.packet_count(), 1);
     let QuicInitialOutcome::Complete(orig) = reasm.process_initial(&frag2_d1, &mut scratch) else {
         panic!("expected original DCID1 handshake to survive malformed DCID2 frame");
@@ -1003,20 +746,10 @@ fn malformed_trailing_frame_with_changed_dcid_preserves_state_and_retry_budget()
 
     // Case 2: malformed DCID2 packet does NOT burn retry_reset_done.
     reasm.reset();
-    assert_eq!(
-        reasm.process_initial(&frag1_d1, &mut scratch),
-        QuicInitialOutcome::NeedMore
-    );
-    assert_eq!(
-        reasm.process_initial(&bad_retry_d2, &mut scratch),
-        QuicInitialOutcome::DecryptFailed
-    );
-    assert_eq!(
-        reasm.process_initial(&frag1_d2, &mut scratch),
-        QuicInitialOutcome::NeedMore
-    );
-    let QuicInitialOutcome::Complete(retried) = reasm.process_initial(&frag2_d2, &mut scratch)
-    else {
+    assert_eq!(reasm.process_initial(&frag1_d1, &mut scratch), QuicInitialOutcome::NeedMore);
+    assert_eq!(reasm.process_initial(&bad_retry_d2, &mut scratch), QuicInitialOutcome::DecryptFailed);
+    assert_eq!(reasm.process_initial(&frag1_d2, &mut scratch), QuicInitialOutcome::NeedMore);
+    let QuicInitialOutcome::Complete(retried) = reasm.process_initial(&frag2_d2, &mut scratch) else {
         panic!("expected valid Retry DCID2 to succeed after rejected malformed DCID2");
     };
     assert_eq!(retried.sni, Some("retry-valid.example.com"));
@@ -1036,12 +769,6 @@ fn ordered_crypto_appends_preserve_overlap_checks_and_out_of_order_gaps() {
     assert_eq!(reasm.push_crypto(300, &bytes[300..]), Ok(bytes.len()));
     assert_eq!(reasm.contiguous_bytes(), &bytes);
     assert_eq!(reasm.push_crypto(0, &bytes), Ok(bytes.len()));
-    assert_eq!(
-        reasm.push_crypto(bytes.len(), b"x"),
-        Err(QuicError::Truncated)
-    );
-    assert_eq!(
-        reasm.push_crypto(64, &[bytes[64] ^ 1]),
-        Err(QuicError::OverlapDetected)
-    );
+    assert_eq!(reasm.push_crypto(bytes.len(), b"x"), Err(QuicError::Truncated));
+    assert_eq!(reasm.push_crypto(64, &[bytes[64] ^ 1]), Err(QuicError::OverlapDetected));
 }

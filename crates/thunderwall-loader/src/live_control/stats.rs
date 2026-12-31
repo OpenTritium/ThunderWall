@@ -37,10 +37,7 @@ pub struct StatsSampler {
 impl StatsSampler {
     /// # Errors
     /// Returns the map descriptor or thread creation failure.
-    pub fn spawn(
-        maps: &LiveControlMaps,
-        telemetry: Arc<TelemetryHub>,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn spawn(maps: &LiveControlMaps, telemetry: Arc<TelemetryHub>) -> Result<Self, Box<dyn std::error::Error>> {
         let fd = maps.stats_map().map().fd().as_fd().try_clone_to_owned()?;
         let data = MapData::from_fd(fd)?;
         let capacity = data.info()?.max_entries() as usize;
@@ -48,48 +45,39 @@ impl StatsSampler {
         let health = Arc::new(Mutex::new(StatsHealth::default()));
         let published = Arc::clone(&health);
         let (stop, stopped) = mpsc::channel();
-        let worker = thread::Builder::new()
-            .name("tw-flow-stats".to_owned())
-            .spawn(move || {
-                let mut tracker = StatsDeltaTracker::new(capacity);
-                let mut status = StatsHealth::default();
-                loop {
-                    let start = Instant::now();
-                    let samples = map.keys().map(|key| {
-                        let key = key.map_err(|err| err.to_string())?;
-                        match map.get(&key, 0) {
-                            Ok(values) => Ok(Some((key.flow_id(), sum_per_cpu_stats(&values)))),
-                            Err(MapError::KeyNotFound) => Ok(None),
-                            Err(err) => Err(err.to_string()),
-                        }
-                    });
-                    match scan_samples(samples, &mut tracker, telemetry.control(), &stopped) {
-                        Ok(None) => return,
-                        Ok(Some(reaped)) => {
-                            status.reaped = status.reaped.saturating_add(reaped as u64);
-                        }
-                        Err(err) => {
-                            status.errors = status.errors.saturating_add(1);
-                            tracing::warn!(%err,"flow statistics scan incomplete");
-                        }
+        let worker = thread::Builder::new().name("tw-flow-stats".to_owned()).spawn(move || {
+            let mut tracker = StatsDeltaTracker::new(capacity);
+            let mut status = StatsHealth::default();
+            loop {
+                let start = Instant::now();
+                let samples = map.keys().map(|key| {
+                    let key = key.map_err(|err| err.to_string())?;
+                    match map.get(&key, 0) {
+                        Ok(values) => Ok(Some((key.flow_id(), sum_per_cpu_stats(&values)))),
+                        Err(MapError::KeyNotFound) => Ok(None),
+                        Err(err) => Err(err.to_string()),
                     }
-                    status.tracked = tracker.len() as u64;
-                    status.overflow = tracker.overflow_drops();
-                    status.scan_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    *published.lock().unwrap_or_else(PoisonError::into_inner) = status;
-                    if !matches!(
-                        stopped.recv_timeout(POLL_INTERVAL),
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                    ) {
-                        break;
+                });
+                match scan_samples(samples, &mut tracker, telemetry.control(), &stopped) {
+                    Ok(None) => return,
+                    Ok(Some(reaped)) => {
+                        status.reaped = status.reaped.saturating_add(reaped as u64);
+                    }
+                    Err(err) => {
+                        status.errors = status.errors.saturating_add(1);
+                        tracing::warn!(%err,"flow statistics scan incomplete");
                     }
                 }
-            })?;
-        Ok(Self {
-            health,
-            stop,
-            worker: Some(worker),
-        })
+                status.tracked = tracker.len() as u64;
+                status.overflow = tracker.overflow_drops();
+                status.scan_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                *published.lock().unwrap_or_else(PoisonError::into_inner) = status;
+                if !matches!(stopped.recv_timeout(POLL_INTERVAL), Err(mpsc::RecvTimeoutError::Timeout)) {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self { health, stop, worker: Some(worker) })
     }
 
     pub fn health(&self) -> StatsHealth {
@@ -109,10 +97,8 @@ impl Drop for StatsSampler {
 }
 
 fn scan_samples(
-    samples: impl IntoIterator<Item = Result<Option<(u64, FlowStats)>, String>>,
-    tracker: &mut StatsDeltaTracker,
-    ring: &DualTelemetryRing,
-    stop: &mpsc::Receiver<()>,
+    samples: impl IntoIterator<Item = Result<Option<(u64, FlowStats)>, String>>, tracker: &mut StatsDeltaTracker,
+    ring: &DualTelemetryRing, stop: &mpsc::Receiver<()>,
 ) -> Result<Option<usize>, String> {
     // A concurrent delete can restart the kernel key walk. Never let a
     // continuously changing map prevent cancellation or age unseen entries.
@@ -150,19 +136,8 @@ mod tests {
         let mut tracker = StatsDeltaTracker::new(2);
         let ring = DualTelemetryRing::new(0, 2);
         let (stop, rx) = mpsc::channel();
-        let entry = || {
-            Ok(Some((
-                1,
-                FlowStats {
-                    packets: 1,
-                    bytes: 100,
-                },
-            )))
-        };
-        assert_eq!(
-            scan_samples([entry()], &mut tracker, &ring, &rx),
-            Ok(Some(0))
-        );
+        let entry = || Ok(Some((1, FlowStats { packets: 1, bytes: 100 })));
+        assert_eq!(scan_samples([entry()], &mut tracker, &ring, &rx), Ok(Some(0)));
         assert_eq!(scan_samples([], &mut tracker, &ring, &rx), Ok(Some(0)));
         for _ in 0..3 {
             assert!(scan_samples([Err("fault".to_owned())], &mut tracker, &ring, &rx).is_err());

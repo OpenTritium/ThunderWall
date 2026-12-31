@@ -7,8 +7,8 @@
 use std::fmt;
 
 use thunderwall_common::wire::{
-    ETH_HDR_LEN, IPV4_MAX_HDR_LEN, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, MAX_VLAN_TAGS, VLAN_HDR_LEN,
-    ipv4_addresses, ipv6_addresses,
+    ETH_HDR_LEN, IPV4_MAX_HDR_LEN, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, MAX_VLAN_TAGS, VLAN_HDR_LEN, ipv4_addresses,
+    ipv6_addresses,
 };
 use thunderwall_common::{EtherType, IpProto, MonotonicNs};
 use thunderwall_dpi::frag::{FragError, FragInput, FragKey, FragStatus, IpFragReasm};
@@ -104,13 +104,7 @@ pub fn is_ip_fragment(frame: &[u8]) -> bool {
             }
             let payload_len = usize::from(u16::from_be_bytes([ip[4], ip[5]]));
             let available = (ip.len() - IPV6_HDR_LEN).min(payload_len);
-            matches!(
-                find_ipv6_fragment(
-                    IpProto::new(ip[6]),
-                    &ip[IPV6_HDR_LEN..IPV6_HDR_LEN + available]
-                ),
-                Ok(Some(_))
-            )
+            matches!(find_ipv6_fragment(IpProto::new(ip[6]), &ip[IPV6_HDR_LEN..IPV6_HDR_LEN + available]), Ok(Some(_)))
         }
         _ => false,
     }
@@ -135,11 +129,7 @@ impl FragBridge {
     pub fn new() -> Self {
         let reasm = IpFragReasm::default();
         let out_cap = MAX_L2_L3_HDR_LEN + reasm.max_datagram_bytes();
-        Self {
-            reasm,
-            out_frame: vec![0u8; out_cap].into_boxed_slice(),
-            last_ipv6_frag_id: 0,
-        }
+        Self { reasm, out_frame: vec![0u8; out_cap].into_boxed_slice(), last_ipv6_frag_id: 0 }
     }
 
     /// Returns the internal contiguous buffer holding the most recently reassembled frame.
@@ -185,13 +175,7 @@ impl FragBridge {
         }
     }
 
-    fn process_ipv4(
-        &mut self,
-        frame: &[u8],
-        l3_off: usize,
-        vlan_id: u16,
-        now_ms: u64,
-    ) -> FragBridgeResult {
+    fn process_ipv4(&mut self, frame: &[u8], l3_off: usize, vlan_id: u16, now_ms: u64) -> FragBridgeResult {
         let ip = &frame[l3_off..];
         let Some(header) = ip.first_chunk::<IPV4_MIN_HDR_LEN>() else {
             return FragBridgeResult::Dropped(FragDropReason::Malformed);
@@ -209,10 +193,7 @@ impl FragBridge {
         }
 
         let flags_frag = u16::from_be_bytes([ip[6], ip[7]]);
-        let Some(IpFragInfo {
-            offset: frag_offset_bytes,
-            more_fragments,
-        }) = IpFragInfo::from_ipv4_field(flags_frag)
+        let Some(IpFragInfo { offset: frag_offset_bytes, more_fragments }) = IpFragInfo::from_ipv4_field(flags_frag)
         else {
             return FragBridgeResult::NotFragment;
         };
@@ -232,10 +213,7 @@ impl FragBridge {
             now_ms,
         };
 
-        match self
-            .reasm
-            .push(input, &mut self.out_frame[hdr_len..hdr_len + max_payload])
-        {
+        match self.reasm.push(input, &mut self.out_frame[hdr_len..hdr_len + max_payload]) {
             FragStatus::Pending => FragBridgeResult::Pending,
             FragStatus::Rejected(err) => FragBridgeResult::Dropped(map_frag_error(err)),
             FragStatus::Complete { len, .. } => {
@@ -258,13 +236,7 @@ impl FragBridge {
         }
     }
 
-    fn process_ipv6(
-        &mut self,
-        frame: &[u8],
-        l3_off: usize,
-        vlan_id: u16,
-        now_ms: u64,
-    ) -> FragBridgeResult {
+    fn process_ipv6(&mut self, frame: &[u8], l3_off: usize, vlan_id: u16, now_ms: u64) -> FragBridgeResult {
         let ip = &frame[l3_off..];
         let Some(header) = ip.first_chunk::<IPV6_HDR_LEN>() else {
             return FragBridgeResult::Dropped(FragDropReason::Malformed);
@@ -278,10 +250,7 @@ impl FragBridge {
             return FragBridgeResult::Dropped(FragDropReason::Malformed);
         }
 
-        let frag = match find_ipv6_fragment(
-            IpProto::new(ip[6]),
-            &ip[IPV6_HDR_LEN..IPV6_HDR_LEN + payload_len],
-        ) {
+        let frag = match find_ipv6_fragment(IpProto::new(ip[6]), &ip[IPV6_HDR_LEN..IPV6_HDR_LEN + payload_len]) {
             Ok(Some(frag)) => frag,
             Ok(None) => return FragBridgeResult::NotFragment,
             Err(err) => return FragBridgeResult::Dropped(map_parse_error(err)),
@@ -299,10 +268,7 @@ impl FragBridge {
             now_ms,
         };
 
-        match self
-            .reasm
-            .push(input, &mut self.out_frame[hdr_len..hdr_len + max_payload])
-        {
+        match self.reasm.push(input, &mut self.out_frame[hdr_len..hdr_len + max_payload]) {
             FragStatus::Pending => FragBridgeResult::Pending,
             FragStatus::Rejected(err) => FragBridgeResult::Dropped(map_frag_error(err)),
             FragStatus::Complete { len, .. } => {

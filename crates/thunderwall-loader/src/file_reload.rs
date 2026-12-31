@@ -15,9 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use thunderwall_api::{DirSnapshot, FileWatchConfig, Stage0Patch};
-use thunderwall_policy::{
-    IpCidr, PolicyCompiler, PolicySnapshot, PortRange, RuleAction, RuleMode, RuleSpec,
-};
+use thunderwall_policy::{IpCidr, PolicyCompiler, PolicySnapshot, PortRange, RuleAction, RuleMode, RuleSpec};
 
 const RULES_FILE_NAME: &str = "rules.conf";
 const IP_TAG_V4_FILE_NAME: &str = "ip_tag_v4.list";
@@ -124,10 +122,7 @@ impl DirReloader {
             ));
         }
         Ok(Self {
-            watch_cfg: FileWatchConfig {
-                dirs: vec![dir],
-                poll_interval,
-            },
+            watch_cfg: FileWatchConfig { dirs: vec![dir], poll_interval },
             snapshot: DirSnapshot::default(),
             pending: FileReloadEvent::default(),
             prev_ip_tags: BTreeMap::new(),
@@ -147,10 +142,7 @@ impl DirReloader {
     /// Returns an I/O error if capturing the directory snapshot fails.
     pub fn poll(&mut self) -> io::Result<Option<PendingReload<'_>>> {
         let next = DirSnapshot::capture_matching(&self.watch_cfg, |name| {
-            matches!(
-                name.to_str(),
-                Some(RULES_FILE_NAME | IP_TAG_V4_FILE_NAME | STAGE0_DENY_FILE_NAME)
-            )
+            matches!(name.to_str(), Some(RULES_FILE_NAME | IP_TAG_V4_FILE_NAME | STAGE0_DENY_FILE_NAME))
         })?;
         let diff = self.snapshot.diff(&next);
         self.snapshot = next;
@@ -162,9 +154,7 @@ impl DirReloader {
             match path.file_name().and_then(OsStr::to_str) {
                 Some(RULES_FILE_NAME) => {
                     self.pending.rules = None;
-                    self.pending
-                        .warnings
-                        .push(format!("{RULES_FILE_NAME} removed; keeping LKG policy"));
+                    self.pending.warnings.push(format!("{RULES_FILE_NAME} removed; keeping LKG policy"));
                 }
                 Some(IP_TAG_V4_FILE_NAME) => self.plan_tags(&BTreeMap::new()),
                 Some(STAGE0_DENY_FILE_NAME) => self.plan_deny(&BTreeSet::new()),
@@ -182,21 +172,18 @@ impl DirReloader {
         let Some(name) = path.file_name().and_then(OsStr::to_str) else {
             return;
         };
-        let contents =
-            fs::read_to_string(path).map_err(|err| format!("failed to read {name}: {err}"));
+        let contents = fs::read_to_string(path).map_err(|err| format!("failed to read {name}: {err}"));
         let result = match name {
             RULES_FILE_NAME => {
                 self.pending.rules = None;
-                contents
-                    .and_then(|text| parse_rules_file(&text))
-                    .map(|parsed| self.pending.rules = Some(parsed))
+                contents.and_then(|text| parse_rules_file(&text)).map(|parsed| self.pending.rules = Some(parsed))
             }
-            IP_TAG_V4_FILE_NAME => contents
-                .and_then(|text| parse_ip_tag_v4_file(&text))
-                .map(|new| self.plan_tags(&new)),
-            STAGE0_DENY_FILE_NAME => contents
-                .and_then(|text| parse_cidr_list_file(&text))
-                .map(|new| self.plan_deny(&new)),
+            IP_TAG_V4_FILE_NAME => {
+                contents.and_then(|text| parse_ip_tag_v4_file(&text)).map(|new| self.plan_tags(&new))
+            }
+            STAGE0_DENY_FILE_NAME => {
+                contents.and_then(|text| parse_cidr_list_file(&text)).map(|new| self.plan_deny(&new))
+            }
             _ => return,
         };
         if let Err(err) = result {
@@ -204,33 +191,19 @@ impl DirReloader {
             // version. Restore any keys that a partial map write may have touched.
             match name {
                 IP_TAG_V4_FILE_NAME
-                    if self
-                        .pending
-                        .datasets
-                        .iter()
-                        .any(|p| matches!(p, Stage0Patch::IpTagV4 { .. })) =>
+                    if self.pending.datasets.iter().any(|p| matches!(p, Stage0Patch::IpTagV4 { .. })) =>
                 {
                     self.plan_tags(&self.prev_ip_tags.clone());
                 }
                 STAGE0_DENY_FILE_NAME
-                    if self
-                        .pending
-                        .datasets
-                        .iter()
-                        .any(|p| matches!(p, Stage0Patch::Deny { .. })) =>
+                    if self.pending.datasets.iter().any(|p| matches!(p, Stage0Patch::Deny { .. })) =>
                 {
                     self.plan_deny(&self.prev_deny_cidrs.clone());
                 }
                 _ => {}
             }
-            let keep = if name == RULES_FILE_NAME {
-                "policy"
-            } else {
-                "entries"
-            };
-            self.pending
-                .warnings
-                .push(format!("{name}: {err}; keeping LKG {keep}"));
+            let keep = if name == RULES_FILE_NAME { "policy" } else { "entries" };
+            self.pending.warnings.push(format!("{name}: {err}; keeping LKG {keep}"));
         }
     }
 
@@ -245,17 +218,8 @@ impl DirReloader {
                 true
             }
         });
-        dirty.extend(
-            next.iter()
-                .filter(|&(ip, tag)| self.prev_ip_tags.get(ip) != Some(tag))
-                .map(|(&ip, _)| ip),
-        );
-        dirty.extend(
-            self.prev_ip_tags
-                .keys()
-                .filter(|ip| !next.contains_key(*ip))
-                .copied(),
-        );
+        dirty.extend(next.iter().filter(|&(ip, tag)| self.prev_ip_tags.get(ip) != Some(tag)).map(|(&ip, _)| ip));
+        dirty.extend(self.prev_ip_tags.keys().filter(|ip| !next.contains_key(*ip)).copied());
         if !dirty.is_empty() {
             let (mut upserts, mut deletes) = (Vec::new(), Vec::new());
             for ip in dirty {
@@ -265,9 +229,7 @@ impl DirReloader {
                     deletes.push(ip);
                 }
             }
-            self.pending
-                .datasets
-                .push(Stage0Patch::IpTagV4 { upserts, deletes });
+            self.pending.datasets.push(Stage0Patch::IpTagV4 { upserts, deletes });
         }
     }
 
@@ -285,9 +247,7 @@ impl DirReloader {
         dirty.extend(self.prev_deny_cidrs.symmetric_difference(next).copied());
         if !dirty.is_empty() {
             let (upserts, deletes) = dirty.into_iter().partition(|cidr| next.contains(cidr));
-            self.pending
-                .datasets
-                .push(Stage0Patch::Deny { upserts, deletes });
+            self.pending.datasets.push(Stage0Patch::Deny { upserts, deletes });
         }
     }
 }
@@ -341,13 +301,9 @@ pub fn parse_rules_file(contents: &str) -> Result<ParsedRulesFile, String> {
 
     let evict_existing = evict_existing.unwrap_or(false);
     let default_action = default_action.unwrap_or(RuleAction::Allow);
-    let snapshot = PolicyCompiler::compile(&specs, default_action)
-        .map_err(|err| format!("policy compile error: {err}"))?;
-    Ok(ParsedRulesFile {
-        evict_existing,
-        default_action,
-        snapshot,
-    })
+    let snapshot =
+        PolicyCompiler::compile(&specs, default_action).map_err(|err| format!("policy compile error: {err}"))?;
+    Ok(ParsedRulesFile { evict_existing, default_action, snapshot })
 }
 
 /// Parses an `ip_tag_v4.list` file into a map of IPv4 octets to non-zero `u32` tags.
@@ -366,17 +322,13 @@ pub fn parse_ip_tag_v4_file(contents: &str) -> Result<BTreeMap<Ipv4Addr, NonZero
             continue;
         }
         let mut parts = line.split_whitespace();
-        let ip_str = parts
-            .next()
-            .ok_or_else(|| format!("line {line_no}: missing IPv4 address"))?;
-        let ip: Ipv4Addr = ip_str
-            .parse()
-            .map_err(|err| format!("line {line_no}: invalid IPv4 address '{ip_str}': {err}"))?;
+        let ip_str = parts.next().ok_or_else(|| format!("line {line_no}: missing IPv4 address"))?;
+        let ip: Ipv4Addr =
+            ip_str.parse().map_err(|err| format!("line {line_no}: invalid IPv4 address '{ip_str}': {err}"))?;
         let tag = if let Some(tag_str) = parts.next() {
             let parsed = parse_strict_uint::<u32>(tag_str)
                 .map_err(|err| format!("line {line_no}: invalid tag '{tag_str}': {err}"))?;
-            NonZeroU32::new(parsed)
-                .ok_or_else(|| format!("line {line_no}: tag must be non-zero"))?
+            NonZeroU32::new(parsed).ok_or_else(|| format!("line {line_no}: tag must be non-zero"))?
         } else {
             NonZeroU32::MIN
         };
@@ -402,35 +354,25 @@ pub fn parse_cidr_list_file(contents: &str) -> Result<BTreeSet<IpCidr>, String> 
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let canonical = IpCidr::parse(line)
-            .map_err(|err| format!("line {line_no}: invalid CIDR '{line}': {err}"))?;
+        let canonical = IpCidr::parse(line).map_err(|err| format!("line {line_no}: invalid CIDR '{line}': {err}"))?;
         cidrs.insert(canonical);
     }
     Ok(cidrs)
 }
 
 fn parse_directive(
-    line: &str,
-    line_no: usize,
-    evict_existing: &mut Option<bool>,
-    default_action: &mut Option<RuleAction>,
+    line: &str, line_no: usize, evict_existing: &mut Option<bool>, default_action: &mut Option<RuleAction>,
 ) -> Result<(), String> {
     let mut parts = line.split_whitespace();
     let name = parts.next().unwrap_or_default();
-    let val = parts
-        .next()
-        .ok_or_else(|| format!("line {line_no}: missing value for {name}"))?;
+    let val = parts.next().ok_or_else(|| format!("line {line_no}: missing value for {name}"))?;
     if let Some(extra) = parts.next() {
-        return Err(format!(
-            "line {line_no}: unexpected extra token '{extra}' in {name} directive"
-        ));
+        return Err(format!("line {line_no}: unexpected extra token '{extra}' in {name} directive"));
     }
     match name {
         "@evict_existing" => {
             if evict_existing.is_some() {
-                return Err(format!(
-                    "line {line_no}: duplicate @evict_existing directive"
-                ));
+                return Err(format!("line {line_no}: duplicate @evict_existing directive"));
             }
             let parsed = match val {
                 "true" => true,
@@ -446,9 +388,7 @@ fn parse_directive(
         }
         "@default_action" => {
             if default_action.is_some() {
-                return Err(format!(
-                    "line {line_no}: duplicate @default_action directive"
-                ));
+                return Err(format!("line {line_no}: duplicate @default_action directive"));
             }
             *default_action = Some(parse_action(val, line_no)?);
             Ok(())
@@ -463,9 +403,7 @@ fn split_rule_tokens(line: &str, line_no: usize) -> Result<([&str; 6], &str), St
     for (slot_idx, slot) in tokens.iter_mut().enumerate() {
         let rest = &line[cursor..];
         let Some((rel_start, _)) = rest.char_indices().find(|(_, ch)| !ch.is_whitespace()) else {
-            return Err(format!(
-                "line {line_no}: expected 6 fields before optional CEL expression (got {slot_idx})"
-            ));
+            return Err(format!("line {line_no}: expected 6 fields before optional CEL expression (got {slot_idx})"));
         };
         let start = cursor + rel_start;
         let after_start = &line[start..];
@@ -485,9 +423,7 @@ fn parse_action(raw: &str, line_no: usize) -> Result<RuleAction, String> {
         "allow" => Ok(RuleAction::Allow),
         "drop" => Ok(RuleAction::Drop),
         "shadow" => Ok(RuleAction::ShadowLog),
-        _ => Err(format!(
-            "line {line_no}: invalid action '{raw}', expected allow|drop|shadow"
-        )),
+        _ => Err(format!("line {line_no}: invalid action '{raw}', expected allow|drop|shadow")),
     }
 }
 
@@ -495,9 +431,7 @@ fn parse_mode(raw: &str, line_no: usize) -> Result<RuleMode, String> {
     match raw {
         "enforce" => Ok(RuleMode::Enforce),
         "shadow" => Ok(RuleMode::Shadow),
-        _ => Err(format!(
-            "line {line_no}: invalid mode '{raw}', expected enforce|shadow"
-        )),
+        _ => Err(format!("line {line_no}: invalid mode '{raw}', expected enforce|shadow")),
     }
 }
 
@@ -539,8 +473,8 @@ fn parse_ports(raw: &str, line_no: usize) -> Result<Vec<PortRange>, String> {
                 .map_err(|err| format!("line {line_no}: invalid port start '{start_s}': {err}"))?;
             let end = parse_strict_uint::<u16>(end_s)
                 .map_err(|err| format!("line {line_no}: invalid port end '{end_s}': {err}"))?;
-            let range = PortRange::new(start, end)
-                .ok_or_else(|| format!("line {line_no}: inverted port range '{item}'"))?;
+            let range =
+                PortRange::new(start, end).ok_or_else(|| format!("line {line_no}: inverted port range '{item}'"))?;
             ports.push(range);
         } else {
             let port = parse_strict_uint::<u16>(item)

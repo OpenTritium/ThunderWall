@@ -79,9 +79,7 @@ mod tests {
 
     #[test]
     fn arp_header_and_ring_buffer_agree_on_address_order() {
-        let mut header = [
-            0, 1, 8, 0, 6, 4, 0, 2, 2, 0, 0, 0, 0, 1, 192, 0, 2, 7, 2, 0, 0, 0, 0, 2, 192, 0, 2, 9,
-        ];
+        let mut header = [0, 1, 8, 0, 6, 4, 0, 2, 2, 0, 0, 0, 0, 1, 192, 0, 2, 7, 2, 0, 0, 0, 0, 2, 192, 0, 2, 9];
         let arp = ArpInfo::from_header(&header, 42).unwrap();
         assert_eq!(arp.sender_ip, Ipv4Addr::new(192, 0, 2, 7));
         assert_eq!(arp.target_ip, Ipv4Addr::new(192, 0, 2, 9));

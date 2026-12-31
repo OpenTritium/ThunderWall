@@ -20,11 +20,7 @@ struct LruSlot<K, V> {
 
 impl<K, V> Default for LruSlot<K, V> {
     fn default() -> Self {
-        Self {
-            entry: None,
-            prev: NO_SLOT,
-            next: NO_SLOT,
-        }
+        Self { entry: None, prev: NO_SLOT, next: NO_SLOT }
     }
 }
 
@@ -160,29 +156,20 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
             let victim_idx = self.tail;
             debug_assert_ne!(victim_idx, NO_SLOT);
             let victim_pos = {
-                let (victim_key, _) = self.slots[victim_idx as usize]
-                    .entry
-                    .as_ref()
-                    .expect("evicted FixedLruMap slot missing entry");
-                self.find_index_pos(victim_key)
-                    .expect("evicted FixedLruMap slot missing from index")
+                let (victim_key, _) =
+                    self.slots[victim_idx as usize].entry.as_ref().expect("evicted FixedLruMap slot missing entry");
+                self.find_index_pos(victim_key).expect("evicted FixedLruMap slot missing from index")
             };
             self.remove_from_index(victim_pos);
             self.unlink(victim_idx);
-            let evicted_entry = self.slots[victim_idx as usize]
-                .entry
-                .take()
-                .expect("evicted FixedLruMap slot missing entry");
+            let evicted_entry =
+                self.slots[victim_idx as usize].entry.take().expect("evicted FixedLruMap slot missing entry");
             self.len -= 1;
             (victim_idx, Some(evicted_entry))
         };
 
         self.insert_into_index(idx, &key);
-        self.slots[idx as usize] = LruSlot {
-            entry: Some((key, value)),
-            prev: NO_SLOT,
-            next: NO_SLOT,
-        };
+        self.slots[idx as usize] = LruSlot { entry: Some((key, value)), prev: NO_SLOT, next: NO_SLOT };
         self.len += 1;
         self.push_front(idx);
         evicted
@@ -197,10 +184,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
         let idx = self.index_slots[pos];
         self.remove_from_index(pos);
         self.unlink(idx);
-        let (_, value) = self.slots[idx as usize]
-            .entry
-            .take()
-            .expect("removed FixedLruMap slot missing entry");
+        let (_, value) = self.slots[idx as usize].entry.take().expect("removed FixedLruMap slot missing entry");
         self.slots[idx as usize] = LruSlot::default();
         self.free_list[self.free_top] = idx;
         self.free_top += 1;
@@ -228,19 +212,12 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
         }
         let idx = self.tail;
         let pos = {
-            let (key, _) = self.slots[idx as usize]
-                .entry
-                .as_ref()
-                .expect("LRU tail slot missing entry");
-            self.find_index_pos(key)
-                .expect("LRU tail slot missing from FixedLruMap index")
+            let (key, _) = self.slots[idx as usize].entry.as_ref().expect("LRU tail slot missing entry");
+            self.find_index_pos(key).expect("LRU tail slot missing from FixedLruMap index")
         };
         self.remove_from_index(pos);
         self.unlink(idx);
-        let entry = self.slots[idx as usize]
-            .entry
-            .take()
-            .expect("LRU tail slot missing entry");
+        let entry = self.slots[idx as usize].entry.take().expect("LRU tail slot missing entry");
         self.slots[idx as usize] = LruSlot::default();
         self.free_list[self.free_top] = idx;
         self.free_top += 1;
@@ -251,11 +228,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
     /// Pops up to `max_steps` LRU tail entries while `should_reap(key, value)` returns `true`.
     ///
     /// Stops at the first tail entry that does not satisfy `should_reap`.
-    pub fn reap_lru_while(
-        &mut self,
-        max_steps: usize,
-        mut should_reap: impl FnMut(&K, &V) -> bool,
-    ) -> usize {
+    pub fn reap_lru_while(&mut self, max_steps: usize, mut should_reap: impl FnMut(&K, &V) -> bool) -> usize {
         let mut reaped = 0usize;
         while reaped < max_steps {
             let Some((k, v)) = self.peek_lru() else {
@@ -273,10 +246,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
     /// Iterates live entries from MRU head to LRU tail in `O(len)` time.
     #[inline]
     pub const fn iter(&self) -> FixedLruIter<'_, K, V, S> {
-        FixedLruIter {
-            map: self,
-            cur: self.head,
-        }
+        FixedLruIter { map: self, cur: self.head }
     }
 
     #[inline]
@@ -323,10 +293,8 @@ impl<K: Eq + Hash, V, S: BuildHasher> FixedLruMap<K, V, S> {
                 self.index_slots[hole] = NO_SLOT;
                 return;
             }
-            let (slot_key, _) = self.slots[slot_idx as usize]
-                .entry
-                .as_ref()
-                .expect("indexed FixedLruMap slot missing entry");
+            let (slot_key, _) =
+                self.slots[slot_idx as usize].entry.as_ref().expect("indexed FixedLruMap slot missing entry");
             let ideal = self.bucket_for_key(slot_key);
             let dist_next = next.wrapping_sub(ideal) & mask;
             let dist_hole = hole.wrapping_sub(ideal) & mask;
@@ -475,10 +443,7 @@ mod tests {
         assert_eq!(forward, backward);
 
         for &idx in &forward {
-            let (k, _) = map.slots[idx as usize]
-                .entry
-                .as_ref()
-                .expect("live slot missing entry");
+            let (k, _) = map.slots[idx as usize].entry.as_ref().expect("live slot missing entry");
             let pos = map.find_index_pos(k).expect("live key missing");
             assert_eq!(map.index_slots[pos], idx);
         }
@@ -497,10 +462,7 @@ mod tests {
         let mut map = FixedLruMap::new(2);
         assert!(map.insert(NoDefaultKey(1), NoDefaultVal(10)).is_none());
         assert!(map.insert(NoDefaultKey(2), NoDefaultVal(20)).is_none());
-        assert_eq!(
-            map.insert(NoDefaultKey(3), NoDefaultVal(30)),
-            Some((NoDefaultKey(1), NoDefaultVal(10)))
-        );
+        assert_eq!(map.insert(NoDefaultKey(3), NoDefaultVal(30)), Some((NoDefaultKey(1), NoDefaultVal(10))));
         assert_eq!(map.get(&NoDefaultKey(2)), Some(&NoDefaultVal(20)));
         assert_eq!(map.remove(&NoDefaultKey(2)), Some(NoDefaultVal(20)));
         assert_eq!(map.pop_lru(), Some((NoDefaultKey(3), NoDefaultVal(30))));
@@ -515,10 +477,7 @@ mod tests {
         assert!(single.insert(CollidingKey(1), 10).is_none());
         assert!(single.insert(CollidingKey(1), 20).is_none());
         assert_eq!(single.get(&CollidingKey(1)), Some(&20));
-        assert_eq!(
-            single.insert(CollidingKey(2), 30),
-            Some((CollidingKey(1), 20))
-        );
+        assert_eq!(single.insert(CollidingKey(2), 30), Some((CollidingKey(1), 20)));
         assert_eq!(single.pop_lru(), Some((CollidingKey(2), 30)));
         assert!(single.is_empty());
         assert_eq!(single.pop_lru(), None);
@@ -532,10 +491,7 @@ mod tests {
         assert_eq!(map.get(&CollidingKey(1)), Some(&10));
         assert_eq!(map.peek_lru(), Some((&CollidingKey(1), &10)));
         assert_eq!(map.get_touch(&CollidingKey(1)), Some(&mut 10));
-        assert_eq!(
-            map.iter().map(|(k, v)| (k.0, *v)).collect::<Vec<_>>(),
-            vec![(1, 10), (4, 40), (3, 30), (2, 20)]
-        );
+        assert_eq!(map.iter().map(|(k, v)| (k.0, *v)).collect::<Vec<_>>(), vec![(1, 10), (4, 40), (3, 30), (2, 20)]);
         // Reaping tail stops at first entry failing the predicate.
         let reaped = map.reap_lru_while(3, |_k, &v| v >= 20);
         assert_eq!(reaped, 3);

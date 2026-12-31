@@ -44,11 +44,7 @@ pub mod http1 {
     /// Serve one request per connection with a bounded header buffer and read deadline.
     pub fn single_request() -> Builder {
         let mut builder = Builder::new();
-        builder
-            .max_buf_size(8 * 1024)
-            .header_read_timeout(READ_TIMEOUT)
-            .timer(TokioTimer::new())
-            .keep_alive(false);
+        builder.max_buf_size(8 * 1024).header_read_timeout(READ_TIMEOUT).timer(TokioTimer::new()).keep_alive(false);
         builder
     }
 }

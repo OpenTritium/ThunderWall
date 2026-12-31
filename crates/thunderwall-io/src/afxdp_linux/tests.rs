@@ -23,8 +23,7 @@ fn test_config() -> ValidatedAfXdpConfig {
 fn write_chunk_roundtrips_at_headroom_and_returns_valid_desc() {
     let cfg = test_config();
     let umem = UmemRegion::allocate(&cfg).expect("allocate anonymous UMEM");
-    let mut pool = FramePool::new(cfg.umem_frames().get() as usize, cfg.chunk_size())
-        .expect("valid frame pool");
+    let mut pool = FramePool::new(cfg.umem_frames().get() as usize, cfg.chunk_size()).expect("valid frame pool");
 
     let headroom = umem.headroom();
     let chunk_size = umem.chunk_size();
@@ -41,10 +40,7 @@ fn write_chunk_roundtrips_at_headroom_and_returns_valid_desc() {
     // SAFETY: `umem` is uniquely owned by this test with no kernel rings or concurrent writers.
     unsafe {
         assert_eq!(umem.slice(desc.addr, desc.len), Some(frame.as_slice()));
-        assert_eq!(
-            umem.slice(base.raw(), headroom),
-            Some(vec![0u8; headroom as usize].as_slice())
-        );
+        assert_eq!(umem.slice(base.raw(), headroom), Some(vec![0u8; headroom as usize].as_slice()));
     }
 
     let base2 = pool.alloc().expect("second chunk");
@@ -55,10 +51,7 @@ fn write_chunk_roundtrips_at_headroom_and_returns_valid_desc() {
     assert_eq!(desc2.len, chunk_size - headroom);
     assert_eq!(desc2.options, 0);
     // SAFETY: `umem` is uniquely owned by this test with no kernel rings or concurrent writers.
-    assert_eq!(
-        unsafe { umem.slice(desc2.addr, desc2.len) },
-        Some(max_frame.as_slice())
-    );
+    assert_eq!(unsafe { umem.slice(desc2.addr, desc2.len) }, Some(max_frame.as_slice()));
 
     assert_eq!(pool.release_cq_addr(CqFrameAddr::new(desc.addr)), Ok(()));
     assert_eq!(pool.release_cq_addr(CqFrameAddr::new(desc2.addr)), Ok(()));
@@ -76,10 +69,7 @@ fn write_chunk_rejects_empty_oversize_unaligned_and_oob() {
     // SAFETY: `umem` is uniquely owned by this test with no kernel rings attached.
     let seed = unsafe { umem.write_chunk(0, &sentinel) }.expect("seed chunk 0");
     // SAFETY: `umem` is uniquely owned by this test with no kernel rings or concurrent writers.
-    assert_eq!(
-        unsafe { umem.slice(seed.addr, seed.len) },
-        Some(sentinel.as_slice())
-    );
+    assert_eq!(unsafe { umem.slice(seed.addr, seed.len) }, Some(sentinel.as_slice()));
 
     let oversize = vec![0xCCu8; umem.max_frame_len() + 1];
     let valid = [0x11u8; 64];
@@ -97,10 +87,7 @@ fn write_chunk_rejects_empty_oversize_unaligned_and_oob() {
     // SAFETY: `umem` is uniquely owned by this test with no kernel rings or concurrent writers.
     unsafe {
         assert_eq!(umem.slice(seed.addr, seed.len), Some(sentinel.as_slice()));
-        assert_eq!(
-            umem.slice(0, headroom),
-            Some(vec![0u8; headroom as usize].as_slice())
-        );
+        assert_eq!(umem.slice(0, headroom), Some(vec![0u8; headroom as usize].as_slice()));
     }
 }
 
@@ -113,29 +100,17 @@ fn promisc_transition_sets_clears_and_preserves_unrelated_flags() {
     let base = up | running | high_bit;
 
     assert_eq!(promisc_transition(base, true), (base | promisc, true));
-    assert_eq!(
-        promisc_transition(base | promisc, true),
-        (base | promisc, false)
-    );
+    assert_eq!(promisc_transition(base | promisc, true), (base | promisc, false));
     assert_eq!(promisc_transition(base | promisc, false), (base, true));
     assert_eq!(promisc_transition(base, false), (base, false));
 }
 
 #[test]
 fn validate_iface_name_enforces_empty_nul_and_ifnamsiz() {
-    assert_eq!(
-        validate_iface_name("").unwrap_err().kind(),
-        io::ErrorKind::InvalidInput
-    );
-    assert_eq!(
-        validate_iface_name("eth0\0x").unwrap_err().kind(),
-        io::ErrorKind::InvalidInput
-    );
+    assert_eq!(validate_iface_name("").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(validate_iface_name("eth0\0x").unwrap_err().kind(), io::ErrorKind::InvalidInput);
     let too_long = "a".repeat(libc::IFNAMSIZ);
-    assert_eq!(
-        validate_iface_name(&too_long).unwrap_err().kind(),
-        io::ErrorKind::InvalidInput
-    );
+    assert_eq!(validate_iface_name(&too_long).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     let max_valid = "a".repeat(libc::IFNAMSIZ - 1);
     let c_name = validate_iface_name(&max_valid).expect("15-byte iface name must succeed");
     assert_eq!(c_name.to_str().unwrap(), max_valid);
@@ -146,14 +121,8 @@ fn validate_iface_name_enforces_empty_nul_and_ifnamsiz() {
 fn promisc_queries_reject_invalid_and_missing_interfaces() {
     let too_long = "x".repeat(libc::IFNAMSIZ);
     for bad in ["", "eth0\0x", too_long.as_str()] {
-        assert_eq!(
-            is_promisc(bad).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            PromiscGuard::enable(bad).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert_eq!(is_promisc(bad).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(PromiscGuard::enable(bad).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 
     let err_get = is_promisc("tw_no_such_nic0").unwrap_err();
@@ -171,8 +140,7 @@ impl AffinityGuard {
         // SAFETY: `libc::cpu_set_t` is plain-old-data and zero-initialization is valid.
         let mut original: libc::cpu_set_t = unsafe { zeroed() };
         // SAFETY: PID `0` targets the calling thread and `original` is writable.
-        let rc =
-            unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut original) };
+        let rc = unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut original) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -183,9 +151,7 @@ impl AffinityGuard {
 impl Drop for AffinityGuard {
     fn drop(&mut self) {
         // SAFETY: `original` was populated by `sched_getaffinity` for this thread.
-        let _ = unsafe {
-            libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &raw const self.original)
-        };
+        let _ = unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &raw const self.original) };
     }
 }
 
@@ -222,10 +188,7 @@ fn parse_cpu_list_rejects_invalid_specs() {
         oob_single.as_str(),
         oob_range.as_str(),
     ] {
-        assert!(
-            parse_cpu_list(bad).is_err(),
-            "expected parse_cpu_list({bad:?}) to fail"
-        );
+        assert!(parse_cpu_list(bad).is_err(), "expected parse_cpu_list({bad:?}) to fail");
     }
 }
 
@@ -233,10 +196,7 @@ fn parse_cpu_list_rejects_invalid_specs() {
 fn pin_current_thread_rejects_out_of_range_cpu() {
     let max_cpus = cpu_set_capacity().expect("valid CPU_SETSIZE");
     for bad in [max_cpus, usize::MAX] {
-        assert_eq!(
-            pin_current_thread(bad).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert_eq!(pin_current_thread(bad).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 }
 
@@ -244,23 +204,14 @@ fn pin_current_thread_rejects_out_of_range_cpu() {
 fn pin_current_thread_roundtrips_and_restores_affinity() {
     let guard = AffinityGuard::capture().expect("capture original affinity");
     let allowed = current_thread_allowed_cpus().expect("read allowed CPUs");
-    assert!(
-        !allowed.is_empty(),
-        "calling thread must have at least one allowed CPU"
-    );
+    assert!(!allowed.is_empty(), "calling thread must have at least one allowed CPU");
     let first_cpu = allowed[0];
 
     pin_current_thread(first_cpu).expect("pin to first allowed CPU");
-    assert_eq!(
-        current_thread_allowed_cpus().expect("read pinned allowed CPUs"),
-        vec![first_cpu]
-    );
+    assert_eq!(current_thread_allowed_cpus().expect("read pinned allowed CPUs"), vec![first_cpu]);
 
     drop(guard);
-    assert_eq!(
-        current_thread_allowed_cpus().expect("read restored allowed CPUs"),
-        allowed
-    );
+    assert_eq!(current_thread_allowed_cpus().expect("read restored allowed CPUs"), allowed);
 }
 
 #[test]
@@ -273,27 +224,11 @@ fn iface_mtu_reads_loopback_and_rejects_invalid_names() {
 
 #[test]
 fn validate_ring_offsets_accepts_valid_and_rejects_invalid() {
-    let valid = libc::xdp_ring_offset {
-        producer: 0,
-        consumer: 4,
-        flags: 8,
-        desc: 16,
-    };
-    assert_eq!(
-        validate_ring_offsets(16 + 64 * 16, valid, std::mem::align_of::<XdpDesc>()).unwrap(),
-        (0, 4, 8, 16)
-    );
+    let valid = libc::xdp_ring_offset { producer: 0, consumer: 4, flags: 8, desc: 16 };
+    assert_eq!(validate_ring_offsets(16 + 64 * 16, valid, std::mem::align_of::<XdpDesc>()).unwrap(), (0, 4, 8, 16));
     // Exact boundary for metadata words and desc_off == map_len.
-    let boundary = libc::xdp_ring_offset {
-        producer: 12,
-        consumer: 12,
-        flags: 12,
-        desc: 16,
-    };
-    assert_eq!(
-        validate_ring_offsets(16, boundary, std::mem::align_of::<u64>()).unwrap(),
-        (12, 12, 12, 16)
-    );
+    let boundary = libc::xdp_ring_offset { producer: 12, consumer: 12, flags: 12, desc: 16 };
+    assert_eq!(validate_ring_offsets(16, boundary, std::mem::align_of::<u64>()).unwrap(), (12, 12, 12, 16));
 
     // Zero and non-power-of-two ring sizes are rejected at RingDepth construction.
     for bad_size in [0, 3, 63, 96] {
@@ -302,55 +237,24 @@ fn validate_ring_offsets_accepts_valid_and_rejects_invalid() {
 
     // OOB producer, consumer, flags, and desc offsets (including overflow).
     let oob_cases = [
-        libc::xdp_ring_offset {
-            producer: 13,
-            ..valid
-        },
-        libc::xdp_ring_offset {
-            producer: 16,
-            ..valid
-        },
-        libc::xdp_ring_offset {
-            producer: u64::MAX,
-            ..valid
-        },
-        libc::xdp_ring_offset {
-            consumer: 16,
-            ..valid
-        },
-        libc::xdp_ring_offset {
-            consumer: u64::MAX,
-            ..valid
-        },
+        libc::xdp_ring_offset { producer: 13, ..valid },
+        libc::xdp_ring_offset { producer: 16, ..valid },
+        libc::xdp_ring_offset { producer: u64::MAX, ..valid },
+        libc::xdp_ring_offset { consumer: 16, ..valid },
+        libc::xdp_ring_offset { consumer: u64::MAX, ..valid },
         libc::xdp_ring_offset { flags: 16, ..valid },
-        libc::xdp_ring_offset {
-            flags: u64::MAX,
-            ..valid
-        },
+        libc::xdp_ring_offset { flags: u64::MAX, ..valid },
         libc::xdp_ring_offset { desc: 24, ..valid },
-        libc::xdp_ring_offset {
-            desc: u64::MAX,
-            ..valid
-        },
+        libc::xdp_ring_offset { desc: u64::MAX, ..valid },
     ];
     for bad in oob_cases {
-        assert_eq!(
-            validate_ring_offsets(16, bad, 8).unwrap_err().kind(),
-            io::ErrorKind::InvalidData,
-            "bad={bad:?}"
-        );
+        assert_eq!(validate_ring_offsets(16, bad, 8).unwrap_err().kind(), io::ErrorKind::InvalidData, "bad={bad:?}");
     }
 
     // Misaligned offsets.
     let misaligned_cases = [
-        libc::xdp_ring_offset {
-            producer: 2,
-            ..valid
-        },
-        libc::xdp_ring_offset {
-            consumer: 1,
-            ..valid
-        },
+        libc::xdp_ring_offset { producer: 2, ..valid },
+        libc::xdp_ring_offset { consumer: 1, ..valid },
         libc::xdp_ring_offset { flags: 6, ..valid },
         libc::xdp_ring_offset { desc: 12, ..valid },
     ];

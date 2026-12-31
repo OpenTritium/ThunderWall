@@ -14,8 +14,8 @@ const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Common two-part public suffixes handled by [`extract_etld1`].
 const TWO_PART_SUFFIXES: [&str; 16] = [
-    "co.uk", "org.uk", "gov.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
-    "com.au", "co.jp", "co.kr", "com.br", "com.hk", "com.tw", "com.sg",
+    "co.uk", "org.uk", "gov.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "com.au", "co.jp", "co.kr",
+    "com.br", "com.hk", "com.tw", "com.sg",
 ];
 
 /// Computes the 32-bit FNV-1a hash of `bytes`.
@@ -91,9 +91,7 @@ pub const fn fnv1a_64_ascii_lower(bytes: &[u8]) -> u64 {
 /// Returns `true` when `suffix` matches a supported two-part public suffix, ignoring ASCII case.
 #[inline]
 pub fn is_two_part_suffix(suffix: &str) -> bool {
-    TWO_PART_SUFFIXES
-        .iter()
-        .any(|candidate| suffix.eq_ignore_ascii_case(candidate))
+    TWO_PART_SUFFIXES.iter().any(|candidate| suffix.eq_ignore_ascii_case(candidate))
 }
 
 /// Extracts the registrable domain (`eTLD+1`) as a subslice of `domain`.
@@ -127,28 +125,14 @@ pub fn extract_etld1(domain: &str) -> &str {
 
 /// Stable, direction-independent tunnel identity. Zero is reserved for an absent tunnel.
 /// Address fields use the same right-padded encoding as the pinned flow key.
-pub fn tunnel_identity(
-    ips: crate::IpAddrPair,
-    proto: crate::IpProto,
-    depth: u8,
-    gre_key: Option<u32>,
-) -> u64 {
+pub fn tunnel_identity(ips: crate::IpAddrPair, proto: crate::IpProto, depth: u8, gre_key: Option<u32>) -> u64 {
     use crate::ip::FlowIpBytes;
     if depth == 0 {
         return 0;
     }
-    let ordered = if ips.src() <= ips.dst() {
-        ips
-    } else {
-        ips.reversed()
-    };
+    let ordered = if ips.src() <= ips.dst() { ips } else { ips.reversed() };
     let mut hash = Fnv1a64::new();
-    hash.update(&[
-        depth,
-        proto.raw(),
-        ips.version().as_u8(),
-        u8::from(gre_key.is_some()),
-    ]);
+    hash.update(&[depth, proto.raw(), ips.version().as_u8(), u8::from(gre_key.is_some())]);
     hash.update(FlowIpBytes::encode(ordered.src()).octets());
     hash.update(FlowIpBytes::encode(ordered.dst()).octets());
     hash.update(&gre_key.unwrap_or_default().to_be_bytes());
@@ -162,10 +146,7 @@ mod tests {
     #[test]
     fn tunnel_ids_preserve_direction_independence_and_gre_key_presence() {
         use crate::{IpAddrPair, IpProto};
-        let ips = IpAddrPair::V6(
-            "2001:db8::1".parse().unwrap(),
-            "2001:db8::2".parse().unwrap(),
-        );
+        let ips = IpAddrPair::V6("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap());
         assert_eq!(tunnel_identity(ips, IpProto::GRE, 0, None), 0);
         for (gre_key, expected) in [
             (None, 0x4716_c0f7_64d2_4891),
@@ -189,10 +170,7 @@ mod tests {
         inc.update(b"foo");
         inc.update(b"bar");
         assert_eq!(inc.finish(), fnv1a_64(b"foobar"));
-        assert_eq!(
-            fnv1a_64_ascii_lower(b"Example.COM"),
-            fnv1a_64(b"example.com")
-        );
+        assert_eq!(fnv1a_64_ascii_lower(b"Example.COM"), fnv1a_64(b"example.com"));
         assert_ne!(fnv1a_64(b"Example.COM"), fnv1a_64(b"example.com"));
     }
 

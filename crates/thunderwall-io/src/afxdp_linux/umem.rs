@@ -67,14 +67,8 @@ impl UmemRegion {
         if raw == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let ptr = NonNull::new(raw.cast::<u8>())
-            .ok_or_else(|| io::Error::other("mmap returned null pointer"))?;
-        Ok(Arc::new(Self {
-            ptr,
-            len,
-            chunk_size,
-            headroom: XDP_PACKET_HEADROOM,
-        }))
+        let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(|| io::Error::other("mmap returned null pointer"))?;
+        Ok(Arc::new(Self { ptr, len, chunk_size, headroom: XDP_PACKET_HEADROOM }))
     }
 
     #[inline]
@@ -165,11 +159,7 @@ impl UmemRegion {
         unsafe {
             ptr::copy_nonoverlapping(frame.as_ptr(), self.ptr.as_ptr().add(start), frame.len());
         }
-        Some(XdpDesc {
-            addr,
-            len: len_u32,
-            options: 0,
-        })
+        Some(XdpDesc { addr, len: len_u32, options: 0 })
     }
 }
 
@@ -204,9 +194,7 @@ impl Drop for MmapGuard {
 }
 
 pub fn validate_ring_offsets(
-    map_len: usize,
-    offsets: libc::xdp_ring_offset,
-    t_align: usize,
+    map_len: usize, offsets: libc::xdp_ring_offset, t_align: usize,
 ) -> io::Result<(usize, usize, usize, usize)> {
     let prod_off = usize::try_from(offsets.producer)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ring producer offset overflow"))?;
@@ -223,21 +211,11 @@ pub fn validate_ring_offsets(
         || !flags_off.is_multiple_of(u32_align)
         || !desc_off.is_multiple_of(t_align)
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "kernel ring mmap offsets are misaligned",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "kernel ring mmap offsets are misaligned"));
     }
     let word_in_bounds = |off: usize| off.checked_add(u32_size).is_some_and(|end| end <= map_len);
-    if !word_in_bounds(prod_off)
-        || !word_in_bounds(cons_off)
-        || !word_in_bounds(flags_off)
-        || desc_off > map_len
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "kernel ring mmap offsets exceed mapped length",
-        ));
+    if !word_in_bounds(prod_off) || !word_in_bounds(cons_off) || !word_in_bounds(flags_off) || desc_off > map_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "kernel ring mmap offsets exceed mapped length"));
     }
     Ok((prod_off, cons_off, flags_off, desc_off))
 }
@@ -257,10 +235,7 @@ pub struct MmapRing<T: Copy> {
 
 impl<T: Copy> std::fmt::Debug for MmapRing<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MmapRing")
-            .field("size", &self.size)
-            .field("map_len", &self.map_len)
-            .finish_non_exhaustive()
+        f.debug_struct("MmapRing").field("size", &self.size).field("map_len", &self.map_len).finish_non_exhaustive()
     }
 }
 
@@ -269,10 +244,7 @@ unsafe impl<T: Copy> Send for MmapRing<T> {}
 
 impl<T: Copy> MmapRing<T> {
     pub fn mmap_socket_ring(
-        fd: RawFd,
-        pgoff: u64,
-        size: RingDepth,
-        offsets: libc::xdp_ring_offset,
+        fd: RawFd, pgoff: u64, size: RingDepth, offsets: libc::xdp_ring_offset,
     ) -> io::Result<Self> {
         let size_u32 = size.get();
         let desc_off = usize::try_from(offsets.desc)
@@ -281,9 +253,7 @@ impl<T: Copy> MmapRing<T> {
             .checked_add(
                 (size_u32 as usize)
                     .checked_mul(size_of::<T>())
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "ring length overflow")
-                    })?,
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ring length overflow"))?,
             )
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ring map_len overflow"))?;
         let (prod_off, cons_off, flags_off, desc_off) =
@@ -305,8 +275,7 @@ impl<T: Copy> MmapRing<T> {
             return Err(io::Error::last_os_error());
         }
         let guard = MmapGuard {
-            ptr: NonNull::new(raw.cast::<u8>())
-                .ok_or_else(|| io::Error::other("ring mmap returned null pointer"))?,
+            ptr: NonNull::new(raw.cast::<u8>()).ok_or_else(|| io::Error::other("ring mmap returned null pointer"))?,
             len: map_len,
         };
         let base = guard.ptr.as_ptr();
@@ -344,15 +313,11 @@ impl<T: Copy> MmapRing<T> {
 
     #[inline]
     pub fn prod_reserve(&mut self, n: u32) -> Option<u32> {
-        let mut free = self
-            .size
-            .wrapping_sub(self.cached_prod.wrapping_sub(self.cached_cons));
+        let mut free = self.size.wrapping_sub(self.cached_prod.wrapping_sub(self.cached_cons));
         if free < n {
             // SAFETY: `self.consumer` points to the kernel-updated consumer cursor in the ring mmap.
             self.cached_cons = unsafe { (*self.consumer).load(Ordering::Acquire) };
-            free = self
-                .size
-                .wrapping_sub(self.cached_prod.wrapping_sub(self.cached_cons));
+            free = self.size.wrapping_sub(self.cached_prod.wrapping_sub(self.cached_cons));
             if free < n {
                 return None;
             }

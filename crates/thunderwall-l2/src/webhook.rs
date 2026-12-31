@@ -47,19 +47,10 @@ impl WebhookConfig {
     /// both `unsafe_allow_non_loopback = true` and a non-empty auth token, or if TTL bounds are
     /// zero.
     pub fn new(
-        bind: SocketAddr,
-        unsafe_allow_non_loopback: bool,
-        token: Option<String>,
-        default_ttl_sec: u32,
+        bind: SocketAddr, unsafe_allow_non_loopback: bool, token: Option<String>, default_ttl_sec: u32,
         max_ttl_sec: u32,
     ) -> io::Result<Self> {
-        let cfg = Self {
-            bind,
-            unsafe_allow_non_loopback,
-            token,
-            default_ttl_sec,
-            max_ttl_sec,
-        };
+        let cfg = Self { bind, unsafe_allow_non_loopback, token, default_ttl_sec, max_ttl_sec };
         cfg.validate()?;
         Ok(cfg)
     }
@@ -91,10 +82,7 @@ impl WebhookConfig {
 
     fn validate(&self) -> io::Result<()> {
         if self.default_ttl_sec == 0 || self.max_ttl_sec == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "webhook TTL values must be non-zero",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "webhook TTL values must be non-zero"));
         }
         if !self.bind.ip().is_loopback() {
             if !self.unsafe_allow_non_loopback {
@@ -147,10 +135,7 @@ struct ErrorResponse<'a> {
 /// # Errors
 /// Returns an error if binding or accepting connections fails.
 pub async fn serve_webhook<F>(
-    cfg: WebhookConfig,
-    allowlist: Arc<IpAllowlist>,
-    client: Arc<dyn ControlClient>,
-    shutdown: F,
+    cfg: WebhookConfig, allowlist: Arc<IpAllowlist>, client: Arc<dyn ControlClient>, shutdown: F,
 ) -> io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -164,11 +149,7 @@ where
 /// # Errors
 /// Returns an error if accepting connections fails.
 pub async fn serve_webhook_listener<F>(
-    listener: TcpListener,
-    cfg: WebhookConfig,
-    allowlist: Arc<IpAllowlist>,
-    client: Arc<dyn ControlClient>,
-    shutdown: F,
+    listener: TcpListener, cfg: WebhookConfig, allowlist: Arc<IpAllowlist>, client: Arc<dyn ControlClient>, shutdown: F,
 ) -> io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -238,64 +219,39 @@ fn extract_auth_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
-        .or_else(|| {
-            headers
-                .get("x-thunderwall-token")
-                .and_then(|v| v.to_str().ok())
-        })
+        .or_else(|| headers.get("x-thunderwall-token").and_then(|v| v.to_str().ok()))
 }
 
 async fn handle_request(
-    req: Request<Incoming>,
-    cfg: &WebhookConfig,
-    allowlist: &IpAllowlist,
-    client: &Arc<dyn ControlClient>,
+    req: Request<Incoming>, cfg: &WebhookConfig, allowlist: &IpAllowlist, client: &Arc<dyn ControlClient>,
 ) -> Response<Full<Bytes>> {
     if req.headers().contains_key(header::TRANSFER_ENCODING) {
-        return json_response(
-            StatusCode::BAD_REQUEST,
-            &ErrorResponse {
-                error: "transfer-encoding not supported",
-            },
-        );
+        return json_response(StatusCode::BAD_REQUEST, &ErrorResponse { error: "transfer-encoding not supported" });
     }
 
     let (parts, body) = req.into_parts();
     match (&parts.method, parts.uri.path()) {
-        (&Method::GET, "/healthz") => {
-            json_response(StatusCode::OK, &serde_json::json!({ "status": "ok" }))
-        }
+        (&Method::GET, "/healthz") => json_response(StatusCode::OK, &serde_json::json!({ "status": "ok" })),
         (&Method::POST, "/v1/ban") => {
             if has_oversized_content_length(&parts.headers) {
                 return payload_too_large_response();
             }
-            let collected = match tokio::time::timeout(
-                http1::READ_TIMEOUT,
-                Limited::new(body, MAX_BODY_BYTES).collect(),
-            )
-            .await
-            {
-                Ok(Ok(collected)) => collected.to_bytes(),
-                Ok(Err(err)) => {
-                    if err.is::<LengthLimitError>() {
-                        return payload_too_large_response();
+            let collected =
+                match tokio::time::timeout(http1::READ_TIMEOUT, Limited::new(body, MAX_BODY_BYTES).collect()).await {
+                    Ok(Ok(collected)) => collected.to_bytes(),
+                    Ok(Err(err)) => {
+                        if err.is::<LengthLimitError>() {
+                            return payload_too_large_response();
+                        }
+                        return json_response(StatusCode::BAD_REQUEST, &ErrorResponse { error: "body read error" });
                     }
-                    return json_response(
-                        StatusCode::BAD_REQUEST,
-                        &ErrorResponse {
-                            error: "body read error",
-                        },
-                    );
-                }
-                Err(_) => {
-                    return json_response(
-                        StatusCode::REQUEST_TIMEOUT,
-                        &ErrorResponse {
-                            error: "request timed out",
-                        },
-                    );
-                }
-            };
+                    Err(_) => {
+                        return json_response(
+                            StatusCode::REQUEST_TIMEOUT,
+                            &ErrorResponse { error: "request timed out" },
+                        );
+                    }
+                };
             handle_ban(cfg, allowlist, client, &parts.headers, &collected).await
         }
         _ => json_response(StatusCode::NOT_FOUND, &ErrorResponse { error: "not found" }),
@@ -304,20 +260,12 @@ async fn handle_request(
 
 fn has_oversized_content_length(headers: &HeaderMap) -> bool {
     headers.get_all(header::CONTENT_LENGTH).iter().any(|val| {
-        val.to_str()
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .is_some_and(|len| len > MAX_BODY_BYTES)
+        val.to_str().ok().and_then(|s| s.trim().parse::<usize>().ok()).is_some_and(|len| len > MAX_BODY_BYTES)
     })
 }
 
 fn payload_too_large_response() -> Response<Full<Bytes>> {
-    json_response(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        &ErrorResponse {
-            error: "body exceeds 16 KiB limit",
-        },
-    )
+    json_response(StatusCode::PAYLOAD_TOO_LARGE, &ErrorResponse { error: "body exceeds 16 KiB limit" })
 }
 
 #[derive(Debug)]
@@ -332,9 +280,7 @@ struct BanCommand {
 }
 
 fn parse_ban_request(
-    payload: BanRequest,
-    cfg: &WebhookConfig,
-    allowlist: &IpAllowlist,
+    payload: BanRequest, cfg: &WebhookConfig, allowlist: &IpAllowlist,
 ) -> Result<BanCommand, (StatusCode, &'static str)> {
     let raw_ttl = match payload.ttl_sec {
         None => cfg.default_ttl_sec.min(cfg.max_ttl_sec),
@@ -349,11 +295,7 @@ fn parse_ban_request(
         }
     })?;
 
-    let raw_ip = payload
-        .ip
-        .as_deref()
-        .or(payload.src_ip.as_deref())
-        .or(payload.client_ip.as_deref());
+    let raw_ip = payload.ip.as_deref().or(payload.src_ip.as_deref()).or(payload.client_ip.as_deref());
     let (target, display_target) = match (raw_ip, payload.cidr.as_deref()) {
         (Some(ip_s), None) => {
             let Ok(ip) = ip_s.trim().parse::<IpAddr>() else {
@@ -374,33 +316,18 @@ fn parse_ban_request(
             (OverrideTargetKind::Cidr(cidr), cidr.to_string())
         }
         _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "provide exactly one of ip/src_ip/client_ip or cidr",
-            ));
+            return Err((StatusCode::BAD_REQUEST, "provide exactly one of ip/src_ip/client_ip or cidr"));
         }
     };
 
     let source = payload.source.unwrap_or_else(|| "webhook".to_owned());
     let reason_tag = payload.reason.unwrap_or_else(|| "l7-block".to_owned());
     let full_reason = format!("tw-l2:webhook:{source}:{reason_tag}");
-    Ok(BanCommand {
-        target,
-        display_target,
-        ttl,
-        send_rst: payload.send_rst,
-        source,
-        reason_tag,
-        full_reason,
-    })
+    Ok(BanCommand { target, display_target, ttl, send_rst: payload.send_rst, source, reason_tag, full_reason })
 }
 
 async fn handle_ban(
-    cfg: &WebhookConfig,
-    allowlist: &IpAllowlist,
-    client: &Arc<dyn ControlClient>,
-    headers: &HeaderMap,
-    body: &[u8],
+    cfg: &WebhookConfig, allowlist: &IpAllowlist, client: &Arc<dyn ControlClient>, headers: &HeaderMap, body: &[u8],
 ) -> Response<Full<Bytes>> {
     if let Some(expected) = cfg.token.as_deref()
         && !expected.is_empty()
@@ -409,9 +336,7 @@ async fn handle_ban(
         if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
             return json_response(
                 StatusCode::UNAUTHORIZED,
-                &ErrorResponse {
-                    error: "invalid or missing webhook token",
-                },
+                &ErrorResponse { error: "invalid or missing webhook token" },
             );
         }
     }
@@ -419,12 +344,7 @@ async fn handle_ban(
     let payload: BanRequest = match serde_json::from_slice(body) {
         Ok(p) => p,
         Err(_) => {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &ErrorResponse {
-                    error: "invalid JSON body",
-                },
-            );
+            return json_response(StatusCode::BAD_REQUEST, &ErrorResponse { error: "invalid JSON body" });
         }
     };
 
@@ -434,10 +354,7 @@ async fn handle_ban(
     };
 
     let ttl_sec = cmd.ttl.get();
-    match client
-        .upsert_override(cmd.target, cmd.ttl, cmd.send_rst, cmd.full_reason)
-        .await
-    {
+    match client.upsert_override(cmd.target, cmd.ttl, cmd.send_rst, cmd.full_reason).await {
         Ok(receipt) if receipt.accepted => {
             println!(
                 "L2_WEBHOOK_BAN target={} source={} reason={} ttl={ttl_sec} override_id={}",
@@ -454,11 +371,7 @@ async fn handle_ban(
             )
         }
         Ok(receipt) => {
-            let msg = if receipt.error_detail.is_empty() {
-                "override rejected"
-            } else {
-                receipt.error_detail.as_str()
-            };
+            let msg = if receipt.error_detail.is_empty() { "override rejected" } else { receipt.error_detail.as_str() };
             json_response(StatusCode::BAD_GATEWAY, &ErrorResponse { error: msg })
         }
         Err(err) => {
@@ -468,12 +381,7 @@ async fn handle_ban(
                 error = %err,
                 "L2_WEBHOOK_BAN upstream RPC error"
             );
-            json_response(
-                StatusCode::BAD_GATEWAY,
-                &ErrorResponse {
-                    error: "upstream RPC error",
-                },
-            )
+            json_response(StatusCode::BAD_GATEWAY, &ErrorResponse { error: "upstream RPC error" })
         }
     }
 }
@@ -489,14 +397,13 @@ fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<By
 }
 
 async fn write_raw_json_response<T: Serialize>(
-    stream: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    body: &T,
+    stream: &mut TcpStream, status: u16, reason: &str, body: &T,
 ) -> io::Result<()> {
     let encoded = serde_json::to_vec(body).map_err(io::Error::other)?;
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
         encoded.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -516,19 +423,10 @@ mod tests {
 
     impl ControlClient for DummyClient {
         fn upsert_override(
-            &self,
-            _target: OverrideTargetKind,
-            _ttl: OverrideTtl,
-            _send_rst: bool,
-            _reason: String,
+            &self, _target: OverrideTargetKind, _ttl: OverrideTtl, _send_rst: bool, _reason: String,
         ) -> BoxFuture<'_, Result<OverrideResult, String>> {
             Box::pin(async {
-                Ok(OverrideResult {
-                    accepted: true,
-                    override_id: 1,
-                    expire_unix_sec: 100,
-                    error_detail: String::new(),
-                })
+                Ok(OverrideResult { accepted: true, override_id: 1, expire_unix_sec: 100, error_detail: String::new() })
             })
         }
     }
@@ -539,11 +437,7 @@ mod tests {
         String::from_utf8(buf).expect("utf8 response")
     }
 
-    async fn spawn_test_server() -> (
-        SocketAddr,
-        oneshot::Sender<()>,
-        tokio::task::JoinHandle<io::Result<()>>,
-    ) {
+    async fn spawn_test_server() -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<io::Result<()>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let cfg = WebhookConfig::new(addr, false, None, 60, 300).expect("valid webhook config");
@@ -578,24 +472,16 @@ mod tests {
         );
         let resp1 = resp1.expect("timeout 1");
         let resp2 = resp2.expect("timeout 2");
-        assert!(
-            resp1.starts_with("HTTP/1.1 503 Service Unavailable"),
-            "unexpected resp1: {resp1}"
-        );
+        assert!(resp1.starts_with("HTTP/1.1 503 Service Unavailable"), "unexpected resp1: {resp1}");
         assert!(resp1.contains("too many concurrent connections"));
-        assert!(
-            resp2.starts_with("HTTP/1.1 503 Service Unavailable"),
-            "unexpected resp2: {resp2}"
-        );
+        assert!(resp2.starts_with("HTTP/1.1 503 Service Unavailable"), "unexpected resp2: {resp2}");
 
         // Release one slot and verify the listener still serves requests.
         drop(held.pop());
         let mut recovered = None;
         for _ in 0..20 {
             let mut s = TcpStream::connect(addr).await.expect("connect healthz");
-            s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                .await
-                .expect("write healthz");
+            s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await.expect("write healthz");
             let resp = read_response(s).await;
             if resp.starts_with("HTTP/1.1 200 OK") {
                 recovered = Some(resp);
@@ -603,10 +489,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(
-            recovered.is_some(),
-            "webhook did not recover after slot release"
-        );
+        assert!(recovered.is_some(), "webhook did not recover after slot release");
 
         drop(held);
         let _ = sd_tx.send(());
@@ -619,28 +502,18 @@ mod tests {
 
         let mut chunked = TcpStream::connect(addr).await.expect("connect chunked");
         chunked
-            .write_all(
-                b"POST /v1/ban HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
-            )
+            .write_all(b"POST /v1/ban HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
             .await
             .expect("write chunked");
         let chunked_resp = read_response(chunked).await;
-        assert!(
-            chunked_resp.starts_with("HTTP/1.1 400 Bad Request"),
-            "unexpected chunked resp: {chunked_resp}"
-        );
+        assert!(chunked_resp.starts_with("HTTP/1.1 400 Bad Request"), "unexpected chunked resp: {chunked_resp}");
         assert!(chunked_resp.contains("transfer-encoding not supported"));
 
         let oversized_body = vec![b'a'; MAX_BODY_BYTES + 1];
         let mut oversized = TcpStream::connect(addr).await.expect("connect oversized");
-        let head = format!(
-            "POST /v1/ban HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
-            oversized_body.len()
-        );
-        oversized
-            .write_all(head.as_bytes())
-            .await
-            .expect("write oversized head");
+        let head =
+            format!("POST /v1/ban HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", oversized_body.len());
+        oversized.write_all(head.as_bytes()).await.expect("write oversized head");
         let _ = oversized.write_all(&oversized_body).await;
         let oversized_resp = read_response(oversized).await;
         assert!(
@@ -666,10 +539,7 @@ mod tests {
         let resp = tokio::time::timeout(Duration::from_secs(1), read_response(stream))
             .await
             .expect("expected immediate 413 without waiting for body");
-        assert!(
-            resp.starts_with("HTTP/1.1 413 Payload Too Large"),
-            "unexpected resp: {resp}"
-        );
+        assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large"), "unexpected resp: {resp}");
         assert!(resp.contains("body exceeds 16 KiB limit"));
 
         let _ = sd_tx.send(());
@@ -677,8 +547,7 @@ mod tests {
     }
 
     fn test_webhook_config() -> WebhookConfig {
-        WebhookConfig::new("127.0.0.1:0".parse().unwrap(), false, None, 60, 300)
-            .expect("valid test webhook config")
+        WebhookConfig::new("127.0.0.1:0".parse().unwrap(), false, None, 60, 300).expect("valid test webhook config")
     }
 
     fn empty_ban_request() -> BanRequest {
@@ -720,10 +589,7 @@ mod tests {
         assert_eq!(cmd.full_reason, "tw-l2:webhook:caddy:scan");
 
         let default_cmd = parse_ban_request(
-            BanRequest {
-                ip: Some("198.51.100.7".to_owned()),
-                ..empty_ban_request()
-            },
+            BanRequest { ip: Some("198.51.100.7".to_owned()), ..empty_ban_request() },
             &cfg,
             &allowlist,
         )
@@ -738,24 +604,15 @@ mod tests {
         let allowlist = IpAllowlist::from_strings(["10.1.0.0/24"]).expect("allowlist");
 
         let err = parse_ban_request(
-            BanRequest {
-                cidr: Some("10.1.0.0/16".to_owned()),
-                ..empty_ban_request()
-            },
+            BanRequest { cidr: Some("10.1.0.0/16".to_owned()), ..empty_ban_request() },
             &cfg,
             &allowlist,
         )
         .expect_err("allowlisted supernet must be rejected");
-        assert_eq!(
-            err,
-            (StatusCode::FORBIDDEN, "target CIDR overlaps allowlist")
-        );
+        assert_eq!(err, (StatusCode::FORBIDDEN, "target CIDR overlaps allowlist"));
 
         let err = parse_ban_request(
-            BanRequest {
-                cidr: Some("not-a-cidr".to_owned()),
-                ..empty_ban_request()
-            },
+            BanRequest { cidr: Some("not-a-cidr".to_owned()), ..empty_ban_request() },
             &cfg,
             &allowlist,
         )
@@ -763,25 +620,15 @@ mod tests {
         assert_eq!(err, (StatusCode::BAD_REQUEST, "invalid CIDR"));
 
         let err = parse_ban_request(
-            BanRequest {
-                ip: Some("198.51.100.7".to_owned()),
-                ttl_sec: Some(0),
-                ..empty_ban_request()
-            },
+            BanRequest { ip: Some("198.51.100.7".to_owned()), ttl_sec: Some(0), ..empty_ban_request() },
             &cfg,
             &allowlist,
         )
         .expect_err("zero TTL must be rejected");
         assert_eq!(err, (StatusCode::BAD_REQUEST, "ttl_sec must be >= 1"));
 
-        let over_max_cfg = WebhookConfig::new(
-            cfg.bind,
-            false,
-            None,
-            cfg.default_ttl_sec,
-            OverrideTtl::MAX_SEC + 1,
-        )
-        .expect("valid over-max test config");
+        let over_max_cfg = WebhookConfig::new(cfg.bind, false, None, cfg.default_ttl_sec, OverrideTtl::MAX_SEC + 1)
+            .expect("valid over-max test config");
         let err = parse_ban_request(
             BanRequest {
                 ip: Some("198.51.100.7".to_owned()),
@@ -792,9 +639,6 @@ mod tests {
             &allowlist,
         )
         .expect_err("TTL above OverrideTtl::MAX_SEC must be rejected");
-        assert_eq!(
-            err,
-            (StatusCode::BAD_REQUEST, "ttl_sec exceeds max override TTL")
-        );
+        assert_eq!(err, (StatusCode::BAD_REQUEST, "ttl_sec exceeds max override TTL"));
     }
 }

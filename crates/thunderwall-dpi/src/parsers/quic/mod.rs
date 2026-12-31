@@ -19,9 +19,7 @@ mod header;
 mod tests;
 
 pub use crypto_reasm::QuicCryptoReasm;
-pub use header::{
-    classify_quic_packet, decode_varint, is_quic_short_header, parse_quic_long_header,
-};
+pub use header::{classify_quic_packet, decode_varint, is_quic_short_header, parse_quic_long_header};
 
 /// QUIC version 1 wire identifier (RFC 9000 §15).
 const QUIC_VERSION_1: u32 = 0x0000_0001;
@@ -30,14 +28,14 @@ const QUIC_VERSION_2: u32 = 0x6b33_43cf;
 
 /// Official QUIC v1 Initial salt (RFC 9001 §5.2).
 const QUIC_V1_INITIAL_SALT: [u8; 20] = [
-    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
-    0xcc, 0xbb, 0x7f, 0x0a,
+    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f,
+    0x0a,
 ];
 
 /// Official QUIC v2 Initial salt (RFC 9369 §3.3.1).
 const QUIC_V2_INITIAL_SALT: [u8; 20] = [
-    0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb,
-    0xf9, 0xbd, 0x2e, 0xd9,
+    0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9, 0xbd, 0x2e,
+    0xd9,
 ];
 
 const MAX_INITIAL_PACKET_BYTES: usize = 4_096;
@@ -100,10 +98,7 @@ impl QuicCid {
     pub const MAX_LEN: usize = 20;
 
     /// Zero-length Connection ID.
-    pub const EMPTY: Self = Self {
-        bytes: [0; QuicCid::MAX_LEN],
-        len: 0,
-    };
+    pub const EMPTY: Self = Self { bytes: [0; QuicCid::MAX_LEN], len: 0 };
 
     /// Parses a raw byte slice as a Connection ID, returning `None` if `raw.len() > 20`.
     pub fn parse(raw: &[u8]) -> Option<Self> {
@@ -112,10 +107,7 @@ impl QuicCid {
         }
         let mut bytes = [0u8; QuicCid::MAX_LEN];
         bytes[..raw.len()].copy_from_slice(raw);
-        Some(Self {
-            bytes,
-            len: raw.len() as u8,
-        })
+        Some(Self { bytes, len: raw.len() as u8 })
     }
 
     /// Parses a 1-byte length-prefixed Connection ID from `input`, returning `(cid, rest)`.
@@ -150,11 +142,7 @@ impl QuicCid {
     /// Promotes this Connection ID into a [`TrackedQuicCid`] when its length is within `4..=20`.
     #[inline]
     pub const fn try_into_tracked(self) -> Option<TrackedQuicCid> {
-        if (self.len as usize) < TrackedQuicCid::MIN_LEN {
-            None
-        } else {
-            Some(TrackedQuicCid(self))
-        }
+        if (self.len as usize) < TrackedQuicCid::MIN_LEN { None } else { Some(TrackedQuicCid(self)) }
     }
 }
 
@@ -253,10 +241,7 @@ pub enum QuicLongKind {
 /// Wire classification of a UDP payload as a QUIC packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QuicPacketClass {
-    Long {
-        kind: QuicLongKind,
-        version: QuicVersion,
-    },
+    Long { kind: QuicLongKind, version: QuicVersion },
     ShortOrOther,
     NotQuic,
 }

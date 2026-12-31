@@ -13,18 +13,16 @@ use thunderwall_api::{Scope, TokenAuthorizer, TokenEntry, ValidatedOverride};
 use thunderwall_policy::PolicySnapshot;
 use thunderwall_rpc::metrics::{MetricsConfig, render_prometheus_metrics, serve_metrics_listener};
 use thunderwall_rpc::reverse::{
-    ControllerEndpoint, ReverseAgentConfig, ReverseAgentId, ReverseTunnelAcceptor,
-    run_reverse_agent,
+    ControllerEndpoint, ReverseAgentConfig, ReverseAgentId, ReverseTunnelAcceptor, run_reverse_agent,
 };
 use thunderwall_rpc::tls::{
-    ClientCertKeyPair, HotReloadClientTls, HotReloadServerTls, TlsClientConfig, TlsServerConfig,
-    connect_h2_tls, serve_tls_listener,
+    ClientCertKeyPair, HotReloadClientTls, HotReloadServerTls, TlsClientConfig, TlsServerConfig, connect_h2_tls,
+    serve_tls_listener,
 };
 use thunderwall_rpc::{
     Action, ApplyHookResult, ControlPlaneHook, DataSetPatch, EngineState, FirewallControlClient,
-    FirewallTelemetryClient, FlowEvent, FlowEventBatch, FlowOverrideRequest, HookError,
-    PatchHookResult, StatusRequest, TelemetrySubscribe, ThunderwallRpcService, WorkerStatus,
-    build_router_for_service,
+    FirewallTelemetryClient, FlowEvent, FlowEventBatch, FlowOverrideRequest, HookError, PatchHookResult, StatusRequest,
+    TelemetrySubscribe, ThunderwallRpcService, WorkerStatus, build_router_for_service,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -37,29 +35,17 @@ struct RecordingHook {
 
 impl ControlPlaneHook for RecordingHook {
     fn on_apply_policy(
-        &self,
-        _version: &str,
-        _generation: u32,
-        _snapshot: &PolicySnapshot,
-        _evict_existing: bool,
+        &self, _version: &str, _generation: u32, _snapshot: &PolicySnapshot, _evict_existing: bool,
     ) -> Result<ApplyHookResult, HookError> {
         Ok(ApplyHookResult::default())
     }
 
-    fn on_upsert_override(
-        &self,
-        _override_id: u64,
-        req: &ValidatedOverride,
-    ) -> Result<(), HookError> {
+    fn on_upsert_override(&self, _override_id: u64, req: &ValidatedOverride) -> Result<(), HookError> {
         self.overrides.lock().expect("lock").push(req.clone());
         Ok(())
     }
 
-    fn on_patch_dataset(
-        &self,
-        _req: DataSetPatch,
-        _next_revision: u64,
-    ) -> Result<PatchHookResult, HookError> {
+    fn on_patch_dataset(&self, _req: DataSetPatch, _next_revision: u64) -> Result<PatchHookResult, HookError> {
         Ok(PatchHookResult::default())
     }
 }
@@ -67,41 +53,23 @@ impl ControlPlaneHook for RecordingHook {
 fn generate_ca_and_leaves(cn_suffix: &str) -> (String, String, String, String, String) {
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, format!("tw-ca-{cn_suffix}"));
+    ca_params.distinguished_name.push(rcgen::DnType::CommonName, format!("tw-ca-{cn_suffix}"));
     let ca_key = KeyPair::generate().expect("ca key");
     let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
     let ca_issuer = Issuer::new(ca_params, ca_key);
 
     let mut srv_params = CertificateParams::new(vec!["localhost".to_owned()]).expect("srv params");
-    srv_params
-        .subject_alt_names
-        .push(SanType::IpAddress("127.0.0.1".parse().expect("ip")));
-    srv_params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, format!("tw-srv-{cn_suffix}"));
+    srv_params.subject_alt_names.push(SanType::IpAddress("127.0.0.1".parse().expect("ip")));
+    srv_params.distinguished_name.push(rcgen::DnType::CommonName, format!("tw-srv-{cn_suffix}"));
     let srv_key = KeyPair::generate().expect("srv key");
-    let srv_cert = srv_params
-        .signed_by(&srv_key, &ca_issuer)
-        .expect("srv cert");
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).expect("srv cert");
 
     let mut cli_params = CertificateParams::new(vec![format!("tw-cli-{cn_suffix}")]).expect("cli");
-    cli_params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, format!("tw-cli-{cn_suffix}"));
+    cli_params.distinguished_name.push(rcgen::DnType::CommonName, format!("tw-cli-{cn_suffix}"));
     let cli_key = KeyPair::generate().expect("cli key");
-    let cli_cert = cli_params
-        .signed_by(&cli_key, &ca_issuer)
-        .expect("cli cert");
+    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).expect("cli cert");
 
-    (
-        ca_cert.pem(),
-        srv_cert.pem(),
-        srv_key.serialize_pem(),
-        cli_cert.pem(),
-        cli_key.serialize_pem(),
-    )
+    (ca_cert.pem(), srv_cert.pem(), srv_key.serialize_pem(), cli_cert.pem(), cli_key.serialize_pem())
 }
 
 async fn send_http(addr: std::net::SocketAddr, req: &str) -> (u16, String, String) {
@@ -169,15 +137,9 @@ fn metrics_fixture() -> Arc<EngineState> {
 
 #[tokio::test]
 async fn prometheus_metrics_validates_bind_and_serves_text_exposition() {
-    let non_lo = MetricsConfig {
-        bind: "0.0.0.0:19100".parse().unwrap(),
-        unsafe_allow_non_loopback: false,
-    };
+    let non_lo = MetricsConfig { bind: "0.0.0.0:19100".parse().unwrap(), unsafe_allow_non_loopback: false };
     assert!(non_lo.validate().is_err());
-    let non_lo_ok = MetricsConfig {
-        unsafe_allow_non_loopback: true,
-        ..non_lo
-    };
+    let non_lo_ok = MetricsConfig { unsafe_allow_non_loopback: true, ..non_lo };
     assert!(non_lo_ok.validate().is_ok());
 
     let state = metrics_fixture();
@@ -195,13 +157,9 @@ async fn prometheus_metrics_validates_bind_and_serves_text_exposition() {
         .await
     });
 
-    let (code, head, body) =
-        send_http(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (code, head, body) = send_http(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     assert_eq!(code, 200);
-    assert!(
-        head.to_ascii_lowercase()
-            .contains("text/plain; version=0.0.4; charset=utf-8")
-    );
+    assert!(head.to_ascii_lowercase().contains("text/plain; version=0.0.4; charset=utf-8"));
     assert!(head.to_ascii_lowercase().contains("connection: close"));
     for expected in [
         "thunderwall_process_resident_memory_bytes 12345",
@@ -237,27 +195,18 @@ async fn prometheus_metrics_validates_bind_and_serves_text_exposition() {
         assert!(body.contains(expected), "missing {expected} in:\n{body}");
     }
 
-    let (code, head, body) = send_http(
-        addr,
-        "GET /metrics?ignored=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
-    )
-    .await;
+    let (code, head, body) = send_http(addr, "GET /metrics?ignored=1 HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     assert_eq!(code, 200);
     assert!(head.to_ascii_lowercase().contains("connection: close"));
     assert!(body.contains("thunderwall_build_info"));
 
-    let (code, head, body) =
-        send_http(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (code, head, body) = send_http(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     assert_eq!(code, 200);
-    assert!(
-        head.to_ascii_lowercase()
-            .contains("text/plain; charset=utf-8")
-    );
+    assert!(head.to_ascii_lowercase().contains("text/plain; charset=utf-8"));
     assert!(head.to_ascii_lowercase().contains("connection: close"));
     assert_eq!(body, "ok\n");
 
-    let (code, _, body) =
-        send_http(addr, "POST /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (code, _, body) = send_http(addr, "POST /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     assert_eq!(code, 405);
     assert_eq!(body, "method not allowed\n");
 
@@ -266,8 +215,7 @@ async fn prometheus_metrics_validates_bind_and_serves_text_exposition() {
     assert_eq!(body, "not found\n");
 
     let big_hdr = "a".repeat(9 * 1024);
-    let oversized_req =
-        format!("GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-Pad: {big_hdr}\r\n\r\n");
+    let oversized_req = format!("GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-Pad: {big_hdr}\r\n\r\n");
     let (code, _, _) = send_http(addr, &oversized_req).await;
     assert!(matches!(code, 400 | 431), "unexpected status {code}");
 
@@ -321,22 +269,13 @@ async fn mtls_hot_rotation_preserves_live_session_guards_lkg_and_swaps_ca() {
     let srv_notify = Arc::clone(&reload_notify);
     let srv_state = Arc::clone(&state);
     let srv_task = tokio::spawn(async move {
-        serve_tls_listener(
-            listener,
-            router,
-            srv_tls,
-            srv_notify,
-            Some(srv_state),
-            async move {
-                let _ = sd_rx.await;
-            },
-        )
+        serve_tls_listener(listener, router, srv_tls, srv_notify, Some(srv_state), async move {
+            let _ = sd_rx.await;
+        })
         .await
     });
 
-    let authority: Uri = format!("https://localhost:{}", addr.port())
-        .parse()
-        .unwrap();
+    let authority: Uri = format!("https://localhost:{}", addr.port()).parse().unwrap();
 
     // Untrusted CA2 client must be rejected by server configured with CA1 (in TLS 1.3 the alert
     // may arrive either during handshake or on the first RPC read after Finished).
@@ -346,14 +285,13 @@ async fn mtls_hot_rotation_preserves_live_session_guards_lkg_and_swaps_ca() {
         client_auth: Some(ClientCertKeyPair::new(c2_cert.clone(), c2_key.clone())),
     })
     .expect("cli2 cfg");
-    let bad_ok =
-        match connect_h2_tls(addr, "localhost", cli2_cfg.current(), authority.clone()).await {
-            Err(_) => false,
-            Ok(c) => FirewallControlClient::new(c, ClientConfig::new(authority.clone()))
-                .get_engine_status(StatusRequest::default())
-                .await
-                .is_ok(),
-        };
+    let bad_ok = match connect_h2_tls(addr, "localhost", cli2_cfg.current(), authority.clone()).await {
+        Err(_) => false,
+        Ok(c) => FirewallControlClient::new(c, ClientConfig::new(authority.clone()))
+            .get_engine_status(StatusRequest::default())
+            .await
+            .is_ok(),
+    };
     assert!(!bad_ok, "untrusted CA2 client must fail");
 
     // Open long-lived mTLS session with client1.
@@ -363,21 +301,13 @@ async fn mtls_hot_rotation_preserves_live_session_guards_lkg_and_swaps_ca() {
         client_auth: Some(ClientCertKeyPair::new(c1_cert.clone(), c1_key.clone())),
     })
     .expect("cli1 cfg");
-    let live_conn = connect_h2_tls(addr, "localhost", cli1_cfg.current(), authority.clone())
-        .await
-        .expect("client1 connects");
-    let live_ctrl =
-        FirewallControlClient::new(live_conn.clone(), ClientConfig::new(authority.clone()));
+    let live_conn =
+        connect_h2_tls(addr, "localhost", cli1_cfg.current(), authority.clone()).await.expect("client1 connects");
+    let live_ctrl = FirewallControlClient::new(live_conn.clone(), ClientConfig::new(authority.clone()));
     let live_tel = FirewallTelemetryClient::new(live_conn, ClientConfig::new(authority.clone()));
-    let st1 = live_ctrl
-        .get_engine_status(StatusRequest::default())
-        .await
-        .expect("status before rotate");
+    let st1 = live_ctrl.get_engine_status(StatusRequest::default()).await.expect("status before rotate");
     assert_eq!(st1.into_owned().engine_version, env!("CARGO_PKG_VERSION"));
-    let mut stream = live_tel
-        .stream_flow_events(TelemetrySubscribe::default())
-        .await
-        .expect("subscribe before rotate");
+    let mut stream = live_tel.stream_flow_events(TelemetrySubscribe::default()).await.expect("subscribe before rotate");
 
     // Corrupt cert PEM -> reload fails, LKG preserved, generation stays 1.
     std::fs::write(&cert_path, b"NOT A VALID PEM").unwrap();
@@ -389,10 +319,7 @@ async fn mtls_hot_rotation_preserves_live_session_guards_lkg_and_swaps_ca() {
     std::fs::write(&cert_path, &srv2_c).unwrap();
     std::fs::write(&key_path, &srv2_k).unwrap();
     std::fs::write(&ca_path, &ca2).unwrap();
-    let new_gen = hot_tls
-        .reload_if_changed()
-        .expect("reload succeeds")
-        .expect("generation changed");
+    let new_gen = hot_tls.reload_if_changed().expect("reload succeeds").expect("generation changed");
     assert_eq!(new_gen, 2);
     state.record_tls_cert_loaded(new_gen, true);
     assert_eq!(state.tls_cert_generation(), 2);
@@ -401,10 +328,7 @@ async fn mtls_hot_rotation_preserves_live_session_guards_lkg_and_swaps_ca() {
     // Existing live session on cert1 must continue working with ZERO drop!
     state.publish_event_batch(FlowEventBatch {
         sequence: 7,
-        events: vec![FlowEvent {
-            flow_id: 999,
-            ..FlowEvent::default()
-        }],
+        events: vec![FlowEvent { flow_id: 999, ..FlowEvent::default() }],
         ..FlowEventBatch::default()
     });
     let batch = tokio::time::timeout(Duration::from_secs(2), stream.message::<FlowEventBatch>())
@@ -413,22 +337,16 @@ async fn mtls_hot_rotation_preserves_live_session_guards_lkg_and_swaps_ca() {
         .expect("stream ok")
         .expect("batch present");
     assert_eq!(batch.to_owned_message().sequence, 7);
-    assert!(
-        live_ctrl
-            .get_engine_status(StatusRequest::default())
-            .await
-            .is_ok()
-    );
+    assert!(live_ctrl.get_engine_status(StatusRequest::default()).await.is_ok());
 
     // Fresh connection with old CA1 client must now be rejected.
-    let old_ok =
-        match connect_h2_tls(addr, "localhost", cli1_cfg.current(), authority.clone()).await {
-            Err(_) => false,
-            Ok(c) => FirewallControlClient::new(c, ClientConfig::new(authority.clone()))
-                .get_engine_status(StatusRequest::default())
-                .await
-                .is_ok(),
-        };
+    let old_ok = match connect_h2_tls(addr, "localhost", cli1_cfg.current(), authority.clone()).await {
+        Err(_) => false,
+        Ok(c) => FirewallControlClient::new(c, ClientConfig::new(authority.clone()))
+            .get_engine_status(StatusRequest::default())
+            .await
+            .is_ok(),
+    };
     assert!(!old_ok, "CA1 client must be rejected after CA2 rotation");
 
     // Fresh connection with new CA2 client trusting CA2 succeeds.
@@ -442,12 +360,7 @@ async fn mtls_hot_rotation_preserves_live_session_guards_lkg_and_swaps_ca() {
         .await
         .expect("client2 connects after rotation");
     let new_ctrl = FirewallControlClient::new(new_conn, ClientConfig::new(authority));
-    assert!(
-        new_ctrl
-            .get_engine_status(StatusRequest::default())
-            .await
-            .is_ok()
-    );
+    assert!(new_ctrl.get_engine_status(StatusRequest::default()).await.is_ok());
 
     let _ = sd_tx.send(());
     srv_task.await.expect("join").expect("ok");
@@ -481,15 +394,9 @@ async fn reverse_connectrpc_tunnel_works_over_mtls_and_reconnects_after_drop() {
     std::fs::write(&cli_key_path, &cli_k).unwrap();
 
     let hook = Arc::new(RecordingHook::default());
-    let state =
-        Arc::new(EngineState::default().with_hook(Arc::clone(&hook) as Arc<dyn ControlPlaneHook>));
-    let auth = TokenAuthorizer::new(vec![TokenEntry {
-        token: "rev-admin".to_owned(),
-        scope: Scope::Admin,
-    }]);
-    let router = build_router_for_service(
-        ThunderwallRpcService::new(Arc::clone(&state)).with_authorizer(auth),
-    );
+    let state = Arc::new(EngineState::default().with_hook(Arc::clone(&hook) as Arc<dyn ControlPlaneHook>));
+    let auth = TokenAuthorizer::new(vec![TokenEntry { token: "rev-admin".to_owned(), scope: Scope::Admin }]);
+    let router = build_router_for_service(ThunderwallRpcService::new(Arc::clone(&state)).with_authorizer(auth));
 
     let acceptor_tls = Arc::new(
         HotReloadServerTls::load(&TlsServerConfig {
@@ -517,19 +424,12 @@ async fn reverse_connectrpc_tunnel_works_over_mtls_and_reconnects_after_drop() {
         keepalive_interval: Duration::from_secs(10),
         keepalive_timeout: Duration::from_secs(5),
     };
-    let agent_task = tokio::spawn(run_reverse_agent(
-        agent_cfg,
-        router,
-        Arc::clone(&state),
-        Arc::new(Notify::new()),
-        sd_rx,
-    ));
+    let agent_task =
+        tokio::spawn(run_reverse_agent(agent_cfg, router, Arc::clone(&state), Arc::new(Notify::new()), sd_rx));
 
     let uri: Uri = "https://localhost".parse().unwrap();
-    let accepted1 = acceptor
-        .accept(uri.clone(), Duration::from_secs(10), Duration::from_secs(5))
-        .await
-        .expect("accept1");
+    let accepted1 =
+        acceptor.accept(uri.clone(), Duration::from_secs(10), Duration::from_secs(5)).await.expect("accept1");
     assert_eq!(accepted1.agent_id.as_str(), "branch-nat-1");
     tokio::time::timeout(Duration::from_secs(2), async {
         while state.reverse_tunnel_connected() != 1 {
@@ -544,23 +444,13 @@ async fn reverse_connectrpc_tunnel_works_over_mtls_and_reconnects_after_drop() {
         accepted1.conn.clone(),
         ClientConfig::new(uri.clone()).with_default_header("authorization", "Bearer wrong"),
     );
-    assert!(
-        bad_client
-            .get_engine_status(StatusRequest::default())
-            .await
-            .is_err()
-    );
+    assert!(bad_client.get_engine_status(StatusRequest::default()).await.is_err());
 
     // Valid Admin token invokes control & telemetry RPCs over the outbound tunnel.
-    let ok_cfg =
-        ClientConfig::new(uri.clone()).with_default_header("authorization", "Bearer rev-admin");
+    let ok_cfg = ClientConfig::new(uri.clone()).with_default_header("authorization", "Bearer rev-admin");
     let ctrl = FirewallControlClient::new(accepted1.conn.clone(), ok_cfg.clone());
     let tel = FirewallTelemetryClient::new(accepted1.conn.clone(), ok_cfg);
-    assert!(
-        ctrl.get_engine_status(StatusRequest::default())
-            .await
-            .is_ok()
-    );
+    assert!(ctrl.get_engine_status(StatusRequest::default()).await.is_ok());
     let receipt = ctrl
         .upsert_flow_override(FlowOverrideRequest {
             target: Some(
@@ -578,10 +468,7 @@ async fn reverse_connectrpc_tunnel_works_over_mtls_and_reconnects_after_drop() {
     assert!(receipt.accepted);
     assert_eq!(hook.captured_len(), 1);
 
-    let mut stream = tel
-        .stream_flow_events(TelemetrySubscribe::default())
-        .await
-        .expect("reverse telemetry");
+    let mut stream = tel.stream_flow_events(TelemetrySubscribe::default()).await.expect("reverse telemetry");
     tokio::time::timeout(Duration::from_secs(2), async {
         while state.subscriber_count() < 1 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -591,10 +478,7 @@ async fn reverse_connectrpc_tunnel_works_over_mtls_and_reconnects_after_drop() {
     .expect("sub ready");
     state.publish_event_batch(FlowEventBatch {
         sequence: 11,
-        events: vec![FlowEvent {
-            flow_id: 42,
-            ..FlowEvent::default()
-        }],
+        events: vec![FlowEvent { flow_id: 42, ..FlowEvent::default() }],
         ..FlowEventBatch::default()
     });
     let batch = tokio::time::timeout(Duration::from_secs(2), stream.message::<FlowEventBatch>())
@@ -630,12 +514,7 @@ async fn reverse_connectrpc_tunnel_works_over_mtls_and_reconnects_after_drop() {
         accepted2.conn,
         ClientConfig::new(uri).with_default_header("authorization", "Bearer rev-admin"),
     );
-    assert!(
-        ctrl2
-            .get_engine_status(StatusRequest::default())
-            .await
-            .is_ok()
-    );
+    assert!(ctrl2.get_engine_status(StatusRequest::default()).await.is_ok());
 
     let _ = sd_tx.send(true);
     let _ = agent_task.await;
@@ -687,8 +566,7 @@ async fn rpc_override_rejects_unspecified_action_and_invalid_vlan() {
     .await
     .expect("connect uds")
     .shared(16);
-    let ctrl =
-        FirewallControlClient::new(conn, ClientConfig::new("http://localhost".parse().unwrap()));
+    let ctrl = FirewallControlClient::new(conn, ClientConfig::new("http://localhost".parse().unwrap()));
 
     let unspec = ctrl
         .upsert_flow_override(FlowOverrideRequest {
@@ -705,10 +583,7 @@ async fn rpc_override_rejects_unspecified_action_and_invalid_vlan() {
         .expect("rpc ok")
         .into_owned();
     assert!(!unspec.accepted);
-    assert_eq!(
-        unspec.error_detail,
-        "action must be ACTION_ALLOW or ACTION_DROP when ttl_sec > 0"
-    );
+    assert_eq!(unspec.error_detail, "action must be ACTION_ALLOW or ACTION_DROP when ttl_sec > 0");
 
     let bad_vlan = ctrl
         .upsert_flow_override(FlowOverrideRequest {

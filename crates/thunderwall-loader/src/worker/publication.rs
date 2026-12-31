@@ -25,10 +25,7 @@ pub struct UpdateGate {
 
 impl UpdateGate {
     pub fn new(timeout: Duration) -> Self {
-        Self {
-            deadline: Instant::now() + timeout,
-            decision: Arc::new(AtomicU8::new(PENDING)),
-        }
+        Self { deadline: Instant::now() + timeout, decision: Arc::new(AtomicU8::new(PENDING)) }
     }
 
     #[cfg(feature = "rpc")]
@@ -61,8 +58,7 @@ impl UpdateGate {
 }
 
 fn cancel(decision: &AtomicU8) -> bool {
-    decision.compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
-        != Err(COMMITTED)
+    decision.compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire) != Err(COMMITTED)
 }
 
 impl Drop for UpdateGate {
@@ -129,9 +125,7 @@ impl WorkerInbox {
     /// Called only between batches. No locks, waiting or reference count
     /// operations when no command is pending.
     pub(crate) fn drain(
-        &mut self,
-        pipeline: &mut InspectionPipeline,
-        counters: &WorkerCounters,
+        &mut self, pipeline: &mut InspectionPipeline, counters: &WorkerCounters,
         mut inject_rst: impl FnMut(OverrideTarget),
     ) {
         if let Some(staged) = self.staged.take() {
@@ -142,9 +136,7 @@ impl WorkerInbox {
                 }
                 COMMITTED => {
                     pipeline.install_snapshot(staged.next, staged.invalidate);
-                    counters
-                        .snapshot_generation
-                        .store(staged.generation, Ordering::Release);
+                    counters.snapshot_generation.store(staged.generation, Ordering::Release);
                     let _ = staged.ack.try_send(Ack::Installed);
                 }
                 _ => {}
@@ -154,9 +146,7 @@ impl WorkerInbox {
         while let Ok(command) = self.rx.try_recv() {
             match command {
                 WorkerControlMsg::Prepare(staged) => {
-                    if staged.decision.load(Ordering::Acquire) == PENDING
-                        && staged.ack.try_send(Ack::Ready).is_ok()
-                    {
+                    if staged.decision.load(Ordering::Acquire) == PENDING && staged.ack.try_send(Ack::Ready).is_ok() {
                         self.staged = Some(staged);
                         break;
                     }
@@ -177,10 +167,7 @@ pub(crate) struct SnapshotPublisher {
 
 impl SnapshotPublisher {
     pub const fn new(current: InspectionSnapshot) -> Self {
-        Self {
-            current,
-            generation: 0,
-        }
+        Self { current, generation: 0 }
     }
 
     pub const fn current(&self) -> &InspectionSnapshot {
@@ -206,17 +193,10 @@ impl SnapshotPublisher {
     /// # Errors
     /// Any preparation failure cancels all issued tickets, including unread ones.
     pub fn publish(
-        &mut self,
-        workers: &[WorkerHandle],
-        next: InspectionSnapshot,
-        invalidate: FlowInvalidation,
-        gate: &UpdateGate,
+        &mut self, workers: &[WorkerHandle], next: InspectionSnapshot, invalidate: FlowInvalidation, gate: &UpdateGate,
     ) -> Result<(), PublishError> {
         let deadline = gate.deadline.min(Instant::now() + WORKER_BUDGET);
-        let generation = self
-            .generation
-            .checked_add(1)
-            .ok_or(PublishError::Exhausted)?;
+        let generation = self.generation.checked_add(1).ok_or(PublishError::Exhausted)?;
         let prepared = self.prepare(workers, &next, invalidate, gate, generation, deadline);
         let receipts = match prepared {
             Ok(receipts) => receipts,
@@ -239,13 +219,8 @@ impl SnapshotPublisher {
     }
 
     fn prepare(
-        &self,
-        workers: &[WorkerHandle],
-        next: &InspectionSnapshot,
-        invalidate: FlowInvalidation,
-        gate: &UpdateGate,
-        generation: u64,
-        deadline: Instant,
+        &self, workers: &[WorkerHandle], next: &InspectionSnapshot, invalidate: FlowInvalidation, gate: &UpdateGate,
+        generation: u64, deadline: Instant,
     ) -> Result<Vec<(u32, mpsc::Receiver<Ack>)>, PublishError> {
         if workers.is_empty() {
             return Err(PublishError::NoWorkers);
@@ -266,12 +241,10 @@ impl SnapshotPublisher {
                 decision: Arc::clone(&gate.decision),
                 ack,
             };
-            w.ctrl_tx
-                .try_send(WorkerControlMsg::Prepare(msg))
-                .map_err(|err| match err {
-                    mpsc::TrySendError::Full(_) => PublishError::Full(w.worker_id),
-                    mpsc::TrySendError::Disconnected(_) => PublishError::Disconnected(w.worker_id),
-                })?;
+            w.ctrl_tx.try_send(WorkerControlMsg::Prepare(msg)).map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => PublishError::Full(w.worker_id),
+                mpsc::TrySendError::Disconnected(_) => PublishError::Disconnected(w.worker_id),
+            })?;
             receipts.push((w.worker_id, rx));
         }
         for (id, rx) in &receipts {

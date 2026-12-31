@@ -35,8 +35,8 @@ use std::num::NonZeroUsize;
 
 use crate::InspectionSnapshot;
 use thunderwall_common::{
-    AllowFlowState, AllowFlowVal, AppProtoId, BlockFlowVal, BlockReason, CanonicalFlowKey,
-    DomainHash, Etld1Hash, IpAddrPair, IpCidr, Ja4Hash, MonotonicSec, NO_MATCHED_RULE, PacketMeta,
+    AllowFlowState, AllowFlowVal, AppProtoId, BlockFlowVal, BlockReason, CanonicalFlowKey, DomainHash, Etld1Hash,
+    IpAddrPair, IpCidr, Ja4Hash, MonotonicSec, NO_MATCHED_RULE, PacketMeta,
 };
 use thunderwall_policy::{DenyLists, EstablishedFingerprint};
 
@@ -95,20 +95,13 @@ impl std::error::Error for EvictionError {}
 pub trait EvictMapOps {
     /// # Errors
     /// Returns the read failure instead of treating a partial walk as complete.
-    fn scan_allow_batch(
-        &mut self,
-        cursor: u64,
-        out: &mut [AllowEntry],
-    ) -> Result<ScanBatch, String>;
+    fn scan_allow_batch(&mut self, cursor: u64, out: &mut [AllowEntry]) -> Result<ScanBatch, String>;
 
     /// Returns false if the key disappeared or has a new generation.
     /// # Errors
     /// Returns a failure to read, insert or delete an entry.
     fn block_and_delete_if_gen_matches(
-        &mut self,
-        key: &CanonicalFlowKey,
-        expected_flow_gen: u32,
-        block: &BlockFlowVal,
+        &mut self, key: &CanonicalFlowKey, expected_flow_gen: u32, block: &BlockFlowVal,
     ) -> Result<bool, String>;
 }
 
@@ -127,11 +120,7 @@ pub const fn fingerprint_from_allow(entry: &AllowEntry) -> EstablishedFingerprin
 }
 
 pub(crate) const fn fingerprint(
-    key: &CanonicalFlowKey,
-    sni_hash: DomainHash,
-    etld1_hash: Etld1Hash,
-    ja4_hash: Ja4Hash,
-    app_proto_id: u16,
+    key: &CanonicalFlowKey, sni_hash: DomainHash, etld1_hash: Etld1Hash, ja4_hash: Ja4Hash, app_proto_id: u16,
 ) -> EstablishedFingerprint {
     EstablishedFingerprint {
         meta: PacketMeta::from_flow(key, true),
@@ -143,10 +132,7 @@ pub(crate) const fn fingerprint(
 }
 
 const fn swap_endpoints(fp: EstablishedFingerprint) -> EstablishedFingerprint {
-    EstablishedFingerprint {
-        meta: fp.meta.reversed(),
-        ..fp
-    }
+    EstablishedFingerprint { meta: fp.meta.reversed(), ..fp }
 }
 
 /// Rechecks established flows against one coherent snapshot. No scan occurs
@@ -156,18 +142,13 @@ const fn swap_endpoints(fp: EstablishedFingerprint) -> EstablishedFingerprint {
 /// # Errors
 /// Returns partial progress on a backend failure or a stalled cursor.
 pub fn run_eviction_scan(
-    snapshot: &InspectionSnapshot,
-    ops: &mut impl EvictMapOps,
-    batch_size: NonZeroUsize,
-    now_sec: u32,
+    snapshot: &InspectionSnapshot, ops: &mut impl EvictMapOps, batch_size: NonZeroUsize, now_sec: u32,
     block_ttl_sec: u32,
 ) -> Result<EvictionReport, EvictionError> {
     let Some(matcher) = EvictionMatcher::new(snapshot) else {
         return Ok(EvictionReport::default());
     };
-    scan(ops, batch_size, now_sec, block_ttl_sec, |entry| {
-        matcher.matching_drop(fingerprint_from_allow(entry))
-    })
+    scan(ops, batch_size, now_sec, block_ttl_sec, |entry| matcher.matching_drop(fingerprint_from_allow(entry)))
 }
 
 /// An implicit deny revokes the allow without attributing it to a policy rule.
@@ -208,43 +189,24 @@ impl<'a> EvictionMatcher<'a> {
                     .then_some(Revocation { rule_index: None });
             }
         };
-        Some(Revocation {
-            rule_index: u32::try_from(rule).ok(),
-        })
+        Some(Revocation { rule_index: u32::try_from(rule).ok() })
     }
 }
 
 fn scan(
-    ops: &mut impl EvictMapOps,
-    batch_size: NonZeroUsize,
-    now_sec: u32,
-    block_ttl_sec: u32,
+    ops: &mut impl EvictMapOps, batch_size: NonZeroUsize, now_sec: u32, block_ttl_sec: u32,
     check: impl Fn(&AllowEntry) -> Option<Revocation>,
 ) -> Result<EvictionReport, EvictionError> {
     let mut progress = EvictionReport::default();
     let mut scratch = vec![AllowEntry::default(); batch_size.get()];
     let mut cursor = 0u64;
-    let expire_sec = if block_ttl_sec == 0 {
-        0
-    } else {
-        MonotonicSec::new(now_sec)
-            .saturating_add(block_ttl_sec)
-            .raw()
-    };
+    let expire_sec =
+        if block_ttl_sec == 0 { 0 } else { MonotonicSec::new(now_sec).saturating_add(block_ttl_sec).raw() };
     loop {
         progress.batches += 1;
-        let batch = ops
-            .scan_allow_batch(cursor, &mut scratch)
-            .map_err(|reason| EvictionError { progress, reason })?;
-        if batch.written > scratch.len()
-            || batch
-                .next
-                .is_some_and(|next| next <= cursor || batch.written == 0)
-        {
-            return Err(EvictionError {
-                progress,
-                reason: "invalid scan count or cursor did not advance".to_owned(),
-            });
+        let batch = ops.scan_allow_batch(cursor, &mut scratch).map_err(|reason| EvictionError { progress, reason })?;
+        if batch.written > scratch.len() || batch.next.is_some_and(|next| next <= cursor || batch.written == 0) {
+            return Err(EvictionError { progress, reason: "invalid scan count or cursor did not advance".to_owned() });
         }
         for entry in &scratch[..batch.written] {
             progress.scanned += 1;
@@ -319,12 +281,8 @@ impl FromIterator<IpCidr> for Stage0Targets {
 impl Stage0Targets {
     fn matches(&self, key: &CanonicalFlowKey) -> bool {
         match key.ips() {
-            IpAddrPair::V4(a, b) => [a, b]
-                .into_iter()
-                .any(|ip| contains(&self.v4, ip.to_bits())),
-            IpAddrPair::V6(a, b) => [a, b]
-                .into_iter()
-                .any(|ip| contains(&self.v6, ip.to_bits())),
+            IpAddrPair::V4(a, b) => [a, b].into_iter().any(|ip| contains(&self.v4, ip.to_bits())),
+            IpAddrPair::V6(a, b) => [a, b].into_iter().any(|ip| contains(&self.v6, ip.to_bits())),
         }
     }
 }
@@ -335,10 +293,7 @@ impl Stage0Targets {
 /// # Errors
 /// Returns partial progress on a backend failure or a stalled cursor.
 pub fn run_stage0_dataset_eviction_scan(
-    targets: impl IntoIterator<Item = IpCidr>,
-    ops: &mut impl EvictMapOps,
-    batch_size: NonZeroUsize,
-    now_sec: u32,
+    targets: impl IntoIterator<Item = IpCidr>, ops: &mut impl EvictMapOps, batch_size: NonZeroUsize, now_sec: u32,
     block_ttl_sec: u32,
 ) -> Result<EvictionReport, EvictionError> {
     let index: Stage0Targets = targets.into_iter().collect();
@@ -346,9 +301,7 @@ pub fn run_stage0_dataset_eviction_scan(
         return Ok(EvictionReport::default());
     }
     scan(ops, batch_size, now_sec, block_ttl_sec, |entry| {
-        index
-            .matches(&entry.key)
-            .then_some(Revocation { rule_index: None })
+        index.matches(&entry.key).then_some(Revocation { rule_index: None })
     })
 }
 
@@ -405,20 +358,13 @@ mod tests {
     }
 
     impl EvictMapOps for FakeMap {
-        fn scan_allow_batch(
-            &mut self,
-            cursor: u64,
-            out: &mut [AllowEntry],
-        ) -> Result<ScanBatch, String> {
+        fn scan_allow_batch(&mut self, cursor: u64, out: &mut [AllowEntry]) -> Result<ScanBatch, String> {
             self.scan_calls += 1;
             if matches!(self.fail_on_second, Some(Failure::Scan)) && self.scan_calls == 2 {
                 return Err("read failed".into());
             }
             if self.stuck_empty {
-                return Ok(ScanBatch {
-                    written: 0,
-                    next: Some(cursor),
-                });
+                return Ok(ScanBatch { written: 0, next: Some(cursor) });
             }
 
             let start = usize::try_from(cursor).unwrap_or(self.order.len());
@@ -433,17 +379,11 @@ mod tests {
                 }
             }
             let done = idx >= self.order.len();
-            Ok(ScanBatch {
-                written,
-                next: (!done).then_some(idx as u64),
-            })
+            Ok(ScanBatch { written, next: (!done).then_some(idx as u64) })
         }
 
         fn block_and_delete_if_gen_matches(
-            &mut self,
-            key: &CanonicalFlowKey,
-            expected_flow_gen: u32,
-            block: &BlockFlowVal,
+            &mut self, key: &CanonicalFlowKey, expected_flow_gen: u32, block: &BlockFlowVal,
         ) -> Result<bool, String> {
             self.block_calls.push(*key);
             if matches!(self.fail_on_second, Some(Failure::Move)) && self.block_calls.len() == 2 {
@@ -485,20 +425,11 @@ mod tests {
     }
 
     fn make_entry(
-        src: (Ipv4Addr, u16),
-        dst: (Ipv4Addr, u16),
-        sni: &str,
-        etld1: &str,
-        ja4: &str,
-        flow_gen: u32,
+        src: (Ipv4Addr, u16), dst: (Ipv4Addr, u16), sni: &str, etld1: &str, ja4: &str, flow_gen: u32,
     ) -> (CanonicalFlowKey, AllowFlowVal) {
         let (key, _) = CanonicalFlowKey::from_ipv4(src.0, dst.0, src.1, dst.1, 6, 0);
         let hash_opt = |s: &str| {
-            if s.is_empty() {
-                0
-            } else {
-                fnv1a_64_ascii_lower(s.as_bytes())
-            }
+            if s.is_empty() { 0 } else { fnv1a_64_ascii_lower(s.as_bytes()) }
         };
         let val = AllowFlowVal {
             sni_hash: hash_opt(sni),
@@ -560,30 +491,10 @@ mod tests {
     fn multi_batch_evicts_sni_wildcard_ja4_respects_allow_and_leaves_benign() {
         let snapshot = PolicyCompiler::compile(
             &[
-                rule(
-                    10,
-                    "allow-safe",
-                    r#"tls.sni == "safe.evil.com""#,
-                    RuleAction::Allow,
-                ),
-                rule(
-                    20,
-                    "drop-sni",
-                    r#"tls.sni == "exact.bad.org""#,
-                    RuleAction::Drop,
-                ),
-                rule(
-                    30,
-                    "drop-wild",
-                    r#"tls.sni.endsWith(".evil.com")"#,
-                    RuleAction::Drop,
-                ),
-                rule(
-                    40,
-                    "drop-ja4",
-                    r#"tls.ja4 == "t13d1516h2_8daaf6152771_b186095e22b6""#,
-                    RuleAction::Drop,
-                ),
+                rule(10, "allow-safe", r#"tls.sni == "safe.evil.com""#, RuleAction::Allow),
+                rule(20, "drop-sni", r#"tls.sni == "exact.bad.org""#, RuleAction::Drop),
+                rule(30, "drop-wild", r#"tls.sni.endsWith(".evil.com")"#, RuleAction::Drop),
+                rule(40, "drop-ja4", r#"tls.ja4 == "t13d1516h2_8daaf6152771_b186095e22b6""#, RuleAction::Drop),
             ],
             RuleAction::Allow,
         )
@@ -592,25 +503,11 @@ mod tests {
         let [exact, wild, ja4, allowed, benign] = multi_batch_entries();
 
         let mut map = FakeMap::new(vec![exact, wild, ja4, allowed, benign]);
-        let report = run_eviction_scan(
-            &InspectionSnapshot::from(snapshot),
-            &mut map,
-            NonZeroUsize::new(2).unwrap(),
-            1_000,
-            300,
-        )
-        .unwrap();
+        let report =
+            run_eviction_scan(&InspectionSnapshot::from(snapshot), &mut map, NonZeroUsize::new(2).unwrap(), 1_000, 300)
+                .unwrap();
 
-        assert_eq!(
-            report,
-            EvictionReport {
-                scanned: 5,
-                batches: 3,
-                matched: 3,
-                evicted: 3,
-                aba_skipped: 0,
-            }
-        );
+        assert_eq!(report, EvictionReport { scanned: 5, batches: 3, matched: 3, evicted: 3, aba_skipped: 0 });
         assert!(!map.entries.contains_key(&exact.0));
         assert!(!map.entries.contains_key(&wild.0));
         assert!(!map.entries.contains_key(&ja4.0));
@@ -628,14 +525,8 @@ mod tests {
                 flags: 0,
             }
         );
-        assert_eq!(
-            (map.blocked[&wild.0].rule_id, map.blocked[&wild.0].flow_gen),
-            (2, 22)
-        );
-        assert_eq!(
-            (map.blocked[&ja4.0].rule_id, map.blocked[&ja4.0].flow_gen),
-            (3, 33)
-        );
+        assert_eq!((map.blocked[&wild.0].rule_id, map.blocked[&wild.0].flow_gen), (2, 22));
+        assert_eq!((map.blocked[&ja4.0].rule_id, map.blocked[&ja4.0].flow_gen), (3, 33));
     }
 
     #[test]
@@ -656,31 +547,14 @@ mod tests {
             7,
         );
         assert_eq!(entry.0.ips().src(), std::net::IpAddr::from([10, 0, 0, 1]));
-        assert_eq!(
-            entry.0.ips().dst(),
-            std::net::IpAddr::from([198, 51, 100, 42])
-        );
+        assert_eq!(entry.0.ips().dst(), std::net::IpAddr::from([198, 51, 100, 42]));
 
         let mut map = FakeMap::new(vec![entry]);
-        let report = run_eviction_scan(
-            &InspectionSnapshot::from(snapshot),
-            &mut map,
-            NonZeroUsize::new(4).unwrap(),
-            500,
-            0,
-        )
-        .unwrap();
+        let report =
+            run_eviction_scan(&InspectionSnapshot::from(snapshot), &mut map, NonZeroUsize::new(4).unwrap(), 500, 0)
+                .unwrap();
 
-        assert_eq!(
-            report,
-            EvictionReport {
-                scanned: 1,
-                batches: 1,
-                matched: 1,
-                evicted: 1,
-                aba_skipped: 0,
-            }
-        );
+        assert_eq!(report, EvictionReport { scanned: 1, batches: 1, matched: 1, evicted: 1, aba_skipped: 0 });
         assert_eq!(map.blocked[&entry.0].expire_sec, 0);
         assert_eq!(map.blocked[&entry.0].rule_id, 0);
     }
@@ -694,25 +568,12 @@ mod tests {
         let mut drop_rule = rule(20, "drop-dst", "", RuleAction::Drop);
         drop_rule.dst_cidrs.push("10.0.0.1/32".to_owned());
 
-        let snapshot =
-            PolicyCompiler::compile(&[allow_rule, drop_rule], RuleAction::Allow).expect("compile");
-        let entry = make_entry(
-            ([198, 51, 100, 42].into(), 52000),
-            ([10, 0, 0, 1].into(), 443),
-            "",
-            "",
-            "",
-            3,
-        );
+        let snapshot = PolicyCompiler::compile(&[allow_rule, drop_rule], RuleAction::Allow).expect("compile");
+        let entry = make_entry(([198, 51, 100, 42].into(), 52000), ([10, 0, 0, 1].into(), 443), "", "", "", 3);
         let mut map = FakeMap::new(vec![entry]);
-        let report = run_eviction_scan(
-            &InspectionSnapshot::from(snapshot),
-            &mut map,
-            NonZeroUsize::new(4).unwrap(),
-            500,
-            60,
-        )
-        .unwrap();
+        let report =
+            run_eviction_scan(&InspectionSnapshot::from(snapshot), &mut map, NonZeroUsize::new(4).unwrap(), 500, 60)
+                .unwrap();
 
         assert_eq!(report.matched, 0);
         assert_eq!(report.evicted, 0);
@@ -722,28 +583,15 @@ mod tests {
     #[test]
     fn backend_errors_keep_partial_progress_without_counting_an_aba_skip() {
         let items = multi_batch_entries();
-        for (failure, reason, processed) in [
-            (Failure::Scan, "read failed", 1),
-            (Failure::Move, "move failed", 2),
-        ] {
+        for (failure, reason, processed) in [(Failure::Scan, "read failed", 1), (Failure::Move, "move failed", 2)] {
             let mut map = FakeMap::new(items.to_vec());
             map.fail_on_second = Some(failure);
-            let err = scan(&mut map, NonZeroUsize::MIN, 1, 60, |_| {
-                Some(Revocation {
-                    rule_index: Some(7),
-                })
-            })
-            .unwrap_err();
+            let err =
+                scan(&mut map, NonZeroUsize::MIN, 1, 60, |_| Some(Revocation { rule_index: Some(7) })).unwrap_err();
             assert_eq!(err.reason, reason);
             assert_eq!(
                 err.progress,
-                EvictionReport {
-                    batches: 2,
-                    scanned: processed,
-                    matched: processed,
-                    evicted: 1,
-                    aba_skipped: 0,
-                }
+                EvictionReport { batches: 2, scanned: processed, matched: processed, evicted: 1, aba_skipped: 0 }
             );
             assert!(map.blocked.contains_key(&items[0].0));
             assert!(map.entries.contains_key(&items[1].0));
@@ -752,12 +600,7 @@ mod tests {
             // A fresh traversal finishes the remaining entries after the
             // transient failure. It must not evict the first key twice.
             map.fail_on_second = None;
-            let retry = scan(&mut map, NonZeroUsize::MIN, 2, 60, |_| {
-                Some(Revocation {
-                    rule_index: Some(7),
-                })
-            })
-            .unwrap();
+            let retry = scan(&mut map, NonZeroUsize::MIN, 2, 60, |_| Some(Revocation { rule_index: Some(7) })).unwrap();
             assert_eq!(retry.evicted as usize, items.len() - 1);
             assert!(map.entries.is_empty());
         }
@@ -766,47 +609,22 @@ mod tests {
     #[test]
     fn aba_flow_gen_mismatch_is_skipped_without_eviction() {
         let snapshot = PolicyCompiler::compile(
-            &[rule(
-                10,
-                "drop-sni",
-                r#"tls.sni == "stale.bad""#,
-                RuleAction::Drop,
-            )],
+            &[rule(10, "drop-sni", r#"tls.sni == "stale.bad""#, RuleAction::Drop)],
             RuleAction::Allow,
         )
         .expect("compile");
 
-        let entry = make_entry(
-            ([10, 0, 0, 9].into(), 44444),
-            ([203, 0, 113, 9].into(), 443),
-            "stale.bad",
-            "stale.bad",
-            "",
-            7,
-        );
+        let entry =
+            make_entry(([10, 0, 0, 9].into(), 44444), ([203, 0, 113, 9].into(), 443), "stale.bad", "stale.bad", "", 7);
         let mut map = FakeMap::new(vec![entry]);
         map.before_block_key = Some(entry.0);
         map.before_block_new_gen = 8;
 
-        let report = run_eviction_scan(
-            &InspectionSnapshot::from(snapshot),
-            &mut map,
-            NonZeroUsize::new(4).unwrap(),
-            100,
-            60,
-        )
-        .unwrap();
+        let report =
+            run_eviction_scan(&InspectionSnapshot::from(snapshot), &mut map, NonZeroUsize::new(4).unwrap(), 100, 60)
+                .unwrap();
 
-        assert_eq!(
-            report,
-            EvictionReport {
-                scanned: 1,
-                batches: 1,
-                matched: 1,
-                evicted: 0,
-                aba_skipped: 1,
-            }
-        );
+        assert_eq!(report, EvictionReport { scanned: 1, batches: 1, matched: 1, evicted: 0, aba_skipped: 1 });
         assert_eq!(map.entries[&entry.0].flow_gen, 8);
         assert!(map.blocked.is_empty());
     }
@@ -814,12 +632,7 @@ mod tests {
     #[test]
     fn non_allow_states_are_scanned_but_not_evicted() {
         let snapshot = PolicyCompiler::compile(
-            &[rule(
-                10,
-                "drop-sni",
-                r#"tls.sni == "bad.example""#,
-                RuleAction::Drop,
-            )],
+            &[rule(10, "drop-sni", r#"tls.sni == "bad.example""#, RuleAction::Drop)],
             RuleAction::Allow,
         )
         .expect("compile");
@@ -845,14 +658,9 @@ mod tests {
         closing.1.state = AllowFlowState::CLOSING;
 
         let mut map = FakeMap::new(vec![probing, closing]);
-        let report = run_eviction_scan(
-            &InspectionSnapshot::from(snapshot),
-            &mut map,
-            NonZeroUsize::new(4).unwrap(),
-            10,
-            60,
-        )
-        .unwrap();
+        let report =
+            run_eviction_scan(&InspectionSnapshot::from(snapshot), &mut map, NonZeroUsize::new(4).unwrap(), 10, 60)
+                .unwrap();
 
         assert_eq!(report.scanned, 2);
         assert_eq!(report.matched, 0);
@@ -863,12 +671,7 @@ mod tests {
     #[test]
     fn zero_count_with_not_done_terminates_without_spinning() {
         let snapshot = PolicyCompiler::compile(
-            &[rule(
-                10,
-                "drop-sni",
-                r#"tls.sni == "bad.example""#,
-                RuleAction::Drop,
-            )],
+            &[rule(10, "drop-sni", r#"tls.sni == "bad.example""#, RuleAction::Drop)],
             RuleAction::Allow,
         )
         .expect("compile");
@@ -876,38 +679,18 @@ mod tests {
         let mut map = FakeMap::new(Vec::new());
         map.stuck_empty = true;
 
-        let report = run_eviction_scan(
-            &InspectionSnapshot::from(snapshot),
-            &mut map,
-            NonZeroUsize::MIN,
-            10,
-            60,
-        )
-        .unwrap_err()
-        .progress;
+        let report = run_eviction_scan(&InspectionSnapshot::from(snapshot), &mut map, NonZeroUsize::MIN, 10, 60)
+            .unwrap_err()
+            .progress;
 
-        assert_eq!(
-            report,
-            EvictionReport {
-                scanned: 0,
-                batches: 1,
-                matched: 0,
-                evicted: 0,
-                aba_skipped: 0,
-            }
-        );
+        assert_eq!(report, EvictionReport { scanned: 0, batches: 1, matched: 0, evicted: 0, aba_skipped: 0 });
         assert_eq!(map.scan_calls, 1);
     }
 
     #[test]
     fn empty_eviction_index_skips_map_scan() {
         let snapshot = PolicyCompiler::compile(
-            &[rule(
-                10,
-                "allow-only",
-                r#"tls.sni == "ok.example""#,
-                RuleAction::Allow,
-            )],
+            &[rule(10, "allow-only", r#"tls.sni == "ok.example""#, RuleAction::Allow)],
             RuleAction::Allow,
         )
         .expect("compile");
@@ -922,14 +705,9 @@ mod tests {
         );
         let mut map = FakeMap::new(vec![entry]);
 
-        let report = run_eviction_scan(
-            &InspectionSnapshot::from(snapshot),
-            &mut map,
-            NonZeroUsize::new(4).unwrap(),
-            10,
-            60,
-        )
-        .unwrap();
+        let report =
+            run_eviction_scan(&InspectionSnapshot::from(snapshot), &mut map, NonZeroUsize::new(4).unwrap(), 10, 60)
+                .unwrap();
 
         assert_eq!(report, EvictionReport::default());
         assert_eq!(map.scan_calls, 0);
@@ -939,22 +717,10 @@ mod tests {
         use thunderwall_policy::LiveDataSetKind;
         let mut datasets = LiveDataSetStore::new();
         datasets
-            .apply_patch(
-                domains,
-                LiveDataSetKind::Domain,
-                &["exact.bad.org".into(), "*.evil.com".into()],
-                &[],
-                true,
-            )
+            .apply_patch(domains, LiveDataSetKind::Domain, &["exact.bad.org".into(), "*.evil.com".into()], &[], true)
             .unwrap();
         datasets
-            .apply_patch(
-                ja4,
-                LiveDataSetKind::Ja4,
-                &["t13d1516h2_8daaf6152771_b186095e22b6".into()],
-                &[],
-                true,
-            )
+            .apply_patch(ja4, LiveDataSetKind::Ja4, &["t13d1516h2_8daaf6152771_b186095e22b6".into()], &[], true)
             .unwrap();
         datasets
     }
@@ -975,14 +741,9 @@ mod tests {
             ));
         }
         let mut map = FakeMap::new(entries.clone());
-        let report = run_eviction_scan(
-            &InspectionSnapshot::new(snapshot, datasets),
-            &mut map,
-            NonZeroUsize::MIN,
-            10,
-            60,
-        )
-        .unwrap();
+        let report =
+            run_eviction_scan(&InspectionSnapshot::new(snapshot, datasets), &mut map, NonZeroUsize::MIN, 10, 60)
+                .unwrap();
         assert_eq!(report.evicted, 4);
         for (i, (key, _)) in entries.iter().enumerate() {
             if i < 4 {
@@ -998,24 +759,9 @@ mod tests {
         let datasets = revoked_sets("revoked_names", "revoked_ja4");
         let snapshot = PolicyCompiler::compile(
             &[
-                rule(
-                    1,
-                    "allow-safe",
-                    r#"tls.sni == "safe.evil.com""#,
-                    RuleAction::Allow,
-                ),
-                rule(
-                    10,
-                    "drop-dom-ds",
-                    r#"tls.sni.inDataSet("revoked_names")"#,
-                    RuleAction::Drop,
-                ),
-                rule(
-                    20,
-                    "drop-ja4-ds",
-                    r#"tls.ja4.inDataSet("revoked_ja4")"#,
-                    RuleAction::Drop,
-                ),
+                rule(1, "allow-safe", r#"tls.sni == "safe.evil.com""#, RuleAction::Allow),
+                rule(10, "drop-dom-ds", r#"tls.sni.inDataSet("revoked_names")"#, RuleAction::Drop),
+                rule(20, "drop-ja4-ds", r#"tls.ja4.inDataSet("revoked_ja4")"#, RuleAction::Drop),
             ],
             RuleAction::Allow,
         )
@@ -1026,25 +772,10 @@ mod tests {
         let (batch2, batch4) = (NonZeroUsize::new(2).unwrap(), NonZeroUsize::new(4).unwrap());
         // Without datasets, InDataSet evaluates to Unknown -> nothing evicted.
         assert_eq!(
-            run_eviction_scan(
-                &InspectionSnapshot::from(snapshot.clone()),
-                &mut map,
-                batch4,
-                10,
-                60
-            )
-            .unwrap()
-            .evicted,
+            run_eviction_scan(&InspectionSnapshot::from(snapshot.clone()), &mut map, batch4, 10, 60).unwrap().evicted,
             0
         );
-        let report = run_eviction_scan(
-            &InspectionSnapshot::new(snapshot, datasets),
-            &mut map,
-            batch2,
-            10,
-            60,
-        )
-        .unwrap();
+        let report = run_eviction_scan(&InspectionSnapshot::new(snapshot, datasets), &mut map, batch2, 10, 60).unwrap();
         assert_eq!(report.evicted, 3);
         assert!(map.blocked.contains_key(&e_exact.0));
         assert!(map.blocked.contains_key(&e_wild.0));
@@ -1057,18 +788,10 @@ mod tests {
     fn stage0_interval_union_matches_linear_lookup_at_prefix_boundaries() {
         let mut targets = Vec::new();
         for n in 0..=u8::MAX {
-            targets.push(IpCidr::V4(
-                Ipv4Cidr::new([192, n, n, n].into(), 24).unwrap(),
-            ));
+            targets.push(IpCidr::V4(Ipv4Cidr::new([192, n, n, n].into(), 24).unwrap()));
             targets.push(IpCidr::V6(Ipv6Cidr::new([n; 16].into(), 120).unwrap()));
         }
-        for s in [
-            "192.0.0.0/9",
-            "192.1.0.0/16",
-            "192.0.0.0/9",
-            "255.255.255.255/32",
-            "ffff::/16",
-        ] {
+        for s in ["192.0.0.0/9", "192.1.0.0/16", "192.0.0.0/9", "255.255.255.255/32", "ffff::/16"] {
             targets.push(IpCidr::parse(s).unwrap());
         }
         let index: Stage0Targets = targets.iter().copied().collect();
@@ -1078,20 +801,14 @@ mod tests {
                     let (lo, hi) = net.range();
                     for ip in [lo.saturating_sub(1), lo, hi, hi.saturating_add(1)] {
                         let addr = std::net::IpAddr::V4(ip.into());
-                        assert_eq!(
-                            contains(&index.v4, ip),
-                            targets.iter().any(|c| c.contains(addr))
-                        );
+                        assert_eq!(contains(&index.v4, ip), targets.iter().any(|c| c.contains(addr)));
                     }
                 }
                 IpCidr::V6(net) => {
                     let (lo, hi) = net.range();
                     for ip in [lo.saturating_sub(1), lo, hi, hi.saturating_add(1)] {
                         let addr = std::net::IpAddr::V6(ip.into());
-                        assert_eq!(
-                            contains(&index.v6, ip),
-                            targets.iter().any(|c| c.contains(addr))
-                        );
+                        assert_eq!(contains(&index.v6, ip), targets.iter().any(|c| c.contains(addr)));
                     }
                 }
             }
@@ -1104,58 +821,22 @@ mod tests {
 
     #[test]
     fn run_stage0_dataset_eviction_scan_evicts_matching_v4_v6_cidrs_and_ip_tags() {
-        let e_v4_ip = make_entry(
-            ([10, 0, 0, 1].into(), 40001),
-            ([203, 0, 113, 9].into(), 443),
-            "",
-            "",
-            "",
-            1,
-        );
-        let e_v4_cidr = make_entry(
-            ([198, 51, 100, 42].into(), 40002),
-            ([10, 0, 0, 2].into(), 443),
-            "",
-            "",
-            "",
-            1,
-        );
+        let e_v4_ip = make_entry(([10, 0, 0, 1].into(), 40001), ([203, 0, 113, 9].into(), 443), "", "", "", 1);
+        let e_v4_cidr = make_entry(([198, 51, 100, 42].into(), 40002), ([10, 0, 0, 2].into(), 443), "", "", "", 1);
         let v6_key = CanonicalFlowKey::from_ipv6(
-            [
-                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
-            ]
-            .into(),
-            [
-                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02,
-            ]
-            .into(),
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01].into(),
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02].into(),
             50000,
             443,
             6,
             0,
         )
         .0;
-        let e_v6 = (
-            v6_key,
-            AllowFlowVal {
-                state: AllowFlowState::ALLOW,
-                flow_gen: 1,
-                ..AllowFlowVal::default()
-            },
-        );
-        let e_clean = make_entry(
-            ([10, 0, 0, 9].into(), 40009),
-            ([1, 1, 1, 1].into(), 443),
-            "",
-            "",
-            "",
-            1,
-        );
+        let e_v6 = (v6_key, AllowFlowVal { state: AllowFlowState::ALLOW, flow_gen: 1, ..AllowFlowVal::default() });
+        let e_clean = make_entry(([10, 0, 0, 9].into(), 40009), ([1, 1, 1, 1].into(), 443), "", "", "", 1);
         let mut map = FakeMap::new(vec![e_v4_ip, e_v4_cidr, e_v6, e_clean]);
 
-        let empty =
-            run_stage0_dataset_eviction_scan([], &mut map, NonZeroUsize::new(4).unwrap(), 10, 60)
-                .unwrap();
+        let empty = run_stage0_dataset_eviction_scan([], &mut map, NonZeroUsize::new(4).unwrap(), 10, 60).unwrap();
         assert_eq!(empty, EvictionReport::default());
         assert_eq!(map.scan_calls, 0);
 

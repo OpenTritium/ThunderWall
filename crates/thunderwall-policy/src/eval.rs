@@ -25,10 +25,7 @@ pub struct EvalOutcome {
 impl EvalOutcome {
     /// A shadow rule records its action without imposing a wire verdict.
     pub const fn is_enforced_drop(&self) -> bool {
-        matches!(
-            (self.mode, self.action),
-            (RuleMode::Enforce, RuleAction::Drop)
-        )
+        matches!((self.mode, self.action), (RuleMode::Enforce, RuleAction::Drop))
     }
 }
 
@@ -54,11 +51,7 @@ impl PolicySnapshot {
     /// Matching a [`RuleMode::Shadow`] rule returns its [`EvalOutcome`] directly so callers
     /// decide whether to enforce or log-and-continue.
     pub fn eval_lazy<V, F>(
-        &self,
-        meta: &PacketMeta,
-        view: &mut V,
-        current_facts: FactMask,
-        mut ensure_facts: F,
+        &self, meta: &PacketMeta, view: &mut V, current_facts: FactMask, mut ensure_facts: F,
     ) -> EvalOutcome
     where
         V: FactView,
@@ -77,11 +70,7 @@ impl PolicySnapshot {
     /// `matched_rule_index: None` and accumulated `pending_facts` so no lower-priority rule can
     /// preempt the incomplete higher-priority rule.
     pub fn eval_lazy_checked<V, F>(
-        &self,
-        meta: &PacketMeta,
-        view: &mut V,
-        current_facts: FactMask,
-        mut ensure_facts: F,
+        &self, meta: &PacketMeta, view: &mut V, current_facts: FactMask, mut ensure_facts: F,
     ) -> EvalOutcome
     where
         V: FactView,
@@ -92,11 +81,8 @@ impl PolicySnapshot {
         let mut pending_facts = FactMask::EMPTY;
         let mut facts_requested = FactMask::EMPTY;
         let mut candidates_checked = 0usize;
-        let default_mode = if self.default_action() == RuleAction::ShadowLog {
-            RuleMode::Shadow
-        } else {
-            RuleMode::Enforce
-        };
+        let default_mode =
+            if self.default_action() == RuleAction::ShadowLog { RuleMode::Shadow } else { RuleMode::Enforce };
 
         while let Some(rule_idx) = candidates.pop_next() {
             let rule = &self.rules()[rule_idx];
@@ -121,9 +107,7 @@ impl PolicySnapshot {
                 };
             }
 
-            let matched = rule
-                .root_expr
-                .is_none_or(|root| self.eval_expr(root, meta, view));
+            let matched = rule.root_expr.is_none_or(|root| self.eval_expr(root, meta, view));
             if matched {
                 return EvalOutcome {
                     action: rule.action,
@@ -152,9 +136,7 @@ impl PolicySnapshot {
             if !rule_matches_l3_l4(rule, meta) {
                 continue;
             }
-            let matched = rule
-                .root_expr
-                .is_none_or(|root| self.eval_expr(root, meta, view));
+            let matched = rule.root_expr.is_none_or(|root| self.eval_expr(root, meta, view));
             if matched {
                 return Some(rule.index);
             }
@@ -182,54 +164,30 @@ impl PolicySnapshot {
         match node {
             ExprNode::BoolLit(b) => *b,
             ExprNode::CmpBool { field, eq } => view.get_bool(*field) == *eq,
-            ExprNode::CmpU64 { field, op, value } => {
-                op.eval_u64(read_u64(*field, meta, view), *value)
-            }
+            ExprNode::CmpU64 { field, op, value } => op.eval_u64(read_u64(*field, meta, view), *value),
             ExprNode::InU64List { field, range } => {
                 let actual = read_u64(*field, meta, view);
                 self.arena().u64_pool[range.clone()].contains(&actual)
             }
-            ExprNode::CmpStr {
-                field,
-                op,
-                range,
-                ignore_case,
-            } => {
+            ExprNode::CmpStr { field, op, range, ignore_case } => {
                 let actual = view.get_str(*field);
                 let needle = &self.arena().str_pool[range.clone()];
                 cmp_str(actual, needle, *op, *ignore_case)
             }
-            ExprNode::InStrList {
-                field,
-                range,
-                ignore_case,
-            } => {
+            ExprNode::InStrList { field, range, ignore_case } => {
                 let actual = view.get_str(*field);
-                self.arena().str_items[range.clone()]
-                    .iter()
-                    .any(|item_range| {
-                        let needle = &self.arena().str_pool[item_range.clone()];
-                        if *ignore_case {
-                            actual.eq_ignore_ascii_case(needle)
-                        } else {
-                            actual == needle
-                        }
-                    })
+                self.arena().str_items[range.clone()].iter().any(|item_range| {
+                    let needle = &self.arena().str_pool[item_range.clone()];
+                    if *ignore_case { actual.eq_ignore_ascii_case(needle) } else { actual == needle }
+                })
             }
             ExprNode::InDataSet { field, set_range } => {
                 let set_id = &self.arena().str_pool[set_range.clone()];
                 view.in_dataset(set_id, *field, view.get_str(*field))
             }
-            ExprNode::CmpIp { field, eq, addr } => {
-                (read_ip(*field, meta, view) == Some(*addr)) == *eq
-            }
-            ExprNode::InCidrList { field, range } => {
-                read_ip(*field, meta, view).is_some_and(|ip| {
-                    self.arena().cidr_pool[range.clone()]
-                        .iter()
-                        .any(|cidr| cidr.contains(ip))
-                })
-            }
+            ExprNode::CmpIp { field, eq, addr } => (read_ip(*field, meta, view) == Some(*addr)) == *eq,
+            ExprNode::InCidrList { field, range } => read_ip(*field, meta, view)
+                .is_some_and(|ip| self.arena().cidr_pool[range.clone()].iter().any(|cidr| cidr.contains(ip))),
             ExprNode::Not(_) | ExprNode::And(_, _) | ExprNode::Or(_, _) => unreachable!(),
         }
     }
@@ -272,11 +230,7 @@ fn cmp_str(haystack: &str, needle: &str, op: StrOp, ignore_case: bool) -> bool {
         StrOp::Eq => hb.eq_ignore_ascii_case(nb),
         StrOp::Ne => !hb.eq_ignore_ascii_case(nb),
         StrOp::StartsWith => hb.len() >= nb.len() && hb[..nb.len()].eq_ignore_ascii_case(nb),
-        StrOp::EndsWith => {
-            hb.len() >= nb.len() && hb[hb.len() - nb.len()..].eq_ignore_ascii_case(nb)
-        }
-        StrOp::Contains => {
-            nb.is_empty() || hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
-        }
+        StrOp::EndsWith => hb.len() >= nb.len() && hb[hb.len() - nb.len()..].eq_ignore_ascii_case(nb),
+        StrOp::Contains => nb.is_empty() || hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb)),
     }
 }

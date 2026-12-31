@@ -47,14 +47,7 @@ fn ipv4(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, payload_len: usize) -> Vec<u8> 
 
 #[expect(clippy::too_many_arguments)]
 pub fn tcp_frame(
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
-    sp: u16,
-    dp: u16,
-    seq: u32,
-    ack: u32,
-    flags: TcpFlags,
-    payload: &[u8],
+    src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, seq: u32, ack: u32, flags: TcpFlags, payload: &[u8],
 ) -> Vec<u8> {
     let tcp_len = 20 + payload.len();
     let mut f = ipv4(src, dst, IpProto::TCP.raw(), tcp_len);
@@ -81,23 +74,8 @@ pub fn tcp_frame(
     f
 }
 
-pub fn build_eth_ipv4_tcp(
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
-    sp: u16,
-    dp: u16,
-    payload: &[u8],
-) -> Vec<u8> {
-    tcp_frame(
-        src,
-        dst,
-        sp,
-        dp,
-        1,
-        0,
-        TcpFlags::PSH.with(TcpFlags::ACK),
-        payload,
-    )
+pub fn build_eth_ipv4_tcp(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
+    tcp_frame(src, dst, sp, dp, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), payload)
 }
 
 /// IPv4 allows a zero UDP checksum. Tests of checksum validation build their own.

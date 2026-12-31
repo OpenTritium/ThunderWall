@@ -6,9 +6,7 @@
 use thunderwall_api::OverrideTarget;
 use thunderwall_common::checksum::ones_complement_checksum;
 use thunderwall_common::wire::{IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, TCP_MIN_HDR_LEN, VLAN_HDR_LEN};
-use thunderwall_common::{
-    CanonicalFlowKey, EtherType, IpAddrPair, IpProto, PacketMeta, TcpFlags, VlanId,
-};
+use thunderwall_common::{CanonicalFlowKey, EtherType, IpAddrPair, IpProto, PacketMeta, TcpFlags, VlanId};
 use thunderwall_dpi::FixedLruMap;
 use thunderwall_io::parse::{L4Header, ParsedIp};
 #[cfg(test)]
@@ -33,9 +31,7 @@ pub struct RstMetaCache {
 impl RstMetaCache {
     /// Creates a cache retaining at most `capacity` active TCP flow entries.
     pub fn new(capacity: usize) -> Self {
-        Self {
-            entries: (capacity > 0).then(|| FixedLruMap::new(capacity)),
-        }
+        Self { entries: (capacity > 0).then(|| FixedLruMap::new(capacity)) }
     }
 
     /// Parses `frame` and records/updates its bidirectional TCP metadata normalized to `A -> B`.
@@ -55,26 +51,13 @@ impl RstMetaCache {
     ///
     /// Ignores non-TCP, fragmented, bad-checksum, or tunneled packets.
     pub fn observe_parsed(
-        &mut self,
-        eth_addrs: &[u8; 12],
-        pkt: &ParsedIp<'_>,
-        ingress_is_a: bool,
+        &mut self, eth_addrs: &[u8; 12], pkt: &ParsedIp<'_>, ingress_is_a: bool,
     ) -> Option<CanonicalFlowKey> {
         let map = self.entries.as_mut()?;
-        if pkt.ip_proto != IpProto::TCP
-            || pkt.is_fragment()
-            || !pkt.csum_valid
-            || pkt.tunnel.is_some()
-        {
+        if pkt.ip_proto != IpProto::TCP || pkt.is_fragment() || !pkt.csum_valid || pkt.tunnel.is_some() {
             return None;
         }
-        let L4Header::Tcp {
-            flags: tcp_flags,
-            seq,
-            ack,
-            ..
-        } = pkt.l4
-        else {
+        let L4Header::Tcp { flags: tcp_flags, seq, ack, .. } = pkt.l4 else {
             return None;
         };
 
@@ -103,11 +86,8 @@ impl RstMetaCache {
         if !ingress_is_a {
             eth_a_to_b.rotate_left(6);
         }
-        let (a_next_seq, b_next_seq) = if ingress_is_a {
-            (next_seq, peer_ack.unwrap_or(0))
-        } else {
-            (peer_ack.unwrap_or(0), next_seq)
-        };
+        let (a_next_seq, b_next_seq) =
+            if ingress_is_a { (next_seq, peer_ack.unwrap_or(0)) } else { (peer_ack.unwrap_or(0), next_seq) };
         let meta = RstFlowMeta {
             eth_a_to_b,
             a_to_b: PacketMeta::from_flow(&key, pkt.is_forward == ingress_is_a),
@@ -224,10 +204,7 @@ fn write_rst_frame(buf: &mut [u8; 80], spec: &RstFrameSpec<'_>) -> usize {
     tcp[8..12].copy_from_slice(&spec.ack.to_be_bytes());
     tcp[12] = 0x50;
     tcp[13] = TcpFlags::RST.with(TcpFlags::ACK).bits();
-    let pseudo_sum = spec
-        .packet
-        .ips
-        .pseudo_sum(IpProto::TCP, TCP_MIN_HDR_LEN as u32);
+    let pseudo_sum = spec.packet.ips.pseudo_sum(IpProto::TCP, TCP_MIN_HDR_LEN as u32);
     let tcp_csum = ones_complement_checksum(pseudo_sum, &tcp);
     tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
@@ -271,13 +248,7 @@ mod tests {
 
     #[expect(clippy::too_many_arguments)]
     fn build_tcp_sample_v4(
-        vlan_id: Option<u16>,
-        src_ip: Ipv4Addr,
-        dst_ip: Ipv4Addr,
-        src_port: u16,
-        dst_port: u16,
-        seq: u32,
-        ack: u32,
+        vlan_id: Option<u16>, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16, seq: u32, ack: u32,
         payload: &[u8],
     ) -> Vec<u8> {
         let mut frame = Vec::new();
@@ -297,22 +268,13 @@ mod tests {
         tcp[12] = 0x50;
         tcp[13] = 0x18; // PSH+ACK
         tcp[TCP_MIN_HDR_LEN..].copy_from_slice(payload);
-        let pseudo = ipv4_pseudo_sum(
-            src_ip,
-            dst_ip,
-            IpProto::TCP.raw(),
-            u32::try_from(tcp.len()).unwrap(),
-        );
+        let pseudo = ipv4_pseudo_sum(src_ip, dst_ip, IpProto::TCP.raw(), u32::try_from(tcp.len()).unwrap());
         let tcp_csum = ones_complement_checksum(pseudo, &tcp);
         tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
         let mut ip = [0u8; IPV4_MIN_HDR_LEN];
         ip[0] = 0x45;
-        ip[2..4].copy_from_slice(
-            &u16::try_from(IPV4_MIN_HDR_LEN + tcp.len())
-                .unwrap()
-                .to_be_bytes(),
-        );
+        ip[2..4].copy_from_slice(&u16::try_from(IPV4_MIN_HDR_LEN + tcp.len()).unwrap().to_be_bytes());
         ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
         ip[8] = 64;
         ip[9] = IpProto::TCP.raw();
@@ -341,12 +303,7 @@ mod tests {
         tcp[12] = 0x50;
         tcp[13] = 0x18;
         tcp[TCP_MIN_HDR_LEN..].copy_from_slice(payload);
-        let pseudo = ipv6_pseudo_sum(
-            src_ip,
-            dst_ip,
-            IpProto::TCP.raw(),
-            u32::try_from(tcp.len()).unwrap(),
-        );
+        let pseudo = ipv6_pseudo_sum(src_ip, dst_ip, IpProto::TCP.raw(), u32::try_from(tcp.len()).unwrap());
         let tcp_csum = ones_complement_checksum(pseudo, &tcp);
         tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
@@ -390,20 +347,10 @@ mod tests {
             assert!(pb.csum_valid && pa.csum_valid);
             assert!(pb.tcp_flags().contains(rst_ack));
             assert!(pa.tcp_flags().contains(rst_ack));
-            let L4Header::Tcp {
-                seq: fwd_seq,
-                ack: fwd_ack,
-                ..
-            } = pb.l4
-            else {
+            let L4Header::Tcp { seq: fwd_seq, ack: fwd_ack, .. } = pb.l4 else {
                 panic!("expected tcp");
             };
-            let L4Header::Tcp {
-                seq: rev_seq,
-                ack: rev_ack,
-                ..
-            } = pa.l4
-            else {
+            let L4Header::Tcp { seq: rev_seq, ack: rev_ack, .. } = pa.l4 else {
                 panic!("expected tcp");
             };
             assert_eq!(fwd_seq, 1005);
@@ -431,20 +378,10 @@ mod tests {
         };
         assert!(pb.csum_valid && pa.csum_valid);
         assert_eq!(pb.ip_version(), IpVersion::V6);
-        let L4Header::Tcp {
-            seq: fwd_seq,
-            ack: fwd_ack,
-            ..
-        } = pb.l4
-        else {
+        let L4Header::Tcp { seq: fwd_seq, ack: fwd_ack, .. } = pb.l4 else {
             panic!("expected tcp");
         };
-        let L4Header::Tcp {
-            seq: rev_seq,
-            ack: rev_ack,
-            ..
-        } = pa.l4
-        else {
+        let L4Header::Tcp { seq: rev_seq, ack: rev_ack, .. } = pa.l4 else {
             panic!("expected tcp");
         };
         assert_eq!(fwd_seq, 200);
@@ -456,36 +393,9 @@ mod tests {
     #[test]
     fn rst_meta_cache_evicts_fifo_and_matches_all_target_variants() {
         let mut cache = RstMetaCache::new(2);
-        let f1 = build_tcp_sample_v4(
-            None,
-            [10, 1, 0, 1].into(),
-            [198, 51, 100, 1].into(),
-            1001,
-            443,
-            1,
-            2,
-            b"a",
-        );
-        let f2 = build_tcp_sample_v4(
-            None,
-            [10, 2, 0, 2].into(),
-            [198, 51, 100, 2].into(),
-            1002,
-            443,
-            1,
-            2,
-            b"b",
-        );
-        let f3 = build_tcp_sample_v4(
-            None,
-            [10, 3, 0, 3].into(),
-            [198, 51, 100, 3].into(),
-            1003,
-            443,
-            1,
-            2,
-            b"c",
-        );
+        let f1 = build_tcp_sample_v4(None, [10, 1, 0, 1].into(), [198, 51, 100, 1].into(), 1001, 443, 1, 2, b"a");
+        let f2 = build_tcp_sample_v4(None, [10, 2, 0, 2].into(), [198, 51, 100, 2].into(), 1002, 443, 1, 2, b"b");
+        let f3 = build_tcp_sample_v4(None, [10, 3, 0, 3].into(), [198, 51, 100, 3].into(), 1003, 443, 1, 2, b"c");
         let k1 = cache.observe_frame(&f1, true).unwrap();
         let k2 = cache.observe_frame(&f2, true).unwrap();
         let k3 = cache.observe_frame(&f3, true).unwrap();
@@ -495,27 +405,9 @@ mod tests {
         assert!(cache.get(&k3).is_some());
 
         assert_eq!(cache.matching_target(&OverrideTarget::Flow(k2), 8).len(), 1);
-        assert_eq!(
-            cache
-                .matching_target(&OverrideTarget::Ip(IpAddr::V4([10, 3, 0, 3].into())), 8)
-                .len(),
-            1
-        );
-        assert_eq!(
-            cache
-                .matching_target(&OverrideTarget::parse_cidr("10.2.0.0/16").unwrap(), 8)
-                .len(),
-            1
-        );
-        assert_eq!(
-            cache
-                .matching_target(&OverrideTarget::parse_cidr("10.0.0.0/8").unwrap(), 1)
-                .len(),
-            1
-        );
-        assert_eq!(
-            cache.matching_target(&OverrideTarget::Ip(IpAddr::V6([0; 16].into())), 8),
-            [] as [RstFlowMeta; 0]
-        );
+        assert_eq!(cache.matching_target(&OverrideTarget::Ip(IpAddr::V4([10, 3, 0, 3].into())), 8).len(), 1);
+        assert_eq!(cache.matching_target(&OverrideTarget::parse_cidr("10.2.0.0/16").unwrap(), 8).len(), 1);
+        assert_eq!(cache.matching_target(&OverrideTarget::parse_cidr("10.0.0.0/8").unwrap(), 1).len(), 1);
+        assert_eq!(cache.matching_target(&OverrideTarget::Ip(IpAddr::V6([0; 16].into())), 8), [] as [RstFlowMeta; 0]);
     }
 }

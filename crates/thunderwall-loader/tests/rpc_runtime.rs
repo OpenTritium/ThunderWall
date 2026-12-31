@@ -8,16 +8,16 @@ use std::time::{Duration, Instant};
 
 use buffa::EnumValue;
 use thunderwall_api::{
-    Action as ApiAction, CloseReason, FlowEventBatch as ApiFlowEventBatch, FlowEventKind,
-    FlowEventRecord, OverrideOp, OverrideTarget, OverrideTtl, TelemetryHub, ValidatedOverride,
+    Action as ApiAction, CloseReason, FlowEventBatch as ApiFlowEventBatch, FlowEventKind, FlowEventRecord, OverrideOp,
+    OverrideTarget, OverrideTtl, TelemetryHub, ValidatedOverride,
 };
 use thunderwall_common::{CanonicalFlowKey, IpCidr, PacketMeta};
 use thunderwall_policy::{LiveDataSetKind, PolicyCompiler, RuleAction};
 use thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_event::Payload as EventPayload;
 use thunderwall_rpc::reverse::{ControllerEndpoint, ReverseAgentId};
 use thunderwall_rpc::{
-    Action as RpcAction, ApplyHookResult, BindMode, ControlPlaneHook, DataSetDelta, DataSetEntry,
-    DataSetKind, DataSetPatchPayload, EngineState, HookError, HookErrorCode, PatchHookResult,
+    Action as RpcAction, ApplyHookResult, BindMode, ControlPlaneHook, DataSetDelta, DataSetEntry, DataSetKind,
+    DataSetPatchPayload, EngineState, HookError, HookErrorCode, PatchHookResult,
 };
 
 use thunderwall_api::{PatchMode, Stage0Patch};
@@ -30,33 +30,17 @@ fn ttl(sec: u32) -> OverrideTtl {
 }
 
 fn validated_override(target: OverrideTarget, op: OverrideOp, priority: u32) -> ValidatedOverride {
-    ValidatedOverride {
-        target,
-        op,
-        priority,
-        reason: String::new(),
-        source_id: String::new(),
-    }
+    ValidatedOverride { target, op, priority, reason: String::new(), source_id: String::new() }
 }
 
 type RecordedOverride = (u64, OverrideTarget, OverrideOp, u32, u32);
 type RecordedPatch = (DataSetPatchPayload, bool);
 
-fn spawn_override_consumer(
-    rx: mpsc::Receiver<ControlCmd>,
-) -> std::thread::JoinHandle<Vec<RecordedOverride>> {
+fn spawn_override_consumer(rx: mpsc::Receiver<ControlCmd>) -> std::thread::JoinHandle<Vec<RecordedOverride>> {
     std::thread::spawn(move || {
         let mut cmds = Vec::new();
         while let Ok(cmd) = rx.recv() {
-            let ControlCmd::UpsertOverride {
-                override_id,
-                target,
-                op,
-                rule_id,
-                priority,
-                reply,
-            } = cmd
-            else {
+            let ControlCmd::UpsertOverride { override_id, target, op, rule_id, priority, reply } = cmd else {
                 panic!("unexpected cmd: {cmd:?}");
             };
             let _ = reply.send(Ok(()));
@@ -66,18 +50,11 @@ fn spawn_override_consumer(
     })
 }
 
-fn spawn_dataset_consumer(
-    rx: mpsc::Receiver<ControlCmd>,
-) -> std::thread::JoinHandle<Vec<RecordedPatch>> {
+fn spawn_dataset_consumer(rx: mpsc::Receiver<ControlCmd>) -> std::thread::JoinHandle<Vec<RecordedPatch>> {
     std::thread::spawn(move || {
         let mut cmds = Vec::new();
         while let Ok(cmd) = rx.recv() {
-            let ControlCmd::PatchDataSet {
-                revision,
-                patch,
-                reply,
-            } = cmd
-            else {
+            let ControlCmd::PatchDataSet { revision, patch, reply } = cmd else {
                 panic!("unexpected cmd: {cmd:?}");
             };
             assert_eq!(revision, cmds.len() as u64 + 1);
@@ -100,81 +77,40 @@ fn override_forwarding_preserves_all_targets_ops_and_clamps_rule_id() {
     let v6_hi: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
     let v6_lo: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
     let big_id = u64::from(u32::MAX) + 50;
-    let exp_v4 = CanonicalFlowKey::from_ipv4(
-        [10, 0, 0, 1].into(),
-        [198, 51, 100, 20].into(),
-        54321,
-        443,
-        6,
-        7,
-    )
-    .0;
+    let exp_v4 = CanonicalFlowKey::from_ipv4([10, 0, 0, 1].into(), [198, 51, 100, 20].into(), 54321, 443, 6, 7).0;
     let exp_v6 = CanonicalFlowKey::from_ipv6(v6_lo, v6_hi, 50000, 8443, 17, 9).0;
 
     let cases = [
-        (
-            10,
-            OverrideTarget::parse_ip("198.51.100.7").unwrap(),
-            OverrideOp::Allow { ttl: ttl(30) },
-            10,
-            1,
-        ),
+        (10, OverrideTarget::parse_ip("198.51.100.7").unwrap(), OverrideOp::Allow { ttl: ttl(30) }, 10, 1),
         (
             11,
             OverrideTarget::parse_ip("2001:db8::42").unwrap(),
-            OverrideOp::Drop {
-                ttl: ttl(60),
-                send_rst: true,
-            },
+            OverrideOp::Drop { ttl: ttl(60), send_rst: true },
             11,
             2,
         ),
         (
             12,
             OverrideTarget::parse_cidr("192.0.2.199/24").unwrap(),
-            OverrideOp::Drop {
-                ttl: ttl(90),
-                send_rst: false,
-            },
+            OverrideOp::Drop { ttl: ttl(90), send_rst: false },
             12,
             3,
         ),
-        (
-            13,
-            OverrideTarget::parse_cidr("2001:db8:abcd::ffff/48").unwrap(),
-            OverrideOp::Allow { ttl: ttl(120) },
-            13,
-            4,
-        ),
-        (
-            14,
-            OverrideTarget::Flow(exp_v4),
-            OverrideOp::Drop {
-                ttl: ttl(45),
-                send_rst: true,
-            },
-            14,
-            5,
-        ),
+        (13, OverrideTarget::parse_cidr("2001:db8:abcd::ffff/48").unwrap(), OverrideOp::Allow { ttl: ttl(120) }, 13, 4),
+        (14, OverrideTarget::Flow(exp_v4), OverrideOp::Drop { ttl: ttl(45), send_rst: true }, 14, 5),
         (15, OverrideTarget::Flow(exp_v6), OverrideOp::Revoke, 15, 6),
         (
             big_id,
             OverrideTarget::parse_ip("10.1.2.3").unwrap(),
-            OverrideOp::Drop {
-                ttl: ttl(15),
-                send_rst: false,
-            },
+            OverrideOp::Drop { ttl: ttl(15), send_rst: false },
             u32::MAX,
             7,
         ),
     ];
-    let expected: Vec<_> = cases
-        .iter()
-        .map(|(id, target, op, rule_id, priority)| (*id, *target, *op, *rule_id, *priority))
-        .collect();
+    let expected: Vec<_> =
+        cases.iter().map(|(id, target, op, rule_id, priority)| (*id, *target, *op, *rule_id, *priority)).collect();
     for (id, target, op, _, priority) in &cases {
-        hook.on_upsert_override(*id, &validated_override(*target, *op, *priority))
-            .expect("valid override");
+        hook.on_upsert_override(*id, &validated_override(*target, *op, *priority)).expect("valid override");
     }
     drop(hook);
     assert_eq!(worker.join().unwrap(), expected);
@@ -189,34 +125,20 @@ fn on_upsert_override_returns_unavailable_when_channel_closed() {
             99,
             &validated_override(
                 OverrideTarget::parse_ip("10.0.0.1").unwrap(),
-                OverrideOp::Drop {
-                    ttl: ttl(30),
-                    send_rst: false,
-                },
+                OverrideOp::Drop { ttl: ttl(30), send_rst: false },
                 1,
             ),
         )
         .expect_err("closed channel must fail");
-    assert_eq!(
-        err,
-        HookError::new(
-            HookErrorCode::Unavailable,
-            "data plane control channel closed"
-        )
-    );
+    assert_eq!(err, HookError::new(HookErrorCode::Unavailable, "data plane control channel closed"));
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn dataset_patch_conversions_accept_supported_targets() {
     let (hook, rx) = ChannelControlHook::channel_with_timeout(Duration::from_millis(200));
     let worker = spawn_dataset_consumer(rx);
 
-    let entry = |key: &str, tag_bits: u64| DataSetEntry {
-        key: key.to_owned(),
-        tag_bits,
-        ..DataSetEntry::default()
-    };
+    let entry = |key: &str, tag_bits: u64| DataSetEntry { key: key.to_owned(), tag_bits, ..DataSetEntry::default() };
     let delta = |set_id: &str, kind: DataSetKind, upserts, deletes: Vec<&str>| DataSetDelta {
         set_id: set_id.to_owned(),
         kind: EnumValue::Known(kind),
@@ -231,31 +153,16 @@ fn dataset_patch_conversions_accept_supported_targets() {
         vec![entry("198.51.100.1", 0x05)],
         vec!["198.51.100.2"],
     );
-    let p2 = delta(
-        "stage0_deny",
-        DataSetKind::DATA_SET_KIND_CIDR,
-        vec![entry("203.0.113.0/24", 0)],
-        vec![],
-    );
+    let p2 = delta("stage0_deny", DataSetKind::DATA_SET_KIND_CIDR, vec![entry("203.0.113.0/24", 0)], vec![]);
     let p3 = delta(
         "stage0_bypass",
         DataSetKind::DATA_SET_KIND_CIDR,
         vec![entry("10.20.0.0/16", u64::from(u32::MAX))],
         vec![],
     );
-    let mut p4 = delta(
-        "ip_tag_v4",
-        DataSetKind::DATA_SET_KIND_ENTITY_TAG,
-        vec![entry("198.51.100.9", 0x09)],
-        vec![],
-    );
+    let mut p4 = delta("ip_tag_v4", DataSetKind::DATA_SET_KIND_ENTITY_TAG, vec![entry("198.51.100.9", 0x09)], vec![]);
     p4.replace_all = true;
-    let p5 = delta(
-        "domain_deny",
-        DataSetKind::DATA_SET_KIND_DOMAIN,
-        vec![entry("evil.example", 0)],
-        vec![],
-    );
+    let p5 = delta("domain_deny", DataSetKind::DATA_SET_KIND_DOMAIN, vec![entry("evil.example", 0)], vec![]);
     let p6 = delta(
         "ja4_deny",
         DataSetKind::DATA_SET_KIND_JA4,
@@ -263,16 +170,10 @@ fn dataset_patch_conversions_accept_supported_targets() {
         vec![],
     );
     for (i, delta) in [p1, p2, p3, p4, p5, p6].into_iter().enumerate() {
-        let applied = hook
-            .on_patch_dataset(delta.try_into().unwrap(), i as u64 + 1)
-            .expect("apply delta");
+        let applied = hook.on_patch_dataset(delta.try_into().unwrap(), i as u64 + 1).expect("apply delta");
         assert_eq!(
             applied,
-            PatchHookResult {
-                applied_upserts: 1,
-                applied_deletes: u32::from(i == 0),
-                ..PatchHookResult::default()
-            }
+            PatchHookResult { applied_upserts: 1, applied_deletes: u32::from(i == 0), ..PatchHookResult::default() }
         );
     }
 
@@ -296,10 +197,7 @@ fn dataset_patch_conversions_accept_supported_targets() {
             ),
             (
                 DataSetPatchPayload::Stage0(Stage0Patch::Bypass {
-                    upserts: vec![(
-                        IpCidr::parse("10.20.0.0/16").unwrap(),
-                        NonZeroU32::new(u32::MAX).unwrap(),
-                    )],
+                    upserts: vec![(IpCidr::parse("10.20.0.0/16").unwrap(), NonZeroU32::new(u32::MAX).unwrap(),)],
                     deletes: Vec::new(),
                 }),
                 false,
@@ -348,50 +246,31 @@ fn apply_policy_forwards_snapshot_and_handles_closed_and_timeout_channels() {
     let consumer = std::thread::spawn(move || {
         let cmd = rx.recv().expect("receive ApplyPolicy");
         match cmd {
-            ControlCmd::ApplyPolicy {
-                version,
-                generation,
-                snapshot,
-                evict_existing,
-                reply,
-            } => {
+            ControlCmd::ApplyPolicy { version, generation, snapshot, evict_existing, reply } => {
                 assert_eq!(version, "2026.12.30-r2");
                 assert_eq!(generation, 4);
                 assert!(std::ptr::eq(snapshot.index(), expected_snapshot.index()));
                 assert!(evict_existing);
                 reply.gate().commit().unwrap();
-                reply
-                    .send(Ok(ApplyHookResult {
-                        evicted_flows: 17,
-                        warnings: vec![],
-                    }))
-                    .unwrap();
+                reply.send(Ok(ApplyHookResult { evicted_flows: 17, warnings: vec![] })).unwrap();
             }
             other => panic!("unexpected cmd: {other:?}"),
         }
         // Hold `rx` open for the next command without replying so timeout triggers.
-        let ControlCmd::ApplyPolicy { reply, .. } = rx.recv().expect("receive stalled command")
-        else {
+        let ControlCmd::ApplyPolicy { reply, .. } = rx.recv().expect("receive stalled command") else {
             panic!("expected policy");
         };
         std::thread::sleep(Duration::from_millis(120));
-        assert!(
-            reply.gate().commit().is_err(),
-            "a timed-out operation must not commit late"
-        );
+        assert!(reply.gate().commit().is_err(), "a timed-out operation must not commit late");
     });
 
     assert_eq!(
         hook.on_apply_policy("2026.12.30-r2", 4, &snapshot, true),
-        Ok(ApplyHookResult {
-            evicted_flows: 17,
-            warnings: vec![]
-        })
+        Ok(ApplyHookResult { evicted_flows: 17, warnings: vec![] })
     );
 
-    let timeout_err = hook
-        .on_apply_policy("2026.12.30-r3", 5, &snapshot, false)
-        .expect_err("stalled consumer must time out");
+    let timeout_err =
+        hook.on_apply_policy("2026.12.30-r3", 5, &snapshot, false).expect_err("stalled consumer must time out");
     assert_eq!(timeout_err.code, HookErrorCode::DeadlineExceeded);
 
     consumer.join().unwrap();
@@ -400,13 +279,7 @@ fn apply_policy_forwards_snapshot_and_handles_closed_and_timeout_channels() {
     let closed_err = hook
         .on_apply_policy("2026.12.30-r4", 6, &snapshot, false)
         .expect_err("closed receiver must fail with UNAVAILABLE");
-    assert_eq!(
-        closed_err,
-        HookError::new(
-            HookErrorCode::Unavailable,
-            "data plane control channel closed"
-        )
-    );
+    assert_eq!(closed_err, HookError::new(HookErrorCode::Unavailable, "data plane control channel closed"));
 }
 
 #[test]
@@ -422,14 +295,7 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
                 timestamp_unix_ms: 1_700_000_000_100,
                 kind: FlowEventKind::Verdict {
                     policy_version: None,
-                    key: Some(PacketMeta::from_ipv4(
-                        [198, 51, 100, 10].into(),
-                        [10, 0, 0, 2].into(),
-                        51_234,
-                        80,
-                        6,
-                        7,
-                    )),
+                    key: Some(PacketMeta::from_ipv4([198, 51, 100, 10].into(), [10, 0, 0, 2].into(), 51_234, 80, 6, 7)),
                     action: ApiAction::Drop,
                     rule_index: Some(12),
                     app_proto_id: 443,
@@ -480,11 +346,7 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
             FlowEventRecord {
                 flow_id: 102,
                 timestamp_unix_ms: 1_700_000_000_200,
-                kind: FlowEventKind::InterimUpdate {
-                    total_packets: 90,
-                    total_bytes: 102_400,
-                    duration_sec: 61,
-                },
+                kind: FlowEventKind::InterimUpdate { total_packets: 90, total_bytes: 102_400, duration_sec: 61 },
             },
             FlowEventRecord {
                 flow_id: 103,
@@ -540,18 +402,8 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
     match rpc.events[1].payload.as_ref() {
         Some(EventPayload::Verdict(v)) => {
             let k = v.key.as_option().expect("IPv6 FlowKey populated");
-            assert_eq!(
-                k.src_ip,
-                vec![
-                    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20
-                ]
-            );
-            assert_eq!(
-                k.dst_ip,
-                vec![
-                    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01
-                ]
-            );
+            assert_eq!(k.src_ip, vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20]);
+            assert_eq!(k.dst_ip, vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01]);
             assert_eq!(v.action, EnumValue::Known(RpcAction::ACTION_SHADOW_LOG));
             assert_eq!(v.evasion_signals, 0x20);
         }
@@ -571,10 +423,7 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
     assert_eq!(rpc.events[3].flow_id, 103);
     match rpc.events[3].payload.as_ref() {
         Some(EventPayload::Summary(s)) => {
-            assert_eq!(
-                s.final_action,
-                EnumValue::Known(RpcAction::ACTION_SHADOW_LOG)
-            );
+            assert_eq!(s.final_action, EnumValue::Known(RpcAction::ACTION_SHADOW_LOG));
             assert_eq!(s.total_packets, 120);
             assert_eq!(s.total_bytes, 204_800);
             assert_eq!(s.duration_sec, 180);
@@ -670,9 +519,7 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
     // Missing UDS parent directory fails loudly before spawning any thread.
     let missing_err = spawn_rpc_runtime(
         RpcRuntimeConfig {
-            bind_mode: Some(BindMode::Uds {
-                socket_path: "/nonexistent-thunderwall-dir/control.sock".into(),
-            }),
+            bind_mode: Some(BindMode::Uds { socket_path: "/nonexistent-thunderwall-dir/control.sock".into() }),
             authorizer: None,
             metrics: None,
             reverse: None,
@@ -715,9 +562,7 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
 
     let handle = spawn_rpc_runtime(
         RpcRuntimeConfig {
-            bind_mode: Some(BindMode::Uds {
-                socket_path: socket_path.clone(),
-            }),
+            bind_mode: Some(BindMode::Uds { socket_path: socket_path.clone() }),
             authorizer: None,
             metrics: None,
             reverse: None,
@@ -730,8 +575,7 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         if socket_path.exists()
-            && std::fs::metadata(&socket_path)
-                .is_ok_and(|m| m.permissions().mode() & 0o777 == 0o600)
+            && std::fs::metadata(&socket_path).is_ok_and(|m| m.permissions().mode() & 0o777 == 0o600)
             && ring.workers()[0].high_len() == 0
         {
             break;
@@ -746,10 +590,7 @@ fn spawn_rpc_runtime_refuses_non_loopback_plaintext_and_manages_uds_and_tcp_life
     }
 
     handle.shutdown();
-    assert!(
-        !socket_path.exists(),
-        "UDS socket file should be deleted on graceful shutdown"
-    );
+    assert!(!socket_path.exists(), "UDS socket file should be deleted on graceful shutdown");
 
     // Loopback TCP plaintext starts and shuts down cleanly.
     let tcp_handle = spawn_rpc_runtime(
@@ -779,14 +620,7 @@ fn queued_policy_version_and_rule_zero_survive_wire_roundtrip() {
             timestamp_unix_ms: 1000,
             kind: FlowEventKind::Verdict {
                 policy_version: Some(Arc::from("v2026-12-31")),
-                key: Some(PacketMeta::from_ipv4(
-                    [10, 0, 0, 1].into(),
-                    [1, 1, 1, 1].into(),
-                    12345,
-                    443,
-                    6,
-                    0,
-                )),
+                key: Some(PacketMeta::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 12345, 443, 6, 0)),
                 action: ApiAction::Drop,
                 rule_index: Some(0),
                 app_proto_id: 1,
@@ -808,22 +642,13 @@ fn queued_policy_version_and_rule_zero_survive_wire_roundtrip() {
         dropped_high_prio_since_last: 0,
     };
     let mut earlier = batch.events[0].clone();
-    let FlowEventKind::Verdict {
-        policy_version,
-        rule_index,
-        ..
-    } = &mut earlier.kind
-    else {
-        unreachable!()
-    };
+    let FlowEventKind::Verdict { policy_version, rule_index, .. } = &mut earlier.kind else { unreachable!() };
     *policy_version = Some(Arc::from("earlier"));
     *rule_index = None;
     batch.events.push(earlier);
     let bytes = convert_event_batch(batch).encode_to_vec();
     let wire = thunderwall_rpc::FlowEventBatch::decode_from_slice(&bytes).unwrap();
-    let Some(EventPayload::Verdict(old)) = &wire.events[1].payload else {
-        unreachable!()
-    };
+    let Some(EventPayload::Verdict(old)) = &wire.events[1].payload else { unreachable!() };
     assert_eq!(old.policy_version, "earlier");
     assert_eq!(old.rule_index, None);
     let Some(EventPayload::Verdict(v)) = &wire.events[0].payload else {
@@ -841,12 +666,7 @@ fn hook_forwards_revoke_priority_and_dataset_evict() {
         let mut saw_evict = false;
         while let Ok(cmd) = rx.recv() {
             match cmd {
-                ControlCmd::UpsertOverride {
-                    op,
-                    priority,
-                    reply,
-                    ..
-                } => {
+                ControlCmd::UpsertOverride { op, priority, reply, .. } => {
                     saw_revoke = op.is_revoke() && priority == 99;
                     let _ = reply.send(Ok(()));
                 }
@@ -868,27 +688,18 @@ fn hook_forwards_revoke_priority_and_dataset_evict() {
         (saw_revoke, saw_evict)
     });
 
-    let revoke = validated_override(
-        OverrideTarget::parse_ip("203.0.113.10").unwrap(),
-        OverrideOp::Revoke,
-        99,
-    );
-    hook.on_upsert_override(0, &revoke)
-        .expect("revoke forwarded");
+    let revoke = validated_override(OverrideTarget::parse_ip("203.0.113.10").unwrap(), OverrideOp::Revoke, 99);
+    hook.on_upsert_override(0, &revoke).expect("revoke forwarded");
 
     let patch = DataSetDelta {
         set_id: "domain_deny".to_owned(),
         kind: EnumValue::Known(DataSetKind::DATA_SET_KIND_DOMAIN),
-        upserts: vec![DataSetEntry {
-            key: "evil.example".to_owned(),
-            ..DataSetEntry::default()
-        }],
+        upserts: vec![DataSetEntry { key: "evil.example".to_owned(), ..DataSetEntry::default() }],
         evict_existing: true,
         ..DataSetDelta::default()
     };
     assert_eq!(
-        hook.on_patch_dataset(patch.try_into().unwrap(), 1)
-            .expect("patch"),
+        hook.on_patch_dataset(patch.try_into().unwrap(), 1).expect("patch"),
         PatchHookResult {
             applied_upserts: 1,
             applied_deletes: 0,
@@ -927,10 +738,7 @@ fn a_commit_before_the_deadline_cannot_turn_into_a_false_rejection() {
         reply.gate().commit().unwrap();
         std::thread::sleep(Duration::from_millis(140));
         reply
-            .send(Ok(ApplyHookResult {
-                evicted_flows: 3,
-                warnings: vec!["waiting for worker 2".to_owned()],
-            }))
+            .send(Ok(ApplyHookResult { evicted_flows: 3, warnings: vec!["waiting for worker 2".to_owned()] }))
             .unwrap();
     });
     let result = hook.on_apply_policy("done", 1, &policy, true).unwrap();

@@ -40,19 +40,10 @@ struct Format {
 }
 
 impl Format {
-    const RULES: Self = Self {
-        magic: *b"TWLKG001",
-        version: 1,
-        max_bytes: 16 * 1024 * 1024,
-        label: "snapshot",
-    };
+    const RULES: Self = Self { magic: *b"TWLKG001", version: 1, max_bytes: 16 * 1024 * 1024, label: "snapshot" };
 
-    const DATASETS: Self = Self {
-        magic: *b"TWLKGDS1",
-        version: 1,
-        max_bytes: 32 * 1024 * 1024,
-        label: "dataset snapshot",
-    };
+    const DATASETS: Self =
+        Self { magic: *b"TWLKGDS1", version: 1, max_bytes: 32 * 1024 * 1024, label: "dataset snapshot" };
 }
 
 // The encoded body length follows the magic and format version. The final
@@ -96,25 +87,19 @@ pub enum LkgError {
 impl fmt::Display for LkgError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Truncated {
-                expected_min,
-                actual,
-            } => write!(
-                f,
-                "LKG snapshot truncated: expected at least {expected_min} bytes, got {actual}"
-            ),
-            Self::LengthMismatch { expected, actual } => write!(
-                f,
-                "LKG snapshot length mismatch: expected {expected} bytes, got {actual}"
-            ),
+            Self::Truncated { expected_min, actual } => {
+                write!(f, "LKG snapshot truncated: expected at least {expected_min} bytes, got {actual}")
+            }
+            Self::LengthMismatch { expected, actual } => {
+                write!(f, "LKG snapshot length mismatch: expected {expected} bytes, got {actual}")
+            }
             Self::BadMagic(magic) => write!(f, "LKG snapshot invalid magic {magic:?}"),
             Self::UnsupportedVersion(ver) => {
                 write!(f, "LKG snapshot unsupported format version {ver}")
             }
-            Self::ChecksumMismatch { expected, actual } => write!(
-                f,
-                "LKG snapshot checksum mismatch: expected {expected:#018x}, got {actual:#018x}"
-            ),
+            Self::ChecksumMismatch { expected, actual } => {
+                write!(f, "LKG snapshot checksum mismatch: expected {expected:#018x}, got {actual:#018x}")
+            }
             Self::InvalidFormat(msg) => write!(f, "LKG snapshot invalid format: {msg}"),
             Self::LimitExceeded(msg) => write!(f, "LKG snapshot limit exceeded: {msg}"),
             Self::InvalidUtf8 => f.write_str("LKG snapshot contains invalid UTF-8"),
@@ -145,9 +130,7 @@ fn checked_len(label: &str, len: usize, limit: usize) -> Result<u32, LkgError> {
     {
         return Ok(value);
     }
-    Err(LkgError::LimitExceeded(format!(
-        "{label} {len} exceeds maximum {limit}"
-    )))
+    Err(LkgError::LimitExceeded(format!("{label} {len} exceeds maximum {limit}")))
 }
 
 /// Decodes and strictly validates an LKG binary snapshot produced by [`encode_lkg`].
@@ -159,15 +142,10 @@ fn checked_len(label: &str, len: usize, limit: usize) -> Result<u32, LkgError> {
 /// Returns [`LkgError`] if the snapshot is truncated, corrupted, oversized, or malformed.
 pub fn decode_lkg(bytes: &[u8]) -> Result<LkgRuleSet, LkgError> {
     let (header_tail, body) = Format::RULES.validate(bytes)?;
-    let mut tail = Reader {
-        buf: &header_tail,
-        pos: 0,
-    };
+    let mut tail = Reader { buf: &header_tail, pos: 0 };
     let default_action = decode_action(tail.read_u8()?)?;
     if tail.read_array::<3>()? != [0, 0, 0] {
-        return Err(LkgError::InvalidFormat(
-            "non-zero reserved header bytes".to_string(),
-        ));
+        return Err(LkgError::InvalidFormat("non-zero reserved header bytes".to_string()));
     }
     let rule_count = tail.read_u32()? as usize;
     checked_len("rule count", rule_count, CandidateMask2048::MAX_RULES)?;
@@ -195,39 +173,21 @@ pub fn decode_lkg(bytes: &[u8]) -> Result<LkgRuleSet, LkgError> {
         )));
     }
 
-    Ok(LkgRuleSet {
-        version,
-        default_action,
-        rules,
-    })
+    Ok(LkgRuleSet { version, default_action, rules })
 }
 
 impl Format {
     fn validate(self, bytes: &[u8]) -> Result<(HeaderTail, &[u8]), LkgError> {
-        let Self {
-            magic,
-            version,
-            max_bytes,
-            label,
-        } = self;
+        let Self { magic, version, max_bytes, label } = self;
         if bytes.len() > max_bytes {
-            return Err(LkgError::LimitExceeded(format!(
-                "{label} size {} exceeds maximum {max_bytes}",
-                bytes.len()
-            )));
+            return Err(LkgError::LimitExceeded(format!("{label} size {} exceeds maximum {max_bytes}", bytes.len())));
         }
         let min_len = HEADER_LEN + CHECKSUM_LEN;
         if bytes.len() < min_len {
-            return Err(LkgError::Truncated {
-                expected_min: min_len,
-                actual: bytes.len(),
-            });
+            return Err(LkgError::Truncated { expected_min: min_len, actual: bytes.len() });
         }
 
-        let mut header = Reader {
-            buf: &bytes[..HEADER_LEN],
-            pos: 0,
-        };
+        let mut header = Reader { buf: &bytes[..HEADER_LEN], pos: 0 };
         let actual_magic = header.read_array::<8>()?;
         if actual_magic != magic {
             return Err(LkgError::BadMagic(actual_magic));
@@ -245,30 +205,18 @@ impl Format {
             .and_then(|v| v.checked_add(CHECKSUM_LEN))
             .ok_or_else(|| LkgError::LimitExceeded(format!("{label} body length overflow")))?;
         if bytes.len() < expected_total {
-            return Err(LkgError::Truncated {
-                expected_min: expected_total,
-                actual: bytes.len(),
-            });
+            return Err(LkgError::Truncated { expected_min: expected_total, actual: bytes.len() });
         }
         if bytes.len() != expected_total {
-            return Err(LkgError::LengthMismatch {
-                expected: expected_total,
-                actual: bytes.len(),
-            });
+            return Err(LkgError::LengthMismatch { expected: expected_total, actual: bytes.len() });
         }
 
         let payload_end = HEADER_LEN + body_len;
         let expected_checksum = fnv1a_64(&bytes[..payload_end]);
-        let mut trailer = Reader {
-            buf: &bytes[payload_end..payload_end + CHECKSUM_LEN],
-            pos: 0,
-        };
+        let mut trailer = Reader { buf: &bytes[payload_end..payload_end + CHECKSUM_LEN], pos: 0 };
         let actual_checksum = u64::from_le_bytes(trailer.read_array::<8>()?);
         if actual_checksum != expected_checksum {
-            return Err(LkgError::ChecksumMismatch {
-                expected: expected_checksum,
-                actual: actual_checksum,
-            });
+            return Err(LkgError::ChecksumMismatch { expected: expected_checksum, actual: actual_checksum });
         }
 
         Ok((header_tail, &bytes[HEADER_LEN..payload_end]))
@@ -292,10 +240,7 @@ impl Format {
 /// Returns [`LkgError`] if `path` lacks a file name, limits are exceeded, or any filesystem
 /// operation fails.
 pub fn save_lkg_atomic(
-    path: &Path,
-    version: &str,
-    default_action: RuleAction,
-    rules: &[RuleSpec],
+    path: &Path, version: &str, default_action: RuleAction, rules: &[RuleSpec],
 ) -> Result<(), LkgError> {
     let bytes = encode_lkg(version, default_action, rules)?;
     write_atomic(path, &bytes)
@@ -314,11 +259,7 @@ where
     let mut last_err = None;
     for _ in 0..MAX_TEMP_ATTEMPTS {
         let tmp_path = next_tmp(path)?;
-        let file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
+        let file = match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 last_err = Some(err);
@@ -347,12 +288,11 @@ where
         }
         return Ok(());
     }
-    Err(LkgError::Io(last_err.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "exhausted temporary file creation attempts",
-        )
-    })))
+    Err(LkgError::Io(
+        last_err.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::AlreadyExists, "exhausted temporary file creation attempts")
+        }),
+    ))
 }
 
 /// Reads an LKG snapshot from `path` within the rule snapshot size limit and validates it via
@@ -372,21 +312,12 @@ pub fn load_lkg_file(path: &Path) -> Result<LkgRuleSet, LkgError> {
 /// Returns [`LkgError`] if the snapshot is truncated, corrupted, oversized, or malformed.
 pub fn decode_datasets_lkg(bytes: &[u8]) -> Result<LiveDataSetStore, LkgError> {
     let (header_tail, body) = Format::DATASETS.validate(bytes)?;
-    let mut tail = Reader {
-        buf: &header_tail,
-        pos: 0,
-    };
+    let mut tail = Reader { buf: &header_tail, pos: 0 };
     let set_count = tail.read_u32()? as usize;
     if tail.read_array::<4>()? != [0, 0, 0, 0] {
-        return Err(LkgError::InvalidFormat(
-            "non-zero reserved dataset header bytes".to_string(),
-        ));
+        return Err(LkgError::InvalidFormat("non-zero reserved dataset header bytes".to_string()));
     }
-    checked_len(
-        "dataset count",
-        set_count,
-        LiveDataSetStore::DEFAULT_MAX_ENTRIES,
-    )?;
+    checked_len("dataset count", set_count, LiveDataSetStore::DEFAULT_MAX_ENTRIES)?;
     let mut reader = Reader { buf: body, pos: 0 };
     let mut store = LiveDataSetStore::new();
     let mut total_seen = 0usize;
@@ -396,9 +327,7 @@ pub fn decode_datasets_lkg(bytes: &[u8]) -> Result<LiveDataSetStore, LkgError> {
             0 => LiveDataSetKind::Domain,
             1 => LiveDataSetKind::Ja4,
             other => {
-                return Err(LkgError::InvalidFormat(format!(
-                    "invalid dataset kind tag {other}"
-                )));
+                return Err(LkgError::InvalidFormat(format!("invalid dataset kind tag {other}")));
             }
         };
         let set_id = reader.read_str()?;
@@ -410,20 +339,13 @@ pub fn decode_datasets_lkg(bytes: &[u8]) -> Result<LiveDataSetStore, LkgError> {
             )));
         }
         total_seen = total_seen.saturating_add(entry_count);
-        checked_len(
-            "dataset total entries",
-            total_seen,
-            LiveDataSetStore::DEFAULT_MAX_ENTRIES,
-        )?;
+        checked_len("dataset total entries", total_seen, LiveDataSetStore::DEFAULT_MAX_ENTRIES)?;
         let mut entries = Vec::with_capacity(entry_count);
         for _ in 0..entry_count {
             entries.push(reader.read_str()?);
         }
-        let patch =
-            LiveDataSetPatch::new(set_id, kind, entries, []).map_err(LkgError::InvalidFormat)?;
-        store
-            .apply_prepared(patch, true)
-            .map_err(LkgError::InvalidFormat)?;
+        let patch = LiveDataSetPatch::new(set_id, kind, entries, []).map_err(LkgError::InvalidFormat)?;
+        store.apply_prepared(patch, true).map_err(LkgError::InvalidFormat)?;
     }
     if reader.remaining() != 0 {
         return Err(LkgError::InvalidFormat(format!(
@@ -453,15 +375,10 @@ pub fn load_datasets_lkg_file(path: &Path) -> Result<LiveDataSetStore, LkgError>
 }
 
 fn temp_sibling_path(path: &Path) -> Result<PathBuf, LkgError> {
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or(LkgError::InvalidPath)?;
+    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or(LkgError::InvalidPath)?;
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let salt = nanos ^ u128::from(pid) ^ u128::from(seq);
     let tmp_name = format!(".{file_name}.tmp.{pid}.{seq}.{salt:x}");
     let parent = match path.parent() {
@@ -484,9 +401,7 @@ fn decode_action(tag: u8) -> Result<RuleAction, LkgError> {
         0 => Ok(RuleAction::Allow),
         1 => Ok(RuleAction::Drop),
         2 => Ok(RuleAction::ShadowLog),
-        other => Err(LkgError::InvalidFormat(format!(
-            "invalid RuleAction tag {other}"
-        ))),
+        other => Err(LkgError::InvalidFormat(format!("invalid RuleAction tag {other}"))),
     }
 }
 
@@ -501,9 +416,7 @@ fn decode_mode(tag: u8) -> Result<RuleMode, LkgError> {
     match tag {
         0 => Ok(RuleMode::Enforce),
         1 => Ok(RuleMode::Shadow),
-        other => Err(LkgError::InvalidFormat(format!(
-            "invalid RuleMode tag {other}"
-        ))),
+        other => Err(LkgError::InvalidFormat(format!("invalid RuleMode tag {other}"))),
     }
 }
 
@@ -518,15 +431,10 @@ impl<'a> Reader<'a> {
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], LkgError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| LkgError::InvalidFormat("reader offset overflow".to_string()))?;
+        let end =
+            self.pos.checked_add(len).ok_or_else(|| LkgError::InvalidFormat("reader offset overflow".to_string()))?;
         if end > self.buf.len() {
-            return Err(LkgError::Truncated {
-                expected_min: end,
-                actual: self.buf.len(),
-            });
+            return Err(LkgError::Truncated { expected_min: end, actual: self.buf.len() });
         }
         let slice = &self.buf[self.pos..end];
         self.pos = end;
@@ -534,9 +442,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N], LkgError> {
-        self.read_bytes(N)?
-            .try_into()
-            .map_err(|_| LkgError::InvalidFormat("unexpected slice length".to_string()))
+        self.read_bytes(N)?.try_into().map_err(|_| LkgError::InvalidFormat("unexpected slice length".to_string()))
     }
 
     fn read_u8(&mut self) -> Result<u8, LkgError> {
@@ -618,9 +524,8 @@ impl<'a> Reader<'a> {
         for _ in 0..count {
             let start = self.read_u16()?;
             let end = self.read_u16()?;
-            let range = PortRange::new(start, end).ok_or_else(|| {
-                LkgError::InvalidFormat(format!("inverted dst_ports range {start}..={end}"))
-            })?;
+            let range = PortRange::new(start, end)
+                .ok_or_else(|| LkgError::InvalidFormat(format!("inverted dst_ports range {start}..={end}")))?;
             out.push(range);
         }
         Ok(out)
@@ -642,11 +547,7 @@ mod tests {
             .apply_patch(
                 "domain_deny",
                 LiveDataSetKind::Domain,
-                &[
-                    "evil.example".to_owned(),
-                    "*.sub.bad.org".to_owned(),
-                    "alpha.test".to_owned(),
-                ],
+                &["evil.example".to_owned(), "*.sub.bad.org".to_owned(), "alpha.test".to_owned()],
                 &[],
                 false,
             )
@@ -674,22 +575,13 @@ mod tests {
         // Corrupt a single payload byte -> ChecksumMismatch.
         let mut flipped = encoded1.clone();
         flipped[HEADER_LEN + 2] ^= 0x01;
-        assert!(matches!(
-            decode_datasets_lkg(&flipped),
-            Err(LkgError::ChecksumMismatch { .. })
-        ));
+        assert!(matches!(decode_datasets_lkg(&flipped), Err(LkgError::ChecksumMismatch { .. })));
 
         // Bad magic and truncated input rejected.
         let mut bad_magic = encoded1.clone();
         bad_magic[0] = b'X';
-        assert!(matches!(
-            decode_datasets_lkg(&bad_magic),
-            Err(LkgError::BadMagic(_))
-        ));
-        assert!(matches!(
-            decode_datasets_lkg(&encoded1[..8]),
-            Err(LkgError::Truncated { .. })
-        ));
+        assert!(matches!(decode_datasets_lkg(&bad_magic), Err(LkgError::BadMagic(_))));
+        assert!(matches!(decode_datasets_lkg(&encoded1[..8]), Err(LkgError::Truncated { .. })));
 
         // Atomic file roundtrip.
         let dir = tempfile::tempdir().unwrap();
@@ -706,10 +598,7 @@ mod tests {
         save_lkg_atomic(&path, &version, RuleAction::Allow, &[]).unwrap();
         let snapshot = load_lkg_file(&path).unwrap();
         let too_long = "v".repeat(MAX_LKG_STRING_BYTES + 1);
-        assert!(matches!(
-            save_lkg_atomic(&path, &too_long, RuleAction::Drop, &[]),
-            Err(LkgError::LimitExceeded(_))
-        ));
+        assert!(matches!(save_lkg_atomic(&path, &too_long, RuleAction::Drop, &[]), Err(LkgError::LimitExceeded(_))));
         assert_eq!(load_lkg_file(&path).unwrap(), snapshot);
     }
 
@@ -720,22 +609,9 @@ mod tests {
         let mut sets = LiveDataSetStore::new();
         save_datasets_lkg_atomic(&path, &sets).unwrap();
         let too_long = "s".repeat(MAX_LKG_STRING_BYTES + 1);
-        sets.apply_patch(
-            &too_long,
-            LiveDataSetKind::Domain,
-            &["a.test".to_owned()],
-            &[],
-            true,
-        )
-        .unwrap();
-        assert!(matches!(
-            save_datasets_lkg_atomic(&path, &sets),
-            Err(LkgError::LimitExceeded(_))
-        ));
-        assert_eq!(
-            load_datasets_lkg_file(&path).unwrap(),
-            LiveDataSetStore::new()
-        );
+        sets.apply_patch(&too_long, LiveDataSetKind::Domain, &["a.test".to_owned()], &[], true).unwrap();
+        assert!(matches!(save_datasets_lkg_atomic(&path, &sets), Err(LkgError::LimitExceeded(_))));
+        assert_eq!(load_datasets_lkg_file(&path).unwrap(), LiveDataSetStore::new());
     }
 
     #[test]
@@ -747,9 +623,7 @@ mod tests {
         let pid = std::process::id();
         let mut decoys = Vec::new();
         for offset in 0..4u64 {
-            let decoy = dir
-                .path()
-                .join(format!(".rules.lkg.tmp.{pid}.{}", seq + offset));
+            let decoy = dir.path().join(format!(".rules.lkg.tmp.{pid}.{}", seq + offset));
             fs::write(&decoy, b"keep-me").unwrap();
             decoys.push(decoy);
         }
@@ -757,22 +631,14 @@ mod tests {
         write_atomic(&path, b"new-snapshot").expect("write_atomic must survive temp collision");
         assert_eq!(fs::read(&path).unwrap(), b"new-snapshot");
         for decoy in &decoys {
-            assert_eq!(
-                fs::read(decoy).unwrap(),
-                b"keep-me",
-                "colliding file must not be removed"
-            );
+            assert_eq!(fs::read(decoy).unwrap(), b"keep-me", "colliding file must not be removed");
         }
 
-        let mut remaining: Vec<String> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
+        let mut remaining: Vec<String> =
+            fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         remaining.sort();
-        let mut expected: Vec<String> = decoys
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
+        let mut expected: Vec<String> =
+            decoys.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         expected.push("rules.lkg".to_owned());
         expected.sort();
         assert_eq!(remaining, expected, "no leftover temp file allowed");
@@ -789,11 +655,7 @@ mod tests {
         let mut attempt = 0usize;
         write_atomic_with_temp(&path, b"payload", |_| {
             attempt += 1;
-            if attempt == 1 {
-                Ok(existing_tmp.clone())
-            } else {
-                Ok(fresh_tmp.clone())
-            }
+            if attempt == 1 { Ok(existing_tmp.clone()) } else { Ok(fresh_tmp.clone()) }
         })
         .expect("retry should succeed on second temp path");
 
@@ -843,10 +705,7 @@ mod tests {
         rule.ip_protos.push(17);
         rejected(&rule);
         let too_many = vec![test_rule(); CandidateMask2048::MAX_RULES + 1];
-        assert!(matches!(
-            encode_lkg("v1", RuleAction::Allow, &too_many),
-            Err(LkgError::LimitExceeded(_))
-        ));
+        assert!(matches!(encode_lkg("v1", RuleAction::Allow, &too_many), Err(LkgError::LimitExceeded(_))));
     }
 
     #[test]
@@ -865,14 +724,8 @@ mod tests {
 
         let payload_end = encoded.len() - CHECKSUM_LEN;
         let body = &mut encoded[HEADER_LEN..payload_end];
-        let pos = body
-            .windows(4)
-            .position(|w| w == valid_pair)
-            .expect("encoded port range present");
-        assert!(
-            body[pos + 1..].windows(4).all(|w| w != valid_pair),
-            "expected unique encoded port range"
-        );
+        let pos = body.windows(4).position(|w| w == valid_pair).expect("encoded port range present");
+        assert!(body[pos + 1..].windows(4).all(|w| w != valid_pair), "expected unique encoded port range");
         body[pos..pos + 4].copy_from_slice(&inverted_pair);
 
         let checksum = fnv1a_64(&encoded[..payload_end]);
@@ -880,10 +733,7 @@ mod tests {
 
         match decode_lkg(&encoded) {
             Err(LkgError::InvalidFormat(msg)) => {
-                assert!(
-                    msg.contains("443") && msg.contains("80"),
-                    "unexpected error message: {msg}"
-                );
+                assert!(msg.contains("443") && msg.contains("80"), "unexpected error message: {msg}");
             }
             other => panic!("expected InvalidFormat for inverted port range, got {other:?}"),
         }

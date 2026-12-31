@@ -142,14 +142,8 @@ impl fmt::Display for AfXdpConfigError {
                 write!(f, "ring_depth {ring_depth} must be a power of two >= {min}")
             }
             Self::ZeroRxRings => f.write_str("total_rx_rings must be >= 1"),
-            Self::InsufficientUmemFrames {
-                configured,
-                required,
-            } => {
-                write!(
-                    f,
-                    "umem_frames {configured} is below required minimum {required}"
-                )
+            Self::InsufficientUmemFrames { configured, required } => {
+                write!(f, "umem_frames {configured} is below required minimum {required}")
             }
         }
     }
@@ -206,47 +200,24 @@ impl ValidatedAfXdpConfig {
     /// Returns [`AfXdpConfigError`] if any check in [`AfXdpConfig::validate`] fails.
     pub fn new(cfg: AfXdpConfig) -> Result<Self, AfXdpConfigError> {
         if cfg.mtu_a != cfg.mtu_b {
-            return Err(AfXdpConfigError::MtuMismatch {
-                mtu_a: cfg.mtu_a,
-                mtu_b: cfg.mtu_b,
-            });
+            return Err(AfXdpConfigError::MtuMismatch { mtu_a: cfg.mtu_a, mtu_b: cfg.mtu_b });
         }
         let mtu = NonZeroU16::new(cfg.mtu_a).ok_or(AfXdpConfigError::ZeroMtu)?;
         if mtu.get() > AfXdpConfig::MAX_MTU {
-            return Err(AfXdpConfigError::MtuExceedsLimit {
-                mtu: mtu.get(),
-                max: AfXdpConfig::MAX_MTU,
-            });
+            return Err(AfXdpConfigError::MtuExceedsLimit { mtu: mtu.get(), max: AfXdpConfig::MAX_MTU });
         }
         let chunk_size = ChunkSize::new(u64::from(cfg.chunk_size))
             .filter(|_| cfg.chunk_size >= MIN_CHUNK_SIZE)
-            .ok_or(AfXdpConfigError::InvalidChunkSize {
-                chunk_size: cfg.chunk_size,
-                min: MIN_CHUNK_SIZE,
-            })?;
+            .ok_or(AfXdpConfigError::InvalidChunkSize { chunk_size: cfg.chunk_size, min: MIN_CHUNK_SIZE })?;
         let ring_depth = RingDepth::new(cfg.ring_depth)
             .filter(|_| cfg.ring_depth >= MIN_RING_DEPTH)
-            .ok_or(AfXdpConfigError::InvalidRingDepth {
-                ring_depth: cfg.ring_depth,
-                min: MIN_RING_DEPTH,
-            })?;
-        let total_rx_rings =
-            NonZeroU32::new(cfg.total_rx_rings).ok_or(AfXdpConfigError::ZeroRxRings)?;
+            .ok_or(AfXdpConfigError::InvalidRingDepth { ring_depth: cfg.ring_depth, min: MIN_RING_DEPTH })?;
+        let total_rx_rings = NonZeroU32::new(cfg.total_rx_rings).ok_or(AfXdpConfigError::ZeroRxRings)?;
         let required = required_umem_frames(total_rx_rings.get(), ring_depth.get());
         let umem_frames = NonZeroU32::new(cfg.umem_frames)
             .filter(|frames| u128::from(frames.get()) >= required)
-            .ok_or(AfXdpConfigError::InsufficientUmemFrames {
-                configured: cfg.umem_frames,
-                required,
-            })?;
-        Ok(Self {
-            mtu,
-            chunk_size,
-            ring_depth,
-            total_rx_rings,
-            umem_frames,
-            bind_mode: cfg.bind_mode,
-        })
+            .ok_or(AfXdpConfigError::InsufficientUmemFrames { configured: cfg.umem_frames, required })?;
+        Ok(Self { mtu, chunk_size, ring_depth, total_rx_rings, umem_frames, bind_mode: cfg.bind_mode })
     }
 
     /// Returns the validated interface MTU (shared by both interfaces).
@@ -306,10 +277,7 @@ mod tests {
             assert_eq!(cfg.validate(), Ok(()));
         }
         let too_large = AfXdpConfig::for_queue_pair(L3Mtu::DEFAULT_ETHERNET, 1 << 31);
-        assert!(matches!(
-            too_large.validate(),
-            Err(AfXdpConfigError::InsufficientUmemFrames { .. })
-        ));
+        assert!(matches!(too_large.validate(), Err(AfXdpConfigError::InsufficientUmemFrames { .. })));
     }
 
     #[test]
@@ -336,144 +304,66 @@ mod tests {
 
     #[test]
     fn config_rejects_invalid_mtus() {
-        let mismatch = AfXdpConfig {
-            mtu_a: 1500,
-            mtu_b: 1400,
-            ..AfXdpConfig::default()
-        };
-        assert_eq!(
-            mismatch.validate(),
-            Err(AfXdpConfigError::MtuMismatch {
-                mtu_a: 1500,
-                mtu_b: 1400,
-            })
-        );
+        let mismatch = AfXdpConfig { mtu_a: 1500, mtu_b: 1400, ..AfXdpConfig::default() };
+        assert_eq!(mismatch.validate(), Err(AfXdpConfigError::MtuMismatch { mtu_a: 1500, mtu_b: 1400 }));
 
-        let zero = AfXdpConfig {
-            mtu_a: 0,
-            mtu_b: 0,
-            ..AfXdpConfig::default()
-        };
+        let zero = AfXdpConfig { mtu_a: 0, mtu_b: 0, ..AfXdpConfig::default() };
         assert_eq!(zero.validate(), Err(AfXdpConfigError::ZeroMtu));
 
-        let jumbo = AfXdpConfig {
-            mtu_a: 1501,
-            mtu_b: 1501,
-            ..AfXdpConfig::default()
-        };
-        assert_eq!(
-            jumbo.validate(),
-            Err(AfXdpConfigError::MtuExceedsLimit {
-                mtu: 1501,
-                max: 1500,
-            })
-        );
+        let jumbo = AfXdpConfig { mtu_a: 1501, mtu_b: 1501, ..AfXdpConfig::default() };
+        assert_eq!(jumbo.validate(), Err(AfXdpConfigError::MtuExceedsLimit { mtu: 1501, max: 1500 }));
     }
 
     #[test]
     fn config_rejects_invalid_chunk_size_and_ring_depth() {
         for bad_chunk in [0, 1024, 3000] {
-            let cfg = AfXdpConfig {
-                chunk_size: bad_chunk,
-                ..AfXdpConfig::default()
-            };
-            assert_eq!(
-                cfg.validate(),
-                Err(AfXdpConfigError::InvalidChunkSize {
-                    chunk_size: bad_chunk,
-                    min: 2048,
-                })
-            );
+            let cfg = AfXdpConfig { chunk_size: bad_chunk, ..AfXdpConfig::default() };
+            assert_eq!(cfg.validate(), Err(AfXdpConfigError::InvalidChunkSize { chunk_size: bad_chunk, min: 2048 }));
         }
 
         for bad_depth in [0, 32, 100] {
-            let cfg = AfXdpConfig {
-                ring_depth: bad_depth,
-                ..AfXdpConfig::default()
-            };
-            assert_eq!(
-                cfg.validate(),
-                Err(AfXdpConfigError::InvalidRingDepth {
-                    ring_depth: bad_depth,
-                    min: 64,
-                })
-            );
+            let cfg = AfXdpConfig { ring_depth: bad_depth, ..AfXdpConfig::default() };
+            assert_eq!(cfg.validate(), Err(AfXdpConfigError::InvalidRingDepth { ring_depth: bad_depth, min: 64 }));
         }
     }
 
     #[test]
     fn config_rejects_zero_rx_rings_and_underprovisioned_umem() {
-        let zero_rings = AfXdpConfig {
-            total_rx_rings: 0,
-            umem_frames: 0,
-            ..AfXdpConfig::default()
-        };
+        let zero_rings = AfXdpConfig { total_rx_rings: 0, umem_frames: 0, ..AfXdpConfig::default() };
         assert_eq!(zero_rings.validate(), Err(AfXdpConfigError::ZeroRxRings));
 
-        let short_umem = AfXdpConfig {
-            ring_depth: 64,
-            total_rx_rings: 4,
-            umem_frames: 4 * 4 * 64 - 1,
-            ..AfXdpConfig::default()
-        };
+        let short_umem =
+            AfXdpConfig { ring_depth: 64, total_rx_rings: 4, umem_frames: 4 * 4 * 64 - 1, ..AfXdpConfig::default() };
         assert_eq!(
             short_umem.validate(),
-            Err(AfXdpConfigError::InsufficientUmemFrames {
-                configured: 1023,
-                required: 1024,
-            })
+            Err(AfXdpConfigError::InsufficientUmemFrames { configured: 1023, required: 1024 })
         );
 
-        let exact_umem = AfXdpConfig {
-            umem_frames: 1024,
-            ..short_umem
-        };
+        let exact_umem = AfXdpConfig { umem_frames: 1024, ..short_umem };
         assert_eq!(exact_umem.validate(), Ok(()));
     }
 
     #[test]
     fn config_prevents_u32_overflow_in_umem_requirement() {
-        let cfg = AfXdpConfig {
-            ring_depth: 1 << 31,
-            total_rx_rings: 1 << 20,
-            umem_frames: 16,
-            ..AfXdpConfig::default()
-        };
+        let cfg =
+            AfXdpConfig { ring_depth: 1 << 31, total_rx_rings: 1 << 20, umem_frames: 16, ..AfXdpConfig::default() };
         let expected_required = 4u128 * (1u128 << 20) * (1u128 << 31);
         assert_eq!(
             cfg.validate(),
-            Err(AfXdpConfigError::InsufficientUmemFrames {
-                configured: 16,
-                required: expected_required,
-            })
+            Err(AfXdpConfigError::InsufficientUmemFrames { configured: 16, required: expected_required })
         );
     }
 
     #[test]
     fn config_error_display_is_non_empty() {
         let errors = [
-            AfXdpConfigError::MtuMismatch {
-                mtu_a: 1500,
-                mtu_b: 9000,
-            },
+            AfXdpConfigError::MtuMismatch { mtu_a: 1500, mtu_b: 9000 },
             AfXdpConfigError::ZeroMtu,
-            AfXdpConfigError::MtuExceedsLimit {
-                mtu: 9000,
-                max: 1500,
-            },
-            AfXdpConfigError::InvalidChunkSize {
-                chunk_size: 3000,
-                min: 2048,
-            },
-            AfXdpConfigError::InvalidRingDepth {
-                ring_depth: 96,
-                min: 64,
-            },
+            AfXdpConfigError::MtuExceedsLimit { mtu: 9000, max: 1500 },
+            AfXdpConfigError::InvalidChunkSize { chunk_size: 3000, min: 2048 },
+            AfXdpConfigError::InvalidRingDepth { ring_depth: 96, min: 64 },
             AfXdpConfigError::ZeroRxRings,
-            AfXdpConfigError::InsufficientUmemFrames {
-                configured: 10,
-                required: 1024,
-            },
+            AfXdpConfigError::InsufficientUmemFrames { configured: 10, required: 1024 },
         ];
         for err in errors {
             assert_ne!(err.to_string(), "");
@@ -493,22 +383,13 @@ mod tests {
         assert_eq!(validated.chunk_size().get(), u64::from(DEFAULT_CHUNK_SIZE));
         assert_eq!(validated.ring_depth().get(), DEFAULT_RING_DEPTH);
         assert_eq!(validated.total_rx_rings().get(), 2);
-        assert_eq!(
-            validated.umem_frames().get(),
-            MIN_UMEM_RING_MULTIPLIER * 2 * DEFAULT_RING_DEPTH
-        );
+        assert_eq!(validated.umem_frames().get(), MIN_UMEM_RING_MULTIPLIER * 2 * DEFAULT_RING_DEPTH);
         assert_eq!(validated.bind_mode(), XdpBindMode::Copy);
 
-        let bad = AfXdpConfig {
-            ring_depth: 100,
-            ..AfXdpConfig::default()
-        };
+        let bad = AfXdpConfig { ring_depth: 100, ..AfXdpConfig::default() };
         assert_eq!(
             ValidatedAfXdpConfig::new(bad),
-            Err(AfXdpConfigError::InvalidRingDepth {
-                ring_depth: 100,
-                min: MIN_RING_DEPTH,
-            })
+            Err(AfXdpConfigError::InvalidRingDepth { ring_depth: 100, min: MIN_RING_DEPTH })
         );
     }
 }

@@ -16,30 +16,24 @@ pub mod parser;
 mod verify;
 
 pub use compiler::{
-    CompileError, CompileErrorCode, PolicyCompiler, PolicySnapshot, RuleSpec,
-    WILDCARD_RULE_WARN_THRESHOLD,
+    CompileError, CompileErrorCode, PolicyCompiler, PolicySnapshot, RuleSpec, WILDCARD_RULE_WARN_THRESHOLD,
 };
-pub use dataset::{
-    DenyLists, LiveDataSetKind, LiveDataSetPatch, LiveDataSetStore, LivePatchSummary,
-};
+pub use dataset::{DenyLists, LiveDataSetKind, LiveDataSetPatch, LiveDataSetStore, LivePatchSummary};
 pub use eval::{EvalOutcome, FactEnsureOutcome};
 pub use evict::{EstablishedFingerprint, EvictionIndex};
 pub use index::BitVectorIndex;
 pub use ir::{CmpOp, CompiledRule, ExprArena, ExprNode, FactView, FieldId, FieldType, StrOp};
 pub use lkg::{
-    LkgError, LkgRuleSet, decode_datasets_lkg, decode_lkg, encode_datasets_lkg, encode_lkg,
-    load_datasets_lkg_file, load_lkg_file, save_datasets_lkg_atomic, save_lkg_atomic,
+    LkgError, LkgRuleSet, decode_datasets_lkg, decode_lkg, encode_datasets_lkg, encode_lkg, load_datasets_lkg_file,
+    load_lkg_file, save_datasets_lkg_atomic, save_lkg_atomic,
 };
-pub use parser::{
-    MAX_EXPR_DEPTH, MAX_EXPR_NODES, ParseError, ParseErrorKind, ParsedExpr, parse_expr,
-};
+pub use parser::{MAX_EXPR_DEPTH, MAX_EXPR_NODES, ParseError, ParseErrorKind, ParsedExpr, parse_expr};
 pub use thunderwall_common::{
-    AppProtoId, CidrParseError, DomainHash, Etld1Hash, IpCidr, Ipv4Cidr, Ipv6Cidr, Ja4Hash,
-    PortRange,
+    AppProtoId, CidrParseError, DomainHash, Etld1Hash, IpCidr, Ipv4Cidr, Ipv6Cidr, Ja4Hash, PortRange,
 };
 pub use verify::{
-    InvariantExpectation, InvariantResult, MAX_VERIFICATION_CELLS, PolicyAnalysis,
-    PolicyCounterexample, PolicyInvariant, ShadowedRule, UnreachableReason,
+    InvariantExpectation, InvariantResult, MAX_VERIFICATION_CELLS, PolicyAnalysis, PolicyCounterexample,
+    PolicyInvariant, ShadowedRule, UnreachableReason,
 };
 
 /// Action returned by a matched policy rule.
@@ -76,9 +70,7 @@ impl CandidateMask2048 {
 
     #[inline]
     pub const fn all_clear() -> Self {
-        Self {
-            words: [0; Self::WORDS],
-        }
+        Self { words: [0; Self::WORDS] }
     }
 
     #[inline]

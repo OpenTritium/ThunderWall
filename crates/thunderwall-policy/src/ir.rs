@@ -227,43 +227,14 @@ pub enum ExprNode {
     Not(u32),
     And(u32, u32),
     Or(u32, u32),
-    CmpBool {
-        field: FieldId,
-        eq: bool,
-    },
-    CmpU64 {
-        field: FieldId,
-        op: CmpOp,
-        value: u64,
-    },
-    InU64List {
-        field: FieldId,
-        range: Range<usize>,
-    },
-    CmpStr {
-        field: FieldId,
-        op: StrOp,
-        range: Range<usize>,
-        ignore_case: bool,
-    },
-    InStrList {
-        field: FieldId,
-        range: Range<usize>,
-        ignore_case: bool,
-    },
-    InDataSet {
-        field: FieldId,
-        set_range: Range<usize>,
-    },
-    CmpIp {
-        field: FieldId,
-        eq: bool,
-        addr: IpAddr,
-    },
-    InCidrList {
-        field: FieldId,
-        range: Range<usize>,
-    },
+    CmpBool { field: FieldId, eq: bool },
+    CmpU64 { field: FieldId, op: CmpOp, value: u64 },
+    InU64List { field: FieldId, range: Range<usize> },
+    CmpStr { field: FieldId, op: StrOp, range: Range<usize>, ignore_case: bool },
+    InStrList { field: FieldId, range: Range<usize>, ignore_case: bool },
+    InDataSet { field: FieldId, set_range: Range<usize> },
+    CmpIp { field: FieldId, eq: bool, addr: IpAddr },
+    InCidrList { field: FieldId, range: Range<usize> },
 }
 
 /// Contiguous backing pools for all [`ExprNode`] values in a compiled snapshot.
@@ -356,11 +327,7 @@ pub struct CompiledRule {
 }
 
 pub fn new_compiled_rule(
-    index: usize,
-    spec: &RuleSpec,
-    needed_facts: FactMask,
-    root_expr: Option<u32>,
-    src_cidrs: Vec<IpCidr>,
+    index: usize, spec: &RuleSpec, needed_facts: FactMask, root_expr: Option<u32>, src_cidrs: Vec<IpCidr>,
     dst_cidrs: Vec<IpCidr>,
 ) -> CompiledRule {
     CompiledRule {
@@ -402,25 +369,13 @@ pub fn rule_matches_l3_l4(rule: &CompiledRule, meta: &PacketMeta) -> bool {
     if !proto_ok {
         return false;
     }
-    let port_ok = rule.dst_ports.is_empty()
-        || rule
-            .dst_ports
-            .iter()
-            .any(|range| range.contains(meta.dst_port));
+    let port_ok = rule.dst_ports.is_empty() || rule.dst_ports.iter().any(|range| range.contains(meta.dst_port));
     if !port_ok {
         return false;
     }
-    let src_ok = rule.src_cidrs.is_empty()
-        || rule
-            .src_cidrs
-            .iter()
-            .any(|cidr| cidr.contains(meta.ips.src()));
+    let src_ok = rule.src_cidrs.is_empty() || rule.src_cidrs.iter().any(|cidr| cidr.contains(meta.ips.src()));
     if !src_ok {
         return false;
     }
-    rule.dst_cidrs.is_empty()
-        || rule
-            .dst_cidrs
-            .iter()
-            .any(|cidr| cidr.contains(meta.ips.dst()))
+    rule.dst_cidrs.is_empty() || rule.dst_cidrs.iter().any(|cidr| cidr.contains(meta.ips.dst()))
 }

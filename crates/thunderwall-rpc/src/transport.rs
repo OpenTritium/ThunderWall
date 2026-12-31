@@ -61,13 +61,7 @@ where
         "uds",
         shutdown_rx,
         || listener.accept(),
-        |stream, _, stop| {
-            server.serve_connection(
-                stream,
-                connectrpc::ConnectionInfo::new(),
-                until_shutdown(stop),
-            )
-        },
+        |stream, _, stop| server.serve_connection(stream, connectrpc::ConnectionInfo::new(), until_shutdown(stop)),
     )
     .await;
 
@@ -84,9 +78,7 @@ pub(super) async fn until_shutdown(mut signal: watch::Receiver<bool>) {
 /// Limits the whole connection lifetime (including a TLS handshake), and keeps shutdown
 /// responsive even when the OS repeatedly refuses to accept new connections.
 pub(super) async fn serve_connections<S, P, A, F>(
-    transport: &'static str,
-    shutdown: watch::Receiver<bool>,
-    accept: impl Fn() -> A,
+    transport: &'static str, shutdown: watch::Receiver<bool>, accept: impl Fn() -> A,
     serve: impl Fn(S, P, watch::Receiver<bool>) -> F,
 ) where
     P: std::fmt::Debug,
@@ -104,7 +96,12 @@ pub(super) async fn serve_connections<S, P, A, F>(
         let (stream, peer) = match accepted {
             Ok(value) => value,
             Err(error) => {
-                tracing::warn!(transport, %error, retry_ms = ACCEPT_ERROR_BACKOFF.as_millis(), "RPC accept failed, retrying");
+                tracing::warn!(
+                    transport,
+                    %error,
+                    retry_ms = ACCEPT_ERROR_BACKOFF.as_millis(),
+                    "RPC accept failed, retrying"
+                );
                 tokio::select! {
                     () = &mut stop => break,
                     () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,

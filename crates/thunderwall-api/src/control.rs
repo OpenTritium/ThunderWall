@@ -25,10 +25,7 @@ pub enum ControlError {
 
 impl ControlError {
     fn invalid(field: &'static str, detail: impl Into<String>) -> Self {
-        Self::InvalidRequest {
-            field,
-            detail: detail.into(),
-        }
+        Self::InvalidRequest { field, detail: detail.into() }
     }
 }
 
@@ -59,15 +56,9 @@ impl OverrideTtl {
     /// Returns [`ControlError::InvalidRequest`] with field `"ttl_sec"` when `ttl_sec` is `0` or
     /// exceeds [`OverrideTtl::MAX_SEC`].
     pub fn new(ttl_sec: u32) -> Result<Self, ControlError> {
-        NonZeroU32::new(ttl_sec)
-            .filter(|ttl| ttl.get() <= Self::MAX_SEC)
-            .map(Self)
-            .ok_or_else(|| {
-                ControlError::invalid(
-                    "ttl_sec",
-                    format!("ttl_sec must be in 1..={}, got {ttl_sec}", Self::MAX_SEC),
-                )
-            })
+        NonZeroU32::new(ttl_sec).filter(|ttl| ttl.get() <= Self::MAX_SEC).map(Self).ok_or_else(|| {
+            ControlError::invalid("ttl_sec", format!("ttl_sec must be in 1..={}, got {ttl_sec}", Self::MAX_SEC))
+        })
     }
 
     /// Returns the validated TTL in seconds.
@@ -116,9 +107,9 @@ impl OverrideTarget {
     /// # Errors
     /// Returns [`ControlError::InvalidRequest`] with field `"target.cidr"` when parsing fails.
     pub fn parse_cidr(raw: &str) -> Result<Self, ControlError> {
-        IpCidr::parse(raw).map(Self::Cidr).map_err(|err| {
-            ControlError::invalid("target.cidr", format!("invalid CIDR '{raw}': {err}"))
-        })
+        IpCidr::parse(raw)
+            .map(Self::Cidr)
+            .map_err(|err| ControlError::invalid("target.cidr", format!("invalid CIDR '{raw}': {err}")))
     }
 
     /// Returns the map family shared by the tracker and the XDP activity mask.
@@ -181,16 +172,14 @@ impl OverrideOp {
         }
         let ttl = OverrideTtl::new(ttl_sec)?;
         match action {
-            Action::Allow if send_rst => Err(ControlError::invalid(
-                "send_rst",
-                "send_rst cannot be set when action is ACTION_ALLOW",
-            )),
+            Action::Allow if send_rst => {
+                Err(ControlError::invalid("send_rst", "send_rst cannot be set when action is ACTION_ALLOW"))
+            }
             Action::Allow => Ok(Self::Allow { ttl }),
             Action::Drop => Ok(Self::Drop { ttl, send_rst }),
-            Action::Unspecified | Action::ShadowLog => Err(ControlError::invalid(
-                "action",
-                "action must be ACTION_ALLOW or ACTION_DROP when ttl_sec > 0",
-            )),
+            Action::Unspecified | Action::ShadowLog => {
+                Err(ControlError::invalid("action", "action must be ACTION_ALLOW or ACTION_DROP when ttl_sec > 0"))
+            }
         }
     }
 
@@ -250,10 +239,7 @@ mod tests {
         assert!(OverrideTtl::new(0).is_err());
         assert!(OverrideTtl::new(OverrideTtl::MAX_SEC + 1).is_err());
         assert_eq!(OverrideTtl::new(1).unwrap().get(), 1);
-        assert_eq!(
-            OverrideTtl::new(OverrideTtl::MAX_SEC).unwrap().get(),
-            OverrideTtl::MAX_SEC
-        );
+        assert_eq!(OverrideTtl::new(OverrideTtl::MAX_SEC).unwrap().get(), OverrideTtl::MAX_SEC);
     }
 
     #[test]
@@ -266,27 +252,15 @@ mod tests {
             17,
             42,
         );
-        assert_eq!(
-            OverrideTarget::Flow(key).to_string(),
-            "flow:[2001:db8::1]:443:[2001:db8::2]:50000:17:42"
-        );
+        assert_eq!(OverrideTarget::Flow(key).to_string(), "flow:[2001:db8::1]:443:[2001:db8::2]:50000:17:42");
     }
 
     #[test]
     fn override_target_validates_flow_ip_and_cidr() {
-        let packet = thunderwall_common::PacketMeta::from_ipv4(
-            [10, 0, 0, 1].into(),
-            [1, 1, 1, 1].into(),
-            50_000,
-            443,
-            6,
-            42,
-        );
+        let packet =
+            thunderwall_common::PacketMeta::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 50_000, 443, 6, 42);
         let flow = OverrideTarget::Flow(CanonicalFlowKey::from_packet(packet).0);
-        assert_eq!(
-            flow,
-            OverrideTarget::Flow(CanonicalFlowKey::from_packet(packet.reversed()).0)
-        );
+        assert_eq!(flow, OverrideTarget::Flow(CanonicalFlowKey::from_packet(packet.reversed()).0));
         assert_eq!(flow.map().mask(), OverrideMap::Flow.mask());
         assert_eq!(flow.map() as usize, 0);
         assert_eq!(flow.to_string(), "flow:1.1.1.1:443:10.0.0.1:50000:6:42");
@@ -317,24 +291,14 @@ mod tests {
             "not-an-ip/16",
             "",
         ] {
-            let err = OverrideTarget::parse_cidr(bad_cidr)
-                .expect_err(&format!("expected err for {bad_cidr:?}"));
-            assert!(matches!(
-                err,
-                ControlError::InvalidRequest {
-                    field: "target.cidr",
-                    ..
-                }
-            ));
+            let err = OverrideTarget::parse_cidr(bad_cidr).expect_err(&format!("expected err for {bad_cidr:?}"));
+            assert!(matches!(err, ControlError::InvalidRequest { field: "target.cidr", .. }));
         }
     }
 
     #[test]
     fn override_op_rejects_invalid_combinations() {
-        assert_eq!(
-            OverrideOp::from_parts(Action::Unspecified, 0, false).unwrap(),
-            OverrideOp::Revoke
-        );
+        assert_eq!(OverrideOp::from_parts(Action::Unspecified, 0, false).unwrap(), OverrideOp::Revoke);
         assert!(OverrideOp::Revoke.is_revoke());
         assert_eq!(OverrideOp::Revoke.ttl_sec(), 0);
         assert!(!OverrideOp::Revoke.send_rst());

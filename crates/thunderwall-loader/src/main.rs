@@ -24,14 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let ModeConfig::Nfqueue(ref nfq) = cfg.mode
         && nfq.print_nft
     {
-        print!(
-            "{}",
-            render_nft_ruleset(&nfq_daemon::build_nft_render_config(
-                nfq,
-                cfg.fail_mode,
-                AllowGen::INITIAL,
-            ))
-        );
+        print!("{}", render_nft_ruleset(&nfq_daemon::build_nft_render_config(nfq, cfg.fail_mode, AllowGen::INITIAL,)));
         return Ok(());
     }
     let shutdown = Arc::new(AtomicBool::new(false));

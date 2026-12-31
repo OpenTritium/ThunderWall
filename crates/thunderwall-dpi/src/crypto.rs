@@ -54,12 +54,7 @@ const fn build_sbox() -> [u8; 256] {
     let mut i = 0usize;
     while i < 256 {
         let inv = gf256_inv(i as u8);
-        table[i] = inv
-            ^ inv.rotate_left(1)
-            ^ inv.rotate_left(2)
-            ^ inv.rotate_left(3)
-            ^ inv.rotate_left(4)
-            ^ 0x63;
+        table[i] = inv ^ inv.rotate_left(1) ^ inv.rotate_left(2) ^ inv.rotate_left(3) ^ inv.rotate_left(4) ^ 0x63;
         i += 1;
     }
     table
@@ -101,11 +96,7 @@ fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; SHA256_DIGEST_LEN] {
 
 /// Computes `HKDF-Extract(salt, ikm)` using `HMAC-SHA256` per RFC 5869 §2.2.
 pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; SHA256_DIGEST_LEN] {
-    if salt.is_empty() {
-        hmac_sha256(&[0u8; SHA256_DIGEST_LEN], ikm)
-    } else {
-        hmac_sha256(salt, ikm)
-    }
+    if salt.is_empty() { hmac_sha256(&[0u8; SHA256_DIGEST_LEN], ikm) } else { hmac_sha256(salt, ikm) }
 }
 
 /// Computes `HKDF-Expand(prk, info, out)` using `HMAC-SHA256` per RFC 5869 §2.3.
@@ -114,10 +105,7 @@ pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; SHA256_DIGEST_LEN] {
 ///
 /// Panics if `out.len() > 255 * 32`.
 fn hkdf_expand(prk: &[u8; SHA256_DIGEST_LEN], info: &[u8], out: &mut [u8]) {
-    assert!(
-        out.len() <= 255 * SHA256_DIGEST_LEN,
-        "HKDF-Expand output exceeds 255 hash blocks"
-    );
+    assert!(out.len() <= 255 * SHA256_DIGEST_LEN, "HKDF-Expand output exceeds 255 hash blocks");
     let mut prev = [0u8; SHA256_DIGEST_LEN];
     let mut prev_len = 0usize;
     let mut counter = 1u8;
@@ -143,14 +131,8 @@ fn hkdf_expand(prk: &[u8; SHA256_DIGEST_LEN], info: &[u8], out: &mut [u8]) {
 pub fn hkdf_expand_label(secret: &[u8; SHA256_DIGEST_LEN], label: &[u8], out: &mut [u8]) {
     const PREFIX: &[u8] = b"tls13 ";
     let full_label_len = PREFIX.len() + label.len();
-    assert!(
-        u8::try_from(full_label_len).is_ok(),
-        "HKDF label exceeds 255 bytes"
-    );
-    assert!(
-        out.len() <= 255 * SHA256_DIGEST_LEN,
-        "HKDF-Expand-Label output exceeds 255 hash blocks"
-    );
+    assert!(u8::try_from(full_label_len).is_ok(), "HKDF label exceeds 255 bytes");
+    assert!(out.len() <= 255 * SHA256_DIGEST_LEN, "HKDF-Expand-Label output exceeds 255 hash blocks");
 
     let mut info = [0u8; 2 + 1 + 255 + 1];
     let out_len_bytes = (out.len() as u16).to_be_bytes();
@@ -386,11 +368,7 @@ fn make_j0(nonce: &[u8; 12]) -> [u8; 16] {
 /// Returns `true` if authentication succeeded and `buf` now holds plaintext.
 /// Returns `false` without modifying `buf` if authentication fails.
 pub fn aes128_gcm_decrypt_in_place(
-    key: &[u8; 16],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    buf: &mut [u8],
-    tag: &[u8; 16],
+    key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], tag: &[u8; 16],
 ) -> bool {
     let cipher = Aes128::new(key);
     let subkey = u128::from_be_bytes(cipher.encrypt_block([0u8; 16]));
@@ -415,12 +393,7 @@ pub fn aes128_gcm_decrypt_in_place(
 }
 
 #[cfg(test)]
-pub fn aes128_gcm_encrypt_in_place(
-    key: &[u8; 16],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    buf: &mut [u8],
-) -> [u8; 16] {
+pub fn aes128_gcm_encrypt_in_place(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
     let cipher = Aes128::new(key);
     let subkey = u128::from_be_bytes(cipher.encrypt_block([0u8; 16]));
     let j0 = make_j0(nonce);
@@ -466,12 +439,8 @@ mod tests {
 
     #[test]
     fn fips_197_appendix_b_aes128_vector() {
-        let key: [u8; 16] = hex_decode("2b7e151628aed2a6abf7158809cf4f3c")
-            .try_into()
-            .unwrap();
-        let pt: [u8; 16] = hex_decode("3243f6a8885a308d313198a2e0370734")
-            .try_into()
-            .unwrap();
+        let key: [u8; 16] = hex_decode("2b7e151628aed2a6abf7158809cf4f3c").try_into().unwrap();
+        let pt: [u8; 16] = hex_decode("3243f6a8885a308d313198a2e0370734").try_into().unwrap();
         let expected = "3925841d02dc09fbdc118597196a0b32";
 
         let cipher = Aes128::new(&key);
@@ -488,10 +457,7 @@ mod tests {
         let info = hex_decode("f0f1f2f3f4f5f6f7f8f9");
 
         let prk = hkdf_extract(&salt, &ikm);
-        assert_eq!(
-            hex_encode(&prk),
-            "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
-        );
+        assert_eq!(hex_encode(&prk), "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
 
         let mut okm = [0u8; 42];
         hkdf_expand(&prk, &info, &mut okm);
@@ -512,9 +478,7 @@ mod tests {
     #[test]
     fn nist_sp_800_38d_gcm_vectors_and_tamper_rejection() {
         // Test Case 3: empty AAD, 64-byte plaintext.
-        let key: [u8; 16] = hex_decode("feffe9928665731c6d6a8f9467308308")
-            .try_into()
-            .unwrap();
+        let key: [u8; 16] = hex_decode("feffe9928665731c6d6a8f9467308308").try_into().unwrap();
         let nonce: [u8; 12] = hex_decode("cafebabefacedbaddecaf888").try_into().unwrap();
         let pt3 = hex_decode(
             "d9313225f88406e5a55909c5aff5269a\
@@ -528,18 +492,10 @@ mod tests {
              21d514b25466931c7d8f6a5aac84aa05\
              1ba30b396a0aac973d58e091473f5985",
         );
-        let tag3: [u8; 16] = hex_decode("4d5c2af327cd64a62cf35abd2ba6fab4")
-            .try_into()
-            .unwrap();
+        let tag3: [u8; 16] = hex_decode("4d5c2af327cd64a62cf35abd2ba6fab4").try_into().unwrap();
 
         let mut buf = ct3.clone();
-        assert!(aes128_gcm_decrypt_in_place(
-            &key,
-            &nonce,
-            &[],
-            &mut buf,
-            &tag3
-        ));
+        assert!(aes128_gcm_decrypt_in_place(&key, &nonce, &[], &mut buf, &tag3));
         assert_eq!(buf, pt3);
 
         // Test Case 4: non-aligned 20-byte AAD, non-aligned 60-byte plaintext.
@@ -556,9 +512,7 @@ mod tests {
              21d514b25466931c7d8f6a5aac84aa05\
              1ba30b396a0aac973d58e091",
         );
-        let tag4: [u8; 16] = hex_decode("5bc94fbc3221a5db94fae95ae7121a47")
-            .try_into()
-            .unwrap();
+        let tag4: [u8; 16] = hex_decode("5bc94fbc3221a5db94fae95ae7121a47").try_into().unwrap();
 
         let mut enc_buf = pt4.clone();
         let enc_tag = aes128_gcm_encrypt_in_place(&key, &nonce, &aad4, &mut enc_buf);
@@ -566,52 +520,28 @@ mod tests {
         assert_eq!(enc_tag, tag4);
 
         let mut dec_buf = ct4.clone();
-        assert!(aes128_gcm_decrypt_in_place(
-            &key,
-            &nonce,
-            &aad4,
-            &mut dec_buf,
-            &tag4
-        ));
+        assert!(aes128_gcm_decrypt_in_place(&key, &nonce, &aad4, &mut dec_buf, &tag4));
         assert_eq!(dec_buf, pt4);
 
         // 1-bit flip in tag must fail and leave ciphertext untouched.
         let mut bad_tag = tag4;
         bad_tag[15] ^= 0x01;
         let mut untouched = ct4.clone();
-        assert!(!aes128_gcm_decrypt_in_place(
-            &key,
-            &nonce,
-            &aad4,
-            &mut untouched,
-            &bad_tag
-        ));
+        assert!(!aes128_gcm_decrypt_in_place(&key, &nonce, &aad4, &mut untouched, &bad_tag));
         assert_eq!(untouched, ct4);
 
         // 1-bit flip in ciphertext must fail and leave buffer untouched.
         let mut bad_ct = ct4.clone();
         bad_ct[0] ^= 0x01;
         let snapshot = bad_ct.clone();
-        assert!(!aes128_gcm_decrypt_in_place(
-            &key,
-            &nonce,
-            &aad4,
-            &mut bad_ct,
-            &tag4
-        ));
+        assert!(!aes128_gcm_decrypt_in_place(&key, &nonce, &aad4, &mut bad_ct, &tag4));
         assert_eq!(bad_ct, snapshot);
 
         // 1-bit flip in AAD must fail and leave buffer untouched.
         let mut bad_aad = aad4;
         bad_aad[0] ^= 0x01;
         let mut aad_check = ct4.clone();
-        assert!(!aes128_gcm_decrypt_in_place(
-            &key,
-            &nonce,
-            &bad_aad,
-            &mut aad_check,
-            &tag4
-        ));
+        assert!(!aes128_gcm_decrypt_in_place(&key, &nonce, &bad_aad, &mut aad_check, &tag4));
         assert_eq!(aad_check, ct4);
     }
 
@@ -621,21 +551,9 @@ mod tests {
         let nonce = [0x22u8; 12];
         let mut empty = [];
         let tag = aes128_gcm_encrypt_in_place(&key, &nonce, &[], &mut empty);
-        assert!(aes128_gcm_decrypt_in_place(
-            &key,
-            &nonce,
-            &[],
-            &mut empty,
-            &tag
-        ));
+        assert!(aes128_gcm_decrypt_in_place(&key, &nonce, &[], &mut empty, &tag));
         let mut bad_tag = tag;
         bad_tag[0] ^= 0x80;
-        assert!(!aes128_gcm_decrypt_in_place(
-            &key,
-            &nonce,
-            &[],
-            &mut empty,
-            &bad_tag
-        ));
+        assert!(!aes128_gcm_decrypt_in_place(&key, &nonce, &[], &mut empty, &bad_tag));
     }
 }

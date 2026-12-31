@@ -30,8 +30,8 @@ pub use ip::{IpAddrPair, IpVersion};
 pub use maps::PinnedMap;
 pub use masks::{ConfigFlags, EvasionSignals, FactMask, OverrideMap, OverrideMask};
 pub use types::{
-    DomainHash, EtherType, Etld1Hash, IpProto, Ipv6Extension, Ja4Hash, L3Mtu, MonotonicNs,
-    MonotonicSec, NormFlags, PortRange, TcpFlags, VlanId,
+    DomainHash, EtherType, Etld1Hash, IpProto, Ipv6Extension, Ja4Hash, L3Mtu, MonotonicNs, MonotonicSec, NormFlags,
+    PortRange, TcpFlags, VlanId,
 };
 
 /// Rule index for default or implicit decisions in the fixed-size flow ABI.
@@ -208,8 +208,7 @@ impl WorkerState {
     pub const HEARTBEAT_TIMEOUT_NS: u64 = 200_000_000;
 }
 
-const _: () =
-    assert!(WorkerState::HEARTBEAT_INTERVAL.as_nanos() < WorkerState::HEARTBEAT_TIMEOUT_NS as u128);
+const _: () = assert!(WorkerState::HEARTBEAT_INTERVAL.as_nanos() < WorkerState::HEARTBEAT_TIMEOUT_NS as u128);
 
 /// Directional key for L0 `CTRL_NOTIFY_MAP` rate limiting (exact 48 bytes).
 ///
@@ -270,22 +269,10 @@ mod tests {
 
     #[test]
     fn canonical_ipv4_key_is_symmetric() {
-        let (k1, fwd1) = CanonicalFlowKey::from_ipv4(
-            Ipv4Addr::new(10, 0, 0, 1),
-            Ipv4Addr::new(1, 1, 1, 1),
-            51234,
-            443,
-            6,
-            10,
-        );
-        let (k2, fwd2) = CanonicalFlowKey::from_ipv4(
-            Ipv4Addr::new(1, 1, 1, 1),
-            Ipv4Addr::new(10, 0, 0, 1),
-            443,
-            51234,
-            6,
-            10,
-        );
+        let (k1, fwd1) =
+            CanonicalFlowKey::from_ipv4(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(1, 1, 1, 1), 51234, 443, 6, 10);
+        let (k2, fwd2) =
+            CanonicalFlowKey::from_ipv4(Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(10, 0, 0, 1), 443, 51234, 6, 10);
         assert_eq!(k1, k2);
         assert_ne!(fwd1, fwd2);
         assert!(!fwd1);

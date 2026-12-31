@@ -30,11 +30,7 @@ impl Default for AdaptivePoller {
 impl AdaptivePoller {
     /// Creates a poller that sleeps for `timeout_ms` after `idle_spin_limit` empty iterations.
     pub const fn new(idle_spin_limit: u32, timeout_ms: i32) -> Self {
-        Self {
-            idle_spin_limit,
-            timeout_ms,
-            idle_streak: 0,
-        }
+        Self { idle_spin_limit, timeout_ms, idle_streak: 0 }
     }
 
     /// Advances the state machine after one worker loop iteration.
@@ -48,9 +44,7 @@ impl AdaptivePoller {
         }
         self.idle_streak = self.idle_streak.saturating_add(1);
         if self.idle_streak >= self.idle_spin_limit {
-            PollAction::Sleep {
-                timeout_ms: self.timeout_ms,
-            }
+            PollAction::Sleep { timeout_ms: self.timeout_ms }
         } else {
             PollAction::BusyPoll
         }

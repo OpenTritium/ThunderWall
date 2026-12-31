@@ -43,12 +43,10 @@ impl ReverseAgentId {
     /// printable ASCII (`0x21..=0x7e`).
     pub fn try_new(raw: impl Into<String>) -> Result<Self, String> {
         let value = raw.into();
-        if value.is_empty()
-            || value.len() > MAX_AGENT_ID_LEN
-            || !value.bytes().all(|b| b.is_ascii_graphic())
-        {
+        if value.is_empty() || value.len() > MAX_AGENT_ID_LEN || !value.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(format!(
-                "invalid reverse agent_id {value:?}: must be 1..={MAX_AGENT_ID_LEN} printable ASCII bytes without whitespace"
+                "invalid reverse agent_id {value:?}: must be 1..={MAX_AGENT_ID_LEN} \
+                 printable ASCII bytes without whitespace"
             ));
         }
         Ok(Self(value))
@@ -82,38 +80,26 @@ impl ControllerEndpoint {
     /// port, uses non-IPv6 bracket notation, or contains forbidden URI delimiters or whitespace.
     pub fn parse(addr: &str) -> Result<Self, String> {
         let (host, port_part, bracketed) = if let Some(rest) = addr.strip_prefix('[') {
-            let (h, p) = rest
-                .split_once("]:")
-                .ok_or_else(|| format!("invalid controller address {addr:?}"))?;
+            let (h, p) = rest.split_once("]:").ok_or_else(|| format!("invalid controller address {addr:?}"))?;
             (h, p, true)
         } else {
-            let (h, p) = addr.rsplit_once(':').ok_or_else(|| {
-                format!("invalid controller address {addr:?}: expected host:port")
-            })?;
+            let (h, p) = addr
+                .rsplit_once(':')
+                .ok_or_else(|| format!("invalid controller address {addr:?}: expected host:port"))?;
             (h, p, false)
         };
         if host.is_empty()
-            || host
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'@'))
+            || host.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'@'))
             || (bracketed && host.parse::<Ipv6Addr>().is_err())
             || (!bracketed && host.contains(':'))
         {
             return Err(format!("invalid controller address {addr:?}"));
         }
-        let port = port_part
-            .parse::<u16>()
-            .map_err(|_| format!("invalid controller address {addr:?}"))?;
+        let port = port_part.parse::<u16>().map_err(|_| format!("invalid controller address {addr:?}"))?;
         if port == 0 {
-            return Err(format!(
-                "invalid controller address {addr:?}: port must be non-zero"
-            ));
+            return Err(format!("invalid controller address {addr:?}: port must be non-zero"));
         }
-        Ok(Self {
-            raw: addr.to_owned(),
-            host: host.to_owned(),
-            port,
-        })
+        Ok(Self { raw: addr.to_owned(), host: host.to_owned(), port })
     }
 
     /// Returns the original `host:port` (or `[ipv6]:port`) string.
@@ -160,10 +146,7 @@ impl ReverseAgentConfig {
     /// # Errors
     /// Returns a human-readable validation failure.
     pub fn validate(&self) -> Result<(), String> {
-        if self.tls.is_none()
-            && !self.unsafe_allow_plaintext_remote
-            && !self.controller.is_loopback()
-        {
+        if self.tls.is_none() && !self.unsafe_allow_plaintext_remote && !self.controller.is_loopback() {
             return Err(format!(
                 "refusing plaintext reverse tunnel to non-loopback controller {}; \
                  configure --reverse-tls-ca or pass --unsafe-allow-plaintext-reverse",
@@ -187,10 +170,7 @@ where
 {
     let mut buf = Vec::with_capacity(64);
     loop {
-        let available = stream
-            .fill_buf()
-            .await
-            .map_err(|err| format!("preamble read error: {err}"))?;
+        let available = stream.fill_buf().await.map_err(|err| format!("preamble read error: {err}"))?;
         if available.is_empty() {
             return Err("preamble EOF".to_owned());
         }
@@ -214,23 +194,14 @@ where
     String::from_utf8(buf).map_err(|_| "preamble is not valid UTF-8".to_owned())
 }
 
-async fn client_preamble<S>(
-    stream: &mut BufReader<S>,
-    agent_id: &ReverseAgentId,
-) -> Result<(), String>
+async fn client_preamble<S>(stream: &mut BufReader<S>, agent_id: &ReverseAgentId) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let line = format!("{PREAMBLE_PREFIX}{agent_id}\n");
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        stream
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|err| format!("preamble write: {err}"))?;
-        stream
-            .flush()
-            .await
-            .map_err(|err| format!("preamble flush: {err}"))?;
+        stream.write_all(line.as_bytes()).await.map_err(|err| format!("preamble write: {err}"))?;
+        stream.flush().await.map_err(|err| format!("preamble flush: {err}"))?;
         let ack = read_line_bounded(stream).await?;
         if ack != "TW-REV-OK" {
             return Err(format!("unexpected controller preamble ack {ack:?}"));
@@ -250,9 +221,7 @@ pub struct ReverseAcceptedAgent {
 
 impl fmt::Debug for ReverseAcceptedAgent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReverseAcceptedAgent")
-            .field("agent_id", &self.agent_id)
-            .finish_non_exhaustive()
+        f.debug_struct("ReverseAcceptedAgent").field("agent_id", &self.agent_id).finish_non_exhaustive()
     }
 }
 
@@ -262,10 +231,7 @@ impl fmt::Debug for ReverseAcceptedAgent {
 /// # Errors
 /// Returns an error if the preamble times out, is invalid, or the HTTP/2 handshake fails.
 pub async fn accept_reverse_stream<S>(
-    stream: S,
-    authority: Uri,
-    keepalive_interval: Duration,
-    keepalive_timeout: Duration,
+    stream: S, authority: Uri, keepalive_interval: Duration, keepalive_timeout: Duration,
 ) -> Result<ReverseAcceptedAgent, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -277,14 +243,8 @@ where
             return Err(format!("invalid reverse preamble {line:?}"));
         };
         let agent_id = ReverseAgentId::try_new(id)?;
-        stream
-            .write_all(PREAMBLE_OK)
-            .await
-            .map_err(|err| format!("write TW-REV-OK: {err}"))?;
-        stream
-            .flush()
-            .await
-            .map_err(|err| format!("flush TW-REV-OK: {err}"))?;
+        stream.write_all(PREAMBLE_OK).await.map_err(|err| format!("write TW-REV-OK: {err}"))?;
+        stream.flush().await.map_err(|err| format!("flush TW-REV-OK: {err}"))?;
         Ok(agent_id)
     })
     .await
@@ -297,10 +257,7 @@ where
         .connect_with_connector(one_shot_connector(stream), authority)
         .await
         .map_err(|err| format!("reverse HTTP/2 handshake failed: {err}"))?;
-    Ok(ReverseAcceptedAgent {
-        agent_id,
-        conn: conn.shared(32),
-    })
+    Ok(ReverseAcceptedAgent { agent_id, conn: conn.shared(32) })
 }
 
 /// Controller-side listener accepting outbound reverse `ConnectRPC` tunnels over TCP or TLS/mTLS.
@@ -321,24 +278,16 @@ impl ReverseTunnelAcceptor {
     /// # Errors
     /// Returns an error if accept, TLS handshake, preamble, or HTTP/2 preface fails.
     pub async fn accept(
-        &self,
-        authority: Uri,
-        keepalive_interval: Duration,
-        keepalive_timeout: Duration,
+        &self, authority: Uri, keepalive_interval: Duration, keepalive_timeout: Duration,
     ) -> Result<ReverseAcceptedAgent, String> {
-        let (tcp, _peer) = self
-            .listener
-            .accept()
-            .await
-            .map_err(|err| format!("reverse accept failed: {err}"))?;
+        let (tcp, _peer) = self.listener.accept().await.map_err(|err| format!("reverse accept failed: {err}"))?;
         if let Some(tls) = &self.tls {
             let acceptor = tls.current();
             let tls_stream = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
                 .await
                 .map_err(|_| "reverse TLS handshake timed out".to_owned())?
                 .map_err(|err| format!("reverse TLS accept failed: {err}"))?;
-            accept_reverse_stream(tls_stream, authority, keepalive_interval, keepalive_timeout)
-                .await
+            accept_reverse_stream(tls_stream, authority, keepalive_interval, keepalive_timeout).await
         } else {
             accept_reverse_stream(tcp, authority, keepalive_interval, keepalive_timeout).await
         }
@@ -348,10 +297,7 @@ impl ReverseTunnelAcceptor {
 /// Runs the edge-side outbound reverse management loop until `shutdown` becomes `true`.
 #[expect(clippy::too_many_lines)]
 pub async fn run_reverse_agent(
-    cfg: ReverseAgentConfig,
-    router: Router,
-    state: Arc<EngineState>,
-    reload_notify: Arc<Notify>,
+    cfg: ReverseAgentConfig, router: Router, state: Arc<EngineState>, reload_notify: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let client_tls = match cfg.tls.as_ref() {
@@ -444,9 +390,7 @@ pub async fn run_reverse_agent(
                     }
                     MaybeTls::Tls(tls_stream) => {
                         let info = ConnectionInfo::new();
-                        let _ = server
-                            .serve_connection(*tls_stream, info, shutdown_fut)
-                            .await;
+                        let _ = server.serve_connection(*tls_stream, info, shutdown_fut).await;
                     }
                 }
                 state.set_reverse_tunnel_connected(false);
@@ -527,10 +471,7 @@ mod tests {
             "ctrl.example/path:443",
             ":443",
         ] {
-            assert!(
-                ControllerEndpoint::parse(bad).is_err(),
-                "expected error for {bad:?}"
-            );
+            assert!(ControllerEndpoint::parse(bad).is_err(), "expected error for {bad:?}");
         }
     }
 
@@ -578,22 +519,13 @@ mod tests {
         client.write_all(b"TW-REV-1 half").await.expect("write eof");
         drop(client);
         let mut reader = BufReader::with_capacity(PREAMBLE_BUF_CAPACITY, server);
-        assert_eq!(
-            read_line_bounded(&mut reader).await.expect_err("eof"),
-            "preamble EOF"
-        );
+        assert_eq!(read_line_bounded(&mut reader).await.expect_err("eof"), "preamble EOF");
 
         // Invalid UTF-8 is rejected.
         let (mut client, server) = tokio::io::duplex(64);
-        client
-            .write_all(&[0xff, 0xfe, b'\n'])
-            .await
-            .expect("write bad utf8");
+        client.write_all(&[0xff, 0xfe, b'\n']).await.expect("write bad utf8");
         let mut reader = BufReader::with_capacity(PREAMBLE_BUF_CAPACITY, server);
-        assert_eq!(
-            read_line_bounded(&mut reader).await.expect_err("bad utf8"),
-            "preamble is not valid UTF-8"
-        );
+        assert_eq!(read_line_bounded(&mut reader).await.expect_err("bad utf8"), "preamble is not valid UTF-8");
 
         // Split line across writes succeeds and preserves trailing bytes.
         let (mut client, server) = tokio::io::duplex(64);
@@ -603,10 +535,7 @@ mod tests {
             client.write_all(b"split\nXYZ").await.unwrap();
         });
         let mut reader = BufReader::with_capacity(PREAMBLE_BUF_CAPACITY, server);
-        assert_eq!(
-            read_line_bounded(&mut reader).await.unwrap(),
-            "TW-REV-1 split"
-        );
+        assert_eq!(read_line_bounded(&mut reader).await.unwrap(), "TW-REV-1 split");
         let mut tail = [0u8; 3];
         reader.read_exact(&mut tail).await.unwrap();
         assert_eq!(&tail, b"XYZ");

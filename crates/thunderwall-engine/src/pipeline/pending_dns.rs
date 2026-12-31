@@ -26,9 +26,7 @@ pub struct PendingDnsTable {
 
 impl PendingDnsTable {
     pub fn new(capacity: usize) -> Self {
-        Self {
-            map: FixedLruMap::new(capacity),
-        }
+        Self { map: FixedLruMap::new(capacity) }
     }
 
     #[inline]
@@ -38,19 +36,9 @@ impl PendingDnsTable {
 
     /// Inserts or refreshes `key`. Returns `true` if a live (unexpired) entry was evicted.
     pub fn insert(
-        &mut self,
-        key: PendingDnsKey,
-        qname_hash: DomainHash,
-        expire_sec: MonotonicSec,
-        now_sec: MonotonicSec,
+        &mut self, key: PendingDnsKey, qname_hash: DomainHash, expire_sec: MonotonicSec, now_sec: MonotonicSec,
     ) -> bool {
-        let evicted = self.map.insert(
-            key,
-            PendingDnsQuery {
-                qname_hash,
-                expire_sec,
-            },
-        );
+        let evicted = self.map.insert(key, PendingDnsQuery { qname_hash, expire_sec });
         evicted.is_some_and(|(_, victim)| victim.expire_sec >= now_sec)
     }
 
@@ -61,8 +49,7 @@ impl PendingDnsTable {
 
     /// Reaps up to `max_steps` expired entries from the LRU tail.
     pub fn reap_expired(&mut self, now_sec: MonotonicSec, max_steps: usize) -> usize {
-        self.map
-            .reap_lru_while(max_steps, |_key, query| query.expire_sec < now_sec)
+        self.map.reap_lru_while(max_steps, |_key, query| query.expire_sec < now_sec)
     }
 }
 
@@ -73,15 +60,8 @@ mod tests {
     #[test]
     fn ipv4_and_zero_padded_ipv6_do_not_collide() {
         // IPv4 10.0.0.1 zero-padded to 16 bytes matches IPv6 0a00:0001:: wire bytes identically.
-        let v4_key = PendingDnsKey {
-            client_ip: [10, 0, 0, 1].into(),
-            src_port: 53000,
-            txid: 0x1234,
-        };
-        let v6_key = PendingDnsKey {
-            client_ip: "a00:1::".parse().unwrap(),
-            ..v4_key
-        };
+        let v4_key = PendingDnsKey { client_ip: [10, 0, 0, 1].into(), src_port: 53000, txid: 0x1234 };
+        let v6_key = PendingDnsKey { client_ip: "a00:1::".parse().unwrap(), ..v4_key };
         assert_ne!(v4_key, v6_key);
 
         let mut table = PendingDnsTable::new(8);

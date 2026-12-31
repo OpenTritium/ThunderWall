@@ -199,28 +199,18 @@ pub struct PortRange {
 
 impl PortRange {
     /// Matches all 16-bit port numbers (`0..=65535`).
-    pub const ANY: Self = Self {
-        start: 0,
-        end: u16::MAX,
-    };
+    pub const ANY: Self = Self { start: 0, end: u16::MAX };
 
     /// Constructs a validated inclusive port range, returning `None` if `start > end`.
     #[inline]
     pub const fn new(start: u16, end: u16) -> Option<Self> {
-        if start <= end {
-            Some(Self { start, end })
-        } else {
-            None
-        }
+        if start <= end { Some(Self { start, end }) } else { None }
     }
 
     /// Constructs a single-port range `[port, port]`.
     #[inline]
     pub const fn single(port: u16) -> Self {
-        Self {
-            start: port,
-            end: port,
-        }
+        Self { start: port, end: port }
     }
 
     /// Returns the inclusive lower bound.
@@ -256,11 +246,7 @@ impl PortRange {
 
 impl fmt::Display for PortRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.start == self.end {
-            write!(f, "{}", self.start)
-        } else {
-            write!(f, "{}-{}", self.start, self.end)
-        }
+        if self.start == self.end { write!(f, "{}", self.start) } else { write!(f, "{}-{}", self.start, self.end) }
     }
 }
 
@@ -278,11 +264,7 @@ impl VlanId {
     /// Wraps `raw` if it lies within `0..=4095`.
     #[inline]
     pub const fn new(raw: u16) -> Option<Self> {
-        if raw <= Self::MAX {
-            Some(Self(raw))
-        } else {
-            None
-        }
+        if raw <= Self::MAX { Some(Self(raw)) } else { None }
     }
 
     /// Extracts the VLAN identifier from a tag control field, discarding PCP and DEI.
@@ -509,8 +491,7 @@ pub struct TcpFlags(u8);
 
 impl TcpFlags {
     /// Mask covering the six core control flags (`FIN|SYN|RST|PSH|ACK|URG`), ignoring `ECE`/`CWR`.
-    const CORE_MASK: u8 =
-        Self::FIN.0 | Self::SYN.0 | Self::RST.0 | Self::PSH.0 | Self::ACK.0 | Self::URG.0;
+    const CORE_MASK: u8 = Self::FIN.0 | Self::SYN.0 | Self::RST.0 | Self::PSH.0 | Self::ACK.0 | Self::URG.0;
 
     /// Empty flag set (`0x00`).
     pub const EMPTY: Self = Self(0);
@@ -725,10 +706,7 @@ mod tests {
         assert_eq!(t2, MonotonicSec::new(130));
         assert_eq!(t2.elapsed_since(t1), 30);
         assert_eq!(t1.elapsed_since(t2), 0);
-        assert_eq!(
-            MonotonicSec::new(u32::MAX - 2).saturating_add(10),
-            MonotonicSec::new(u32::MAX)
-        );
+        assert_eq!(MonotonicSec::new(u32::MAX - 2).saturating_add(10), MonotonicSec::new(u32::MAX));
     }
 
     #[test]
@@ -800,12 +778,7 @@ mod tests {
         assert!(!TcpFlags::SYN.with(TcpFlags::FIN).is_syn_only());
         assert!(!TcpFlags::EMPTY.is_syn_only());
         assert_eq!(TcpFlags::from_bits(0x3F).bits(), 0x3F);
-        assert!(
-            TcpFlags::FIN
-                .with(TcpFlags::PSH)
-                .with(TcpFlags::URG)
-                .contains(TcpFlags::FIN.with(TcpFlags::URG))
-        );
+        assert!(TcpFlags::FIN.with(TcpFlags::PSH).with(TcpFlags::URG).contains(TcpFlags::FIN.with(TcpFlags::URG)));
     }
 
     #[test]

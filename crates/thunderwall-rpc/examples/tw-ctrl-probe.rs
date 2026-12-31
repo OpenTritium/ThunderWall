@@ -12,12 +12,11 @@ use connectrpc::client::ClientConfig;
 use connectrpc::http::Uri;
 use thunderwall_rpc::reverse::ReverseTunnelAcceptor;
 use thunderwall_rpc::tls::{
-    ClientCertKeyPair, HotReloadClientTls, HotReloadServerTls, TlsClientConfig, TlsServerConfig,
-    connect_h2_tls,
+    ClientCertKeyPair, HotReloadClientTls, HotReloadServerTls, TlsClientConfig, TlsServerConfig, connect_h2_tls,
 };
 use thunderwall_rpc::{
-    Action, FirewallControlClient, FirewallTelemetryClient, FlowEventBatch, FlowOverrideRequest,
-    StatusRequest, TelemetrySubscribe,
+    Action, FirewallControlClient, FirewallTelemetryClient, FlowEventBatch, FlowOverrideRequest, StatusRequest,
+    TelemetrySubscribe,
 };
 use tokio::net::TcpListener;
 
@@ -79,50 +78,26 @@ struct ReverseCtrlArgs {
 }
 
 fn cert_fingerprint(bytes: &[u8]) -> String {
-    format!(
-        "{:016x}:{}",
-        thunderwall_common::hash::fnv1a_64(bytes),
-        bytes.len()
-    )
+    format!("{:016x}:{}", thunderwall_common::hash::fnv1a_64(bytes), bytes.len())
 }
 
 async fn run_mtls_probe(args: MtlsProbeArgs) -> Result<(), String> {
-    let MtlsProbeArgs {
-        addr,
-        sni,
-        ca,
-        cert,
-        key,
-        token,
-        hold_stream,
-        expect_verdict,
-    } = args;
+    let MtlsProbeArgs { addr, sni, ca, cert, key, token, hold_stream, expect_verdict } = args;
     let client_auth = match (cert, key) {
         (Some(c), Some(k)) => Some(ClientCertKeyPair::new(c, k)),
         (None, None) => None,
         _ => return Err("both --cert and --key must be provided together".to_owned()),
     };
-    let tls = HotReloadClientTls::load(&TlsClientConfig {
-        ca_path: ca,
-        server_name: Some(sni.clone()),
-        client_auth,
-    })?;
-    let authority: Uri = format!("https://{sni}:{}", addr.port())
-        .parse()
-        .map_err(|e| format!("bad URI: {e}"))?;
+    let tls = HotReloadClientTls::load(&TlsClientConfig { ca_path: ca, server_name: Some(sni.clone()), client_auth })?;
+    let authority: Uri = format!("https://{sni}:{}", addr.port()).parse().map_err(|e| format!("bad URI: {e}"))?;
 
     // Inspect leaf cert fingerprint over a dedicated TLS handshake first so rotation tests
     // can assert cert1 -> cert2 precisely.
-    let tcp = tokio::net::TcpStream::connect(addr)
-        .await
-        .map_err(|e| format!("tcp connect: {e}"))?;
+    let tcp = tokio::net::TcpStream::connect(addr).await.map_err(|e| format!("tcp connect: {e}"))?;
     let connector = tokio_rustls::TlsConnector::from(tls.current());
-    let server_name = rustls_pki_types::ServerName::try_from(sni.clone())
-        .map_err(|e| format!("invalid SNI {sni:?}: {e}"))?;
-    let tls_stream = connector
-        .connect(server_name, tcp)
-        .await
-        .map_err(|e| format!("tls handshake: {e}"))?;
+    let server_name =
+        rustls_pki_types::ServerName::try_from(sni.clone()).map_err(|e| format!("invalid SNI {sni:?}: {e}"))?;
+    let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| format!("tls handshake: {e}"))?;
     let leaf_fp = tls_stream
         .get_ref()
         .1
@@ -143,10 +118,7 @@ async fn run_mtls_probe(args: MtlsProbeArgs) -> Result<(), String> {
         .await
         .map_err(|e| format!("GetEngineStatus failed: {e}"))?
         .into_owned();
-    println!(
-        "MTLS_OK leaf={leaf_fp} version={} gen={}",
-        st.engine_version, st.policy_generation
-    );
+    println!("MTLS_OK leaf={leaf_fp} version={} gen={}", st.engine_version, st.policy_generation);
     let _ = io::stdout().flush();
 
     if hold_stream {
@@ -166,21 +138,16 @@ async fn run_mtls_probe(args: MtlsProbeArgs) -> Result<(), String> {
         let _ = tokio::task::spawn_blocking(move || io::stdin().lock().read_line(&mut line)).await;
 
         if expect_verdict {
-            let msg =
-                tokio::time::timeout(Duration::from_secs(5), stream.message::<FlowEventBatch>())
-                    .await
-                    .map_err(|_| "timed out waiting for verdict after rotation".to_owned())?
-                    .map_err(|e| format!("stream error after rotation: {e}"))?
-                    .ok_or("stream closed after rotation")?
-                    .to_owned_message();
+            let msg = tokio::time::timeout(Duration::from_secs(5), stream.message::<FlowEventBatch>())
+                .await
+                .map_err(|_| "timed out waiting for verdict after rotation".to_owned())?
+                .map_err(|e| format!("stream error after rotation: {e}"))?
+                .ok_or("stream closed after rotation")?
+                .to_owned_message();
             if msg.events.is_empty() {
                 return Err("received empty batch after rotation".to_owned());
             }
-            println!(
-                "STREAM_AFTER_ROTATE_OK seq={} events={}",
-                msg.sequence,
-                msg.events.len()
-            );
+            println!("STREAM_AFTER_ROTATE_OK seq={} events={}", msg.sequence, msg.events.len());
         }
         let st2 = ctrl
             .get_engine_status(StatusRequest::default())
@@ -195,41 +162,26 @@ async fn run_mtls_probe(args: MtlsProbeArgs) -> Result<(), String> {
 
 #[expect(clippy::too_many_lines)]
 async fn run_reverse_ctrl(args: ReverseCtrlArgs) -> Result<(), String> {
-    let ReverseCtrlArgs {
-        bind,
-        cert,
-        key,
-        client_ca,
-        token,
-        ban_ip,
-        ttl: ttl_sec,
-        expect_verdicts,
-        test_reconnect,
-    } = args;
+    let ReverseCtrlArgs { bind, cert, key, client_ca, token, ban_ip, ttl: ttl_sec, expect_verdicts, test_reconnect } =
+        args;
 
     let tls = match (cert, key) {
-        (Some(cert_path), Some(key_path)) => Some(std::sync::Arc::new(HotReloadServerTls::load(
-            &TlsServerConfig {
-                cert_path,
-                key_path,
-                client_ca_path: client_ca,
-                reload_interval: Duration::from_secs(60),
-            },
-        )?)),
+        (Some(cert_path), Some(key_path)) => Some(std::sync::Arc::new(HotReloadServerTls::load(&TlsServerConfig {
+            cert_path,
+            key_path,
+            client_ca_path: client_ca,
+            reload_interval: Duration::from_secs(60),
+        })?)),
         (None, None) => None,
         _ => return Err("--cert and --key must be passed together".to_owned()),
     };
 
-    let listener = TcpListener::bind(bind)
-        .await
-        .map_err(|e| format!("bind {bind}: {e}"))?;
+    let listener = TcpListener::bind(bind).await.map_err(|e| format!("bind {bind}: {e}"))?;
     let acceptor = ReverseTunnelAcceptor::new(listener, tls);
     println!("CTRL_LISTENING addr={bind}");
     let _ = io::stdout().flush();
 
-    let uri: Uri = "https://localhost"
-        .parse()
-        .map_err(|e| format!("bad uri: {e}"))?;
+    let uri: Uri = "https://localhost".parse().map_err(|e| format!("bad uri: {e}"))?;
     let mut cfg = ClientConfig::new(uri.clone());
     if let Some(tok) = &token {
         cfg = cfg.with_default_header("authorization", format!("Bearer {tok}"));
@@ -251,11 +203,7 @@ async fn run_reverse_ctrl(args: ReverseCtrlArgs) -> Result<(), String> {
         .await
         .map_err(|e| format!("GetEngineStatus over reverse failed: {e}"))?
         .into_owned();
-    println!(
-        "CTRL_STATUS version={} workers={}",
-        st.engine_version,
-        st.workers.len()
-    );
+    println!("CTRL_STATUS version={} workers={}", st.engine_version, st.workers.len());
     let _ = io::stdout().flush();
 
     let mut stream_opt = if expect_verdicts > 0 {
@@ -278,7 +226,9 @@ async fn run_reverse_ctrl(args: ReverseCtrlArgs) -> Result<(), String> {
         let receipt = ctrl
             .upsert_flow_override(FlowOverrideRequest {
                 target: Some(
-                    thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target::Ip(ip.clone()),
+                    thunderwall_rpc::proto::thunderwall::engine::v1::__buffa::oneof::flow_override_request::Target::Ip(
+                        ip.clone(),
+                    ),
                 ),
                 action: EnumValue::Known(Action::ACTION_DROP),
                 ttl_sec,
@@ -301,9 +251,7 @@ async fn run_reverse_ctrl(args: ReverseCtrlArgs) -> Result<(), String> {
         while got < expect_verdicts {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
-                return Err(format!(
-                    "timed out waiting for verdicts ({got}/{expect_verdicts})"
-                ));
+                return Err(format!("timed out waiting for verdicts ({got}/{expect_verdicts})"));
             }
             let batch = tokio::time::timeout(rem, stream.message::<FlowEventBatch>())
                 .await

@@ -3,19 +3,15 @@ use core::fmt;
 use crate::presence;
 
 use crate::parsers::tls::{
-    Ja4Transport, TLS_HANDSHAKE_HEADER_LEN, TlsErrorStatus, TlsParseStatus, TlsScratch,
-    client_hello_len, parse_client_hello_body,
+    Ja4Transport, TLS_HANDSHAKE_HEADER_LEN, TlsErrorStatus, TlsParseStatus, TlsScratch, client_hello_len,
+    parse_client_hello_body,
 };
 
-use super::frames::{
-    parse_crypto_frame_bounds, skip_ack_frame, skip_connection_close_frame, validate_initial_frames,
-};
-use super::header::{
-    classify_quic_packet, decode_varint, decrypt_initial_packet, parse_initial_header,
-};
+use super::frames::{parse_crypto_frame_bounds, skip_ack_frame, skip_connection_close_frame, validate_initial_frames};
+use super::header::{classify_quic_packet, decode_varint, decrypt_initial_packet, parse_initial_header};
 use super::{
-    MAX_INITIAL_PACKET_BYTES, QuicCid, QuicError, QuicFacts, QuicInitialKeys, QuicInitialOutcome,
-    QuicLongKind, QuicPacketClass, QuicVersion,
+    MAX_INITIAL_PACKET_BYTES, QuicCid, QuicError, QuicFacts, QuicInitialKeys, QuicInitialOutcome, QuicLongKind,
+    QuicPacketClass, QuicVersion,
 };
 
 const BITMAP_WORDS: usize = presence::words_for(QuicCryptoReasm::MAX_BYTES);
@@ -137,10 +133,7 @@ impl QuicCryptoReasm {
         }
         // The common in-order path cannot overlap earlier bytes. A gap or a
         // retransmission still needs the full conflict check below.
-        if offset == self.contiguous_len
-            && offset == self.highest_end
-            && data.len() <= Self::MAX_BYTES - offset
-        {
+        if offset == self.contiguous_len && offset == self.highest_end && data.len() <= Self::MAX_BYTES - offset {
             let end = offset + data.len();
             self.buf[offset..end].copy_from_slice(data);
             presence::mark_appended(&mut self.bitmap, offset, end);
@@ -182,8 +175,7 @@ impl QuicCryptoReasm {
         if end > self.highest_end {
             self.highest_end = end;
         }
-        self.contiguous_len =
-            presence::first_gap(&self.bitmap, self.contiguous_len, self.highest_end);
+        self.contiguous_len = presence::first_gap(&self.bitmap, self.contiguous_len, self.highest_end);
         Ok(self.contiguous_len)
     }
 
@@ -191,20 +183,10 @@ impl QuicCryptoReasm {
     ///
     /// On [`QuicInitialOutcome::Complete`], [`QuicFacts::ja4`] carries the `q...` `JA4`
     /// fingerprint and string slices borrow from `scratch`.
-    pub fn process_initial<'s>(
-        &mut self,
-        packet: &[u8],
-        scratch: &'s mut TlsScratch,
-    ) -> QuicInitialOutcome<'s> {
+    pub fn process_initial<'s>(&mut self, packet: &[u8], scratch: &'s mut TlsScratch) -> QuicInitialOutcome<'s> {
         match classify_quic_packet(packet) {
-            QuicPacketClass::Long {
-                kind: QuicLongKind::ZeroRtt,
-                ..
-            } => return QuicInitialOutcome::ZeroRtt,
-            QuicPacketClass::Long {
-                kind: QuicLongKind::Initial,
-                ..
-            } => {}
+            QuicPacketClass::Long { kind: QuicLongKind::ZeroRtt, .. } => return QuicInitialOutcome::ZeroRtt,
+            QuicPacketClass::Long { kind: QuicLongKind::Initial, .. } => {}
             _ => return QuicInitialOutcome::NotQuic,
         }
 
@@ -217,14 +199,8 @@ impl QuicCryptoReasm {
         while offset < packet.len() {
             let slice = &packet[offset..];
             match classify_quic_packet(slice) {
-                QuicPacketClass::Long {
-                    kind: QuicLongKind::Initial,
-                    ..
-                } => {}
-                QuicPacketClass::Long {
-                    kind: QuicLongKind::ZeroRtt,
-                    ..
-                } => {
+                QuicPacketClass::Long { kind: QuicLongKind::Initial, .. } => {}
+                QuicPacketClass::Long { kind: QuicLongKind::ZeroRtt, .. } => {
                     saw_coalesced_zero_rtt = true;
                     break;
                 }
@@ -242,10 +218,7 @@ impl QuicCryptoReasm {
         }
     }
 
-    fn process_single_initial<'a>(
-        &mut self,
-        packet: &[u8],
-    ) -> Result<usize, QuicInitialOutcome<'a>> {
+    fn process_single_initial<'a>(&mut self, packet: &[u8]) -> Result<usize, QuicInitialOutcome<'a>> {
         if self.packet_count >= Self::MAX_PACKETS {
             self.truncated = true;
             return Err(QuicInitialOutcome::Truncated);
@@ -301,14 +274,12 @@ impl QuicCryptoReasm {
                     pos = skip_ack_frame(payload, pos, frame_type == 0x03)?;
                 }
                 0x06 => {
-                    let (crypto_off_u64, data_start, frame_end) =
-                        parse_crypto_frame_bounds(payload, pos)?;
+                    let (crypto_off_u64, data_start, frame_end) = parse_crypto_frame_bounds(payload, pos)?;
                     let Ok(crypto_off) = usize::try_from(crypto_off_u64) else {
                         self.truncated = true;
                         return Err(QuicInitialOutcome::Truncated);
                     };
-                    if let Err(err) = self.push_crypto(crypto_off, &payload[data_start..frame_end])
-                    {
+                    if let Err(err) = self.push_crypto(crypto_off, &payload[data_start..frame_end]) {
                         return Err(match err {
                             QuicError::OverlapDetected => QuicInitialOutcome::OverlapDetected,
                             QuicError::Truncated => QuicInitialOutcome::Truncated,
@@ -325,10 +296,7 @@ impl QuicCryptoReasm {
         Ok(())
     }
 
-    fn try_parse_client_hello<'s>(
-        &mut self,
-        scratch: &'s mut TlsScratch,
-    ) -> QuicInitialOutcome<'s> {
+    fn try_parse_client_hello<'s>(&mut self, scratch: &'s mut TlsScratch) -> QuicInitialOutcome<'s> {
         if self.contiguous_len < TLS_HANDSHAKE_HEADER_LEN {
             return QuicInitialOutcome::NeedMore;
         }

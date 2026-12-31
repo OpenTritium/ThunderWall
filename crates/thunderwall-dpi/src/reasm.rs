@@ -82,10 +82,7 @@ impl ReasmStream {
 
     /// Creates an empty stream associated with `source` for per-source quota accounting.
     pub const fn for_source(source: IpAddr) -> Self {
-        Self {
-            source: Some(source),
-            ..Self::new()
-        }
+        Self { source: Some(source), ..Self::new() }
     }
 
     /// Creates an empty stream anchored at an explicit initial sequence number.
@@ -141,10 +138,7 @@ struct ReasmPage {
 
 impl ReasmPage {
     fn empty() -> Self {
-        Self {
-            present: [0u64; BITMAP_WORDS],
-            data: [0u8; PAGE_SIZE],
-        }
+        Self { present: [0u64; BITMAP_WORDS], data: [0u8; PAGE_SIZE] }
     }
 
     #[inline]
@@ -217,11 +211,7 @@ impl ReasmSlab {
     /// # Panics
     /// Panics if `total_pages > u32::MAX as usize`, `max_flow_bytes == 0`, or
     /// `max_flow_bytes > ReasmStream::MAX_BYTES`.
-    pub fn with_limits(
-        total_pages: usize,
-        max_flow_bytes: usize,
-        max_pages_per_source: Option<usize>,
-    ) -> Self {
+    pub fn with_limits(total_pages: usize, max_flow_bytes: usize, max_pages_per_source: Option<usize>) -> Self {
         let page_count = u32::try_from(total_pages).expect("total_pages exceeds u32 index space");
         assert!(
             max_flow_bytes > 0 && max_flow_bytes <= ReasmStream::MAX_BYTES,
@@ -233,10 +223,7 @@ impl ReasmSlab {
         let free_list: Box<[u32]> = (0..page_count).collect();
         let (src_quotas, src_mask) = if max_pages_per_source.is_some() && total_pages > 0 {
             let cap = probe_table_len(total_pages).max(16);
-            (
-                vec![SrcQuotaEntry::default(); cap].into_boxed_slice(),
-                cap - 1,
-            )
+            (vec![SrcQuotaEntry::default(); cap].into_boxed_slice(), cap - 1)
         } else {
             (Vec::new().into_boxed_slice(), 0)
         };
@@ -280,12 +267,7 @@ impl ReasmSlab {
     /// # Errors
     /// Returns [`ReasmError`] on conflicting overlap, per-flow cap overflow, pool exhaustion,
     /// or per-source quota violation.
-    pub fn push(
-        &mut self,
-        stream: &mut ReasmStream,
-        seq: u32,
-        data: &[u8],
-    ) -> Result<usize, ReasmError> {
+    pub fn push(&mut self, stream: &mut ReasmStream, seq: u32, data: &[u8]) -> Result<usize, ReasmError> {
         if stream.overlap_detected {
             return Err(ReasmError::OverlapDetected);
         }
@@ -326,10 +308,7 @@ impl ReasmSlab {
         let check_end = end.min(self.max_flow_bytes);
         // Only an in-order append can skip both old-byte checks and hole detection.
         let append = start == stream.highest_end() && start == stream.contiguous_len();
-        if !append
-            && start < check_end
-            && self.has_conflicting_overlap(stream, start, &slice[..check_end - start])
-        {
+        if !append && start < check_end && self.has_conflicting_overlap(stream, start, &slice[..check_end - start]) {
             stream.overlap_detected = true;
             return Err(ReasmError::OverlapDetected);
         }
@@ -341,10 +320,7 @@ impl ReasmSlab {
 
         let first_page = start / PAGE_SIZE;
         let last_page = (end - 1) / PAGE_SIZE;
-        let needed_pages = stream.pages[first_page..=last_page]
-            .iter()
-            .filter(|&&idx| idx == NO_SLOT)
-            .count();
+        let needed_pages = stream.pages[first_page..=last_page].iter().filter(|&&idx| idx == NO_SLOT).count();
 
         if needed_pages > self.free_top {
             return Err(ReasmError::PoolExhausted);
@@ -395,8 +371,7 @@ impl ReasmSlab {
             let chunk_len = (PAGE_SIZE - page_off).min(total - copied);
             let page_idx = stream.pages[page_slot] as usize;
             let page = &self.pages[page_idx];
-            out[copied..copied + chunk_len]
-                .copy_from_slice(&page.data[page_off..page_off + chunk_len]);
+            out[copied..copied + chunk_len].copy_from_slice(&page.data[page_off..page_off + chunk_len]);
             copied += chunk_len;
         }
         total
@@ -419,10 +394,7 @@ impl ReasmSlab {
         if freed > 0 && self.max_pages_per_source.is_some() {
             self.sub_source_pages(stream.source, freed);
         }
-        *stream = ReasmStream {
-            source: stream.source,
-            ..ReasmStream::new()
-        };
+        *stream = ReasmStream { source: stream.source, ..ReasmStream::new() };
     }
 
     fn has_conflicting_overlap(&self, stream: &ReasmStream, start: usize, slice: &[u8]) -> bool {
@@ -557,10 +529,7 @@ mod tests {
         let mut third = ReasmStream::for_source(v4);
         assert_eq!(slab.push(&mut first, 1, b"a"), Ok(1));
         assert_eq!(slab.push(&mut second, 1, b"b"), Ok(1));
-        assert_eq!(
-            slab.push(&mut third, 1, b"c"),
-            Err(ReasmError::SourceQuotaExceeded)
-        );
+        assert_eq!(slab.push(&mut third, 1, b"c"), Err(ReasmError::SourceQuotaExceeded));
         slab.release(&mut first);
         assert_eq!(first.source(), Some(v4));
         assert_eq!(slab.push(&mut third, 1, b"c"), Ok(1));
@@ -612,26 +581,17 @@ mod tests {
         // Overlaps byte 104 ('O' vs 'X') and spans into a second page.
         let mut payload = vec![b'A'; 1100];
         payload[0] = b'X';
-        assert_eq!(
-            slab.push(&mut stream, 104, &payload),
-            Err(ReasmError::OverlapDetected)
-        );
+        assert_eq!(slab.push(&mut stream, 104, &payload), Err(ReasmError::OverlapDetected));
         assert!(stream.has_overlap());
         assert_eq!(slab.free_pages(), free_before);
         // Subsequent pushes stay failed-closed.
-        assert_eq!(
-            slab.push(&mut stream, 105, b"WORLD"),
-            Err(ReasmError::OverlapDetected)
-        );
+        assert_eq!(slab.push(&mut stream, 105, b"WORLD"), Err(ReasmError::OverlapDetected));
 
         // Segment starting before base_seq still checks its overlapping suffix.
         let mut s_pre = ReasmStream::new();
         assert_eq!(slab.push(&mut s_pre, 100, b"ABCDE").unwrap(), 5);
         assert_eq!(slab.push(&mut s_pre, 98, b"xxABCDE").unwrap(), 5);
-        assert_eq!(
-            slab.push(&mut s_pre, 98, b"xxXBCDE"),
-            Err(ReasmError::OverlapDetected)
-        );
+        assert_eq!(slab.push(&mut s_pre, 98, b"xxXBCDE"), Err(ReasmError::OverlapDetected));
     }
 
     #[test]
@@ -640,14 +600,8 @@ mod tests {
         let mut stream = ReasmStream::new();
 
         let full = vec![0x42u8; ReasmStream::MAX_BYTES];
-        assert_eq!(
-            slab.push(&mut stream, 1, &full).unwrap(),
-            ReasmStream::MAX_BYTES
-        );
-        assert_eq!(
-            slab.push(&mut stream, 1 + ReasmStream::MAX_BYTES as u32, b"Z"),
-            Err(ReasmError::Truncated)
-        );
+        assert_eq!(slab.push(&mut stream, 1, &full).unwrap(), ReasmStream::MAX_BYTES);
+        assert_eq!(slab.push(&mut stream, 1 + ReasmStream::MAX_BYTES as u32, b"Z"), Err(ReasmError::Truncated));
         assert!(stream.is_truncated());
 
         // Overlap in the in-bounds prefix of an oversized segment is still flagged as overlap.
@@ -655,10 +609,7 @@ mod tests {
         assert_eq!(slab.push(&mut stream2, 0, b"ABCD").unwrap(), 4);
         let mut bad = vec![b'Z'; ReasmStream::MAX_BYTES + 10];
         bad[0] = b'Q';
-        assert_eq!(
-            slab.push(&mut stream2, 0, &bad),
-            Err(ReasmError::OverlapDetected)
-        );
+        assert_eq!(slab.push(&mut stream2, 0, &bad), Err(ReasmError::OverlapDetected));
     }
 
     #[test]
@@ -672,10 +623,7 @@ mod tests {
         assert_eq!(slab.push(&mut s1, 0, &page).unwrap(), PAGE_SIZE);
         assert_eq!(slab.push(&mut s2, 0, &page).unwrap(), PAGE_SIZE);
         // Source 7 already uses 2 pages.
-        assert_eq!(
-            slab.push(&mut s2, PAGE_SIZE as u32, &page),
-            Err(ReasmError::SourceQuotaExceeded)
-        );
+        assert_eq!(slab.push(&mut s2, PAGE_SIZE as u32, &page), Err(ReasmError::SourceQuotaExceeded));
         // Source 9 uses remaining 2 pages.
         let two_pages = [b'y'; PAGE_SIZE * 2];
         assert_eq!(slab.push(&mut s3, 0, &two_pages).unwrap(), PAGE_SIZE * 2);
@@ -688,10 +636,7 @@ mod tests {
         slab.release(&mut s1);
         slab.release(&mut s1);
         assert_eq!(slab.free_pages(), 1);
-        assert_eq!(
-            slab.push(&mut s2, PAGE_SIZE as u32, &page).unwrap(),
-            PAGE_SIZE * 2
-        );
+        assert_eq!(slab.push(&mut s2, PAGE_SIZE as u32, &page).unwrap(), PAGE_SIZE * 2);
         slab.release(&mut s2);
         slab.release(&mut s3);
         assert_eq!(slab.free_pages(), 4);
@@ -706,11 +651,7 @@ mod tests {
         let part1 = [b'a'; 10];
         let part2 = [b'b'; 1500];
         assert_eq!(slab.push(&mut stream, start, &part1).unwrap(), 10);
-        assert_eq!(
-            slab.push(&mut stream, start.wrapping_add(10), &part2)
-                .unwrap(),
-            1510
-        );
+        assert_eq!(slab.push(&mut stream, start.wrapping_add(10), &part2).unwrap(), 1510);
 
         let mut out = [0u8; 1600];
         let n = slab.copy_contiguous(&stream, &mut out);
@@ -731,11 +672,7 @@ mod tests {
             slab.release(&mut stream);
         }
         assert_eq!(slab.free_pages(), 8);
-        assert!(
-            slab.src_quotas
-                .iter()
-                .all(|e| !e.is_active() && e.source.is_none())
-        );
+        assert!(slab.src_quotas.iter().all(|e| !e.is_active() && e.source.is_none()));
 
         // Verify fresh insertions still enforce quota properly, including hash-colliding sources.
         let mut colliding = Vec::new();
@@ -755,20 +692,10 @@ mod tests {
         assert_eq!(slab.push(&mut s2, 0, &page).unwrap(), PAGE_SIZE);
         slab.release(&mut s0);
         // s1 and s2 must remain findable across the shifted probe chain.
-        assert_eq!(
-            slab.src_quotas[slab.quota_slot(Some(colliding[1]))].pages_used,
-            1
-        );
-        assert_eq!(
-            slab.src_quotas[slab.quota_slot(Some(colliding[2]))].pages_used,
-            1
-        );
+        assert_eq!(slab.src_quotas[slab.quota_slot(Some(colliding[1]))].pages_used, 1);
+        assert_eq!(slab.src_quotas[slab.quota_slot(Some(colliding[2]))].pages_used, 1);
         slab.release(&mut s1);
         slab.release(&mut s2);
-        assert!(
-            slab.src_quotas
-                .iter()
-                .all(|e| !e.is_active() && e.source.is_none())
-        );
+        assert!(slab.src_quotas.iter().all(|e| !e.is_active() && e.source.is_none()));
     }
 }

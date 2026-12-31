@@ -9,17 +9,8 @@ const MAX_FAST_HEADERS: usize = 64;
 /// Maximum raw URI path bytes inspected for single-pass percent-decoding (2 KiB).
 const MAX_URI_SCAN_BYTES: usize = 2_048;
 
-const METHODS: [&[u8]; 9] = [
-    b"GET ",
-    b"POST ",
-    b"HEAD ",
-    b"PUT ",
-    b"DELETE ",
-    b"OPTIONS ",
-    b"PATCH ",
-    b"CONNECT ",
-    b"TRACE ",
-];
+const METHODS: [&[u8]; 9] =
+    [b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"OPTIONS ", b"PATCH ", b"CONNECT ", b"TRACE "];
 
 /// HTTP/1.x minor protocol version parsed from the request line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -59,19 +50,12 @@ impl HttpAnomalies {
     /// Single-pass URI path normalization traversed above the root segment (`..`).
     pub const PATH_TRAVERSAL: Self = Self(1 << 3);
 
-    const ALL_BITS: u8 = Self::HOST_CONFLICT.0
-        | Self::CL_TE_CONFLICT.0
-        | Self::INVALID_CTL.0
-        | Self::PATH_TRAVERSAL.0;
+    const ALL_BITS: u8 = Self::HOST_CONFLICT.0 | Self::CL_TE_CONFLICT.0 | Self::INVALID_CTL.0 | Self::PATH_TRAVERSAL.0;
 
     /// Constructs anomaly flags from raw bits, returning `None` if unknown bits are set.
     #[inline]
     pub const fn from_bits(bits: u8) -> Option<Self> {
-        if (bits & !Self::ALL_BITS) == 0 {
-            Some(Self(bits))
-        } else {
-            None
-        }
+        if (bits & !Self::ALL_BITS) == 0 { Some(Self(bits)) } else { None }
     }
 
     /// Returns the packed flag bits.
@@ -103,11 +87,7 @@ impl HttpAnomalies {
     #[inline]
     #[must_use]
     pub const fn with_flag(self, other: Self, enabled: bool) -> Self {
-        if enabled {
-            Self(self.0 | other.0)
-        } else {
-            Self(self.0 & !other.0)
-        }
+        if enabled { Self(self.0 | other.0) } else { Self(self.0 & !other.0) }
     }
 
     /// Returns `true` when [`Self::HOST_CONFLICT`] is set.
@@ -179,9 +159,7 @@ pub fn parse_http1_request(payload: &[u8]) -> HttpParseStatus<'_> {
     let mut req = httparse::Request::new(&mut headers);
     match req.parse(head_slice) {
         Ok(httparse::Status::Complete(header_len)) => {
-            let (Some(method), Some(uri), Some(version_minor)) =
-                (req.method, req.path, req.version)
-            else {
+            let (Some(method), Some(uri), Some(version_minor)) = (req.method, req.path, req.version) else {
                 return HttpParseStatus::NotHttp;
             };
             let version = match version_minor {
@@ -195,10 +173,7 @@ pub fn parse_http1_request(payload: &[u8]) -> HttpParseStatus<'_> {
             let (path_traversal, uri_decoded_ctl) = inspect_uri_path(uri.as_bytes());
             let init_anomalies = HttpAnomalies::EMPTY
                 .with_flag(HttpAnomalies::PATH_TRAVERSAL, path_traversal)
-                .with_flag(
-                    HttpAnomalies::INVALID_CTL,
-                    uri_decoded_ctl || has_bare_lf(&head_slice[..header_len]),
-                );
+                .with_flag(HttpAnomalies::INVALID_CTL, uri_decoded_ctl || has_bare_lf(&head_slice[..header_len]));
             let mut acc = HeaderAccum::new(init_anomalies);
             for hdr in &*req.headers {
                 if acc.process_header(hdr.name.as_bytes(), hdr.value).is_err() {
@@ -226,10 +201,7 @@ pub fn parse_http1_request(payload: &[u8]) -> HttpParseStatus<'_> {
     }
 }
 
-fn fallback_parse_http1_request<'a>(
-    payload: &'a [u8],
-    head_slice: &'a [u8],
-) -> HttpParseStatus<'a> {
+fn fallback_parse_http1_request<'a>(payload: &'a [u8], head_slice: &'a [u8]) -> HttpParseStatus<'a> {
     let Some((req_line_end, headers_start)) = find_line_end(head_slice) else {
         if payload.len() >= MAX_HTTP_HEADER_BYTES {
             return HttpParseStatus::Truncated;
@@ -237,9 +209,7 @@ fn fallback_parse_http1_request<'a>(
         return validate_partial_request_line(payload);
     };
 
-    let Some((method, uri, version, _uri_bad_ctl)) =
-        parse_request_line(&head_slice[..req_line_end])
-    else {
+    let Some((method, uri, version, _uri_bad_ctl)) = parse_request_line(&head_slice[..req_line_end]) else {
         return HttpParseStatus::NotHttp;
     };
 
@@ -253,8 +223,7 @@ fn fallback_parse_http1_request<'a>(
     let header_len = hdr_end + 4;
 
     let (path_traversal, _uri_decoded_ctl) = inspect_uri_path(uri.as_bytes());
-    let init_anomalies =
-        HttpAnomalies::INVALID_CTL.with_flag(HttpAnomalies::PATH_TRAVERSAL, path_traversal);
+    let init_anomalies = HttpAnomalies::INVALID_CTL.with_flag(HttpAnomalies::PATH_TRAVERSAL, path_traversal);
     let mut acc = HeaderAccum::new(init_anomalies);
 
     if headers_start < hdr_end {
@@ -293,19 +262,12 @@ impl<'a> HeaderAccum<'a> {
     const CONN_KEEP_ALIVE: u8 = 1 << 3;
 
     const fn new(anomalies: HttpAnomalies) -> Self {
-        Self {
-            host: None,
-            content_length: None,
-            anomalies,
-            flags: 0,
-        }
+        Self { host: None, content_length: None, anomalies, flags: 0 }
     }
 
     fn process_header(&mut self, name: &[u8], value: &'a [u8]) -> Result<(), ()> {
         let raw_val = trim_ows(value);
-        let val_bad_ctl = raw_val
-            .iter()
-            .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f);
+        let val_bad_ctl = raw_val.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f);
         if val_bad_ctl {
             self.anomalies = self.anomalies.with(HttpAnomalies::INVALID_CTL);
         }
@@ -365,20 +327,10 @@ impl<'a> HeaderAccum<'a> {
         Ok(())
     }
 
-    fn finish(
-        self,
-        method: &'a str,
-        uri: &'a str,
-        version: Http1Version,
-        header_len: usize,
-    ) -> HttpFacts<'a> {
+    fn finish(self, method: &'a str, uri: &'a str, version: Http1Version, header_len: usize) -> HttpFacts<'a> {
         let has_cl_and_te = (self.flags & (Self::HAS_CONTENT_LENGTH | Self::HAS_TRANSFER_ENCODING))
             == (Self::HAS_CONTENT_LENGTH | Self::HAS_TRANSFER_ENCODING);
-        let anomalies = if has_cl_and_te {
-            self.anomalies.with(HttpAnomalies::CL_TE_CONFLICT)
-        } else {
-            self.anomalies
-        };
+        let anomalies = if has_cl_and_te { self.anomalies.with(HttpAnomalies::CL_TE_CONFLICT) } else { self.anomalies };
         let conn_close = (self.flags & Self::CONN_CLOSE) != 0;
         let conn_keep_alive = (self.flags & Self::CONN_KEEP_ALIVE) != 0;
         let keep_alive = match version {
@@ -401,17 +353,12 @@ impl<'a> HeaderAccum<'a> {
 #[inline]
 fn is_allowed_method(method: &str) -> bool {
     let bytes = method.as_bytes();
-    METHODS
-        .iter()
-        .any(|m| m.len() == bytes.len() + 1 && &m[..bytes.len()] == bytes)
+    METHODS.iter().any(|m| m.len() == bytes.len() + 1 && &m[..bytes.len()] == bytes)
 }
 
 #[inline]
 fn has_bare_lf(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .enumerate()
-        .any(|(i, &b)| b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
+    bytes.iter().enumerate().any(|(i, &b)| b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -431,11 +378,7 @@ fn match_method_prefix(payload: &[u8]) -> MethodPrefix {
             partial = true;
         }
     }
-    if partial {
-        MethodPrefix::Partial
-    } else {
-        MethodPrefix::Mismatch
-    }
+    if partial { MethodPrefix::Partial } else { MethodPrefix::Mismatch }
 }
 
 fn validate_partial_request_line(payload: &[u8]) -> HttpParseStatus<'_> {
@@ -494,27 +437,17 @@ fn strip_http_scheme_authority(uri: &[u8]) -> &[u8] {
     } else {
         return uri;
     };
-    let Some(pos) = after_scheme
-        .iter()
-        .position(|&b| b == b'/' || b == b'?' || b == b'#')
-    else {
+    let Some(pos) = after_scheme.iter().position(|&b| b == b'/' || b == b'?' || b == b'#') else {
         return b"";
     };
-    if after_scheme[pos] == b'/' {
-        &after_scheme[pos..]
-    } else {
-        b""
-    }
+    if after_scheme[pos] == b'/' { &after_scheme[pos..] } else { b"" }
 }
 
 /// Bounded single-pass (non-recursive) percent-decoding of the URI path portion.
 /// Returns `(path_traversal, decoded_ctl)`.
 fn inspect_uri_path(uri: &[u8]) -> (bool, bool) {
     let path_all = strip_http_scheme_authority(uri);
-    let path_end = path_all
-        .iter()
-        .position(|&b| b == b'?' || b == b'#')
-        .unwrap_or(path_all.len());
+    let path_end = path_all.iter().position(|&b| b == b'?' || b == b'#').unwrap_or(path_all.len());
     let path = &path_all[..path_end.min(MAX_URI_SCAN_BYTES)];
 
     let mut depth: i32 = 0;
@@ -588,11 +521,7 @@ fn trim_trailing_ows(mut bytes: &[u8]) -> &[u8] {
 #[inline]
 fn find_line_end(data: &[u8]) -> Option<(usize, usize)> {
     let lf = data.iter().position(|&b| b == b'\n')?;
-    let line_end = if lf > 0 && data[lf - 1] == b'\r' {
-        lf - 1
-    } else {
-        lf
-    };
+    let line_end = if lf > 0 && data[lf - 1] == b'\r' { lf - 1 } else { lf };
     Some((line_end, lf + 1))
 }
 
@@ -625,20 +554,7 @@ fn is_tchar(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
             byte,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
         )
 }
 
@@ -722,22 +638,10 @@ mod tests {
             parse_http1_request(b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n"),
             HttpParseStatus::NeedMore
         );
-        assert_eq!(
-            parse_http1_request(b"\x16\x03\x01\x02\x00\x01\x00"),
-            HttpParseStatus::NotHttp
-        );
-        assert_eq!(
-            parse_http1_request(b"GET \x00\xff\xfe"),
-            HttpParseStatus::NotHttp
-        );
-        assert_eq!(
-            parse_http1_request(b"GET / HTTP/2.0\r\n\r\n"),
-            HttpParseStatus::NotHttp
-        );
-        assert_eq!(
-            parse_http1_request(b"GET / HTTP/1.1\r\nContent-Length: 12x\r\n\r\n"),
-            HttpParseStatus::NotHttp
-        );
+        assert_eq!(parse_http1_request(b"\x16\x03\x01\x02\x00\x01\x00"), HttpParseStatus::NotHttp);
+        assert_eq!(parse_http1_request(b"GET \x00\xff\xfe"), HttpParseStatus::NotHttp);
+        assert_eq!(parse_http1_request(b"GET / HTTP/2.0\r\n\r\n"), HttpParseStatus::NotHttp);
+        assert_eq!(parse_http1_request(b"GET / HTTP/1.1\r\nContent-Length: 12x\r\n\r\n"), HttpParseStatus::NotHttp);
 
         let mut huge = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
         huge.resize(MAX_HTTP_HEADER_BYTES + 128, b'a');
@@ -761,14 +665,14 @@ mod tests {
         };
         assert!(!f_same.anomalies.has_host_conflict());
 
-        let req_cl_te = b"POST /upload HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let req_cl_te = b"POST /upload HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4\r\n\
+         Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
         let HttpParseStatus::Complete(f_clte) = parse_http1_request(req_cl_te) else {
             panic!("expected Complete");
         };
         assert!(f_clte.anomalies.has_cl_te_conflict());
 
-        let req_cl_cl =
-            b"POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4\r\nContent-Length: 10\r\n\r\n";
+        let req_cl_cl = b"POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4\r\nContent-Length: 10\r\n\r\n";
         let HttpParseStatus::Complete(f_clcl) = parse_http1_request(req_cl_cl) else {
             panic!("expected Complete");
         };
@@ -780,8 +684,7 @@ mod tests {
         };
         assert!(f_comma.anomalies.has_cl_te_conflict());
 
-        let req_cl_same =
-            b"POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n";
+        let req_cl_same = b"POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n";
         let HttpParseStatus::Complete(f_cl_same) = parse_http1_request(req_cl_same) else {
             panic!("expected Complete");
         };
@@ -789,7 +692,8 @@ mod tests {
         assert_eq!(f_cl_same.content_length, Some(4));
 
         // OWS between header name and colon flags invalid_ctl AND still catches CL.TE.
-        let req_space_colon = b"POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length : 4\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let req_space_colon =
+            b"POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length : 4\r\nTransfer-Encoding: chunked\r\n\r\n";
         let HttpParseStatus::Complete(f_sc) = parse_http1_request(req_space_colon) else {
             panic!("expected Complete");
         };
@@ -806,10 +710,7 @@ mod tests {
         assert!(f_uri.anomalies.has_invalid_ctl());
 
         // Partial ASCII request line with CTL stays NeedMore so split smuggling reaches invalid_ctl.
-        assert_eq!(
-            parse_http1_request(b"GET /a\x00b HTTP/1"),
-            HttpParseStatus::NeedMore
-        );
+        assert_eq!(parse_http1_request(b"GET /a\x00b HTTP/1"), HttpParseStatus::NeedMore);
 
         let req_uri_sp = b"GET /a b HTTP/1.1\r\nHost: a.test\r\n\r\n";
         let HttpParseStatus::Complete(f_sp) = parse_http1_request(req_uri_sp) else {
@@ -863,10 +764,7 @@ mod tests {
             let HttpParseStatus::Complete(facts) = parse_http1_request(req.as_bytes()) else {
                 panic!("expected Complete for {bad_uri}");
             };
-            assert!(
-                facts.anomalies.has_path_traversal(),
-                "expected traversal for {bad_uri}"
-            );
+            assert!(facts.anomalies.has_path_traversal(), "expected traversal for {bad_uri}");
         }
 
         for ok_uri in [
@@ -880,21 +778,14 @@ mod tests {
             let HttpParseStatus::Complete(facts) = parse_http1_request(req.as_bytes()) else {
                 panic!("expected Complete for {ok_uri}");
             };
-            assert!(
-                !facts.anomalies.has_path_traversal(),
-                "unexpected traversal for {ok_uri}"
-            );
-            assert!(
-                !facts.anomalies.has_invalid_ctl(),
-                "unexpected invalid_ctl for {ok_uri}"
-            );
+            assert!(!facts.anomalies.has_path_traversal(), "unexpected traversal for {ok_uri}");
+            assert!(!facts.anomalies.has_invalid_ctl(), "unexpected invalid_ctl for {ok_uri}");
         }
     }
 
     #[test]
     fn tolerates_obs_text_in_arbitrary_headers_and_flags_non_utf8_host_or_cl() {
-        let req_obs =
-            b"GET /../etc/passwd HTTP/1.1\r\nHost: evil.example\r\nX-Obs: \xff\xfe\r\n\r\n";
+        let req_obs = b"GET /../etc/passwd HTTP/1.1\r\nHost: evil.example\r\nX-Obs: \xff\xfe\r\n\r\n";
         let HttpParseStatus::Complete(f_obs) = parse_http1_request(req_obs) else {
             panic!("expected Complete for obs-text in arbitrary header");
         };
@@ -919,8 +810,7 @@ mod tests {
     #[test]
     fn fallback_catches_over_64_headers_bare_lf_bad_ctl_and_obs_text_name_smuggling() {
         // 65+ headers with Host conflict and CL.TE past header #64.
-        let mut many =
-            b"POST /smuggle HTTP/1.1\r\nHost: good.test\r\nContent-Length: 4\r\n".to_vec();
+        let mut many = b"POST /smuggle HTTP/1.1\r\nHost: good.test\r\nContent-Length: 4\r\n".to_vec();
         for i in 0..64 {
             many.extend_from_slice(format!("X-Pad-{i}: v\r\n").as_bytes());
         }
@@ -936,14 +826,10 @@ mod tests {
         assert_eq!(f_many.header_len, many.len());
 
         // Incomplete >64-header request stays NeedMore until \r\n\r\n arrives.
-        assert_eq!(
-            parse_http1_request(&many[..many.len() - 2]),
-            HttpParseStatus::NeedMore
-        );
+        assert_eq!(parse_http1_request(&many[..many.len() - 2]), HttpParseStatus::NeedMore);
 
         // Bare LF line terminators flag invalid_ctl while preserving Host and CL.TE detection.
-        let bare_lf =
-            b"POST /x HTTP/1.1\nHost: a.test\nContent-Length: 4\nTransfer-Encoding: chunked\n\n";
+        let bare_lf = b"POST /x HTTP/1.1\nHost: a.test\nContent-Length: 4\nTransfer-Encoding: chunked\n\n";
         let HttpParseStatus::Complete(f_lf) = parse_http1_request(bare_lf) else {
             panic!("expected Complete for bare LF request");
         };
@@ -962,10 +848,7 @@ mod tests {
             let HttpParseStatus::Complete(facts) = parse_http1_request(bad_hdr) else {
                 panic!("expected Complete for malformed header {bad_hdr:?}");
             };
-            assert!(
-                facts.anomalies.has_invalid_ctl(),
-                "missing INVALID_CTL for {bad_hdr:?}"
-            );
+            assert!(facts.anomalies.has_invalid_ctl(), "missing INVALID_CTL for {bad_hdr:?}");
             assert_eq!(facts.host, Some("a.test"));
             assert_eq!(facts.header_len, bad_hdr.len());
         }

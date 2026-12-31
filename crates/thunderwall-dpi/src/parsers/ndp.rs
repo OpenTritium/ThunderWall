@@ -60,21 +60,11 @@ pub enum NdpMessage {
     /// Router Solicitation (`ICMPv6` type `133`).
     Rs,
     /// Router Advertisement (`ICMPv6` type `134`).
-    Ra {
-        router_lifetime: u16,
-        managed: bool,
-        other: bool,
-        has_slaac: bool,
-        has_rdnss: bool,
-    },
+    Ra { router_lifetime: u16, managed: bool, other: bool, has_slaac: bool, has_rdnss: bool },
     /// Neighbor Solicitation (`ICMPv6` type `135`).
     Ns { target_ip: Ipv6Addr },
     /// Neighbor Advertisement (`ICMPv6` type `136`).
-    Na {
-        router: bool,
-        is_override: bool,
-        target_ip: Ipv6Addr,
-    },
+    Na { router: bool, is_override: bool, target_ip: Ipv6Addr },
     /// Redirect (`ICMPv6` type `137`).
     Redirect { target_ip: Ipv6Addr },
     /// Recognized `NDP` message type whose payload is shorter than its RFC 4861 base header.
@@ -99,9 +89,7 @@ impl NdpMessage {
     #[inline]
     pub const fn target_ip(&self) -> Option<Ipv6Addr> {
         match *self {
-            Self::Ns { target_ip } | Self::Na { target_ip, .. } | Self::Redirect { target_ip } => {
-                Some(target_ip)
-            }
+            Self::Ns { target_ip } | Self::Na { target_ip, .. } | Self::Redirect { target_ip } => Some(target_ip),
             Self::Rs | Self::Ra { .. } | Self::Truncated { .. } => None,
         }
     }
@@ -131,11 +119,7 @@ impl NdpFacts {
 /// `ICMPv6` pseudo-header checksum, `hop_limit == 255`, link-local `RA` source, option bounds
 /// (max `MAX_NDP_OPTIONS`), and Ethernet-vs-`NDP` link-layer `MAC` consistency.
 pub fn parse_ndp(
-    ips: IpAddrPair,
-    ip_proto: IpProto,
-    hop_limit: u8,
-    eth_src_mac: [u8; 6],
-    payload: &[u8],
+    ips: IpAddrPair, ip_proto: IpProto, hop_limit: u8, eth_src_mac: [u8; 6], payload: &[u8],
 ) -> Option<NdpFacts> {
     let IpAddrPair::V6(src_ip, dst_ip) = ips else {
         return None;
@@ -165,24 +149,13 @@ pub fn parse_ndp(
     let mut msg = decode_base_message(msg_type, payload);
     let mut link_mac = None;
     let mut mac_mismatch = false;
-    let opts_ok = parse_ndp_options(
-        &payload[min_len..],
-        src_ip,
-        eth_src_mac,
-        &mut msg,
-        &mut link_mac,
-        &mut mac_mismatch,
-    );
+    let opts_ok =
+        parse_ndp_options(&payload[min_len..], src_ip, eth_src_mac, &mut msg, &mut link_mac, &mut mac_mismatch);
 
     let csum_ok = icmpv6_checksum_valid(src_ip, dst_ip, payload);
     let ra_src_ok = msg_type != ICMPV6_NDP_RA || src_ip.is_unicast_link_local();
     let valid_proto = code == 0 && hop_limit == 255 && csum_ok && opts_ok && ra_src_ok;
-    Some(NdpFacts {
-        valid_proto,
-        msg,
-        mac_mismatch,
-        link_mac,
-    })
+    Some(NdpFacts { valid_proto, msg, mac_mismatch, link_mac })
 }
 
 fn decode_base_message(msg_type: u8, payload: &[u8]) -> NdpMessage {
@@ -203,30 +176,18 @@ fn decode_base_message(msg_type: u8, payload: &[u8]) -> NdpMessage {
                 has_rdnss: false,
             }
         }
-        ICMPV6_NDP_NS => NdpMessage::Ns {
-            target_ip: target(),
-        },
+        ICMPV6_NDP_NS => NdpMessage::Ns { target_ip: target() },
         ICMPV6_NDP_NA => {
             let flags = payload[4];
-            NdpMessage::Na {
-                router: (flags & 0x80) != 0,
-                is_override: (flags & 0x20) != 0,
-                target_ip: target(),
-            }
+            NdpMessage::Na { router: (flags & 0x80) != 0, is_override: (flags & 0x20) != 0, target_ip: target() }
         }
-        ICMPV6_NDP_REDIRECT => NdpMessage::Redirect {
-            target_ip: target(),
-        },
+        ICMPV6_NDP_REDIRECT => NdpMessage::Redirect { target_ip: target() },
         _ => NdpMessage::Rs,
     }
 }
 
 fn parse_ndp_options(
-    options: &[u8],
-    src_ip: Ipv6Addr,
-    eth_src_mac: [u8; 6],
-    msg: &mut NdpMessage,
-    link_mac: &mut Option<FormattedMac>,
+    options: &[u8], src_ip: Ipv6Addr, eth_src_mac: [u8; 6], msg: &mut NdpMessage, link_mac: &mut Option<FormattedMac>,
     mac_mismatch: &mut bool,
 ) -> bool {
     let mut opts_ok = true;
@@ -248,10 +209,7 @@ fn parse_ndp_options(
             1 if opt_len >= 8 => {
                 let mut mac = [0u8; 6];
                 mac.copy_from_slice(&opt[2..8]);
-                if matches!(
-                    msg,
-                    NdpMessage::Rs | NdpMessage::Ra { .. } | NdpMessage::Ns { .. }
-                ) {
+                if matches!(msg, NdpMessage::Rs | NdpMessage::Ra { .. } | NdpMessage::Ns { .. }) {
                     if link_mac.is_none() {
                         *link_mac = Some(FormattedMac::from_octets(mac));
                     }
@@ -313,13 +271,7 @@ mod tests {
     const MAC_B: [u8; 6] = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x02];
 
     fn parse_v6(src: Ipv6Addr, hops: u8, mac: [u8; 6], payload: &[u8]) -> Option<NdpFacts> {
-        parse_ndp(
-            IpAddrPair::V6(src, LL_ALL_NODES),
-            IpProto::ICMPV6,
-            hops,
-            mac,
-            payload,
-        )
+        parse_ndp(IpAddrPair::V6(src, LL_ALL_NODES), IpProto::ICMPV6, hops, mac, payload)
     }
 
     fn sign_icmpv6(src: Ipv6Addr, dst: Ipv6Addr, msg: &mut [u8]) {
@@ -382,13 +334,7 @@ mod tests {
         assert_eq!(f.msg.msg_type(), ICMPV6_NDP_RA);
         assert_eq!(
             f.msg,
-            NdpMessage::Ra {
-                router_lifetime: 1800,
-                managed: true,
-                other: true,
-                has_slaac: true,
-                has_rdnss: true,
-            }
+            NdpMessage::Ra { router_lifetime: 1800, managed: true, other: true, has_slaac: true, has_rdnss: true }
         );
         assert_eq!(f.msg.target_ip(), None);
         assert!(!f.mac_mismatch);
@@ -425,14 +371,7 @@ mod tests {
         sign_icmpv6(LL_ROUTER, LL_ALL_NODES, &mut na);
         let fna = parse_v6(LL_ROUTER, 255, MAC_A, &na).expect("valid na");
         assert!(fna.valid_proto);
-        assert_eq!(
-            fna.msg,
-            NdpMessage::Na {
-                router: true,
-                is_override: true,
-                target_ip: TARGET,
-            }
-        );
+        assert_eq!(fna.msg, NdpMessage::Na { router: true, is_override: true, target_ip: TARGET });
         assert!(!fna.mac_mismatch);
         assert_eq!(fna.msg.target_ip(), Some(TARGET));
         assert_eq!(fna.link_mac, Some(FormattedMac::from_octets(MAC_A)));
@@ -511,26 +450,15 @@ mod tests {
         let trunc = [ICMPV6_NDP_RA, 0, 0, 0, 64, 0];
         let f_trunc = parse_v6(LL_ROUTER, 255, MAC_A, &trunc).expect("truncated ndp");
         assert!(!f_trunc.valid_proto);
-        assert_eq!(
-            f_trunc.msg,
-            NdpMessage::Truncated {
-                msg_type: ICMPV6_NDP_RA
-            }
-        );
+        assert_eq!(f_trunc.msg, NdpMessage::Truncated { msg_type: ICMPV6_NDP_RA });
 
         // Non-NDP ICMPv6 Echo Request => None
         let echo = [128u8, 0, 0, 0, 0, 1, 0, 1];
         assert!(parse_v6(LL_ROUTER, 255, MAC_A, &echo).is_none());
         // Non-IPv6 => None
         assert!(
-            parse_ndp(
-                IpAddrPair::V4([10, 0, 0, 1].into(), [10, 0, 0, 2].into()),
-                IpProto::ICMPV6,
-                255,
-                MAC_A,
-                &ra
-            )
-            .is_none()
+            parse_ndp(IpAddrPair::V4([10, 0, 0, 1].into(), [10, 0, 0, 2].into()), IpProto::ICMPV6, 255, MAC_A, &ra)
+                .is_none()
         );
     }
 }

@@ -107,10 +107,7 @@ struct IpWindow {
 
 impl IpWindow {
     fn new(bucket: u64, now_sec: u64) -> Self {
-        Self {
-            window: DualBucket::new(bucket, now_sec),
-            cooldown_until_sec: 0,
-        }
+        Self { window: DualBucket::new(bucket, now_sec), cooldown_until_sec: 0 }
     }
 
     fn record_port(&mut self, port: u16) {
@@ -121,9 +118,7 @@ impl IpWindow {
     fn distinct_port_estimate(&self) -> u32 {
         let mut count = 0u32;
         for i in 0..4 {
-            count = count.saturating_add(
-                (self.window.cur.ports[i] | self.window.prev.ports[i]).count_ones(),
-            );
+            count = count.saturating_add((self.window.cur.ports[i] | self.window.prev.ports[i]).count_ones());
         }
         count
     }
@@ -131,14 +126,9 @@ impl IpWindow {
     fn effective_score(&self, now_sec: u64, window_sec: u64) -> u32 {
         let elapsed_in_bucket = now_sec % window_sec;
         let remaining = window_sec.saturating_sub(elapsed_in_bucket);
-        let weighted_prev = u64::from(self.window.prev.score)
-            .saturating_mul(remaining)
-            .checked_div(window_sec)
-            .unwrap_or(0);
-        self.window
-            .cur
-            .score
-            .saturating_add(u32::try_from(weighted_prev).unwrap_or(u32::MAX))
+        let weighted_prev =
+            u64::from(self.window.prev.score).saturating_mul(remaining).checked_div(window_sec).unwrap_or(0);
+        self.window.cur.score.saturating_add(u32::try_from(weighted_prev).unwrap_or(u32::MAX))
     }
 }
 
@@ -158,11 +148,7 @@ impl AutoEscalator {
         cfg.max_tracked_ips = cap.get();
         cfg.window_sec = cfg.window_sec.max(1);
         cfg.ban_ttl_sec = cfg.ban_ttl_sec.max(1);
-        Self {
-            config: cfg,
-            allowlist,
-            entries: LruCache::sparse(cap),
-        }
+        Self { config: cfg, allowlist, entries: LruCache::sparse(cap) }
     }
 
     /// Returns the number of source IPs currently tracked.
@@ -180,9 +166,7 @@ impl AutoEscalator {
         let is_shadow = signal.action == ApiAction::ShadowLog;
         let delta = self.signal_score(&signal);
         let tracks_ports = self.config.port_scan_threshold > 0
-            && (is_drop
-                || (!signal.evasion_signals.is_empty()
-                    && (!is_shadow || self.config.shadow_weight > 0)));
+            && (is_drop || (!signal.evasion_signals.is_empty() && (!is_shadow || self.config.shadow_weight > 0)));
         if delta == 0 && !(tracks_ports && signal.dst_port.is_some()) {
             return None;
         }
@@ -190,9 +174,7 @@ impl AutoEscalator {
         let window_sec = self.config.window_sec;
         let bucket = now_sec / window_sec;
 
-        let entry = self
-            .entries
-            .get_or_insert_mut(signal.src_ip, || IpWindow::new(bucket, now_sec));
+        let entry = self.entries.get_or_insert_mut(signal.src_ip, || IpWindow::new(bucket, now_sec));
         if !entry.window.advance(bucket, now_sec) {
             return None;
         }
@@ -208,14 +190,8 @@ impl AutoEscalator {
         if tracks_ports && let Some(port) = signal.dst_port {
             entry.record_port(port);
             distinct_ports = entry.distinct_port_estimate();
-            if !entry.window.cur.port_bonus_applied
-                && distinct_ports >= self.config.port_scan_threshold
-            {
-                entry.window.cur.score = entry
-                    .window
-                    .cur
-                    .score
-                    .saturating_add(self.config.port_scan_bonus);
+            if !entry.window.cur.port_bonus_applied && distinct_ports >= self.config.port_scan_threshold {
+                entry.window.cur.score = entry.window.cur.score.saturating_add(self.config.port_scan_bonus);
                 entry.window.cur.port_bonus_applied = true;
             }
         }
@@ -227,10 +203,7 @@ impl AutoEscalator {
 
         let mut reasons = Vec::new();
         if !entry.window.cur.last_evasion_mask.is_empty() {
-            reasons.push(format!(
-                "evasion=0x{:x}",
-                entry.window.cur.last_evasion_mask.bits()
-            ));
+            reasons.push(format!("evasion=0x{:x}", entry.window.cur.last_evasion_mask.bits()));
         }
         if entry.window.cur.port_bonus_applied {
             reasons.push(format!("port_scan={distinct_ports}"));

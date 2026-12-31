@@ -13,9 +13,8 @@ use crate::dataset::ControlWriter;
 use crate::service::{convert_rules, parse_override_request};
 use crate::types::ControlPlaneHook;
 use crate::{
-    ApplyReceipt, DataSetDelta, DataSetKind, DataSetPatch, EngineStatus, FlowEventBatch,
-    FlowOverrideRequest, FlowStatsStatus, OverrideReceipt, PatchReceipt, RuleSetSnapshot,
-    WorkerStatus,
+    ApplyReceipt, DataSetDelta, DataSetKind, DataSetPatch, EngineStatus, FlowEventBatch, FlowOverrideRequest,
+    FlowStatsStatus, OverrideReceipt, PatchReceipt, RuleSetSnapshot, WorkerStatus,
 };
 
 const OVERRIDE_PRUNE_THRESHOLD: usize = 256;
@@ -156,29 +155,19 @@ impl EngineState {
 
     /// Returns the number of stored rules in the active snapshot.
     pub fn active_rule_count(&self) -> usize {
-        self.lock()
-            .active_policy
-            .as_ref()
-            .map_or(0, PolicySnapshot::rule_count)
+        self.lock().active_policy.as_ref().map_or(0, PolicySnapshot::rule_count)
     }
 
     /// Exact normalized size after the latest RPC mutation, if the backend reported it.
     pub fn dataset_len(&self, set_id: &str) -> Option<usize> {
-        self.lock()
-            .datasets
-            .get(set_id)
-            .and_then(|dataset| dataset.len)
+        self.lock().datasets.get(set_id).and_then(|dataset| dataset.len)
     }
 
     /// Returns the number of active (unexpired) flow overrides stored in memory.
     pub fn override_count(&self) -> usize {
         let now = now_unix_sec();
         let state = self.lock();
-        state
-            .overrides
-            .values()
-            .filter(|ov| ov.expire_unix_sec > now)
-            .count()
+        state.overrides.values().filter(|ov| ov.expire_unix_sec > now).count()
     }
 
     /// Publish all runtime metrics together so readers see a single generation.
@@ -206,8 +195,7 @@ impl EngineState {
 
     /// Records the active server TLS certificate generation and optionally increments reloads.
     pub fn record_tls_cert_loaded(&self, generation: u64, is_reload: bool) {
-        self.tls_cert_generation
-            .store(generation, Ordering::Release);
+        self.tls_cert_generation.store(generation, Ordering::Release);
         if is_reload {
             self.tls_cert_reload_total.fetch_add(1, Ordering::Relaxed);
         }
@@ -225,8 +213,7 @@ impl EngineState {
 
     /// Updates outbound reverse management tunnel connectivity state (`0` or `1`).
     pub fn set_reverse_tunnel_connected(&self, connected: bool) {
-        self.reverse_tunnel_connected
-            .store(u64::from(connected), Ordering::Release);
+        self.reverse_tunnel_connected.store(u64::from(connected), Ordering::Release);
     }
 
     /// Returns `1` when the outbound reverse tunnel is connected, else `0`.
@@ -236,8 +223,7 @@ impl EngineState {
 
     /// Increments the outbound reverse tunnel reconnect counter.
     pub fn inc_reverse_tunnel_reconnects(&self) {
-        self.reverse_tunnel_reconnects
-            .fetch_add(1, Ordering::Relaxed);
+        self.reverse_tunnel_reconnects.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Returns cumulative outbound reverse tunnel reconnect count.
@@ -284,11 +270,7 @@ impl EngineState {
         }
     }
 
-    fn prepare_override_slot(
-        &self,
-        req: &ValidatedOverride,
-        now: u64,
-    ) -> Result<(u64, u64), OverrideReceipt> {
+    fn prepare_override_slot(&self, req: &ValidatedOverride, now: u64) -> Result<(u64, u64), OverrideReceipt> {
         let mut state = self.lock();
         if state.overrides.len() >= OVERRIDE_PRUNE_THRESHOLD {
             state.overrides.retain(|_, v| v.expire_unix_sec > now);
@@ -298,25 +280,19 @@ impl EngineState {
                 state.overrides.remove(&req.target);
             } else if existing.priority > req.priority {
                 return Err(Self::override_nack(
-                    "PERMISSION_DENIED: cannot overwrite or revoke higher-priority override"
-                        .to_owned(),
+                    "PERMISSION_DENIED: cannot overwrite or revoke higher-priority override".to_owned(),
                 ));
             }
         }
         if req.op.is_revoke() {
             return Ok((0, state.next_override_id));
         }
-        if !state.overrides.contains_key(&req.target)
-            && state.overrides.len() >= MAX_TRACKED_OVERRIDES
-        {
-            return Err(Self::override_nack(format!(
-                "too many active overrides (limit {MAX_TRACKED_OVERRIDES})"
-            )));
+        if !state.overrides.contains_key(&req.target) && state.overrides.len() >= MAX_TRACKED_OVERRIDES {
+            return Err(Self::override_nack(format!("too many active overrides (limit {MAX_TRACKED_OVERRIDES})")));
         }
         let override_id = state.next_override_id;
-        let next_id = override_id
-            .checked_add(1)
-            .ok_or_else(|| Self::override_nack("override id exhausted".to_owned()))?;
+        let next_id =
+            override_id.checked_add(1).ok_or_else(|| Self::override_nack("override id exhausted".to_owned()))?;
         Ok((override_id, next_id))
     }
 }
@@ -332,8 +308,7 @@ pub fn subscribe_events(state: &EngineState) -> broadcast::Receiver<FlowEventBat
 
 pub fn apply_rule_set(state: &EngineState, req: RuleSetSnapshot) -> ApplyReceipt {
     if req.version.trim().is_empty() {
-        return state
-            .apply_rule_set_nack("INVALID_ARGUMENT", "version must not be empty".to_owned());
+        return state.apply_rule_set_nack("INVALID_ARGUMENT", "version must not be empty".to_owned());
     }
 
     let specs = match convert_rules(&req.rules) {
@@ -376,11 +351,7 @@ pub fn apply_rule_set(state: &EngineState, req: RuleSetSnapshot) -> ApplyReceipt
                 ..ApplyReceipt::default()
             };
         };
-        (
-            inner.active_policy_version.clone(),
-            inner.policy_generation,
-            next_generation,
-        )
+        (inner.active_policy_version.clone(), inner.policy_generation, next_generation)
     };
 
     let result = if let Some(hook) = &state.hook {
@@ -425,10 +396,7 @@ pub fn patch_data_set(state: &EngineState, req: DataSetDelta) -> PatchReceipt {
     let patch = match DataSetPatch::try_from(req) {
         Ok(patch) => patch,
         Err(err) => {
-            return EngineState::patch_data_set_nack(
-                state.lock().dataset_revision,
-                err.to_string(),
-            );
+            return EngineState::patch_data_set_nack(state.lock().dataset_revision, err.to_string());
         }
     };
     let id = patch.set_id().to_owned();
@@ -454,25 +422,18 @@ pub fn patch_data_set(state: &EngineState, req: DataSetDelta) -> PatchReceipt {
         {
             return EngineState::patch_data_set_nack(
                 inner.dataset_revision,
-                format!(
-                    "dataset {:?} already exists with kind {:?}, cannot patch as {:?}",
-                    id, existing.kind, kind
-                ),
+                format!("dataset {:?} already exists with kind {:?}, cannot patch as {:?}", id, existing.kind, kind),
             );
         }
 
         let Some(next_revision) = inner.dataset_revision.checked_add(1) else {
-            return EngineState::patch_data_set_nack(
-                inner.dataset_revision,
-                "dataset revision exhausted".to_owned(),
-            );
+            return EngineState::patch_data_set_nack(inner.dataset_revision, "dataset revision exhausted".to_owned());
         };
         (inner.dataset_revision, next_revision)
     };
 
     let result = if let Some(hook) = &state.hook {
-        hook.on_patch_dataset(patch, next_revision)
-            .map_err(|err| err.to_string())
+        hook.on_patch_dataset(patch, next_revision).map_err(|err| err.to_string())
     } else {
         writer.patch(patch)
     };
@@ -481,13 +442,7 @@ pub fn patch_data_set(state: &EngineState, req: DataSetDelta) -> PatchReceipt {
         Err(err) => return EngineState::patch_data_set_nack(current_revision, err),
     };
     let mut inner = state.lock();
-    inner.datasets.insert(
-        id,
-        DataSetState {
-            kind,
-            len: result.set_len,
-        },
-    );
+    inner.datasets.insert(id, DataSetState { kind, len: result.set_len });
     inner.dataset_revision = next_revision;
 
     PatchReceipt {
@@ -534,13 +489,7 @@ pub fn upsert_flow_override(state: &EngineState, req: &FlowOverrideRequest) -> O
 
     let expire_unix_sec = now.saturating_add(u64::from(parsed.op.ttl_sec()));
     inner.next_override_id = next_id;
-    inner.overrides.insert(
-        parsed.target,
-        StoredOverride {
-            priority: parsed.priority,
-            expire_unix_sec,
-        },
-    );
+    inner.overrides.insert(parsed.target, StoredOverride { priority: parsed.priority, expire_unix_sec });
     OverrideReceipt {
         accepted: true,
         override_id,
@@ -554,11 +503,7 @@ pub fn engine_status(state: &EngineState) -> EngineStatus {
     let now = now_unix_sec();
     let inner = state.lock();
     let active_overrides = inner.runtime.active_overrides.unwrap_or_else(|| {
-        let count = inner
-            .overrides
-            .values()
-            .filter(|ov| ov.expire_unix_sec > now)
-            .count();
+        let count = inner.overrides.values().filter(|ov| ov.expire_unix_sec > now).count();
         u32::try_from(count).unwrap_or(u32::MAX)
     });
     EngineStatus {
@@ -577,8 +522,5 @@ pub fn engine_status(state: &EngineState) -> EngineStatus {
 }
 
 pub fn now_unix_sec() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }

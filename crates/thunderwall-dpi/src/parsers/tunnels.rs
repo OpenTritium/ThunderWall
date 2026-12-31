@@ -129,11 +129,7 @@ pub fn parse_ssh_banner(payload: &[u8]) -> Option<SshFacts<'_>> {
 
     let scan_len = payload.len().min(MAX_SSH_BANNER_BYTES);
     let lf_pos = payload[..scan_len].iter().position(|&b| b == b'\n')?;
-    let line_end = if lf_pos > 0 && payload[lf_pos - 1] == b'\r' {
-        lf_pos - 1
-    } else {
-        lf_pos
-    };
+    let line_end = if lf_pos > 0 && payload[lf_pos - 1] == b'\r' { lf_pos - 1 } else { lf_pos };
     if line_end <= prefix_len {
         return None;
     }
@@ -151,11 +147,7 @@ pub fn parse_ssh_banner(payload: &[u8]) -> Option<SshFacts<'_>> {
         return None;
     }
 
-    Some(SshFacts {
-        proto_version,
-        software,
-        comments,
-    })
+    Some(SshFacts { proto_version, software, comments })
 }
 
 /// Classifies a `WireGuard` packet using exact message-type, reserved-zero, and length rules.
@@ -203,8 +195,7 @@ pub fn parse_openvpn_outer(payload: &[u8], is_tcp: bool) -> Option<OpenVpnFacts>
         | OpenVpnOpcode::P_CONTROL_HARD_RESET_SERVER_V2 => is_initial_control_reset(body),
         // V3 client hard reset (opcode=10): standard pkt_id == 0 or --tls-crypt-v2 (key_id=0, pkt_id=1).
         OpenVpnOpcode::P_CONTROL_HARD_RESET_CLIENT_V3 => {
-            is_initial_control_reset(body)
-                || (key_id.raw() == 0 && body.len() >= 49 && body[9..13] == [0, 0, 0, 1])
+            is_initial_control_reset(body) || (key_id.raw() == 0 && body.len() >= 49 && body[9..13] == [0, 0, 0, 1])
         }
         // P_CONTROL_V1: opcode(1) + session_id(8) + ack_len(1) + acks(4*n [+ remote_sid(8)]) + msg_pkt_id(4)
         OpenVpnOpcode::P_CONTROL_V1 => validate_control_len(body, true),
@@ -220,11 +211,7 @@ pub fn parse_openvpn_outer(payload: &[u8], is_tcp: bool) -> Option<OpenVpnFacts>
         return None;
     }
 
-    Some(OpenVpnFacts {
-        opcode,
-        key_id,
-        is_control_reset: opcode.is_control_reset(),
-    })
+    Some(OpenVpnFacts { opcode, key_id, is_control_reset: opcode.is_control_reset() })
 }
 
 fn validate_control_len(body: &[u8], has_msg_packet_id: bool) -> bool {
@@ -277,11 +264,7 @@ mod tests {
     fn parses_valid_ssh_banners_and_rejects_invalid_or_oversized() {
         assert_eq!(
             parse_ssh_banner(b"SSH-2.0-OpenSSH_9.6p1\r\n"),
-            Some(SshFacts {
-                proto_version: SshProtoVersion::V2_0,
-                software: "OpenSSH_9.6p1",
-                comments: None,
-            })
+            Some(SshFacts { proto_version: SshProtoVersion::V2_0, software: "OpenSSH_9.6p1", comments: None })
         );
         assert_eq!(
             parse_ssh_banner(b"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13\r\n"),
@@ -293,11 +276,7 @@ mod tests {
         );
         assert_eq!(
             parse_ssh_banner(b"SSH-1.99-Cisco-1.25\n"),
-            Some(SshFacts {
-                proto_version: SshProtoVersion::V1_99,
-                software: "Cisco-1.25",
-                comments: None,
-            })
+            Some(SshFacts { proto_version: SshProtoVersion::V1_99, software: "Cisco-1.25", comments: None })
         );
 
         // Exact 255-byte RFC 4253 limit accepted; 256 bytes rejected.
@@ -324,31 +303,19 @@ mod tests {
     fn parses_all_wireguard_types_and_rejects_bad_lengths_or_reserved() {
         let mut init = [0u8; 148];
         init[0] = 1;
-        assert_eq!(
-            parse_wireguard_outer(&init),
-            Some(WireGuardKind::Initiation)
-        );
+        assert_eq!(parse_wireguard_outer(&init), Some(WireGuardKind::Initiation));
         let mut resp = [0u8; 92];
         resp[0] = 2;
         assert_eq!(parse_wireguard_outer(&resp), Some(WireGuardKind::Response));
         let mut cookie = [0u8; 64];
         cookie[0] = 3;
-        assert_eq!(
-            parse_wireguard_outer(&cookie),
-            Some(WireGuardKind::CookieReply)
-        );
+        assert_eq!(parse_wireguard_outer(&cookie), Some(WireGuardKind::CookieReply));
         let mut transport_min = [0u8; 32];
         transport_min[0] = 4;
-        assert_eq!(
-            parse_wireguard_outer(&transport_min),
-            Some(WireGuardKind::Transport)
-        );
+        assert_eq!(parse_wireguard_outer(&transport_min), Some(WireGuardKind::Transport));
         let mut transport_big = [0u8; 128];
         transport_big[0] = 4;
-        assert_eq!(
-            parse_wireguard_outer(&transport_big),
-            Some(WireGuardKind::Transport)
-        );
+        assert_eq!(parse_wireguard_outer(&transport_big), Some(WireGuardKind::Transport));
 
         // Wrong lengths.
         assert_eq!(parse_wireguard_outer(&init[..147]), None);
@@ -422,14 +389,8 @@ mod tests {
         );
 
         // HTTP text whose first byte happens to shift to opcode 8 or 10 must be rejected.
-        assert_eq!(
-            parse_openvpn_outer(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", false),
-            None
-        );
-        assert_eq!(
-            parse_openvpn_outer(b"POST / HTTP/1.1\r\nHost: x\r\n\r\n", false),
-            None
-        );
+        assert_eq!(parse_openvpn_outer(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", false), None);
+        assert_eq!(parse_openvpn_outer(b"POST / HTTP/1.1\r\nHost: x\r\n\r\n", false), None);
         assert_eq!(parse_openvpn_outer(&[0x00; 20], false), None);
         assert_eq!(parse_openvpn_outer(&[0x58; 20], false), None);
         assert_eq!(parse_openvpn_outer(&[0x38, 0x01, 0x02], false), None);
@@ -440,9 +401,7 @@ mod tests {
     #[test]
     fn rejects_quic_1rtt_false_positives_and_accepts_real_openvpn_resets() {
         // Real /usr/bin/openvpn UDP P_CONTROL_HARD_RESET_CLIENT_V2 (14B) & TCP (16B).
-        let real_udp = [
-            0x38, 0xe3, 0x40, 0x90, 0x71, 0x2f, 0xb9, 0xa8, 0xc9, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
+        let real_udp = [0x38, 0xe3, 0x40, 0x90, 0x71, 0x2f, 0xb9, 0xa8, 0xc9, 0x00, 0x00, 0x00, 0x00, 0x00];
         assert_eq!(
             parse_openvpn_outer(&real_udp, false),
             Some(OpenVpnFacts {
@@ -451,10 +410,7 @@ mod tests {
                 is_control_reset: true,
             })
         );
-        let real_tcp = [
-            0x00, 0x0e, 0x38, 0x67, 0xd3, 0x91, 0x69, 0x39, 0xbf, 0xc5, 0x94, 0x00, 0x00, 0x00,
-            0x00, 0x00,
-        ];
+        let real_tcp = [0x00, 0x0e, 0x38, 0x67, 0xd3, 0x91, 0x69, 0x39, 0xbf, 0xc5, 0x94, 0x00, 0x00, 0x00, 0x00, 0x00];
         assert_eq!(
             parse_openvpn_outer(&real_tcp, true),
             Some(OpenVpnFacts {

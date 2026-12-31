@@ -152,51 +152,25 @@ pub fn render_prometheus_metrics(state: &EngineState) -> String {
 
     let _ = writeln!(
         out,
-        "# HELP thunderwall_snapshot_generation Last committed inspection generation.\n# TYPE thunderwall_snapshot_generation gauge\nthunderwall_snapshot_generation {}",
+        "# HELP thunderwall_snapshot_generation Last committed inspection generation.\n\
+         # TYPE thunderwall_snapshot_generation gauge\n\
+         thunderwall_snapshot_generation {}",
         st.snapshot_generation
     );
     if let Some(stats) = st.flow_stats.as_option() {
         for (metric, kind, help, value) in [
-            (
-                "tracked",
-                "gauge",
-                "Tracked XDP flow counters.",
-                stats.tracked,
-            ),
-            (
-                "overflow_total",
-                "counter",
-                "Samples skipped at capacity.",
-                stats.overflow,
-            ),
-            (
-                "scan_errors_total",
-                "counter",
-                "Failed or incomplete statistics scans.",
-                stats.scan_errors,
-            ),
-            (
-                "reaped_total",
-                "counter",
-                "Tracking slots reclaimed after complete scans.",
-                stats.reaped,
-            ),
-            (
-                "last_scan_microseconds",
-                "gauge",
-                "Time spent on the last statistics scan.",
-                stats.last_scan_us,
-            ),
-            (
-                "dropped_events_total",
-                "counter",
-                "Dropped statistics events.",
-                stats.dropped_events,
-            ),
+            ("tracked", "gauge", "Tracked XDP flow counters.", stats.tracked),
+            ("overflow_total", "counter", "Samples skipped at capacity.", stats.overflow),
+            ("scan_errors_total", "counter", "Failed or incomplete statistics scans.", stats.scan_errors),
+            ("reaped_total", "counter", "Tracking slots reclaimed after complete scans.", stats.reaped),
+            ("last_scan_microseconds", "gauge", "Time spent on the last statistics scan.", stats.last_scan_us),
+            ("dropped_events_total", "counter", "Dropped statistics events.", stats.dropped_events),
         ] {
             let _ = writeln!(
                 out,
-                "# HELP thunderwall_stats_{metric} {help}\n# TYPE thunderwall_stats_{metric} {kind}\nthunderwall_stats_{metric} {value}"
+                "# HELP thunderwall_stats_{metric} {help}\n\
+                 # TYPE thunderwall_stats_{metric} {kind}\n\
+                 thunderwall_stats_{metric} {value}"
             );
         }
     }
@@ -226,24 +200,10 @@ pub fn render_prometheus_metrics(state: &EngineState) -> String {
             }
         }};
     }
-    worker_metric!(
-        "heartbeat_age_ms",
-        "gauge",
-        "Milliseconds since last heartbeat.",
-        |w: &WorkerStatus| w.last_heartbeat_age_ms
-    );
-    worker_metric!(
-        "overloaded",
-        "gauge",
-        "Worker overload state.",
-        |w: &WorkerStatus| u8::from(w.overloaded)
-    );
-    worker_metric!(
-        "rx_packets_total",
-        "counter",
-        "Received packets.",
-        |w: &WorkerStatus| w.rx_packets
-    );
+    worker_metric!("heartbeat_age_ms", "gauge", "Milliseconds since last heartbeat.", |w: &WorkerStatus| w
+        .last_heartbeat_age_ms);
+    worker_metric!("overloaded", "gauge", "Worker overload state.", |w: &WorkerStatus| u8::from(w.overloaded));
+    worker_metric!("rx_packets_total", "counter", "Received packets.", |w: &WorkerStatus| w.rx_packets);
     worker_metric!(
         "tx_packets_total",
         "counter",
@@ -256,12 +216,8 @@ pub fn render_prometheus_metrics(state: &EngineState) -> String {
         "Discarded packets including unsuccessful inline submissions.",
         |w: &WorkerStatus| w.drop_packets
     );
-    worker_metric!(
-        "verdict_errors_total",
-        "counter",
-        "Failed NFQUEUE verdict submissions.",
-        |w: &WorkerStatus| w.verdict_errors
-    );
+    worker_metric!("verdict_errors_total", "counter", "Failed NFQUEUE verdict submissions.", |w: &WorkerStatus| w
+        .verdict_errors);
     worker_metric!(
         "tx_errors_total",
         "counter",
@@ -280,12 +236,8 @@ pub fn render_prometheus_metrics(state: &EngineState) -> String {
         "NFQUEUE reset requests submitted to nftables.",
         |w: &WorkerStatus| w.rst_requested
     );
-    worker_metric!(
-        "rst_submitted_total",
-        "counter",
-        "Reset frames submitted to AF_XDP.",
-        |w: &WorkerStatus| w.rst_submitted
-    );
+    worker_metric!("rst_submitted_total", "counter", "Reset frames submitted to AF_XDP.", |w: &WorkerStatus| w
+        .rst_submitted);
     worker_metric!(
         "fragments_buffered_total",
         "counter",
@@ -298,57 +250,27 @@ pub fn render_prometheus_metrics(state: &EngineState) -> String {
         "Fragment queue errors, rejections and expired datagrams.",
         |w: &WorkerStatus| w.fragment_drops
     );
-    worker_metric!(
-        "active_flows",
-        "gauge",
-        "LRU entries including cached decisions.",
-        |w: &WorkerStatus| w.active_flows
-    );
-    worker_metric!(
-        "stage2_flows",
-        "gauge",
-        "Deep inspection slots in use.",
-        |w: &WorkerStatus| w.stage2_flows
-    );
-    worker_metric!(
-        "snapshot_generation",
-        "gauge",
-        "Installed inspection generation.",
-        |w: &WorkerStatus| w.snapshot_generation
-    );
+    worker_metric!("active_flows", "gauge", "LRU entries including cached decisions.", |w: &WorkerStatus| w
+        .active_flows);
+    worker_metric!("stage2_flows", "gauge", "Deep inspection slots in use.", |w: &WorkerStatus| w.stage2_flows);
+    worker_metric!("snapshot_generation", "gauge", "Installed inspection generation.", |w: &WorkerStatus| w
+        .snapshot_generation);
     worker_metric!(
         "pending_allows",
         "gauge",
         "Allows awaiting peer confirmation or TX completion.",
         |w: &WorkerStatus| w.pending_allows
     );
-    worker_metric!(
-        "reassembly_pages",
-        "gauge",
-        "TCP reassembly pages in use.",
-        |w: &WorkerStatus| w.reassembly_pages
-    );
-    worker_metric!(
-        "dropped_low_prio_events_total",
-        "counter",
-        "Dropped low-priority events.",
-        |w: &WorkerStatus| w.dropped_low_prio_events
-    );
-    worker_metric!(
-        "dropped_high_prio_events_total",
-        "counter",
-        "Dropped high-priority events.",
-        |w: &WorkerStatus| w.dropped_high_prio_events
-    );
+    worker_metric!("reassembly_pages", "gauge", "TCP reassembly pages in use.", |w: &WorkerStatus| w.reassembly_pages);
+    worker_metric!("dropped_low_prio_events_total", "counter", "Dropped low-priority events.", |w: &WorkerStatus| w
+        .dropped_low_prio_events);
+    worker_metric!("dropped_high_prio_events_total", "counter", "Dropped high-priority events.", |w: &WorkerStatus| w
+        .dropped_high_prio_events);
 
     out
 }
 
-fn text_response(
-    status: StatusCode,
-    content_type: &'static str,
-    body: impl Into<Bytes>,
-) -> Response<Full<Bytes>> {
+fn text_response(status: StatusCode, content_type: &'static str, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
     let mut resp = Response::new(Full::new(body.into()));
     *resp.status_mut() = status;
     let headers = resp.headers_mut();
@@ -359,19 +281,13 @@ fn text_response(
 
 fn handle_metrics_request(req: &Request<Incoming>, state: &EngineState) -> Response<Full<Bytes>> {
     if req.method() != Method::GET {
-        return text_response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "text/plain",
-            "method not allowed\n",
-        );
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "method not allowed\n");
     }
 
     match req.uri().path() {
-        "/metrics" => text_response(
-            StatusCode::OK,
-            "text/plain; version=0.0.4; charset=utf-8",
-            render_prometheus_metrics(state),
-        ),
+        "/metrics" => {
+            text_response(StatusCode::OK, "text/plain; version=0.0.4; charset=utf-8", render_prometheus_metrics(state))
+        }
         "/healthz" => text_response(StatusCode::OK, "text/plain; charset=utf-8", "ok\n"),
         _ => text_response(StatusCode::NOT_FOUND, "text/plain", "not found\n"),
     }
@@ -382,20 +298,14 @@ async fn handle_metrics_conn(stream: TcpStream, state: Arc<EngineState>) {
         let state = Arc::clone(&state);
         async move { Ok::<_, Infallible>(handle_metrics_request(&req, &state)) }
     });
-    let _ = http1::single_request()
-        .serve_connection(TokioIo::new(stream), service)
-        .await;
+    let _ = http1::single_request().serve_connection(TokioIo::new(stream), service).await;
 }
 
 /// Serves Prometheus `/metrics` and `/healthz` on a pre-bound `listener` until `shutdown` fires.
 ///
 /// # Errors
 /// Returns an I/O error on fatal listener accept failures.
-pub async fn serve_metrics_listener<F>(
-    listener: TcpListener,
-    state: Arc<EngineState>,
-    shutdown: F,
-) -> io::Result<()>
+pub async fn serve_metrics_listener<F>(listener: TcpListener, state: Arc<EngineState>, shutdown: F) -> io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
@@ -439,16 +349,11 @@ where
 ///
 /// # Errors
 /// Returns an error if `cfg` refuses a non-loopback bind, binding fails, or accept fails.
-pub async fn serve_metrics<F>(
-    cfg: MetricsConfig,
-    state: Arc<EngineState>,
-    shutdown: F,
-) -> io::Result<()>
+pub async fn serve_metrics<F>(cfg: MetricsConfig, state: Arc<EngineState>, shutdown: F) -> io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    cfg.validate()
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    cfg.validate().map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     let listener = TcpListener::bind(cfg.bind).await?;
     serve_metrics_listener(listener, state, shutdown).await
 }

@@ -8,9 +8,9 @@ use std::sync::Arc;
 use clap::{ArgGroup, Parser};
 use thunderwall_api::OverrideTtl;
 use thunderwall_l2::{
-    AutoEscalator, ConnectRpcClient, ControlClient, EscalatorConfig, ExactSetThreshold,
-    HeuristicConfig, HeuristicEngine, HeuristicMode, IpAllowlist, RpcClientConfig, RpcEndpoint,
-    WebhookConfig, run_telemetry_loop, serve_webhook,
+    AutoEscalator, ConnectRpcClient, ControlClient, EscalatorConfig, ExactSetThreshold, HeuristicConfig,
+    HeuristicEngine, HeuristicMode, IpAllowlist, RpcClientConfig, RpcEndpoint, WebhookConfig, run_telemetry_loop,
+    serve_webhook,
 };
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -18,10 +18,7 @@ use tracing_subscriber::EnvFilter;
 const DEFAULT_WEBHOOK_TTL_SEC: u32 = 600;
 
 #[derive(Parser, Debug)]
-#[command(
-    name = "thunderwall-l2",
-    about = "Out-of-process Tier C sidecar for ThunderWall"
-)]
+#[command(name = "thunderwall-l2", about = "Out-of-process Tier C sidecar for ThunderWall")]
 #[command(group(ArgGroup::new("rpc_endpoint").required(true).args(["rpc_uds", "rpc_url"])))]
 #[expect(clippy::struct_excessive_bools)]
 struct Cli {
@@ -144,16 +141,10 @@ impl Cli {
                 dns_tunnel_min_queries: self.dns_tunnel_min_queries,
                 dns_tunnel_min_unique: self.dns_tunnel_min_unique,
                 dns_tunnel_long_label: self.dns_tunnel_long_label,
-                hysteria2_min_ports: parse_threshold(
-                    "hysteria2-min-ports",
-                    self.hysteria2_min_ports,
-                )?,
+                hysteria2_min_ports: parse_threshold("hysteria2-min-ports", self.hysteria2_min_ports)?,
                 pt_min_peers: parse_threshold("pt-min-peers", self.pt_min_peers)?,
                 pt_min_ports: parse_threshold("pt-min-ports", self.pt_min_ports)?,
-                opaque_tcp_min_flows: parse_threshold(
-                    "opaque-tcp-min-flows",
-                    self.opaque_tcp_min_flows,
-                )?,
+                opaque_tcp_min_flows: parse_threshold("opaque-tcp-min-flows", self.opaque_tcp_min_flows)?,
                 stratum_min_flows: parse_threshold("stratum-min-flows", self.stratum_min_flows)?,
                 ..HeuristicConfig::default()
             }
@@ -201,9 +192,7 @@ async fn wait_for_shutdown_signal() {
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .with_writer(std::io::stderr)
         .init();
 
@@ -250,15 +239,11 @@ async fn run() -> Result<(), String> {
 
     if !args.no_telemetry {
         let escalator = AutoEscalator::new(args.escalator.clone(), (*allowlist).clone());
-        let heuristics = args
-            .heuristics
-            .is_enabled()
-            .then(|| HeuristicEngine::new(args.heuristics.clone(), (*allowlist).clone()));
+        let heuristics =
+            args.heuristics.is_enabled().then(|| HeuristicEngine::new(args.heuristics.clone(), (*allowlist).clone()));
         let tel_client = Arc::clone(&client);
         let tel_rx = shutdown_rx.clone();
-        tasks.push(tokio::spawn(run_telemetry_loop(
-            tel_client, escalator, heuristics, tel_rx,
-        )));
+        tasks.push(tokio::spawn(run_telemetry_loop(tel_client, escalator, heuristics, tel_rx)));
     }
 
     if let Some(cfg) = webhook_cfg {
@@ -281,8 +266,7 @@ async fn run() -> Result<(), String> {
         "L2_READY telemetry={} heuristics={} webhook={} allowlist={} threshold={} ban_ttl={}",
         !args.no_telemetry,
         heuristics_mode,
-        args.webhook_bind
-            .map_or_else(|| "none".to_owned(), |a| a.to_string()),
+        args.webhook_bind.map_or_else(|| "none".to_owned(), |a| a.to_string()),
         allowlist.len(),
         args.escalator.threshold,
         args.escalator.ban_ttl_sec
@@ -321,10 +305,7 @@ mod tests {
         .expect("valid UDS CLI")
         .into_args()
         .expect("valid UDS args");
-        assert_eq!(
-            uds.rpc_endpoint,
-            RpcEndpoint::Uds(PathBuf::from("/run/tw.sock"))
-        );
+        assert_eq!(uds.rpc_endpoint, RpcEndpoint::Uds(PathBuf::from("/run/tw.sock")));
         assert_eq!(uds.allowlist_cidrs, vec!["10.0.0.0/8", "192.168.0.0/16"]);
         assert!(uds.escalator.send_rst);
         assert!(uds.heuristics.send_rst);
@@ -345,26 +326,17 @@ mod tests {
         .expect("valid URL CLI")
         .into_args()
         .expect("valid URL args");
-        assert_eq!(
-            url.rpc_endpoint,
-            RpcEndpoint::Url("http://127.0.0.1:9090".to_owned())
-        );
+        assert_eq!(url.rpc_endpoint, RpcEndpoint::Url("http://127.0.0.1:9090".to_owned()));
         assert_eq!(url.webhook_bind, Some("127.0.0.1:18080".parse().unwrap()));
         assert!(url.no_telemetry);
         assert!(!url.escalator.send_rst);
         assert!(!url.heuristics.send_rst);
 
         assert!(
-            Cli::try_parse_from([
-                "thunderwall-l2",
-                "--rpc-uds",
-                "/run/tw.sock",
-                "--hysteria2-min-ports",
-                "0",
-            ])
-            .expect("parses when disabled")
-            .into_args()
-            .is_ok()
+            Cli::try_parse_from(["thunderwall-l2", "--rpc-uds", "/run/tw.sock", "--hysteria2-min-ports", "0",])
+                .expect("parses when disabled")
+                .into_args()
+                .is_ok()
         );
         let bad = Cli::try_parse_from([
             "thunderwall-l2",
@@ -383,23 +355,9 @@ mod tests {
     fn cli_enforces_endpoint_mutual_exclusion_and_no_telemetry_dependency() {
         assert!(Cli::try_parse_from(["thunderwall-l2"]).is_err());
         assert!(
-            Cli::try_parse_from([
-                "thunderwall-l2",
-                "--rpc-uds",
-                "/run/tw.sock",
-                "--rpc-url",
-                "http://127.0.0.1:9090",
-            ])
-            .is_err()
+            Cli::try_parse_from(["thunderwall-l2", "--rpc-uds", "/run/tw.sock", "--rpc-url", "http://127.0.0.1:9090",])
+                .is_err()
         );
-        assert!(
-            Cli::try_parse_from([
-                "thunderwall-l2",
-                "--rpc-uds",
-                "/run/tw.sock",
-                "--no-telemetry"
-            ])
-            .is_err()
-        );
+        assert!(Cli::try_parse_from(["thunderwall-l2", "--rpc-uds", "/run/tw.sock", "--no-telemetry"]).is_err());
     }
 }

@@ -17,17 +17,8 @@ pub struct HandshakeView<'a, 'r> {
 }
 
 impl HandshakeView<'_, '_> {
-    pub fn new<'a, 'r>(
-        payload: &'a [u8],
-        spans: &'r [RecordSpan],
-        total_len: usize,
-    ) -> HandshakeView<'a, 'r> {
-        HandshakeView {
-            payload,
-            spans,
-            total_len,
-            span_hint: Cell::new(0),
-        }
+    pub fn new<'a, 'r>(payload: &'a [u8], spans: &'r [RecordSpan], total_len: usize) -> HandshakeView<'a, 'r> {
+        HandshakeView { payload, spans, total_len, span_hint: Cell::new(0) }
     }
 
     fn span_index_for(&self, hs_offset: usize) -> Option<usize> {
@@ -90,8 +81,7 @@ impl HandshakeView<'_, '_> {
             if cur >= span.hs_start && cur < span_end {
                 let src_start = span.payload_start + (cur - span.hs_start);
                 let take = (span_end - cur).min(dst.len() - written);
-                dst[written..written + take]
-                    .copy_from_slice(&self.payload[src_start..src_start + take]);
+                dst[written..written + take].copy_from_slice(&self.payload[src_start..src_start + take]);
                 written += take;
                 self.span_hint.set(idx);
                 if written == dst.len() {

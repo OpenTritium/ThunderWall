@@ -65,17 +65,11 @@ pub struct RawRpcArgs {
 
 impl RawRpcArgs {
     pub fn build(self) -> Result<Option<RpcRuntimeConfig>, String> {
-        let mut tokens = Vec::with_capacity(
-            self.token_admin.len() + self.token_intel.len() + self.token_readonly.len(),
-        );
+        let mut tokens =
+            Vec::with_capacity(self.token_admin.len() + self.token_intel.len() + self.token_readonly.len());
         collect_tokens(&mut tokens, "--token-admin", self.token_admin, Scope::Admin)?;
         collect_tokens(&mut tokens, "--token-intel", self.token_intel, Scope::Intel)?;
-        collect_tokens(
-            &mut tokens,
-            "--token-readonly",
-            self.token_readonly,
-            Scope::ReadOnly,
-        )?;
+        collect_tokens(&mut tokens, "--token-readonly", self.token_readonly, Scope::ReadOnly)?;
 
         let bind_mode = build_bind_mode(
             self.bind,
@@ -86,8 +80,7 @@ impl RawRpcArgs {
             self.tls_client_ca,
             self.tls_reload_ms,
         )?;
-        let metrics =
-            build_metrics_config(self.metrics_bind, self.unsafe_allow_metrics_non_loopback)?;
+        let metrics = build_metrics_config(self.metrics_bind, self.unsafe_allow_metrics_non_loopback)?;
         let reverse = build_reverse_config(
             self.reverse_connect,
             self.reverse_agent_id,
@@ -99,9 +92,7 @@ impl RawRpcArgs {
         )?;
 
         if !tokens.is_empty() && bind_mode.is_none() && reverse.is_none() {
-            return Err(
-                "--token-* requires --rpc-bind, --rpc-uds, or --reverse-connect".to_owned(),
-            );
+            return Err("--token-* requires --rpc-bind, --rpc-uds, or --reverse-connect".to_owned());
         }
 
         if bind_mode.is_some() || metrics.is_some() || reverse.is_some() {
@@ -122,9 +113,7 @@ fn parse_reverse_agent_id(raw: &str) -> Result<ReverseAgentId, String> {
 }
 
 fn parse_tls_reload_ms(raw: &str) -> Result<u64, String> {
-    let ms = raw
-        .parse::<u64>()
-        .map_err(|e| format!("bad --rpc-tls-reload-ms: {e}"))?;
+    let ms = raw.parse::<u64>().map_err(|e| format!("bad --rpc-tls-reload-ms: {e}"))?;
     if ms == 0 {
         return Err("--rpc-tls-reload-ms must be > 0".to_owned());
     }
@@ -132,10 +121,7 @@ fn parse_tls_reload_ms(raw: &str) -> Result<u64, String> {
 }
 
 fn collect_tokens(
-    tokens: &mut Vec<TokenEntry>,
-    flag: &str,
-    raw_values: Vec<String>,
-    scope: Scope,
+    tokens: &mut Vec<TokenEntry>, flag: &str, raw_values: Vec<String>, scope: Scope,
 ) -> Result<(), String> {
     for raw in raw_values {
         tokens.push(parse_token_arg(flag, raw, scope)?);
@@ -145,20 +131,14 @@ fn collect_tokens(
 
 fn parse_token_arg(flag: &str, token: String, scope: Scope) -> Result<TokenEntry, String> {
     if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(format!(
-            "{flag} must be non-empty printable ASCII without whitespace"
-        ));
+        return Err(format!("{flag} must be non-empty printable ASCII without whitespace"));
     }
     Ok(TokenEntry { token, scope })
 }
 
 fn build_bind_mode(
-    rpc_bind: Option<SocketAddr>,
-    rpc_uds: Option<PathBuf>,
-    unsafe_allow_plaintext_bind: bool,
-    rpc_tls_cert: Option<PathBuf>,
-    rpc_tls_key: Option<PathBuf>,
-    rpc_tls_client_ca: Option<PathBuf>,
+    rpc_bind: Option<SocketAddr>, rpc_uds: Option<PathBuf>, unsafe_allow_plaintext_bind: bool,
+    rpc_tls_cert: Option<PathBuf>, rpc_tls_key: Option<PathBuf>, rpc_tls_client_ca: Option<PathBuf>,
     rpc_tls_reload_ms: u64,
 ) -> Result<Option<BindMode>, String> {
     if rpc_tls_client_ca.is_some() && rpc_tls_cert.is_none() {
@@ -186,10 +166,7 @@ fn build_bind_mode(
             let bm = if let Some(tls) = server_tls {
                 BindMode::TcpTls { bind, tls }
             } else {
-                BindMode::TcpPlaintext {
-                    bind,
-                    unsafe_allow_plaintext_bind,
-                }
+                BindMode::TcpPlaintext { bind, unsafe_allow_plaintext_bind }
             };
             bm.validate_bind().map_err(|e| e.to_string())?;
             Ok(Some(bm))
@@ -205,14 +182,10 @@ fn build_bind_mode(
 }
 
 fn build_metrics_config(
-    metrics_bind: Option<SocketAddr>,
-    unsafe_allow_non_loopback: bool,
+    metrics_bind: Option<SocketAddr>, unsafe_allow_non_loopback: bool,
 ) -> Result<Option<MetricsConfig>, String> {
     if let Some(bind) = metrics_bind {
-        let cfg = MetricsConfig {
-            bind,
-            unsafe_allow_non_loopback,
-        };
+        let cfg = MetricsConfig { bind, unsafe_allow_non_loopback };
         cfg.validate()?;
         Ok(Some(cfg))
     } else {
@@ -224,26 +197,15 @@ fn build_metrics_config(
 }
 
 fn build_reverse_config(
-    reverse_connect: Option<ControllerEndpoint>,
-    agent_id: ReverseAgentId,
-    tls_ca: Option<PathBuf>,
-    tls_sni: Option<String>,
-    tls_cert: Option<PathBuf>,
-    tls_key: Option<PathBuf>,
-    unsafe_allow_plaintext_remote: bool,
+    reverse_connect: Option<ControllerEndpoint>, agent_id: ReverseAgentId, tls_ca: Option<PathBuf>,
+    tls_sni: Option<String>, tls_cert: Option<PathBuf>, tls_key: Option<PathBuf>, unsafe_allow_plaintext_remote: bool,
 ) -> Result<Option<ReverseAgentConfig>, String> {
     if let Some(controller) = reverse_connect {
         let tls = match (tls_ca, tls_cert, tls_key) {
-            (Some(ca_path), Some(c), Some(k)) => Some(TlsClientConfig {
-                ca_path,
-                server_name: tls_sni,
-                client_auth: Some(ClientCertKeyPair::new(c, k)),
-            }),
-            (Some(ca_path), None, None) => Some(TlsClientConfig {
-                ca_path,
-                server_name: tls_sni,
-                client_auth: None,
-            }),
+            (Some(ca_path), Some(c), Some(k)) => {
+                Some(TlsClientConfig { ca_path, server_name: tls_sni, client_auth: Some(ClientCertKeyPair::new(c, k)) })
+            }
+            (Some(ca_path), None, None) => Some(TlsClientConfig { ca_path, server_name: tls_sni, client_auth: None }),
             (None, None, None) => {
                 if tls_sni.is_some() {
                     return Err("--reverse-tls-sni requires --reverse-tls-ca".to_owned());
@@ -252,8 +214,7 @@ fn build_reverse_config(
             }
             _ => {
                 return Err(
-                    "--reverse-tls-cert and --reverse-tls-key must be passed together with --reverse-tls-ca"
-                        .to_owned(),
+                    "--reverse-tls-cert and --reverse-tls-key must be passed together with --reverse-tls-ca".to_owned()
                 );
             }
         };
@@ -274,10 +235,7 @@ fn build_reverse_config(
             || tls_sni.is_some()
             || unsafe_allow_plaintext_remote
         {
-            return Err(
-                "--reverse-tls-* and --unsafe-allow-plaintext-reverse require --reverse-connect"
-                    .to_owned(),
-            );
+            return Err("--reverse-tls-* and --unsafe-allow-plaintext-reverse require --reverse-connect".to_owned());
         }
         Ok(None)
     }

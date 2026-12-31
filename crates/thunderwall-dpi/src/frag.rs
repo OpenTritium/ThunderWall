@@ -21,17 +21,9 @@ const MAX_IP_DATAGRAM_BYTES: usize = u16::MAX as usize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FragAddrs {
     /// `IPv4` addresses and 16-bit identification field.
-    V4 {
-        src: Ipv4Addr,
-        dst: Ipv4Addr,
-        ident: u16,
-    },
+    V4 { src: Ipv4Addr, dst: Ipv4Addr, ident: u16 },
     /// `IPv6` addresses and 32-bit fragment identification field.
-    V6 {
-        src: Ipv6Addr,
-        dst: Ipv6Addr,
-        ident: u32,
-    },
+    V6 { src: Ipv6Addr, dst: Ipv6Addr, ident: u32 },
 }
 
 /// Canonical lookup key identifying one fragmented `IPv4` or `IPv6` datagram.
@@ -47,33 +39,13 @@ pub struct FragKey {
 
 impl FragKey {
     /// Constructs a canonical `IPv4` fragment key.
-    pub const fn ipv4(
-        src: Ipv4Addr,
-        dst: Ipv4Addr,
-        ident: u16,
-        ip_proto: u8,
-        vlan_id: u16,
-    ) -> Self {
-        Self {
-            addrs: FragAddrs::V4 { src, dst, ident },
-            ip_proto,
-            vlan_id,
-        }
+    pub const fn ipv4(src: Ipv4Addr, dst: Ipv4Addr, ident: u16, ip_proto: u8, vlan_id: u16) -> Self {
+        Self { addrs: FragAddrs::V4 { src, dst, ident }, ip_proto, vlan_id }
     }
 
     /// Constructs a canonical `IPv6` fragment key preserving the full 32-bit identification.
-    pub const fn ipv6(
-        src: Ipv6Addr,
-        dst: Ipv6Addr,
-        ident: u32,
-        ip_proto: u8,
-        vlan_id: u16,
-    ) -> Self {
-        Self {
-            addrs: FragAddrs::V6 { src, dst, ident },
-            ip_proto,
-            vlan_id,
-        }
+    pub const fn ipv6(src: Ipv6Addr, dst: Ipv6Addr, ident: u32, ip_proto: u8, vlan_id: u16) -> Self {
+        Self { addrs: FragAddrs::V6 { src, dst, ident }, ip_proto, vlan_id }
     }
 
     /// Returns the IP version (`4` or `6`).
@@ -123,9 +95,7 @@ pub enum FragError {
 impl fmt::Display for FragError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let msg = match self {
-            Self::InvalidOffset => {
-                "IP fragment offset or non-terminal length is not 8-byte aligned"
-            }
+            Self::InvalidOffset => "IP fragment offset or non-terminal length is not 8-byte aligned",
             Self::TooLarge => "IP fragment exceeds maximum reassembled datagram size",
             Self::OverlapDetected => "conflicting IP fragment overlap or total length detected",
             Self::Malformed => "empty IP fragment payload",
@@ -211,12 +181,8 @@ impl IpFragReasm {
         );
 
         let bitmap_words = presence::words_for(max_datagram_bytes);
-        let total_buf_bytes = max_datagrams
-            .checked_mul(max_datagram_bytes)
-            .expect("fragment buffer slab overflow");
-        let total_bitmap_words = max_datagrams
-            .checked_mul(bitmap_words)
-            .expect("fragment bitmap slab overflow");
+        let total_buf_bytes = max_datagrams.checked_mul(max_datagram_bytes).expect("fragment buffer slab overflow");
+        let total_bitmap_words = max_datagrams.checked_mul(bitmap_words).expect("fragment bitmap slab overflow");
 
         Self {
             slots: vec![None; max_datagrams].into_boxed_slice(),
@@ -262,9 +228,7 @@ impl IpFragReasm {
         }
         let mut reaped = 0;
         for idx in 0..self.slots.len() {
-            let expired = self.slots[idx]
-                .as_ref()
-                .is_some_and(|slot| self.is_expired(slot, now_ms));
+            let expired = self.slots[idx].as_ref().is_some_and(|slot| self.is_expired(slot, now_ms));
             if expired {
                 self.free_slot(idx);
                 reaped += 1;
@@ -283,8 +247,7 @@ impl IpFragReasm {
             Err(err) => return FragStatus::Rejected(err),
         };
 
-        let (matched_idx, first_free_idx, key_timed_out) =
-            self.reap_and_locate(input.key, input.now_ms);
+        let (matched_idx, first_free_idx, key_timed_out) = self.reap_and_locate(input.key, input.now_ms);
         if key_timed_out {
             return FragStatus::Rejected(FragError::TimedOut);
         }
@@ -295,10 +258,7 @@ impl IpFragReasm {
                 return FragStatus::Rejected(FragError::OutBufTooSmall);
             }
             out[..input.payload.len()].copy_from_slice(input.payload);
-            return FragStatus::Complete {
-                key: input.key,
-                len: input.payload.len(),
-            };
+            return FragStatus::Complete { key: input.key, len: input.payload.len() };
         }
 
         let slot_idx = if let Some(idx) = matched_idx {
@@ -326,10 +286,7 @@ impl IpFragReasm {
             let base_byte = slot_idx * self.max_datagram_bytes;
             out[..total_len].copy_from_slice(&self.buffers[base_byte..base_byte + total_len]);
             self.free_slot(slot_idx);
-            return FragStatus::Complete {
-                key,
-                len: total_len,
-            };
+            return FragStatus::Complete { key, len: total_len };
         }
 
         FragStatus::Pending
@@ -346,20 +303,14 @@ impl IpFragReasm {
         }
 
         let offset = usize::from(input.frag_offset_bytes);
-        let end = offset
-            .checked_add(input.payload.len())
-            .ok_or(FragError::TooLarge)?;
+        let end = offset.checked_add(input.payload.len()).ok_or(FragError::TooLarge)?;
         if end > self.max_datagram_bytes || end > MAX_IP_DATAGRAM_BYTES {
             return Err(FragError::TooLarge);
         }
         Ok((offset, end))
     }
 
-    fn reap_and_locate(
-        &mut self,
-        key: FragKey,
-        now_ms: u64,
-    ) -> (Option<usize>, Option<usize>, bool) {
+    fn reap_and_locate(&mut self, key: FragKey, now_ms: u64) -> (Option<usize>, Option<usize>, bool) {
         let mut matched_idx = None;
         let mut first_free_idx = None;
         let mut key_timed_out = false;
@@ -386,11 +337,7 @@ impl IpFragReasm {
     }
 
     fn apply_fragment(
-        &mut self,
-        slot_idx: usize,
-        offset: usize,
-        end: usize,
-        input: &FragInput<'_>,
+        &mut self, slot_idx: usize, offset: usize, end: usize, input: &FragInput<'_>,
     ) -> Result<(), FragError> {
         let mut slot = self.slots[slot_idx].expect("apply_fragment called on active slot");
         if let Some(existing_total) = slot.total_len
@@ -439,13 +386,8 @@ impl IpFragReasm {
 
     fn alloc_slot(&mut self, idx: usize, key: FragKey, now_ms: u64) {
         debug_assert!(self.slots[idx].is_none());
-        self.slots[idx] = Some(ActiveFragSlot {
-            key,
-            created_ms: now_ms,
-            total_len: None,
-            present_bytes: 0,
-            max_end: 0,
-        });
+        self.slots[idx] =
+            Some(ActiveFragSlot { key, created_ms: now_ms, total_len: None, present_bytes: 0, max_end: 0 });
         self.active_count += 1;
     }
 

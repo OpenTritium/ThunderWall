@@ -6,12 +6,11 @@ mod pipeline;
 mod watermarks;
 
 pub use evict_batch::{
-    AllowEntry, EvictMapOps, EvictionError, EvictionReport, ScanBatch, fingerprint_from_allow,
-    run_eviction_scan, run_stage0_dataset_eviction_scan,
+    AllowEntry, EvictMapOps, EvictionError, EvictionReport, ScanBatch, fingerprint_from_allow, run_eviction_scan,
+    run_stage0_dataset_eviction_scan,
 };
 pub use pipeline::{
-    DecisionFlags, DeliveryReceipt, FlowDecision, FlowInvalidation, FlowOffload,
-    InspectionPipeline, InspectionSnapshot, NormalizationConfig, PacketOutcome, PacketVerdict,
-    PipelineConfig, PipelineReport,
+    DecisionFlags, DeliveryReceipt, FlowDecision, FlowInvalidation, FlowOffload, InspectionPipeline,
+    InspectionSnapshot, NormalizationConfig, PacketOutcome, PacketVerdict, PipelineConfig, PipelineReport,
 };
 pub use watermarks::{BackpressureMonitor, Occupancy};

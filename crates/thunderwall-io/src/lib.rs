@@ -15,14 +15,11 @@ mod pcap;
 pub mod poller;
 pub mod umem;
 
-pub use afxdp_abi::{
-    AfXdpConfig, AfXdpConfigError, RingDepth, ValidatedAfXdpConfig, XdpBindMode, XdpDesc,
-};
+pub use afxdp_abi::{AfXdpConfig, AfXdpConfigError, RingDepth, ValidatedAfXdpConfig, XdpBindMode, XdpDesc};
 pub use nfqueue_abi::{NetlinkEvent, NfqueueConfig, NfqueueConfigError, NfqueuePacket};
 pub use parse::{
-    EthHeader, IpFragInfo, Ipv6Fragment, L4Header, ParseError, ParsedFrame, ParsedIp, TunnelMeta,
-    find_ipv6_fragment, parse_eth_header, parse_frame, parse_ip_packet,
-    parse_ip_packet_with_l4_csum,
+    EthHeader, IpFragInfo, Ipv6Fragment, L4Header, ParseError, ParsedFrame, ParsedIp, TunnelMeta, find_ipv6_fragment,
+    parse_eth_header, parse_frame, parse_ip_packet, parse_ip_packet_with_l4_csum,
 };
 pub use pcap::{MAX_PACKET_LEN, PcapByteOrder, PcapIo, PcapTimestampUnit, PcapWriter, write_pcap};
 pub use poller::{AdaptivePoller, PollAction};
@@ -66,23 +63,13 @@ impl fmt::Display for IoError {
             Self::Truncated => f.write_str("truncated pcap stream"),
             Self::InvalidMagic(magic) => write!(f, "invalid pcap magic: 0x{magic:08x}"),
             Self::UnsupportedVersion { major, minor } => {
-                write!(
-                    f,
-                    "unsupported pcap version: {major}.{minor} (expected 2.4)"
-                )
+                write!(f, "unsupported pcap version: {major}.{minor} (expected 2.4)")
             }
             Self::UnsupportedLinkType(linktype) => {
-                write!(
-                    f,
-                    "unsupported pcap linktype: {linktype} (expected 1 for Ethernet)"
-                )
+                write!(f, "unsupported pcap linktype: {linktype} (expected 1 for Ethernet)")
             }
             Self::InvalidPacketLen(len) => {
-                write!(
-                    f,
-                    "invalid pcap packet length: {len} (max {})",
-                    pcap::MAX_PACKET_LEN
-                )
+                write!(f, "invalid pcap packet length: {len} (max {})", pcap::MAX_PACKET_LEN)
             }
         }
     }

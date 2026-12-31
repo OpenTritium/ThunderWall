@@ -10,9 +10,7 @@ pub fn proto_action_to_api(action: EnumValue<Action>) -> ApiAction {
         EnumValue::Known(Action::ACTION_ALLOW) => ApiAction::Allow,
         EnumValue::Known(Action::ACTION_DROP) => ApiAction::Drop,
         EnumValue::Known(Action::ACTION_SHADOW_LOG) => ApiAction::ShadowLog,
-        EnumValue::Known(Action::ACTION_UNSPECIFIED) | EnumValue::Unknown(_) => {
-            ApiAction::Unspecified
-        }
+        EnumValue::Known(Action::ACTION_UNSPECIFIED) | EnumValue::Unknown(_) => ApiAction::Unspecified,
     }
 }
 
@@ -28,12 +26,7 @@ pub struct DualBucket<B: Default + Copy> {
 impl<B: Default + Copy> DualBucket<B> {
     /// Creates an empty sliding window anchored at `(bucket, now_sec)`.
     pub fn new(bucket: u64, now_sec: u64) -> Self {
-        Self {
-            cur: B::default(),
-            prev: B::default(),
-            cur_bucket: bucket,
-            last_sec: now_sec,
-        }
+        Self { cur: B::default(), prev: B::default(), cur_bucket: bucket, last_sec: now_sec }
     }
 
     /// Advances the window to `(bucket, now_sec)`, returning `false` if `now_sec` regressed.

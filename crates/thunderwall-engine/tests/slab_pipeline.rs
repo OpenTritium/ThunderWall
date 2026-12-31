@@ -13,13 +13,7 @@ use thunderwall_io::{PcapIo, write_pcap};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
 fn build_eth_ipv4_tcp(
-    src_ip: Ipv4Addr,
-    dst_ip: Ipv4Addr,
-    src_port: u16,
-    dst_port: u16,
-    seq: u32,
-    flags: u8,
-    payload: &[u8],
+    src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16, seq: u32, flags: u8, payload: &[u8],
 ) -> Vec<u8> {
     let ip_len = 20 + 20 + payload.len();
     let mut frame = Vec::with_capacity(14 + ip_len);
@@ -122,10 +116,7 @@ fn rule(priority: u32, id: &str, cel: &str, action: RuleAction) -> RuleSpec {
     }
 }
 
-fn run_batch(
-    pipeline: &mut InspectionPipeline,
-    packets: &[(u64, Vec<u8>)],
-) -> thunderwall_engine::PipelineReport {
+fn run_batch(pipeline: &mut InspectionPipeline, packets: &[(u64, Vec<u8>)]) -> thunderwall_engine::PipelineReport {
     let mut pcap_bytes = Vec::new();
     let refs: Vec<(u64, &[u8])> = packets.iter().map(|(ts, b)| (*ts, b.as_slice())).collect();
     write_pcap(&mut pcap_bytes, &refs).expect("write pcap");
@@ -137,12 +128,7 @@ fn run_batch(
 fn flow_slab_flood_lru_eviction_releases_stage2_and_reasm_without_leaks() {
     let rules = vec![
         rule(10, "drop-truncated", "dpi.truncated", RuleAction::Drop),
-        rule(
-            20,
-            "drop-evil-sni",
-            "tls.sni.endsWith('.evil.com')",
-            RuleAction::Drop,
-        ),
+        rule(20, "drop-evil-sni", "tls.sni.endsWith('.evil.com')", RuleAction::Drop),
     ];
     let snapshot = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
     let config = PipelineConfig {
@@ -205,12 +191,7 @@ fn flow_slab_flood_lru_eviction_releases_stage2_and_reasm_without_leaks() {
     let tail_report = run_batch(&mut pipeline, &tail);
     assert_eq!(tail_report.flow_evictions, 0);
     assert_eq!(tail_report.decisions().len(), 4);
-    assert!(
-        tail_report
-            .decisions()
-            .iter()
-            .all(|d| d.action == RuleAction::Allow && !d.flags.dpi_truncated())
-    );
+    assert!(tail_report.decisions().iter().all(|d| d.action == RuleAction::Allow && !d.flags.dpi_truncated()));
     assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity);
     assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages);
 }
@@ -222,39 +203,15 @@ fn stage2_slab_exhaustion_fails_closed_with_truncated_drop() {
         rule(20, "inspect-tls", "tls.has_sni", RuleAction::Allow),
     ];
     let snapshot = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
-    let config = PipelineConfig {
-        flow_capacity: 8,
-        stage2_capacity: 1,
-        reasm_pages: 8,
-        ..PipelineConfig::default()
-    };
+    let config = PipelineConfig { flow_capacity: 8, stage2_capacity: 1, reasm_pages: 8, ..PipelineConfig::default() };
     let mut pipeline = InspectionPipeline::new(snapshot, &config);
 
     let ch = build_tls_client_hello("pending.example.com");
     let split = 24;
-    let pkt1 = build_eth_ipv4_tcp(
-        [10, 0, 1, 1].into(),
-        [1, 1, 1, 1].into(),
-        50_001,
-        443,
-        1,
-        0x10,
-        &ch[..split],
-    );
-    let pkt2 = build_eth_ipv4_tcp(
-        [10, 0, 1, 2].into(),
-        [1, 1, 1, 1].into(),
-        50_002,
-        443,
-        1,
-        0x10,
-        &ch[..split],
-    );
+    let pkt1 = build_eth_ipv4_tcp([10, 0, 1, 1].into(), [1, 1, 1, 1].into(), 50_001, 443, 1, 0x10, &ch[..split]);
+    let pkt2 = build_eth_ipv4_tcp([10, 0, 1, 2].into(), [1, 1, 1, 1].into(), 50_002, 443, 1, 0x10, &ch[..split]);
 
-    let report = run_batch(
-        &mut pipeline,
-        &[(1_000_000_000, pkt1), (1_000_001_000, pkt2)],
-    );
+    let report = run_batch(&mut pipeline, &[(1_000_000_000, pkt1), (1_000_001_000, pkt2)]);
     assert_eq!(report.pending_segments, 1);
     assert_eq!(report.reasm_pool_exhausted, 1);
     assert_eq!(report.decisions().len(), 1);
@@ -313,36 +270,18 @@ fn reasm_pool_exhaustion_fails_closed_and_frees_stage2() {
         max_pages_per_source: None,
         ..PipelineConfig::default()
     };
-    let mut pool_pipe = InspectionPipeline::new(
-        PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
-        &pool_cfg,
-    );
+    let mut pool_pipe =
+        InspectionPipeline::new(PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"), &pool_cfg);
     let pool_report = run_batch(
         &mut pool_pipe,
         &[
             (
                 1_000_000_000,
-                build_eth_ipv4_tcp(
-                    [10, 0, 2, 1].into(),
-                    [1, 1, 1, 1].into(),
-                    51_001,
-                    443,
-                    1,
-                    0x10,
-                    &ch[..split],
-                ),
+                build_eth_ipv4_tcp([10, 0, 2, 1].into(), [1, 1, 1, 1].into(), 51_001, 443, 1, 0x10, &ch[..split]),
             ),
             (
                 1_000_001_000,
-                build_eth_ipv4_tcp(
-                    [10, 0, 2, 2].into(),
-                    [1, 1, 1, 1].into(),
-                    51_002,
-                    443,
-                    1,
-                    0x10,
-                    &ch[..split],
-                ),
+                build_eth_ipv4_tcp([10, 0, 2, 2].into(), [1, 1, 1, 1].into(), 51_002, 443, 1, 0x10, &ch[..split]),
             ),
         ],
     );
@@ -370,36 +309,18 @@ fn reasm_source_quota_exhaustion_fails_closed_and_frees_stage2() {
         max_pages_per_source: Some(1),
         ..PipelineConfig::default()
     };
-    let mut quota_pipe = InspectionPipeline::new(
-        PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
-        &quota_cfg,
-    );
+    let mut quota_pipe =
+        InspectionPipeline::new(PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"), &quota_cfg);
     let quota_report = run_batch(
         &mut quota_pipe,
         &[
             (
                 1_000_000_000,
-                build_eth_ipv4_tcp(
-                    [10, 0, 3, 1].into(),
-                    [1, 1, 1, 1].into(),
-                    52_001,
-                    443,
-                    1,
-                    0x10,
-                    &ch[..split],
-                ),
+                build_eth_ipv4_tcp([10, 0, 3, 1].into(), [1, 1, 1, 1].into(), 52_001, 443, 1, 0x10, &ch[..split]),
             ),
             (
                 1_000_001_000,
-                build_eth_ipv4_tcp(
-                    [10, 0, 3, 1].into(),
-                    [1, 1, 1, 1].into(),
-                    52_002,
-                    443,
-                    1,
-                    0x10,
-                    &ch[..split],
-                ),
+                build_eth_ipv4_tcp([10, 0, 3, 1].into(), [1, 1, 1, 1].into(), 52_002, 443, 1, 0x10, &ch[..split]),
             ),
         ],
     );
@@ -407,40 +328,19 @@ fn reasm_source_quota_exhaustion_fails_closed_and_frees_stage2() {
     assert_eq!(quota_report.decisions().len(), 1);
     assert_eq!(quota_report.decisions()[0].action, RuleAction::Drop);
     assert!(quota_report.decisions()[0].flags.dpi_truncated());
-    assert_eq!(
-        quota_pipe.free_stage2_slots(),
-        quota_cfg.stage2_capacity - 1
-    );
+    assert_eq!(quota_pipe.free_stage2_slots(), quota_cfg.stage2_capacity - 1);
     assert_eq!(quota_pipe.free_reasm_pages(), 1);
 }
 
 #[test]
 fn decided_benign_tls_flow_releases_stage2_and_reasm_with_zero_leak() {
-    let rules = vec![rule(
-        10,
-        "drop-evil-sni",
-        "tls.sni.endsWith('.evil.com')",
-        RuleAction::Drop,
-    )];
+    let rules = vec![rule(10, "drop-evil-sni", "tls.sni.endsWith('.evil.com')", RuleAction::Drop)];
     let snapshot = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
-    let config = PipelineConfig {
-        flow_capacity: 8,
-        stage2_capacity: 4,
-        reasm_pages: 16,
-        ..PipelineConfig::default()
-    };
+    let config = PipelineConfig { flow_capacity: 8, stage2_capacity: 4, reasm_pages: 16, ..PipelineConfig::default() };
     let mut pipeline = InspectionPipeline::new(snapshot, &config);
 
     let ch = build_tls_client_hello("benign.example.com");
-    let pkt1 = build_eth_ipv4_tcp(
-        [10, 0, 4, 1].into(),
-        [93, 184, 216, 34].into(),
-        53_001,
-        443,
-        1,
-        0x18,
-        &ch,
-    );
+    let pkt1 = build_eth_ipv4_tcp([10, 0, 4, 1].into(), [93, 184, 216, 34].into(), 53_001, 443, 1, 0x18, &ch);
     let pkt2 = build_eth_ipv4_tcp(
         [10, 0, 4, 1].into(),
         [93, 184, 216, 34].into(),
@@ -451,10 +351,7 @@ fn decided_benign_tls_flow_releases_stage2_and_reasm_with_zero_leak() {
         b"application-data",
     );
 
-    let report = run_batch(
-        &mut pipeline,
-        &[(1_000_000_000, pkt1), (1_001_000_000, pkt2)],
-    );
+    let report = run_batch(&mut pipeline, &[(1_000_000_000, pkt1), (1_001_000_000, pkt2)]);
     assert_eq!(report.decisions().len(), 1);
     let d = &report.decisions()[0];
     assert_eq!(d.action, RuleAction::Allow);
@@ -533,27 +430,12 @@ fn reap_expired_flows_releases_stage2_reasm_pending_dns_and_bounds_steps() {
         let _ = pipeline.inspect_frame(&pkt, 10 + u32::from(i), &mut report);
     }
     // Insert 1 fresh half-open TCP flow at t=80 that must survive reaping at t=100 with ttl=30.
-    let fresh_pkt = build_eth_ipv4_tcp(
-        [10, 0, 5, 99].into(),
-        [1, 1, 1, 1].into(),
-        54_099,
-        443,
-        1,
-        0x10,
-        &ch[..split],
-    );
+    let fresh_pkt = build_eth_ipv4_tcp([10, 0, 5, 99].into(), [1, 1, 1, 1].into(), 54_099, 443, 1, 0x10, &ch[..split]);
     let _ = pipeline.inspect_frame(&fresh_pkt, 80, &mut report);
 
     // Record 1 DNS query at t=10 (pending_dns expires at t=20).
-    let dns_query =
-        b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
-    let dns_frame = build_eth_ipv4_udp(
-        [10, 0, 5, 1].into(),
-        [8, 8, 8, 8].into(),
-        55_001,
-        53,
-        dns_query,
-    );
+    let dns_query = b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+    let dns_frame = build_eth_ipv4_udp([10, 0, 5, 1].into(), [8, 8, 8, 8].into(), 55_001, 53, dns_query);
     let _ = pipeline.inspect_frame(&dns_frame, 10, &mut report);
 
     assert_eq!(pipeline.active_flows(), 6);
@@ -595,15 +477,7 @@ fn stage2_independent_timeout_reaps_stalled_tcp_and_fails_closed() {
     let split = 20;
     let mut report = thunderwall_engine::PipelineReport::recording();
 
-    let seg1 = build_eth_ipv4_tcp(
-        [10, 0, 9, 1].into(),
-        [1, 1, 1, 1].into(),
-        56_001,
-        443,
-        1,
-        0x10,
-        &ch[..split],
-    );
+    let seg1 = build_eth_ipv4_tcp([10, 0, 9, 1].into(), [1, 1, 1, 1].into(), 56_001, 443, 1, 0x10, &ch[..split]);
     let seg2 = build_eth_ipv4_tcp(
         [10, 0, 9, 1].into(),
         [1, 1, 1, 1].into(),
@@ -636,28 +510,15 @@ fn stage2_independent_timeout_reaps_stalled_tcp_and_fails_closed() {
     assert_eq!(report.decisions(), []);
 
     // Disabled timeout (0) never reaps even long-stalled Stage2 slots.
-    let disabled_cfg = PipelineConfig {
-        stage2_reasm_timeout_sec: 0,
-        ..config.clone()
-    };
-    let mut disabled = InspectionPipeline::new(
-        PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"),
-        &disabled_cfg,
-    );
+    let disabled_cfg = PipelineConfig { stage2_reasm_timeout_sec: 0, ..config.clone() };
+    let mut disabled =
+        InspectionPipeline::new(PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile"), &disabled_cfg);
     let _ = disabled.inspect_frame(&seg1, 10, &mut report);
     assert_eq!(disabled.reap_stale_stage2(1_000, 8), 0);
     assert_eq!(disabled.active_stage2_slots(), 1);
 
     // Already-decided flow is unaffected by Stage2 timeout reaping.
-    let full = build_eth_ipv4_tcp(
-        [10, 0, 9, 2].into(),
-        [1, 1, 1, 1].into(),
-        56_002,
-        443,
-        1,
-        0x18,
-        &ch,
-    );
+    let full = build_eth_ipv4_tcp([10, 0, 9, 2].into(), [1, 1, 1, 1].into(), 56_002, 443, 1, 0x18, &ch);
     let o_full = pipeline.inspect_frame(&full, 20, &mut report);
     assert_eq!(o_full.verdict(), thunderwall_engine::PacketVerdict::Forward);
     assert_eq!(pipeline.active_stage2_slots(), 0);
@@ -686,15 +547,7 @@ fn reassembly_quota_distinguishes_binary_ip_octets_and_still_limits_one_host() {
     );
     let hello = build_tls_client_hello("quota.example.com");
     let partial = |octet, port| {
-        build_eth_ipv4_tcp(
-            [10, 0, 0, octet].into(),
-            [192, 0, 2, 1].into(),
-            port,
-            443,
-            1,
-            0x10,
-            &hello[..24],
-        )
+        build_eth_ipv4_tcp([10, 0, 0, octet].into(), [192, 0, 2, 1].into(), port, 443, 1, 0x10, &hello[..24])
     };
     let report = run_batch(
         &mut p,
@@ -714,30 +567,14 @@ fn reassembly_quota_distinguishes_binary_ip_octets_and_still_limits_one_host() {
 #[test]
 fn cached_decisions_do_not_hold_overload_after_reassembly_drains() {
     use thunderwall_engine::{BackpressureMonitor, PipelineReport};
-    let config = PipelineConfig {
-        flow_capacity: 8,
-        stage2_capacity: 4,
-        reasm_pages: 8,
-        ..PipelineConfig::default()
-    };
-    let policy = PolicyCompiler::compile(
-        &[rule(10, "inspect", "tls.has_sni", RuleAction::Drop)],
-        RuleAction::Allow,
-    )
-    .unwrap();
+    let config = PipelineConfig { flow_capacity: 8, stage2_capacity: 4, reasm_pages: 8, ..PipelineConfig::default() };
+    let policy =
+        PolicyCompiler::compile(&[rule(10, "inspect", "tls.has_sni", RuleAction::Drop)], RuleAction::Allow).unwrap();
     let mut p = InspectionPipeline::new(policy, &config);
     let mut report = PipelineReport::default();
     let hello = build_tls_client_hello("cached.example");
     let frame = |port, payload: &[u8], seq| {
-        build_eth_ipv4_tcp(
-            [10, 0, 0, 1].into(),
-            [192, 0, 2, 1].into(),
-            port,
-            443,
-            seq,
-            0x10,
-            payload,
-        )
+        build_eth_ipv4_tcp([10, 0, 0, 1].into(), [192, 0, 2, 1].into(), port, 443, seq, 0x10, payload)
     };
     let mut pressure = BackpressureMonitor::new();
     for port in 52_001..=52_008 {
@@ -761,11 +598,8 @@ fn cached_decisions_do_not_hold_overload_after_reassembly_drains() {
 #[test]
 fn page_pressure_triggers_independently_and_releases_on_expiry() {
     use thunderwall_engine::{BackpressureMonitor, PipelineReport};
-    let policy = PolicyCompiler::compile(
-        &[rule(10, "inspect", "tls.has_sni", RuleAction::Drop)],
-        RuleAction::Allow,
-    )
-    .unwrap();
+    let policy =
+        PolicyCompiler::compile(&[rule(10, "inspect", "tls.has_sni", RuleAction::Drop)], RuleAction::Allow).unwrap();
     let mut p = InspectionPipeline::new(
         policy,
         &PipelineConfig {
@@ -777,15 +611,7 @@ fn page_pressure_triggers_independently_and_releases_on_expiry() {
         },
     );
     let hello = build_tls_client_hello("pending.example");
-    let frame = build_eth_ipv4_tcp(
-        [10, 0, 0, 1].into(),
-        [192, 0, 2, 1].into(),
-        52001,
-        443,
-        1,
-        0x10,
-        &hello[..24],
-    );
+    let frame = build_eth_ipv4_tcp([10, 0, 0, 1].into(), [192, 0, 2, 1].into(), 52001, 443, 1, 0x10, &hello[..24]);
     let _ = p.inspect_frame(&frame, 1, &mut PipelineReport::default());
     let mut pressure = BackpressureMonitor::new();
     assert_eq!(p.active_stage2_slots(), 1);

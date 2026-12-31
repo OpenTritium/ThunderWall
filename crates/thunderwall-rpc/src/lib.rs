@@ -27,23 +27,17 @@ mod types;
 #[cfg(all(test, feature = "server"))]
 mod tests;
 
-#[allow(
-    clippy::all,
-    clippy::pedantic,
-    missing_debug_implementations,
-    unreachable_pub,
-    unused_qualifications
-)]
+#[allow(clippy::all, clippy::pedantic, missing_debug_implementations, unreachable_pub, unused_qualifications)]
 pub mod proto {
     connectrpc::include_generated!();
 }
 
 pub use proto::thunderwall::engine::v1::{
     Action, ApplyReceipt, DataSetDelta, DataSetEntry, DataSetKind, EngineStatus, FirewallControl,
-    FirewallControlClient, FirewallControlExt, FirewallTelemetry, FirewallTelemetryClient,
-    FirewallTelemetryExt, FlowEvent, FlowEventBatch, FlowInterimUpdate, FlowKey,
-    FlowOverrideRequest, FlowStatsStatus, FlowSummary, FlowVerdict, OverrideReceipt, PatchReceipt,
-    PortRange, Rule, RuleMode, RuleSetSnapshot, StatusRequest, TelemetrySubscribe, WorkerStatus,
+    FirewallControlClient, FirewallControlExt, FirewallTelemetry, FirewallTelemetryClient, FirewallTelemetryExt,
+    FlowEvent, FlowEventBatch, FlowInterimUpdate, FlowKey, FlowOverrideRequest, FlowStatsStatus, FlowSummary,
+    FlowVerdict, OverrideReceipt, PatchReceipt, PortRange, Rule, RuleMode, RuleSetSnapshot, StatusRequest,
+    TelemetrySubscribe, WorkerStatus,
 };
 
 #[cfg(feature = "server")]
@@ -56,6 +50,5 @@ pub use state::{EngineState, RuntimeStatus};
 pub use transport::{build_router, build_router_for_service, serve_uds};
 #[cfg(feature = "server")]
 pub use types::{
-    ApplyHookResult, BindMode, BindValidationError, ControlPlaneHook, HookError, HookErrorCode,
-    PatchHookResult,
+    ApplyHookResult, BindMode, BindValidationError, ControlPlaneHook, HookError, HookErrorCode, PatchHookResult,
 };

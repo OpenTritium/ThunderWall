@@ -5,9 +5,7 @@ pub mod support;
 
 use support::{client_hello_record, tcp_frame};
 use thunderwall_common::{CanonicalFlowKey, PortRange, TcpFlags};
-use thunderwall_engine::{
-    FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport,
-};
+use thunderwall_engine::{FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
 use support::{CLIENT, SERVER};
@@ -30,12 +28,7 @@ fn tls_rule(priority: u32, id: &str, cel: &str, action: RuleAction) -> RuleSpec 
 
 fn policy_v1() -> thunderwall_policy::PolicySnapshot {
     PolicyCompiler::compile(
-        &[tls_rule(
-            10,
-            "deny-blocked-v1",
-            "tls.sni == 'blocked.example'",
-            RuleAction::Drop,
-        )],
+        &[tls_rule(10, "deny-blocked-v1", "tls.sni == 'blocked.example'", RuleAction::Drop)],
         RuleAction::Allow,
     )
     .expect("policy v1 compiles")
@@ -44,24 +37,9 @@ fn policy_v1() -> thunderwall_policy::PolicySnapshot {
 fn policy_v2() -> thunderwall_policy::PolicySnapshot {
     PolicyCompiler::compile(
         &[
-            tls_rule(
-                5,
-                "allow-ok-v2",
-                "tls.sni == 'ok.example'",
-                RuleAction::Allow,
-            ),
-            tls_rule(
-                10,
-                "deny-allowed-v2",
-                "tls.sni == 'allowed.example'",
-                RuleAction::Drop,
-            ),
-            tls_rule(
-                20,
-                "deny-blocked-v2",
-                "tls.sni == 'blocked.example'",
-                RuleAction::Drop,
-            ),
+            tls_rule(5, "allow-ok-v2", "tls.sni == 'ok.example'", RuleAction::Allow),
+            tls_rule(10, "deny-allowed-v2", "tls.sni == 'allowed.example'", RuleAction::Drop),
+            tls_rule(20, "deny-blocked-v2", "tls.sni == 'blocked.example'", RuleAction::Drop),
         ],
         RuleAction::Allow,
     )
@@ -69,7 +47,6 @@ fn policy_v2() -> thunderwall_policy::PolicySnapshot {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot() {
     let config = PipelineConfig::default();
     let initial_stage2 = config.stage2_capacity;
@@ -82,16 +59,7 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
     let hello_allowed = client_hello_record("allowed.example");
     let expected_ack_1 = 1u32.wrapping_add(hello_allowed.len() as u32);
     let out1 = pipeline.inspect_frame(
-        &tcp_frame(
-            CLIENT,
-            SERVER,
-            52001,
-            443,
-            1,
-            0,
-            TcpFlags::PSH.with(TcpFlags::ACK),
-            &hello_allowed,
-        ),
+        &tcp_frame(CLIENT, SERVER, 52001, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello_allowed),
         10,
         &mut rep,
     );
@@ -104,24 +72,12 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
 
     // Swap in stricter Policy v2 that denies allowed.example.
     let old = pipeline.snapshot().policy.clone();
-    assert!(std::ptr::eq(
-        old.index(),
-        pipeline.snapshot().policy.index()
-    ));
-    pipeline.install_snapshot(
-        pipeline.snapshot().with_policy(policy_v2()),
-        FlowInvalidation::PendingAllows,
-    );
+    assert!(std::ptr::eq(old.index(), pipeline.snapshot().policy.index()));
+    pipeline.install_snapshot(pipeline.snapshot().with_policy(policy_v2()), FlowInvalidation::PendingAllows);
     assert_eq!(old.rule_count(), 1);
     assert_eq!(pipeline.snapshot().policy.rule_count(), 3);
-    assert_eq!(
-        pipeline.snapshot().policy.rules()[0].action,
-        RuleAction::Allow
-    );
-    assert_eq!(
-        pipeline.snapshot().policy.rules()[1].action,
-        RuleAction::Drop
-    );
+    assert_eq!(pipeline.snapshot().policy.rules()[0].action, RuleAction::Allow);
+    assert_eq!(pipeline.snapshot().policy.rules()[1].action, RuleAction::Drop);
 
     let post_swap = *pipeline.flow_entry(&flow1_key).expect("flow 1 remains");
     assert!(!pipeline.is_flow_allow_pending(&flow1_key));
@@ -133,44 +89,21 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
 
     // Peer reverse empty ACK on Flow 1 must NOT promote the stale v1 ALLOW to FlowOffload::Allow.
     let ack_out = pipeline.inspect_frame(
-        &tcp_frame(
-            SERVER,
-            CLIENT,
-            443,
-            52001,
-            100,
-            expected_ack_1,
-            TcpFlags::ACK,
-            b"",
-        ),
+        &tcp_frame(SERVER, CLIENT, 443, 52001, 100, expected_ack_1, TcpFlags::ACK, b""),
         11,
         &mut rep,
     );
     assert_eq!(ack_out.verdict(), PacketVerdict::Forward);
-    assert!(
-        ack_out.offload().is_none(),
-        "stale pre-ACK allow must never offload after install_snapshot"
-    );
+    assert!(ack_out.offload().is_none(), "stale pre-ACK allow must never offload after install_snapshot");
 
     // Subsequent forward packet on Flow 1 is re-evaluated against v2 and dropped immediately.
     let reeval_out = pipeline.inspect_frame(
-        &tcp_frame(
-            CLIENT,
-            SERVER,
-            52001,
-            443,
-            1,
-            0,
-            TcpFlags::PSH.with(TcpFlags::ACK),
-            &hello_allowed,
-        ),
+        &tcp_frame(CLIENT, SERVER, 52001, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello_allowed),
         12,
         &mut rep,
     );
     assert_eq!(reeval_out.verdict(), PacketVerdict::Drop);
-    let drop1 = reeval_out
-        .offload()
-        .expect("flow 1 must offload DROP under v2");
+    let drop1 = reeval_out.offload().expect("flow 1 must offload DROP under v2");
     assert_eq!(drop1.decision().flow_key, flow1_key);
     assert_eq!(drop1.decision().action, RuleAction::Drop);
     assert_eq!(drop1.decision().matched_rule_index, Some(1));
@@ -179,16 +112,7 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
     let flow2_key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, 52002, 443, 6, 0).0;
     let hello_blocked = client_hello_record("blocked.example");
     let out2 = pipeline.inspect_frame(
-        &tcp_frame(
-            CLIENT,
-            SERVER,
-            52002,
-            443,
-            1,
-            0,
-            TcpFlags::PSH.with(TcpFlags::ACK),
-            &hello_blocked,
-        ),
+        &tcp_frame(CLIENT, SERVER, 52002, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello_blocked),
         13,
         &mut rep,
     );
@@ -203,16 +127,7 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
     let hello_ok = client_hello_record("ok.example");
     let expected_ack_3 = 1u32.wrapping_add(hello_ok.len() as u32);
     let out3 = pipeline.inspect_frame(
-        &tcp_frame(
-            CLIENT,
-            SERVER,
-            52003,
-            443,
-            1,
-            0,
-            TcpFlags::PSH.with(TcpFlags::ACK),
-            &hello_ok,
-        ),
+        &tcp_frame(CLIENT, SERVER, 52003, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello_ok),
         14,
         &mut rep,
     );
@@ -220,23 +135,12 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
     assert!(out3.offload().is_none());
 
     let ack3 = pipeline.inspect_frame(
-        &tcp_frame(
-            SERVER,
-            CLIENT,
-            443,
-            52003,
-            200,
-            expected_ack_3,
-            TcpFlags::ACK,
-            b"",
-        ),
+        &tcp_frame(SERVER, CLIENT, 443, 52003, 200, expected_ack_3, TcpFlags::ACK, b""),
         15,
         &mut rep,
     );
     assert_eq!(ack3.verdict(), PacketVerdict::Forward);
-    let allow3 = ack3
-        .offload()
-        .expect("flow 3 must offload ALLOW after peer ACK");
+    let allow3 = ack3.offload().expect("flow 3 must offload ALLOW after peer ACK");
     assert_eq!(allow3.decision().flow_key, flow3_key);
     assert_eq!(allow3.decision().action, RuleAction::Allow);
     assert_eq!(allow3.decision().matched_rule_index, Some(0));
@@ -244,7 +148,6 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn install_snapshot_with_no_pending_allows_preserves_existing_flows() {
     let config = PipelineConfig::default();
     let initial_stage2 = config.stage2_capacity;
@@ -256,74 +159,32 @@ fn install_snapshot_with_no_pending_allows_preserves_existing_flows() {
     let hello_allowed = client_hello_record("allowed.example");
     let expected_ack_a = 1u32.wrapping_add(hello_allowed.len() as u32);
     let _ = pipeline.inspect_frame(
-        &tcp_frame(
-            CLIENT,
-            SERVER,
-            53001,
-            443,
-            1,
-            0,
-            TcpFlags::PSH.with(TcpFlags::ACK),
-            &hello_allowed,
-        ),
+        &tcp_frame(CLIENT, SERVER, 53001, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello_allowed),
         10,
         &mut rep,
     );
     let confirm_a = pipeline.inspect_frame(
-        &tcp_frame(
-            SERVER,
-            CLIENT,
-            443,
-            53001,
-            100,
-            expected_ack_a,
-            TcpFlags::ACK,
-            b"",
-        ),
+        &tcp_frame(SERVER, CLIENT, 443, 53001, 100, expected_ack_a, TcpFlags::ACK, b""),
         10,
         &mut rep,
     );
-    assert_eq!(
-        confirm_a.offload().map(|o| o.decision().action),
-        Some(RuleAction::Allow)
-    );
+    assert_eq!(confirm_a.offload().map(|o| o.decision().action), Some(RuleAction::Allow));
 
     // Flow B: decided DROP flow.
     let drop_flow_key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, 53002, 443, 6, 0).0;
     let hello_blocked = client_hello_record("blocked.example");
     let out_b = pipeline.inspect_frame(
-        &tcp_frame(
-            CLIENT,
-            SERVER,
-            53002,
-            443,
-            1,
-            0,
-            TcpFlags::PSH.with(TcpFlags::ACK),
-            &hello_blocked,
-        ),
+        &tcp_frame(CLIENT, SERVER, 53002, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello_blocked),
         10,
         &mut rep,
     );
-    assert_eq!(
-        out_b.offload().map(|o| o.decision().action),
-        Some(RuleAction::Drop)
-    );
+    assert_eq!(out_b.offload().map(|o| o.decision().action), Some(RuleAction::Drop));
 
     // Flow C: undecided partial ClientHello holding one Stage2Slab slot.
     let partial_flow_key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, 53003, 443, 6, 0).0;
     let split = hello_allowed.len() / 2;
     let out_c1 = pipeline.inspect_frame(
-        &tcp_frame(
-            CLIENT,
-            SERVER,
-            53003,
-            443,
-            1,
-            0,
-            TcpFlags::PSH.with(TcpFlags::ACK),
-            &hello_allowed[..split],
-        ),
+        &tcp_frame(CLIENT, SERVER, 53003, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello_allowed[..split]),
         10,
         &mut rep,
     );
@@ -331,29 +192,19 @@ fn install_snapshot_with_no_pending_allows_preserves_existing_flows() {
     assert!(out_c1.offload().is_none());
     assert_eq!(pipeline.free_stage2_slots(), initial_stage2 - 1);
 
-    let allow_before = *pipeline
-        .flow_entry(&allow_flow_key)
-        .expect("flow A present");
+    let allow_before = *pipeline.flow_entry(&allow_flow_key).expect("flow A present");
     let drop_before = *pipeline.flow_entry(&drop_flow_key).expect("flow B present");
-    let partial_before = *pipeline
-        .flow_entry(&partial_flow_key)
-        .expect("flow C present");
+    let partial_before = *pipeline.flow_entry(&partial_flow_key).expect("flow C present");
     let active_before = pipeline.active_flows();
 
     // Swapping policy with empty pending_allows leaves all existing flow entries untouched.
-    pipeline.install_snapshot(
-        pipeline.snapshot().with_policy(policy_v2()),
-        FlowInvalidation::PendingAllows,
-    );
+    pipeline.install_snapshot(pipeline.snapshot().with_policy(policy_v2()), FlowInvalidation::PendingAllows);
     assert_eq!(pipeline.snapshot().policy.rule_count(), 3);
     assert_eq!(pipeline.active_flows(), active_before);
     assert_eq!(pipeline.free_stage2_slots(), initial_stage2 - 1);
     assert_eq!(pipeline.flow_entry(&allow_flow_key), Some(&allow_before));
     assert_eq!(pipeline.flow_entry(&drop_flow_key), Some(&drop_before));
-    assert_eq!(
-        pipeline.flow_entry(&partial_flow_key),
-        Some(&partial_before)
-    );
+    assert_eq!(pipeline.flow_entry(&partial_flow_key), Some(&partial_before));
 
     // Completing Flow C evaluates the reassembled ClientHello against Policy v2 and drops it.
     let out_c2 = pipeline.inspect_frame(
@@ -379,7 +230,6 @@ fn install_snapshot_with_no_pending_allows_preserves_existing_flows() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn install_snapshot_invalidates_multiple_pending_allows() {
     let mut pipeline = InspectionPipeline::new(policy_v1(), &PipelineConfig::default());
     let mut rep = PipelineReport::default();
@@ -394,16 +244,7 @@ fn install_snapshot_invalidates_multiple_pending_allows() {
     assert!(
         pipeline
             .inspect_frame(
-                &tcp_frame(
-                    CLIENT,
-                    SERVER,
-                    54001,
-                    443,
-                    1,
-                    0,
-                    TcpFlags::PSH.with(TcpFlags::ACK),
-                    &hello_allowed,
-                ),
+                &tcp_frame(CLIENT, SERVER, 54001, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello_allowed,),
                 10,
                 &mut rep,
             )
@@ -413,16 +254,7 @@ fn install_snapshot_invalidates_multiple_pending_allows() {
     assert!(
         pipeline
             .inspect_frame(
-                &tcp_frame(
-                    CLIENT,
-                    SERVER,
-                    54002,
-                    443,
-                    1,
-                    0,
-                    TcpFlags::PSH.with(TcpFlags::ACK),
-                    &hello_ok
-                ),
+                &tcp_frame(CLIENT, SERVER, 54002, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello_ok),
                 10,
                 &mut rep,
             )
@@ -430,54 +262,25 @@ fn install_snapshot_invalidates_multiple_pending_allows() {
             .is_none()
     );
 
-    pipeline.install_snapshot(
-        pipeline.snapshot().with_policy(policy_v2()),
-        FlowInvalidation::PendingAllows,
-    );
+    pipeline.install_snapshot(pipeline.snapshot().with_policy(policy_v2()), FlowInvalidation::PendingAllows);
 
     // Both stale pending allows are rejected on reverse ACK.
     assert!(
         pipeline
-            .inspect_frame(
-                &tcp_frame(
-                    SERVER,
-                    CLIENT,
-                    443,
-                    54001,
-                    100,
-                    ack_deny,
-                    TcpFlags::ACK,
-                    b""
-                ),
-                11,
-                &mut rep,
-            )
+            .inspect_frame(&tcp_frame(SERVER, CLIENT, 443, 54001, 100, ack_deny, TcpFlags::ACK, b""), 11, &mut rep,)
             .offload()
             .is_none()
     );
     assert!(
         pipeline
-            .inspect_frame(
-                &tcp_frame(SERVER, CLIENT, 443, 54002, 100, ack_ok, TcpFlags::ACK, b""),
-                11,
-                &mut rep,
-            )
+            .inspect_frame(&tcp_frame(SERVER, CLIENT, 443, 54002, 100, ack_ok, TcpFlags::ACK, b""), 11, &mut rep,)
             .offload()
             .is_none()
     );
 
     // Re-sending ClientHello on both flows evaluates under v2 (deny rule 1 vs allow rule 0).
     let out_deny = pipeline.inspect_frame(
-        &tcp_frame(
-            CLIENT,
-            SERVER,
-            54001,
-            443,
-            1,
-            0,
-            TcpFlags::PSH.with(TcpFlags::ACK),
-            &hello_allowed,
-        ),
+        &tcp_frame(CLIENT, SERVER, 54001, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello_allowed),
         12,
         &mut rep,
     );
@@ -487,27 +290,14 @@ fn install_snapshot_invalidates_multiple_pending_allows() {
     assert_eq!(off_deny.decision().action, RuleAction::Drop);
 
     let out_ok = pipeline.inspect_frame(
-        &tcp_frame(
-            CLIENT,
-            SERVER,
-            54002,
-            443,
-            1,
-            0,
-            TcpFlags::PSH.with(TcpFlags::ACK),
-            &hello_ok,
-        ),
+        &tcp_frame(CLIENT, SERVER, 54002, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello_ok),
         12,
         &mut rep,
     );
     assert_eq!(out_ok.verdict(), PacketVerdict::Forward);
     assert!(out_ok.offload().is_none());
     let off_ok = pipeline
-        .inspect_frame(
-            &tcp_frame(SERVER, CLIENT, 443, 54002, 100, ack_ok, TcpFlags::ACK, b""),
-            12,
-            &mut rep,
-        )
+        .inspect_frame(&tcp_frame(SERVER, CLIENT, 443, 54002, 100, ack_ok, TcpFlags::ACK, b""), 12, &mut rep)
         .offload()
         .copied()
         .expect("ok flow promotes under v2 after re-evaluation");
@@ -522,26 +312,8 @@ fn dataset_refresh_cancels_pending_tcp_and_generation_rollover_clears_confirmed_
         let mut pipeline = InspectionPipeline::new(policy_v1(), &PipelineConfig::default());
         let mut report = PipelineReport::default();
         let hello = client_hello_record("allowed.example");
-        let client = tcp_frame(
-            CLIENT,
-            SERVER,
-            54001,
-            443,
-            1,
-            0,
-            TcpFlags::PSH.with(TcpFlags::ACK),
-            &hello,
-        );
-        let peer = tcp_frame(
-            SERVER,
-            CLIENT,
-            443,
-            54001,
-            100,
-            1 + hello.len() as u32,
-            TcpFlags::ACK,
-            b"",
-        );
+        let client = tcp_frame(CLIENT, SERVER, 54001, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello);
+        let peer = tcp_frame(SERVER, CLIENT, 443, 54001, 100, 1 + hello.len() as u32, TcpFlags::ACK, b"");
         let first = pipeline.inspect_frame(&client, 10, &mut report);
         assert_eq!(first.verdict(), PacketVerdict::Forward);
         assert!(first.offload().is_none());
@@ -560,23 +332,11 @@ fn dataset_refresh_cancels_pending_tcp_and_generation_rollover_clears_confirmed_
                 false,
             )
             .unwrap();
-        let invalidate = if confirmed {
-            FlowInvalidation::AllAllows
-        } else {
-            FlowInvalidation::PendingAllows
-        };
+        let invalidate = if confirmed { FlowInvalidation::AllAllows } else { FlowInvalidation::PendingAllows };
         pipeline.install_snapshot(next, invalidate);
         assert!(!old.datasets.has_entries("domain_deny"));
-        assert!(std::ptr::eq(
-            old.policy.index(),
-            pipeline.snapshot().policy.index()
-        ));
-        assert!(
-            pipeline
-                .inspect_frame(&peer, 12, &mut report)
-                .offload()
-                .is_none()
-        );
+        assert!(std::ptr::eq(old.policy.index(), pipeline.snapshot().policy.index()));
+        assert!(pipeline.inspect_frame(&peer, 12, &mut report).offload().is_none());
         let reply = tcp_frame(
             SERVER,
             CLIENT,
@@ -587,44 +347,21 @@ fn dataset_refresh_cancels_pending_tcp_and_generation_rollover_clears_confirmed_
             TcpFlags::PSH.with(TcpFlags::ACK),
             b"response",
         );
-        assert!(
-            pipeline
-                .inspect_frame(&reply, 12, &mut report)
-                .offload()
-                .is_none()
-        );
+        assert!(pipeline.inspect_frame(&reply, 12, &mut report).offload().is_none());
         let retry = pipeline.inspect_frame(&client, 13, &mut report);
-        assert_eq!(
-            retry.verdict(),
-            PacketVerdict::Drop,
-            "confirmed={confirmed}"
-        );
+        assert_eq!(retry.verdict(), PacketVerdict::Drop, "confirmed={confirmed}");
         assert_eq!(retry.offload().unwrap().decision().action, RuleAction::Drop);
     }
 }
 
 #[test]
 fn pending_index_handles_multiple_words_eviction_reset_and_repeated_publication() {
-    let mut p = InspectionPipeline::new(
-        policy_v1(),
-        &PipelineConfig {
-            flow_capacity: 130,
-            ..PipelineConfig::default()
-        },
-    );
+    let mut p =
+        InspectionPipeline::new(policy_v1(), &PipelineConfig { flow_capacity: 130, ..PipelineConfig::default() });
     let mut report = PipelineReport::default();
     let hello = client_hello_record("allowed.example");
     for port in 50000..50140 {
-        let client = tcp_frame(
-            CLIENT,
-            SERVER,
-            port,
-            443,
-            1,
-            0,
-            TcpFlags::PSH.with(TcpFlags::ACK),
-            &hello,
-        );
+        let client = tcp_frame(CLIENT, SERVER, port, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello);
         let _ = p.inspect_frame(&client, 1, &mut report);
     }
     assert_eq!(p.pending_allow_count(), 130);
@@ -635,30 +372,11 @@ fn pending_index_handles_multiple_words_eviction_reset_and_repeated_publication(
         assert!(!p.reset_flow(&key));
     }
     assert_eq!(p.pending_allow_count(), 126);
-    let peer = tcp_frame(
-        SERVER,
-        CLIENT,
-        443,
-        50129,
-        100,
-        1 + hello.len() as u32,
-        TcpFlags::ACK,
-        b"",
-    );
-    assert_eq!(
-        p.inspect_frame(&peer, 2, &mut report)
-            .offload()
-            .unwrap()
-            .decision()
-            .action,
-        RuleAction::Allow
-    );
+    let peer = tcp_frame(SERVER, CLIENT, 443, 50129, 100, 1 + hello.len() as u32, TcpFlags::ACK, b"");
+    assert_eq!(p.inspect_frame(&peer, 2, &mut report).offload().unwrap().decision().action, RuleAction::Allow);
     assert_eq!(p.pending_allow_count(), 125);
     for policy in [policy_v2(), policy_v1()] {
-        p.install_snapshot(
-            p.snapshot().with_policy(policy),
-            FlowInvalidation::PendingAllows,
-        );
+        p.install_snapshot(p.snapshot().with_policy(policy), FlowInvalidation::PendingAllows);
         assert_eq!(p.pending_allow_count(), 0);
         for port in 50000..50140 {
             let key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, port, 443, 6, 0).0;
@@ -673,26 +391,8 @@ fn aborted_grants_require_a_new_client_decision_and_a_new_confirmation() {
         let mut pipeline = InspectionPipeline::new(policy_v1(), &PipelineConfig::default());
         let mut report = PipelineReport::default();
         let hello = client_hello_record("allowed.example");
-        let client = tcp_frame(
-            CLIENT,
-            SERVER,
-            54001,
-            443,
-            1,
-            0,
-            TcpFlags::PSH.with(TcpFlags::ACK),
-            &hello,
-        );
-        let peer = tcp_frame(
-            SERVER,
-            CLIENT,
-            443,
-            54001,
-            100,
-            1 + hello.len() as u32,
-            TcpFlags::ACK,
-            b"",
-        );
+        let client = tcp_frame(CLIENT, SERVER, 54001, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello);
+        let peer = tcp_frame(SERVER, CLIENT, 443, 54001, 100, 1 + hello.len() as u32, TcpFlags::ACK, b"");
         let first = pipeline.inspect_frame(&client, 10, &mut report);
         assert_eq!(pipeline.pending_allow_count(), 1);
         let aborted = if confirmed {
@@ -704,22 +404,12 @@ fn aborted_grants_require_a_new_client_decision_and_a_new_confirmation() {
         };
         pipeline.abort_delivery(&aborted);
         assert_eq!(pipeline.pending_allow_count(), 0);
-        assert!(
-            pipeline
-                .inspect_frame(&peer, 12, &mut report)
-                .offload()
-                .is_none()
-        );
+        assert!(pipeline.inspect_frame(&peer, 12, &mut report).offload().is_none());
         let retry = pipeline.inspect_frame(&client, 13, &mut report);
         assert_eq!(retry.decision().unwrap().action, RuleAction::Allow);
         assert_eq!(pipeline.pending_allow_count(), 1);
         assert_eq!(
-            pipeline
-                .inspect_frame(&peer, 14, &mut report)
-                .offload()
-                .unwrap()
-                .decision()
-                .action,
+            pipeline.inspect_frame(&peer, 14, &mut report).offload().unwrap().decision().action,
             RuleAction::Allow
         );
     }
@@ -732,37 +422,12 @@ fn delivery_is_bound_to_the_exact_pipeline_flow_instance_and_snapshot() {
     let mut other = InspectionPipeline::new(policy_v1(), &PipelineConfig::default());
     let mut report = PipelineReport::default();
     let hello = client_hello_record("allowed.example");
-    let client = tcp_frame(
-        CLIENT,
-        SERVER,
-        54001,
-        443,
-        1,
-        0,
-        TcpFlags::PSH.with(TcpFlags::ACK),
-        &hello,
-    );
-    let peer = tcp_frame(
-        SERVER,
-        CLIENT,
-        443,
-        54001,
-        100,
-        1 + hello.len() as u32,
-        TcpFlags::ACK,
-        b"",
-    );
+    let client = tcp_frame(CLIENT, SERVER, 54001, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello);
+    let peer = tcp_frame(SERVER, CLIENT, 443, 54001, 100, 1 + hello.len() as u32, TcpFlags::ACK, b"");
     let mut submit = |pipeline: &mut InspectionPipeline| {
         pipeline.inspect_frame(&client, 10, &mut report);
-        let off = pipeline
-            .inspect_frame(&peer, 11, &mut report)
-            .offload()
-            .copied()
-            .unwrap();
-        let receipts = pipeline
-            .defer_delivery(&off, NonZeroUsize::new(3).unwrap())
-            .unwrap()
-            .collect::<Vec<_>>();
+        let off = pipeline.inspect_frame(&peer, 11, &mut report).offload().copied().unwrap();
+        let receipts = pipeline.defer_delivery(&off, NonZeroUsize::new(3).unwrap()).unwrap().collect::<Vec<_>>();
         assert!(pipeline.defer_delivery(&off, NonZeroUsize::MIN).is_none());
         assert_eq!(pipeline.pending_allow_count(), 1);
         (off, receipts)
@@ -774,11 +439,7 @@ fn delivery_is_bound_to_the_exact_pipeline_flow_instance_and_snapshot() {
     assert!(pipe.complete_delivery(stale.remove(0)).is_none());
     pipe.install_snapshot(pipe.snapshot().clone(), FlowInvalidation::PendingAllows);
     assert_eq!(pipe.pending_allow_count(), 0);
-    assert!(
-        pipe.inspect_frame(&peer, 12, &mut PipelineReport::default())
-            .offload()
-            .is_none()
-    );
+    assert!(pipe.inspect_frame(&peer, 12, &mut PipelineReport::default()).offload().is_none());
     let (_, mut reset) = submit(&mut pipe);
     assert!(pipe.reset_flow(&off.decision().flow_key));
     assert_eq!(pipe.pending_allow_count(), 0);
@@ -802,26 +463,8 @@ fn selective_revocation_uses_saved_facts_and_preserves_unrelated_flows() {
         let mut probes = Vec::new();
         for (sport, name) in [(52001, "allowed.example"), (52002, "ok.example")] {
             let hello = client_hello_record(name);
-            let client = tcp_frame(
-                CLIENT,
-                SERVER,
-                sport,
-                443,
-                1,
-                0,
-                TcpFlags::PSH.with(TcpFlags::ACK),
-                &hello,
-            );
-            let peer = tcp_frame(
-                SERVER,
-                CLIENT,
-                443,
-                sport,
-                100,
-                1 + hello.len() as u32,
-                TcpFlags::ACK,
-                b"",
-            );
+            let client = tcp_frame(CLIENT, SERVER, sport, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello);
+            let peer = tcp_frame(SERVER, CLIENT, 443, sport, 100, 1 + hello.len() as u32, TcpFlags::ACK, b"");
             let first = pipeline.inspect_frame(&client, 1, &mut report);
             let decision = first.decision().unwrap();
             let confirmed = pipeline.inspect_frame(&peer, 2, &mut report);
@@ -835,13 +478,7 @@ fn selective_revocation_uses_saved_facts_and_preserves_unrelated_flows() {
             // No CEL references. A reserved deny still overrides the original allow.
             next.policy = PolicyCompiler::compile(&[], RuleAction::Allow).unwrap();
             next.datasets
-                .apply_patch(
-                    "domain_deny",
-                    LiveDataSetKind::Domain,
-                    &["allowed.example".into()],
-                    &[],
-                    true,
-                )
+                .apply_patch("domain_deny", LiveDataSetKind::Domain, &["allowed.example".into()], &[], true)
                 .unwrap();
         } else if set_id == Some("revoked") {
             next.policy = PolicyCompiler::compile(
@@ -868,11 +505,7 @@ fn selective_revocation_uses_saved_facts_and_preserves_unrelated_flows() {
         assert_eq!(blocked.verdict(), PacketVerdict::Drop);
         assert!(blocked.offload().is_none());
         assert_eq!(
-            pipeline
-                .flow_entry(&probes[0].1)
-                .unwrap()
-                .hot
-                .matched_rule_index,
+            pipeline.flow_entry(&probes[0].1).unwrap().hot.matched_rule_index,
             (set_id != Some("domain_deny")).then_some(1)
         );
         let untouched = pipeline.inspect_frame(&probes[1].0, 3, &mut report);
@@ -885,43 +518,14 @@ fn selective_revocation_uses_saved_facts_and_preserves_unrelated_flows() {
 #[test]
 fn live_reports_keep_counters_and_replay_records_each_decision_once() {
     let hello = client_hello_record("allowed.example");
-    let client = tcp_frame(
-        CLIENT,
-        SERVER,
-        54002,
-        443,
-        1,
-        0,
-        TcpFlags::PSH.with(TcpFlags::ACK),
-        &hello,
-    );
-    let peer = tcp_frame(
-        SERVER,
-        CLIENT,
-        443,
-        54002,
-        100,
-        1 + hello.len() as u32,
-        TcpFlags::ACK,
-        b"",
-    );
-    for (mut report, recording) in [
-        (PipelineReport::default(), false),
-        (PipelineReport::recording(), true),
-    ] {
+    let client = tcp_frame(CLIENT, SERVER, 54002, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello);
+    let peer = tcp_frame(SERVER, CLIENT, 443, 54002, 100, 1 + hello.len() as u32, TcpFlags::ACK, b"");
+    for (mut report, recording) in [(PipelineReport::default(), false), (PipelineReport::recording(), true)] {
         let mut pipe = InspectionPipeline::new(policy_v1(), &PipelineConfig::default());
         let first = pipe.inspect_frame(&client, 1, &mut report);
         let decision = first.decision().unwrap();
-        assert!(
-            pipe.inspect_frame(&peer, 2, &mut report)
-                .offload()
-                .is_some()
-        );
-        assert!(
-            pipe.inspect_frame(&peer, 3, &mut report)
-                .decision()
-                .is_none()
-        );
+        assert!(pipe.inspect_frame(&peer, 2, &mut report).offload().is_some());
+        assert!(pipe.inspect_frame(&peer, 3, &mut report).decision().is_none());
         assert_eq!(report.total_packets, 3);
         if recording {
             assert_eq!(report.decisions(), std::slice::from_ref(decision));

@@ -49,10 +49,7 @@ pub struct ClientCertKeyPair {
 impl ClientCertKeyPair {
     /// Creates a paired client certificate and private key path descriptor.
     pub fn new(cert_path: PathBuf, key_path: PathBuf) -> Self {
-        Self {
-            cert_path,
-            key_path,
-        }
+        Self { cert_path, key_path }
     }
 }
 
@@ -71,10 +68,7 @@ struct FileFingerprint {
 }
 
 fn fingerprint_bytes(bytes: &[u8]) -> FileFingerprint {
-    FileFingerprint {
-        len: bytes.len() as u64,
-        hash: thunderwall_common::hash::fnv1a_64(bytes),
-    }
+    FileFingerprint { len: bytes.len() as u64, hash: thunderwall_common::hash::fnv1a_64(bytes) }
 }
 
 fn read_bytes(path: &Path, label: &str) -> Result<Vec<u8>, String> {
@@ -94,15 +88,11 @@ fn parse_certs(bytes: &[u8], path: &Path) -> Result<Vec<CertificateDer<'static>>
 }
 
 fn parse_private_key(bytes: &[u8], path: &Path) -> Result<PrivateKeyDer<'static>, String> {
-    PrivateKeyDer::from_pem_slice(bytes)
-        .map_err(|err| format!("parse private key {}: {err}", path.display()))
+    PrivateKeyDer::from_pem_slice(bytes).map_err(|err| format!("parse private key {}: {err}", path.display()))
 }
 
 fn build_server_acceptor_from_bytes(
-    cfg: &TlsServerConfig,
-    cert_bytes: &[u8],
-    key_bytes: &[u8],
-    ca_bytes: Option<&[u8]>,
+    cfg: &TlsServerConfig, cert_bytes: &[u8], key_bytes: &[u8], ca_bytes: Option<&[u8]>,
 ) -> Result<(Arc<TlsAcceptor>, ServerFingerprints), String> {
     let certs = parse_certs(cert_bytes, &cfg.cert_path)?;
     let key = parse_private_key(key_bytes, &cfg.key_path)?;
@@ -113,14 +103,11 @@ fn build_server_acceptor_from_bytes(
         let ca_certs = parse_certs(ca_raw, ca_path)?;
         let mut roots = RootCertStore::empty();
         for cert in ca_certs {
-            roots
-                .add(cert)
-                .map_err(|err| format!("add client CA {}: {err}", ca_path.display()))?;
+            roots.add(cert).map_err(|err| format!("add client CA {}: {err}", ca_path.display()))?;
         }
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-                .build()
-                .map_err(|err| format!("build mTLS client verifier: {err}"))?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+            .build()
+            .map_err(|err| format!("build mTLS client verifier: {err}"))?;
         rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|err| format!("configure TLS versions: {err}"))?
@@ -145,9 +132,7 @@ fn build_server_acceptor_from_bytes(
     Ok((Arc::new(TlsAcceptor::from(Arc::new(server_cfg))), fps))
 }
 
-fn build_server_acceptor(
-    cfg: &TlsServerConfig,
-) -> Result<(Arc<TlsAcceptor>, ServerFingerprints), String> {
+fn build_server_acceptor(cfg: &TlsServerConfig) -> Result<(Arc<TlsAcceptor>, ServerFingerprints), String> {
     let cert_bytes = read_bytes(&cfg.cert_path, "server cert")?;
     let key_bytes = read_bytes(&cfg.key_path, "server key")?;
     let ca_bytes = match &cfg.client_ca_path {
@@ -193,14 +178,7 @@ impl HotReloadServerTls {
     /// Returns an error if any configured PEM file is missing, unreadable, invalid, or mismatched.
     pub fn load(cfg: &TlsServerConfig) -> Result<Self, String> {
         let (acceptor, fingerprints) = build_server_acceptor(cfg)?;
-        Ok(Self {
-            cfg: cfg.clone(),
-            inner: RwLock::new(ServerTlsInner {
-                acceptor,
-                fingerprints,
-                generation: 1,
-            }),
-        })
+        Ok(Self { cfg: cfg.clone(), inner: RwLock::new(ServerTlsInner { acceptor, fingerprints, generation: 1 }) })
     }
 
     /// Returns the currently active `TlsAcceptor` snapshot for incoming handshakes.
@@ -211,10 +189,7 @@ impl HotReloadServerTls {
 
     /// Returns the active credential generation (starts at `1`).
     pub fn generation(&self) -> u64 {
-        self.inner
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .generation
+        self.inner.read().unwrap_or_else(PoisonError::into_inner).generation
     }
 
     /// Returns `true` when mutual TLS client certificate verification is enabled.
@@ -252,12 +227,8 @@ impl HotReloadServerTls {
                 return Ok(None);
             }
         }
-        let (acceptor, verified_fp) = build_server_acceptor_from_bytes(
-            &self.cfg,
-            &cert_bytes,
-            &key_bytes,
-            ca_bytes.as_deref(),
-        )?;
+        let (acceptor, verified_fp) =
+            build_server_acceptor_from_bytes(&self.cfg, &cert_bytes, &key_bytes, ca_bytes.as_deref())?;
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         if guard.fingerprints == verified_fp {
             return Ok(None);
@@ -277,16 +248,12 @@ struct ClientFingerprints {
 }
 
 fn build_client_config_from_bytes(
-    cfg: &TlsClientConfig,
-    ca_bytes: &[u8],
-    client_creds: Option<(&ClientCertKeyPair, &[u8], &[u8])>,
+    cfg: &TlsClientConfig, ca_bytes: &[u8], client_creds: Option<(&ClientCertKeyPair, &[u8], &[u8])>,
 ) -> Result<(Arc<rustls::ClientConfig>, ClientFingerprints), String> {
     let ca_certs = parse_certs(ca_bytes, &cfg.ca_path)?;
     let mut roots = RootCertStore::empty();
     for cert in ca_certs {
-        roots
-            .add(cert)
-            .map_err(|err| format!("add CA {}: {err}", cfg.ca_path.display()))?;
+        roots.add(cert).map_err(|err| format!("add CA {}: {err}", cfg.ca_path.display()))?;
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
@@ -301,40 +268,27 @@ fn build_client_config_from_bytes(
             let built = builder
                 .with_client_auth_cert(certs, key)
                 .map_err(|err| format!("invalid client cert/key pair: {err}"))?;
-            (
-                built,
-                Some(fingerprint_bytes(cert_bytes)),
-                Some(fingerprint_bytes(key_bytes)),
-            )
+            (built, Some(fingerprint_bytes(cert_bytes)), Some(fingerprint_bytes(key_bytes)))
         }
         None => (builder.with_no_client_auth(), None, None),
     };
     client_cfg.alpn_protocols = vec![b"h2".to_vec()];
-    let fps = ClientFingerprints {
-        ca: fingerprint_bytes(ca_bytes),
-        cert: cert_fp,
-        key: key_fp,
-    };
+    let fps = ClientFingerprints { ca: fingerprint_bytes(ca_bytes), cert: cert_fp, key: key_fp };
     Ok((Arc::new(client_cfg), fps))
 }
 
 type ClientPemPair = (Vec<u8>, Vec<u8>);
 
-fn read_client_credentials(
-    client_auth: Option<&ClientCertKeyPair>,
-) -> Result<Option<ClientPemPair>, String> {
+fn read_client_credentials(client_auth: Option<&ClientCertKeyPair>) -> Result<Option<ClientPemPair>, String> {
     match client_auth {
-        Some(pair) => Ok(Some((
-            read_bytes(&pair.cert_path, "client cert")?,
-            read_bytes(&pair.key_path, "client key")?,
-        ))),
+        Some(pair) => {
+            Ok(Some((read_bytes(&pair.cert_path, "client cert")?, read_bytes(&pair.key_path, "client key")?)))
+        }
         None => Ok(None),
     }
 }
 
-fn build_client_config(
-    cfg: &TlsClientConfig,
-) -> Result<(Arc<rustls::ClientConfig>, ClientFingerprints), String> {
+fn build_client_config(cfg: &TlsClientConfig) -> Result<(Arc<rustls::ClientConfig>, ClientFingerprints), String> {
     let ca_bytes = read_bytes(&cfg.ca_path, "CA cert")?;
     let client_bytes = read_client_credentials(cfg.client_auth.as_ref())?;
     let client_creds = match (cfg.client_auth.as_ref(), client_bytes.as_ref()) {
@@ -364,13 +318,7 @@ impl HotReloadClientTls {
     /// Returns an error if any configured PEM file is invalid or mismatched.
     pub fn load(cfg: &TlsClientConfig) -> Result<Self, String> {
         let (config, fingerprints) = build_client_config(cfg)?;
-        Ok(Self {
-            cfg: cfg.clone(),
-            inner: RwLock::new(ClientTlsInner {
-                config,
-                fingerprints,
-            }),
-        })
+        Ok(Self { cfg: cfg.clone(), inner: RwLock::new(ClientTlsInner { config, fingerprints }) })
     }
 
     /// Returns the currently active `rustls::ClientConfig`.
@@ -401,8 +349,7 @@ impl HotReloadClientTls {
             (Some(pair), Some((cb, kb))) => Some((pair, cb.as_slice(), kb.as_slice())),
             _ => None,
         };
-        let (config, verified_fp) =
-            build_client_config_from_bytes(&self.cfg, &ca_bytes, client_creds)?;
+        let (config, verified_fp) = build_client_config_from_bytes(&self.cfg, &ca_bytes, client_creds)?;
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         if guard.fingerprints == verified_fp {
             return Ok(false);
@@ -414,14 +361,10 @@ impl HotReloadClientTls {
 }
 
 fn spawn_tls_reload_watcher(
-    watcher_tls: Arc<HotReloadServerTls>,
-    watcher_state: Option<Arc<EngineState>>,
-    reload_notify: Arc<Notify>,
+    watcher_tls: Arc<HotReloadServerTls>, watcher_state: Option<Arc<EngineState>>, reload_notify: Arc<Notify>,
     mut watcher_sd: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    let poll_interval = watcher_tls
-        .reload_interval()
-        .max(Duration::from_millis(100));
+    let poll_interval = watcher_tls.reload_interval().max(Duration::from_millis(100));
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -430,20 +373,15 @@ fn spawn_tls_reload_watcher(
                 () = tokio::time::sleep(poll_interval) => {}
             }
             let tls_for_reload = Arc::clone(&watcher_tls);
-            let reload_res =
-                tokio::task::spawn_blocking(move || tls_for_reload.reload_if_changed())
-                    .await
-                    .unwrap_or_else(|err| Err(format!("TLS reload task panicked: {err}")));
+            let reload_res = tokio::task::spawn_blocking(move || tls_for_reload.reload_if_changed())
+                .await
+                .unwrap_or_else(|err| Err(format!("TLS reload task panicked: {err}")));
             match reload_res {
                 Ok(Some(generation)) => {
                     if let Some(st) = watcher_state.as_ref() {
                         st.record_tls_cert_loaded(generation, true);
                     }
-                    tracing::info!(
-                        generation,
-                        mtls = watcher_tls.is_mtls(),
-                        "TLS_RELOAD credentials rotated"
-                    );
+                    tracing::info!(generation, mtls = watcher_tls.is_mtls(), "TLS_RELOAD credentials rotated");
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -461,12 +399,8 @@ fn spawn_tls_reload_watcher(
 /// # Errors
 /// Returns an I/O error on fatal accept failures.
 pub async fn serve_tls_listener<F>(
-    listener: TcpListener,
-    router: connectrpc::Router,
-    tls: Arc<HotReloadServerTls>,
-    reload_notify: Arc<Notify>,
-    state: Option<Arc<EngineState>>,
-    shutdown: F,
+    listener: TcpListener, router: connectrpc::Router, tls: Arc<HotReloadServerTls>, reload_notify: Arc<Notify>,
+    state: Option<Arc<EngineState>>, shutdown: F,
 ) -> io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -478,8 +412,7 @@ where
         let _ = sd_tx.send(true);
     });
 
-    let watcher_task =
-        spawn_tls_reload_watcher(Arc::clone(&tls), state, reload_notify, sd_rx.clone());
+    let watcher_task = spawn_tls_reload_watcher(Arc::clone(&tls), state, reload_notify, sd_rx.clone());
 
     serve_connections(
         "tls",
@@ -489,15 +422,11 @@ where
             let acceptor = tls.current();
             let srv = Arc::clone(&server);
             async move {
-                let Ok(Ok(tls_stream)) =
-                    tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
-                else {
+                let Ok(Ok(tls_stream)) = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await else {
                     return;
                 };
                 let info = ConnectionInfo::new().with_peer_addr(peer_addr);
-                let _ = srv
-                    .serve_connection(tls_stream, info, until_shutdown(stop))
-                    .await;
+                let _ = srv.serve_connection(tls_stream, info, until_shutdown(stop)).await;
             }
         },
     )
@@ -513,12 +442,8 @@ where
 /// # Errors
 /// Returns an error if binding fails or accept encounters a fatal error.
 pub async fn serve_tls<F>(
-    addr: SocketAddr,
-    router: connectrpc::Router,
-    tls: Arc<HotReloadServerTls>,
-    reload_notify: Arc<Notify>,
-    state: Option<Arc<EngineState>>,
-    shutdown: F,
+    addr: SocketAddr, router: connectrpc::Router, tls: Arc<HotReloadServerTls>, reload_notify: Arc<Notify>,
+    state: Option<Arc<EngineState>>, shutdown: F,
 ) -> io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -532,14 +457,9 @@ where
 /// # Errors
 /// Returns an error if TCP connect, SNI validation, TLS handshake, or HTTP/2 preface fails.
 pub async fn connect_h2_tls(
-    addr: SocketAddr,
-    server_name: &str,
-    tls_config: Arc<rustls::ClientConfig>,
-    authority: Uri,
+    addr: SocketAddr, server_name: &str, tls_config: Arc<rustls::ClientConfig>, authority: Uri,
 ) -> Result<SharedHttp2Connection, String> {
-    let tcp = TcpStream::connect(addr)
-        .await
-        .map_err(|err| format!("connect {addr}: {err}"))?;
+    let tcp = TcpStream::connect(addr).await.map_err(|err| format!("connect {addr}: {err}"))?;
     let sni = ServerName::try_from(server_name.to_owned())
         .map_err(|err| format!("invalid server name {server_name:?}: {err}"))?;
     let tls_stream = TlsConnector::from(tls_config)

@@ -5,9 +5,7 @@ use thunderwall_dpi::classify_fet;
 use thunderwall_dpi::parsers::quic::{
     QuicInitialOutcome, QuicLongKind, QuicPacketClass, classify_quic_packet, parse_quic_long_header,
 };
-use thunderwall_dpi::parsers::tls::{
-    TlsParseStatus, parse_tls_client_hello_buffered, starts_with_handshake_record,
-};
+use thunderwall_dpi::parsers::tls::{TlsParseStatus, parse_tls_client_hello_buffered, starts_with_handshake_record};
 use thunderwall_io::parse::ParsedIp;
 use thunderwall_policy::{EvalOutcome, LiveDataSetStore, PolicySnapshot, RuleAction, RuleMode};
 
@@ -17,25 +15,14 @@ use crate::pipeline::quic::{QuicEvalMeta, capture_client_initial_meta};
 use crate::pipeline::types::{DecisionFlags, EvalResult, FlowDecision};
 
 pub fn init_eval_view<'a, 'd>(
-    datasets: &'d LiveDataSetStore,
-    pkt: &ParsedIp<'_>,
-    spec: EvalSpec<'a>,
-    state: &mut EvalState,
+    datasets: &'d LiveDataSetStore, pkt: &ParsedIp<'_>, spec: EvalSpec<'a>, state: &mut EvalState,
 ) -> (LiveFactView<'a, 'd>, FactMask) {
-    let mut view = LiveFactView {
-        datasets: Some(datasets),
-        ja4t: spec.pre_ja4t,
-        tunnel: pkt.tunnel,
-        ..LiveFactView::default()
-    };
+    let mut view =
+        LiveFactView { datasets: Some(datasets), ja4t: spec.pre_ja4t, tunnel: pkt.tunnel, ..LiveFactView::default() };
     view.flags.set(FactFlags::TCP_OVERLAP, spec.overlap);
     view.flags.set(FactFlags::DPI_TRUNCATED, spec.truncated);
-    view.quic
-        .flags
-        .set(QuicFlags::IS_SHORT_HEADER, spec.is_short_hint);
-    view.quic
-        .flags
-        .set(QuicFlags::MIGRATED, spec.migrated_entry.is_some());
+    view.quic.flags.set(QuicFlags::IS_SHORT_HEADER, spec.is_short_hint);
+    view.quic.flags.set(QuicFlags::MIGRATED, spec.migrated_entry.is_some());
     let mut initial_bits = FactMask::L3_L4 | FactMask::TUNNEL;
     if spec.transport.is_tcp() {
         // TCP reassembly has already run, so overlap/truncation booleans are ready at zero extra cost.
@@ -77,11 +64,7 @@ enum DatasetCheck {
 
 impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
     fn apply_eager_tls(
-        &mut self,
-        view: &mut LiveFactView<'a, '_>,
-        need_dataset_tls: bool,
-        want_eager_tls: bool,
-        need_more: &mut bool,
+        &mut self, view: &mut LiveFactView<'a, '_>, need_dataset_tls: bool, want_eager_tls: bool, need_more: &mut bool,
     ) {
         if !(need_dataset_tls || want_eager_tls) || view.tls_ja4.is_some() {
             return;
@@ -90,14 +73,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         if self.spec.transport.is_tcp() && starts_with_handshake_record(payload) {
             match parse_tls_client_hello_buffered(payload, self.tls_scratch) {
                 TlsParseStatus::Complete(tls) => {
-                    copy_tls_fields_to_view(
-                        view,
-                        tls.has_sni,
-                        tls.sni,
-                        tls.has_ech,
-                        tls.alpn,
-                        tls.ja4,
-                    );
+                    copy_tls_fields_to_view(view, tls.has_sni, tls.sni, tls.has_ech, tls.alpn, tls.ja4);
                 }
                 TlsParseStatus::NeedMore if need_dataset_tls => {
                     *need_more = true;
@@ -106,32 +82,18 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             }
         } else if !self.spec.transport.is_tcp()
             && self.state.quic_phase == QuicPhase::Uninspected
-            && matches!(
-                classify_quic_packet(payload),
-                QuicPacketClass::Long {
-                    kind: QuicLongKind::Initial,
-                    ..
-                }
-            )
+            && matches!(classify_quic_packet(payload), QuicPacketClass::Long { kind: QuicLongKind::Initial, .. })
         {
             if need_dataset_tls
                 && let Some(qctx) = self.quic_ctx.as_deref_mut()
-                && let Ok((flow_idx, stage2_idx)) =
-                    qctx.ensure_quic_slot(self.pkt.flow_key, self.now_sec, self.report)
+                && let Ok((flow_idx, stage2_idx)) = qctx.ensure_quic_slot(self.pkt.flow_key, self.now_sec, self.report)
             {
                 self.state.quic_slot = Some((flow_idx, Some(stage2_idx)));
                 let reasm = &mut qctx.store.stage2_slots[stage2_idx.as_usize()].quic_reasm;
                 match reasm.process_initial(payload, self.tls_scratch) {
                     QuicInitialOutcome::Complete(quic) => {
                         view.quic.set_quic(quic.version.as_u32(), false);
-                        copy_tls_fields_to_view(
-                            view,
-                            quic.has_sni,
-                            quic.sni,
-                            quic.has_ech,
-                            quic.alpn,
-                            quic.ja4,
-                        );
+                        copy_tls_fields_to_view(view, quic.has_sni, quic.sni, quic.has_ech, quic.alpn, quic.ja4);
                         if let Some(hdr) = parse_quic_long_header(payload) {
                             self.state.quic_meta = Some(capture_client_initial_meta(hdr, view));
                         }
@@ -144,18 +106,9 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                 }
             } else if want_eager_tls {
                 self.eager_quic.reset();
-                if let QuicInitialOutcome::Complete(quic) =
-                    self.eager_quic.process_initial(payload, self.tls_scratch)
-                {
+                if let QuicInitialOutcome::Complete(quic) = self.eager_quic.process_initial(payload, self.tls_scratch) {
                     view.quic.set_quic(quic.version.as_u32(), false);
-                    copy_tls_fields_to_view(
-                        view,
-                        quic.has_sni,
-                        quic.sni,
-                        quic.has_ech,
-                        quic.alpn,
-                        quic.ja4,
-                    );
+                    copy_tls_fields_to_view(view, quic.has_sni, quic.sni, quic.has_ech, quic.alpn, quic.ja4);
                     if let Some(hdr) = parse_quic_long_header(payload) {
                         self.state.quic_meta = Some(capture_client_initial_meta(hdr, view));
                     }
@@ -165,28 +118,16 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
     }
 
     fn check_datasets(
-        &mut self,
-        eager_tls_fingerprints: bool,
-        view: &mut LiveFactView<'a, '_>,
-        enforced_drop: bool,
-        need_more: bool,
+        &mut self, eager_tls_fingerprints: bool, view: &mut LiveFactView<'a, '_>, enforced_drop: bool, need_more: bool,
     ) -> DatasetCheck {
         let deny = self.datasets.deny_lists();
         if self.spec.transport.is_syn_no_payload() {
-            return if !deny.is_empty() && !enforced_drop {
-                DatasetCheck::Pending
-            } else {
-                DatasetCheck::Unchanged
-            };
+            return if !deny.is_empty() && !enforced_drop { DatasetCheck::Pending } else { DatasetCheck::Unchanged };
         }
-        let need_dataset_tls =
-            !deny.is_empty() && view.tls_ja4.is_none() && self.spec.pre_dns.is_none();
+        let need_dataset_tls = !deny.is_empty() && view.tls_ja4.is_none() && self.spec.pre_dns.is_none();
         let want_eager_tls = eager_tls_fingerprints
             && !need_more
-            && !matches!(
-                self.state.quic_phase,
-                QuicPhase::NeedMore | QuicPhase::ZeroRtt
-            )
+            && !matches!(self.state.quic_phase, QuicPhase::NeedMore | QuicPhase::ZeroRtt)
             && view.tls_ja4.is_none()
             && !enforced_drop;
         let mut pending = need_dataset_tls && self.state.quic_phase == QuicPhase::NeedMore;
@@ -197,10 +138,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
 
         let dataset_hit = !deny.is_empty()
             && (view.tls_sni().is_some_and(|name| deny.matches_domain(name))
-                || view
-                    .dns
-                    .as_valid()
-                    .is_some_and(|dns| deny.matches_domain(dns.qname()))
+                || view.dns.as_valid().is_some_and(|dns| deny.matches_domain(dns.qname()))
                 || view.tls_ja4().is_some_and(|ja4| deny.matches_ja4(ja4)));
         if dataset_hit || self.spec.migrated_entry.is_some_and(|entry| entry.blocked) {
             DatasetCheck::Blocked
@@ -212,48 +150,22 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
     }
 
     fn build_flow_decision(
-        &self,
-        view: &mut LiveFactView<'_, '_>,
-        eager_fet_telemetry: bool,
-        outcome: &EvalOutcome,
+        &self, view: &mut LiveFactView<'_, '_>, eager_fet_telemetry: bool, outcome: &EvalOutcome,
     ) -> FlowDecision {
-        let (sni_hash, etld1_hash) = view
-            .tls_sni()
-            .map_or((DomainHash::ZERO, Etld1Hash::ZERO), |sni| {
-                (DomainHash::from_domain(sni), Etld1Hash::from_domain(sni))
-            });
-        let ja4_hash = view
-            .tls_ja4
-            .map_or(Ja4Hash::ZERO, |ja4| Ja4Hash::from_ja4_bytes(ja4.as_bytes()));
-        let (dns_qname_hash, dns_etld1_hash, dns_qtype, dns_label_max_len, dns_rcode) = view
-            .dns
-            .as_valid()
-            .map_or((DomainHash::ZERO, Etld1Hash::ZERO, 0, 0, 0), |dns| {
+        let (sni_hash, etld1_hash) = view.tls_sni().map_or((DomainHash::ZERO, Etld1Hash::ZERO), |sni| {
+            (DomainHash::from_domain(sni), Etld1Hash::from_domain(sni))
+        });
+        let ja4_hash = view.tls_ja4.map_or(Ja4Hash::ZERO, |ja4| Ja4Hash::from_ja4_bytes(ja4.as_bytes()));
+        let (dns_qname_hash, dns_etld1_hash, dns_qtype, dns_label_max_len, dns_rcode) =
+            view.dns.as_valid().map_or((DomainHash::ZERO, Etld1Hash::ZERO, 0, 0, 0), |dns| {
                 let q = dns.qname();
                 let e = dns.etld1();
-                let qname_hash = if q.is_empty() {
-                    DomainHash::ZERO
-                } else {
-                    DomainHash::from_domain(q)
-                };
-                let etld1_hash = if e.is_empty() {
-                    Etld1Hash::ZERO
-                } else {
-                    Etld1Hash::from_etld1(e)
-                };
-                (
-                    qname_hash,
-                    etld1_hash,
-                    dns.qtype,
-                    dns.label_max_len,
-                    dns.rcode,
-                )
+                let qname_hash = if q.is_empty() { DomainHash::ZERO } else { DomainHash::from_domain(q) };
+                let etld1_hash = if e.is_empty() { Etld1Hash::ZERO } else { Etld1Hash::from_etld1(e) };
+                (qname_hash, etld1_hash, dns.qtype, dns.label_max_len, dns.rcode)
             });
         let mut app_proto = classify_app_proto_id(view);
-        if eager_fet_telemetry
-            && !self.spec.transport.is_syn_no_payload()
-            && !self.spec.payload.is_empty()
-        {
+        if eager_fet_telemetry && !self.spec.transport.is_syn_no_payload() && !self.spec.payload.is_empty() {
             if app_proto == AppProtoId::Unknown {
                 app_proto = classify_clear_proto_prefix(self.spec.payload);
             }
@@ -262,10 +174,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
                 && !view.dns.is_inspected()
             {
                 let sample = &self.spec.payload[..self.spec.payload.len().min(256)];
-                view.flags.set(
-                    FactFlags::FET_YES,
-                    classify_fet(sample).is_fully_encrypted(),
-                );
+                view.flags.set(FactFlags::FET_YES, classify_fet(sample).is_fully_encrypted());
             }
         }
         let flags = DecisionFlags::EMPTY
@@ -278,9 +187,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
             flow_key: self.pkt.flow_key,
             action: outcome.action,
             mode: outcome.mode,
-            matched_rule_index: outcome
-                .matched_rule_index
-                .and_then(|idx| u32::try_from(idx).ok()),
+            matched_rule_index: outcome.matched_rule_index.and_then(|idx| u32::try_from(idx).ok()),
             facts_requested: self.state.total_facts_requested,
             flags,
             sni_hash: sni_hash.raw(),
@@ -300,12 +207,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
 
     /// While facts are pending the policy result can be a provisional default.
     /// It must neither suppress an implicit deny nor delay a confirmed one.
-    fn rule_pending(
-        &self,
-        policy: &PolicySnapshot,
-        outcome: &EvalOutcome,
-        need_more: bool,
-    ) -> bool {
+    fn rule_pending(&self, policy: &PolicySnapshot, outcome: &EvalOutcome, need_more: bool) -> bool {
         if self.spec.transport.is_syn_no_payload() && need_more {
             return true;
         }
@@ -322,36 +224,25 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         {
             return false;
         }
-        outcome.matched_rule_index.is_none_or(|id| {
-            quic_pending && policy.rules()[id].needed_facts.intersects(FactMask::TLS)
-        })
+        outcome
+            .matched_rule_index
+            .is_none_or(|id| quic_pending && policy.rules()[id].needed_facts.intersects(FactMask::TLS))
     }
 
     pub fn finish(
-        mut self,
-        policy: &PolicySnapshot,
-        eager_tls_fingerprints: bool,
-        eager_fet_telemetry: bool,
-        view: &mut LiveFactView<'a, '_>,
-        mut outcome: EvalOutcome,
-        need_more: bool,
+        mut self, policy: &PolicySnapshot, eager_tls_fingerprints: bool, eager_fet_telemetry: bool,
+        view: &mut LiveFactView<'a, '_>, mut outcome: EvalOutcome, need_more: bool,
     ) -> EvalResult {
         let rule_pending = self.rule_pending(policy, &outcome, need_more);
-        let dataset = self.check_datasets(
-            eager_tls_fingerprints,
-            view,
-            !rule_pending && outcome.is_enforced_drop(),
-            need_more,
-        );
+        let dataset =
+            self.check_datasets(eager_tls_fingerprints, view, !rule_pending && outcome.is_enforced_drop(), need_more);
         let zero_rtt = self.state.quic_phase == QuicPhase::ZeroRtt;
         if matches!(dataset, DatasetCheck::Blocked) {
             outcome.action = RuleAction::Drop;
             outcome.mode = RuleMode::Enforce;
             outcome.matched_rule_index = None;
         } else if rule_pending
-            || (matches!(dataset, DatasetCheck::Pending)
-                && !self.state.cur_overlap
-                && !self.state.cur_truncated)
+            || (matches!(dataset, DatasetCheck::Pending) && !self.state.cur_overlap && !self.state.cur_truncated)
         {
             return EvalResult::Pending {
                 quic_buffered: matches!(self.state.quic_slot, Some((_, Some(_)))),
@@ -410,11 +301,7 @@ fn collect_evasion_signals(view: &LiveFactView<'_, '_>) -> EvasionSignals {
 
 fn classify_app_proto_id(view: &LiveFactView<'_, '_>) -> AppProtoId {
     if let Some(dns) = view.dns.as_valid() {
-        if dns.is_response() {
-            AppProtoId::DnsResponse
-        } else {
-            AppProtoId::DnsQuery
-        }
+        if dns.is_response() { AppProtoId::DnsResponse } else { AppProtoId::DnsQuery }
     } else if view.quic.is_quic() {
         AppProtoId::Quic
     } else if view.tls_ja4.is_some() {

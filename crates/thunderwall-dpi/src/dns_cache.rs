@@ -44,15 +44,7 @@ impl DnsEntry {
             | (u64::from(self.flags) << 32)
             | (u64::from(client.as_u8()) << 48)
             | (u64::from(resolved.as_u8()) << 56);
-        [
-            c0,
-            c1,
-            r0,
-            r1,
-            self.domain_hash.raw(),
-            self.etld1_hash.raw(),
-            meta,
-        ]
+        [c0, c1, r0, r1, self.domain_hash.raw(), self.etld1_hash.raw(), meta]
     }
 
     #[inline]
@@ -77,10 +69,7 @@ struct CacheSlot {
 
 impl CacheSlot {
     fn empty() -> Self {
-        Self {
-            seq: AtomicU64::new(0),
-            data: core::array::from_fn(|_| AtomicU64::new(0)),
-        }
+        Self { seq: AtomicU64::new(0), data: core::array::from_fn(|_| AtomicU64::new(0)) }
     }
 
     #[inline]
@@ -118,11 +107,7 @@ impl CacheSlot {
         if s & 1 != 0 {
             return false;
         }
-        if self
-            .seq
-            .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
+        if self.seq.compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed).is_err() {
             return false;
         }
         fence(Ordering::Release);
@@ -161,18 +146,10 @@ impl DnsCache {
     /// # Panics
     /// Panics if `num_sets` is zero or not a power of two.
     pub fn new(num_sets: usize, seed: u64) -> Self {
-        assert!(
-            num_sets.is_power_of_two(),
-            "num_sets must be a non-zero power of two"
-        );
+        assert!(num_sets.is_power_of_two(), "num_sets must be a non-zero power of two");
         let total = num_sets.checked_mul(WAYS).expect("slot count overflow");
         let slots: Box<[CacheSlot]> = (0..total).map(|_| CacheSlot::empty()).collect();
-        Self {
-            slots,
-            set_mask: num_sets - 1,
-            seed,
-            hasher: RandomState::default(),
-        }
+        Self { slots, set_mask: num_sets - 1, seed, hasher: RandomState::default() }
     }
 
     /// Default 8 MiB cache (`32,768` sets × 4 ways × 64 bytes).
@@ -187,12 +164,7 @@ impl DnsCache {
     }
 
     /// Looks up `(client_ip, resolved_ip)` without blocking or mutating cache lines.
-    pub fn lookup(
-        &self,
-        client_ip: IpAddr,
-        resolved_ip: IpAddr,
-        now_sec: MonotonicSec,
-    ) -> Option<DnsEntry> {
+    pub fn lookup(&self, client_ip: IpAddr, resolved_ip: IpAddr, now_sec: MonotonicSec) -> Option<DnsEntry> {
         let base = self.set_base(&client_ip, &resolved_ip);
         for slot in &self.slots[base..base + WAYS] {
             let Some(raw) = slot.try_read() else {
@@ -296,16 +268,10 @@ mod tests {
         assert!(cache.insert(entry, MonotonicSec::new(100), 60));
         // Same value with >50% TTL left skips write to prevent MESI bouncing.
         assert!(!cache.insert(entry, MonotonicSec::new(110), 60));
-        let got = cache
-            .lookup(ip4(1), ip4(2), MonotonicSec::new(120))
-            .unwrap();
+        let got = cache.lookup(ip4(1), ip4(2), MonotonicSec::new(120)).unwrap();
         assert_eq!(got.domain_hash, DomainHash::new(0xaaa));
         assert_eq!(got.etld1_hash, Etld1Hash::new(0xbbb));
-        assert!(
-            cache
-                .lookup(ip4(1), ip4(2), MonotonicSec::new(160))
-                .is_none()
-        );
+        assert!(cache.lookup(ip4(1), ip4(2), MonotonicSec::new(160)).is_none());
     }
 
     #[test]
@@ -336,9 +302,7 @@ mod tests {
             let c = Arc::clone(&cache);
             handles.push(thread::spawn(move || {
                 for i in 0u8..255 {
-                    if let Some(got) =
-                        c.lookup(ip4(i), ip4(i.wrapping_add(1)), MonotonicSec::new(10))
-                    {
+                    if let Some(got) = c.lookup(ip4(i), ip4(i.wrapping_add(1)), MonotonicSec::new(10)) {
                         let expected = u64::from(i).wrapping_mul(0x1111_2222_3333_4445);
                         assert_eq!(got.domain_hash, DomainHash::new(expected));
                         assert_eq!(got.etld1_hash, Etld1Hash::new(expected ^ 0xdead_beef));
@@ -366,28 +330,18 @@ mod tests {
         assert!(cache.insert(entry, MonotonicSec::new(100), 60));
 
         // Changing flags with the same expire_sec and >50% TTL left must write through.
-        let flagged = DnsEntry {
-            flags: 0x04,
-            ..entry
-        };
+        let flagged = DnsEntry { flags: 0x04, ..entry };
         assert!(cache.insert(flagged, MonotonicSec::new(110), 60));
-        let got = cache
-            .lookup(ip4(1), ip4(2), MonotonicSec::new(110))
-            .unwrap();
+        let got = cache.lookup(ip4(1), ip4(2), MonotonicSec::new(110)).unwrap();
         assert_eq!(got.flags, 0x04);
 
         // Unchanged entry with >50% TTL left is still skipped.
         assert!(!cache.insert(flagged, MonotonicSec::new(115), 60));
 
         // Changing expire_sec with the same flags and >50% TTL left also writes through.
-        let extended = DnsEntry {
-            expire_sec: MonotonicSec::new(190),
-            ..flagged
-        };
+        let extended = DnsEntry { expire_sec: MonotonicSec::new(190), ..flagged };
         assert!(cache.insert(extended, MonotonicSec::new(115), 60));
-        let got = cache
-            .lookup(ip4(1), ip4(2), MonotonicSec::new(115))
-            .unwrap();
+        let got = cache.lookup(ip4(1), ip4(2), MonotonicSec::new(115)).unwrap();
         assert_eq!(got.expire_sec, MonotonicSec::new(190));
         assert_eq!(got.flags, 0x04);
     }

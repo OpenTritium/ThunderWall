@@ -10,19 +10,14 @@ use thunderwall_common::IpCidr;
 use tempfile::TempDir;
 use thunderwall_common::PacketMeta;
 use thunderwall_loader::file_reload::{
-    DirReloader, FileReloadEvent, ReloadAck, parse_cidr_list_file, parse_ip_tag_v4_file,
-    parse_rules_file,
+    DirReloader, FileReloadEvent, ReloadAck, parse_cidr_list_file, parse_ip_tag_v4_file, parse_rules_file,
 };
 use thunderwall_policy::{FactView, FieldId, RuleAction, RuleMode};
 
 fn poll_applied(reloader: &mut DirReloader) -> std::io::Result<Option<FileReloadEvent>> {
     Ok(reloader.poll()?.map(|pending| {
         let event = pending.event().clone();
-        pending.acknowledge(ReloadAck {
-            rules: true,
-            ip_tag_v4: true,
-            stage0_deny: true,
-        });
+        pending.acknowledge(ReloadAck { rules: true, ip_tag_v4: true, stage0_deny: true });
         event
     }))
 }
@@ -40,28 +35,19 @@ fn unacknowledged_changes_retry_and_newer_files_repair_partial_writes() {
     {
         let first = r.poll().unwrap().unwrap();
         assert!(first.event().rules.is_some());
-        first.acknowledge(ReloadAck {
-            stage0_deny: true,
-            ..ReloadAck::default()
-        });
+        first.acknowledge(ReloadAck { stage0_deny: true, ..ReloadAck::default() });
     }
     {
         let retry = r.poll().unwrap().unwrap();
         assert!(retry.event().rules.is_some());
-        assert!(matches!(
-            retry.event().datasets.as_slice(),
-            [Stage0Patch::IpTagV4 { .. }]
-        ));
+        assert!(matches!(retry.event().datasets.as_slice(), [Stage0Patch::IpTagV4 { .. }]));
     }
     fs::write(&tags, "192.0.2.2 7\n").unwrap();
     fs::write(&rules, "bad config\n").unwrap();
     let applied = poll_applied(&mut r).unwrap().unwrap();
     assert!(applied.rules.is_none());
     assert_eq!(applied.warnings.len(), 1);
-    assert_eq!(
-        applied.datasets,
-        [Stage0Patch::ip_tags([("192.0.2.2", 7)], ["192.0.2.1"]).unwrap()]
-    );
+    assert_eq!(applied.datasets, [Stage0Patch::ip_tags([("192.0.2.2", 7)], ["192.0.2.1"]).unwrap()]);
     assert!(r.poll().unwrap().is_none());
 }
 
@@ -69,21 +55,11 @@ fn unacknowledged_changes_retry_and_newer_files_repair_partial_writes() {
 fn dir_reloader_validates_dir_and_reports_poll_interval() {
     let root = TempDir::new().expect("create temp dir");
     let missing = root.path().join("missing");
-    assert_eq!(
-        DirReloader::new(missing, Duration::from_secs(2))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::NotFound
-    );
+    assert_eq!(DirReloader::new(missing, Duration::from_secs(2)).unwrap_err().kind(), io::ErrorKind::NotFound);
 
     let regular = root.path().join("not-a-dir");
     fs::write(&regular, b"hello").unwrap();
-    assert_eq!(
-        DirReloader::new(regular, Duration::from_secs(2))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::InvalidInput
-    );
+    assert_eq!(DirReloader::new(regular, Duration::from_secs(2)).unwrap_err().kind(), io::ErrorKind::InvalidInput);
 
     let interval = Duration::from_millis(250);
     let reloader = DirReloader::new(root.path().to_path_buf(), interval).expect("valid dir");
@@ -104,17 +80,11 @@ fn atomic_tmp_rename_is_ignored_until_rename_and_unrelated_files_return_none() {
     // Temporary file is ignored until renamed into a tracked filename.
     let tmp = root.path().join("rules.conf.tmp");
     let target = root.path().join("rules.conf");
-    fs::write(
-        &tmp,
-        b"10 deny-sni drop enforce tcp 443 tls.sni == 'watch-blocked.example'\n",
-    )
-    .unwrap();
+    fs::write(&tmp, b"10 deny-sni drop enforce tcp 443 tls.sni == 'watch-blocked.example'\n").unwrap();
     assert!(poll_applied(&mut reloader).unwrap().is_none());
 
     fs::rename(&tmp, &target).unwrap();
-    let event = poll_applied(&mut reloader)
-        .unwrap()
-        .expect("event after atomic rename into rules.conf");
+    let event = poll_applied(&mut reloader).unwrap().expect("event after atomic rename into rules.conf");
     assert!(!event.is_empty());
     assert_eq!(event.warnings, Vec::<String>::new());
     let rules = event.rules.expect("parsed rules");
@@ -176,21 +146,9 @@ fn parse_rules_file_supports_directives_multi_proto_port_ranges_and_cel_with_spa
     assert!(rules[1].root_expr.is_none());
 
     let eval_with = |proto: u8, port: u16, sni: &str| {
-        let meta = PacketMeta::from_ipv4(
-            [10, 0, 0, 1].into(),
-            [10, 0, 0, 2].into(),
-            12345,
-            port,
-            proto,
-            0,
-        );
+        let meta = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), 12345, port, proto, 0);
         let mut view = StaticSniView { sni };
-        parsed.snapshot.eval_lazy(
-            &meta,
-            &mut view,
-            thunderwall_common::FactMask::EMPTY,
-            |provided, _| provided,
-        )
+        parsed.snapshot.eval_lazy(&meta, &mut view, thunderwall_common::FactMask::EMPTY, |provided, _| provided)
     };
 
     // Priority 10 `deny-tls` uses `any any` and preserves CEL spacing inside quotes.
@@ -213,14 +171,8 @@ fn parse_rules_file_supports_directives_multi_proto_port_ranges_and_cel_with_spa
     assert_eq!(miss_port.action, RuleAction::Allow);
 
     // Priority 30 `allow-icmp` matches proto 1; priority 40 `allow-icmpv6` matches proto 58 outside shadow-dns ports.
-    assert_eq!(
-        eval_with(1, 53, "allowed.example").matched_rule_index,
-        Some(2)
-    );
-    assert_eq!(
-        eval_with(58, 0, "allowed.example").matched_rule_index,
-        Some(3)
-    );
+    assert_eq!(eval_with(1, 53, "allowed.example").matched_rule_index, Some(2));
+    assert_eq!(eval_with(58, 0, "allowed.example").matched_rule_index, Some(3));
 
     let evict_false = parse_rules_file("@evict_existing false\n").expect("valid false directive");
     assert!(!evict_false.evict_existing);
@@ -249,10 +201,7 @@ fn parse_rules_file_rejects_malformed_lines_duplicates_and_bad_cel() {
         "10 bad-cel drop enforce tcp 443 tls.sni ==\n",
         "10 bad-field drop enforce tcp 443 bogus.field == 'x'\n",
     ] {
-        assert!(
-            parse_rules_file(bad).is_err(),
-            "expected parse_rules_file to reject {bad:?}"
-        );
+        assert!(parse_rules_file(bad).is_err(), "expected parse_rules_file to reject {bad:?}");
     }
 }
 
@@ -268,14 +217,8 @@ fn dir_reloader_warns_on_invalid_or_removed_rules_conf_without_returning_rules()
     assert_eq!(initial.warnings, Vec::<String>::new());
 
     // Duplicate rule ID emits warning and omits `rules`.
-    fs::write(
-        &rules_path,
-        b"10 dup drop enforce tcp 443\n20 dup allow enforce tcp 80\n",
-    )
-    .unwrap();
-    let dup_event = poll_applied(&mut reloader)
-        .unwrap()
-        .expect("warning event for dup");
+    fs::write(&rules_path, b"10 dup drop enforce tcp 443\n20 dup allow enforce tcp 80\n").unwrap();
+    let dup_event = poll_applied(&mut reloader).unwrap().expect("warning event for dup");
     assert!(dup_event.rules.is_none());
     assert!(dup_event.is_empty());
     assert_eq!(dup_event.warnings.len(), 1);
@@ -283,17 +226,13 @@ fn dir_reloader_warns_on_invalid_or_removed_rules_conf_without_returning_rules()
 
     // Broken CEL emits warning and omits `rules`.
     fs::write(&rules_path, b"10 r1 drop enforce tcp 443 tls.sni ==\n").unwrap();
-    let cel_event = poll_applied(&mut reloader)
-        .unwrap()
-        .expect("warning event for bad cel");
+    let cel_event = poll_applied(&mut reloader).unwrap().expect("warning event for bad cel");
     assert!(cel_event.rules.is_none());
     assert_eq!(cel_event.warnings.len(), 1);
 
     // Removing rules.conf emits warning while preserving LKG policy.
     fs::remove_file(&rules_path).unwrap();
-    let rm_event = poll_applied(&mut reloader)
-        .unwrap()
-        .expect("warning event for removal");
+    let rm_event = poll_applied(&mut reloader).unwrap().expect("warning event for removal");
     assert!(rm_event.rules.is_none());
     assert_eq!(rm_event.warnings.len(), 1);
     assert!(rm_event.warnings[0].contains("removed"));
@@ -307,64 +246,39 @@ fn ip_tag_v4_tracks_add_update_delete_preserves_lkg_and_handles_file_removal() {
 
     // Initial add with default tag and explicit tag.
     fs::write(&path, "# comment\n192.0.2.1\n192.0.2.2 7\n").unwrap();
-    let ev1 = poll_applied(&mut reloader)
-        .unwrap()
-        .expect("initial ip_tag_v4");
+    let ev1 = poll_applied(&mut reloader).unwrap().expect("initial ip_tag_v4");
     assert_eq!(ev1.warnings, Vec::<String>::new());
-    assert_eq!(
-        ev1.datasets,
-        [Stage0Patch::ip_tags([("192.0.2.1", 1), ("192.0.2.2", 7)], []).unwrap()]
-    );
+    assert_eq!(ev1.datasets, [Stage0Patch::ip_tags([("192.0.2.1", 1), ("192.0.2.2", 7)], []).unwrap()]);
 
     // Update tag for .2, keep .1 unchanged, add .3.
     fs::write(&path, "192.0.2.1 1\n192.0.2.2 9\n192.0.2.3 4\n").unwrap();
-    let ev2 = poll_applied(&mut reloader)
-        .unwrap()
-        .expect("update ip_tag_v4");
-    assert_eq!(
-        ev2.datasets,
-        [Stage0Patch::ip_tags([("192.0.2.2", 9), ("192.0.2.3", 4)], []).unwrap()]
-    );
+    let ev2 = poll_applied(&mut reloader).unwrap().expect("update ip_tag_v4");
+    assert_eq!(ev2.datasets, [Stage0Patch::ip_tags([("192.0.2.2", 9), ("192.0.2.3", 4)], []).unwrap()]);
 
     // Invalid file (zero tag, bad IP, extra token) warns and preserves LKG state.
     for bad in ["192.0.2.1 0\n", "not-an-ip 1\n", "192.0.2.1 2 extra\n"] {
         fs::write(&path, bad).unwrap();
-        let ev_bad = poll_applied(&mut reloader)
-            .unwrap()
-            .expect("warning event for invalid ip_tag_v4");
+        let ev_bad = poll_applied(&mut reloader).unwrap().expect("warning event for invalid ip_tag_v4");
         assert_eq!(ev_bad.datasets, []);
         assert_eq!(ev_bad.warnings.len(), 1);
     }
 
     // Remove .1 and .3 relative to LKG { .1:1, .2:9, .3:4 } -> .2 unchanged.
     fs::write(&path, "192.0.2.2 9\n").unwrap();
-    let ev3 = poll_applied(&mut reloader)
-        .unwrap()
-        .expect("delete entries ip_tag_v4");
+    let ev3 = poll_applied(&mut reloader).unwrap().expect("delete entries ip_tag_v4");
     assert_eq!(ev3.warnings, Vec::<String>::new());
-    assert_eq!(
-        ev3.datasets,
-        [Stage0Patch::ip_tags([], ["192.0.2.1", "192.0.2.3"]).unwrap()]
-    );
+    assert_eq!(ev3.datasets, [Stage0Patch::ip_tags([], ["192.0.2.1", "192.0.2.3"]).unwrap()]);
 
     // Deleting the file emits deletes for all remaining LKG keys.
     fs::remove_file(&path).unwrap();
-    let ev4 = poll_applied(&mut reloader)
-        .unwrap()
-        .expect("file removal ip_tag_v4");
-    assert_eq!(
-        ev4.datasets,
-        [Stage0Patch::ip_tags([], ["192.0.2.2"]).unwrap()]
-    );
+    let ev4 = poll_applied(&mut reloader).unwrap().expect("file removal ip_tag_v4");
+    assert_eq!(ev4.datasets, [Stage0Patch::ip_tags([], ["192.0.2.2"]).unwrap()]);
 
     // Direct parser checks.
     let parsed = parse_ip_tag_v4_file("10.0.0.1\n10.0.0.2 42\n").unwrap();
     assert_eq!(
         parsed,
-        BTreeMap::from([
-            ([10, 0, 0, 1].into(), NonZeroU32::MIN),
-            ([10, 0, 0, 2].into(), NonZeroU32::new(42).unwrap())
-        ])
+        BTreeMap::from([([10, 0, 0, 1].into(), NonZeroU32::MIN), ([10, 0, 0, 2].into(), NonZeroU32::new(42).unwrap())])
     );
     assert!(parse_ip_tag_v4_file("2001:db8::1 1\n").is_err());
     assert!(parse_ip_tag_v4_file("10.0.0.1 +2\n").is_err());
@@ -377,10 +291,9 @@ fn stage0_deny_canonicalizes_v4_v6_diffs_incrementally_preserves_lkg_and_handles
     let mut reloader = DirReloader::new(root.path().to_path_buf(), Duration::from_secs(1)).unwrap();
 
     // Direct canonicalization checks including /0 and host-bit masking.
-    let parsed = parse_cidr_list_file(
-        "# deny list\n192.0.2.55/24\n2001:0DB8:0000:0001::55/48\n198.51.100.9/0\n2001:db8::9/0\n",
-    )
-    .unwrap();
+    let parsed =
+        parse_cidr_list_file("# deny list\n192.0.2.55/24\n2001:0DB8:0000:0001::55/48\n198.51.100.9/0\n2001:db8::9/0\n")
+            .unwrap();
     assert_eq!(
         parsed,
         BTreeSet::from([
@@ -392,13 +305,8 @@ fn stage0_deny_canonicalizes_v4_v6_diffs_incrementally_preserves_lkg_and_handles
     );
 
     fs::write(&path, "192.0.2.55/24\n2001:0DB8::5/32\n").unwrap();
-    let ev1 = poll_applied(&mut reloader)
-        .unwrap()
-        .expect("initial stage0_deny");
-    assert_eq!(
-        ev1.datasets,
-        [Stage0Patch::deny(["192.0.2.0/24", "2001:db8::/32"], [],).unwrap()]
-    );
+    let ev1 = poll_applied(&mut reloader).unwrap().expect("initial stage0_deny");
+    assert_eq!(ev1.datasets, [Stage0Patch::deny(["192.0.2.0/24", "2001:db8::/32"], [],).unwrap()]);
 
     // Same canonical CIDRs written with different host bits produce no churn.
     fs::write(&path, "192.0.2.99/24\n2001:db8:ffff::1/32\n").unwrap();
@@ -406,32 +314,20 @@ fn stage0_deny_canonicalizes_v4_v6_diffs_incrementally_preserves_lkg_and_handles
 
     // Invalid CIDR preserves LKG set and warns.
     fs::write(&path, "192.0.2.0/33\n").unwrap();
-    let ev_bad = poll_applied(&mut reloader)
-        .unwrap()
-        .expect("warning event for invalid cidr");
+    let ev_bad = poll_applied(&mut reloader).unwrap().expect("warning event for invalid cidr");
     assert_eq!(ev_bad.datasets, []);
     assert_eq!(ev_bad.warnings.len(), 1);
 
     // Incremental add + delete relative to LKG.
     fs::write(&path, "192.0.2.0/24\n198.51.100.7/24\n").unwrap();
-    let ev2 = poll_applied(&mut reloader)
-        .unwrap()
-        .expect("diff stage0_deny");
+    let ev2 = poll_applied(&mut reloader).unwrap().expect("diff stage0_deny");
     assert_eq!(ev2.warnings, Vec::<String>::new());
-    assert_eq!(
-        ev2.datasets,
-        [Stage0Patch::deny(["198.51.100.0/24"], ["2001:db8::/32"],).unwrap()]
-    );
+    assert_eq!(ev2.datasets, [Stage0Patch::deny(["198.51.100.0/24"], ["2001:db8::/32"],).unwrap()]);
 
     // Removing the file emits deletes for all remaining LKG entries.
     fs::remove_file(&path).unwrap();
-    let ev3 = poll_applied(&mut reloader)
-        .unwrap()
-        .expect("file removal stage0_deny");
-    assert_eq!(
-        ev3.datasets,
-        [Stage0Patch::deny([], ["192.0.2.0/24", "198.51.100.0/24"],).unwrap()]
-    );
+    let ev3 = poll_applied(&mut reloader).unwrap().expect("file removal stage0_deny");
+    assert_eq!(ev3.datasets, [Stage0Patch::deny([], ["192.0.2.0/24", "198.51.100.0/24"],).unwrap()]);
 }
 
 #[test]
@@ -440,8 +336,7 @@ fn file_reload_event_is_empty_only_when_no_updates_are_present() {
     assert!(ev.is_empty());
     ev.warnings.push("warn".to_owned());
     assert!(ev.is_empty());
-    ev.datasets
-        .push(Stage0Patch::deny(["192.0.2.0/24"], []).unwrap());
+    ev.datasets.push(Stage0Patch::deny(["192.0.2.0/24"], []).unwrap());
     assert!(!ev.is_empty());
 }
 
@@ -557,21 +452,16 @@ fn build_ipv6_ndp_eth(src_mac: [u8; 6], hop_limit: u8, icmpv6: &[u8]) -> Vec<u8>
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
     use thunderwall_common::EvasionSignals;
     use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 
-    let shadow_src = fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/presets/baseline-shadow.conf"
-    ))
-    .expect("read baseline-shadow.conf");
-    let enforce_src = fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/presets/baseline-enforce.conf"
-    ))
-    .expect("read baseline-enforce.conf");
+    let shadow_src =
+        fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/presets/baseline-shadow.conf"))
+            .expect("read baseline-shadow.conf");
+    let enforce_src =
+        fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/presets/baseline-enforce.conf"))
+            .expect("read baseline-enforce.conf");
 
     let shadow = parse_rules_file(&shadow_src).expect("compile baseline-shadow.conf");
     let enforce = parse_rules_file(&enforce_src).expect("compile baseline-enforce.conf");
@@ -583,13 +473,8 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
     let client = Ipv4Addr::new(10, 1, 0, 10);
     let server = Ipv4Addr::new(10, 1, 0, 2);
 
-    let benign_http = build_tcp_eth(
-        client,
-        server,
-        50001,
-        80,
-        b"GET /api/v1/../v2/status HTTP/1.1\r\nHost: app.test\r\n\r\n",
-    );
+    let benign_http =
+        build_tcp_eth(client, server, 50001, 80, b"GET /api/v1/../v2/status HTTP/1.1\r\nHost: app.test\r\n\r\n");
     let benign_dns = build_udp_eth(
         client,
         [8, 8, 8, 8].into(),
@@ -598,18 +483,10 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
         b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01",
     );
     let benign_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
-    let mut benign_ra = vec![
-        134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
-    ];
+    let mut benign_ra = vec![134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
     benign_ra.extend_from_slice(&benign_mac);
     let benign_ndp = build_ipv6_ndp_eth(benign_mac, 255, &benign_ra);
-    let benign_tls = build_tcp_eth(
-        client,
-        server,
-        50003,
-        443,
-        b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00",
-    );
+    let benign_tls = build_tcp_eth(client, server, 50003, 443, b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00");
 
     let attack_clte = build_tcp_eth(
         client,
@@ -632,37 +509,19 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
         53,
         b"\xde\xad\xbe\xef\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x01\x02\x03\x04",
     );
-    let attack_ndp_spoof =
-        build_ipv6_ndp_eth([0xde, 0xad, 0xbe, 0xef, 0x00, 0x99], 255, &benign_ra);
-    let gre_inner = build_tcp_eth(
-        client,
-        server,
-        51004,
-        80,
-        b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n",
-    );
+    let attack_ndp_spoof = build_ipv6_ndp_eth([0xde, 0xad, 0xbe, 0xef, 0x00, 0x99], 255, &benign_ra);
+    let gre_inner = build_tcp_eth(client, server, 51004, 80, b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n");
     let mut gre_payload = vec![0x00, 0x00, 0x08, 0x00];
     gre_payload.extend_from_slice(&gre_inner[14..]);
-    let attack_gre = build_ipv4_l4(
-        [172, 16, 0, 1].into(),
-        [172, 16, 0, 2].into(),
-        47,
-        &mut gre_payload,
-    );
+    let attack_gre = build_ipv4_l4([172, 16, 0, 1].into(), [172, 16, 0, 2].into(), 47, &mut gre_payload);
 
     let mut p_shadow = InspectionPipeline::new(shadow.snapshot, &PipelineConfig::default());
     let mut p_enforce = InspectionPipeline::new(enforce.snapshot, &PipelineConfig::default());
     let mut rep = PipelineReport::recording();
 
     for benign in [&benign_http, &benign_dns, &benign_ndp, &benign_tls] {
-        assert_eq!(
-            p_shadow.inspect_frame(benign, 10, &mut rep).verdict(),
-            PacketVerdict::Forward
-        );
-        assert_eq!(
-            p_enforce.inspect_frame(benign, 10, &mut rep).verdict(),
-            PacketVerdict::Forward
-        );
+        assert_eq!(p_shadow.inspect_frame(benign, 10, &mut rep).verdict(), PacketVerdict::Forward);
+        assert_eq!(p_enforce.inspect_frame(benign, 10, &mut rep).verdict(), PacketVerdict::Forward);
     }
 
     for (attack, expected_sig) in [
@@ -674,11 +533,7 @@ fn baseline_presets_compile_pass_benign_traffic_and_catch_attacks() {
     ] {
         rep.clear_decisions();
         let o_s = p_shadow.inspect_frame(attack, 10, &mut rep);
-        assert_eq!(
-            o_s.verdict(),
-            PacketVerdict::Forward,
-            "shadow must not drop"
-        );
+        assert_eq!(o_s.verdict(), PacketVerdict::Forward, "shadow must not drop");
         let d_s = rep.decisions().last().expect("shadow decision");
         assert_eq!(d_s.mode, RuleMode::Shadow);
         assert_eq!(d_s.action, RuleAction::Drop);
@@ -716,13 +571,9 @@ fn parse_rules_file_supports_and_validates_default_action_and_duplicate_directiv
     assert_eq!(omitted.default_action, RuleAction::Allow);
     assert_eq!(omitted.snapshot.default_action(), RuleAction::Allow);
 
-    for (raw, expected) in [
-        ("allow", RuleAction::Allow),
-        ("drop", RuleAction::Drop),
-        ("shadow", RuleAction::ShadowLog),
-    ] {
-        let parsed =
-            parse_rules_file(&format!("@default_action {raw}\n")).expect("valid directive");
+    for (raw, expected) in [("allow", RuleAction::Allow), ("drop", RuleAction::Drop), ("shadow", RuleAction::ShadowLog)]
+    {
+        let parsed = parse_rules_file(&format!("@default_action {raw}\n")).expect("valid directive");
         assert_eq!(parsed.default_action, expected);
         assert_eq!(parsed.snapshot.default_action(), expected);
     }
@@ -734,10 +585,7 @@ fn parse_rules_file_supports_and_validates_default_action_and_duplicate_directiv
         "@default_action allow\n@default_action drop\n",
         "@evict_existing true\n@evict_existing false\n",
     ] {
-        assert!(
-            parse_rules_file(bad).is_err(),
-            "expected parse_rules_file to reject {bad:?}"
-        );
+        assert!(parse_rules_file(bad).is_err(), "expected parse_rules_file to reject {bad:?}");
     }
 }
 
@@ -747,11 +595,9 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
     use thunderwall_common::EvasionSignals;
     use thunderwall_engine::{InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 
-    let shadow_src = fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/presets/strict-allowlist-shadow.conf"
-    ))
-    .expect("read strict-allowlist-shadow.conf");
+    let shadow_src =
+        fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/presets/strict-allowlist-shadow.conf"))
+            .expect("read strict-allowlist-shadow.conf");
     let enforce_src = fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../examples/presets/strict-allowlist-enforce.conf"
@@ -764,18 +610,8 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
     assert_eq!(enforce.default_action, RuleAction::Drop);
     assert_eq!(shadow.snapshot.rule_count(), 15);
     assert_eq!(enforce.snapshot.rule_count(), 15);
-    let shadow_ids: Vec<&str> = shadow
-        .snapshot
-        .rules()
-        .iter()
-        .map(|r| r.id.as_str())
-        .collect();
-    let enforce_ids: Vec<&str> = enforce
-        .snapshot
-        .rules()
-        .iter()
-        .map(|r| r.id.as_str())
-        .collect();
+    let shadow_ids: Vec<&str> = shadow.snapshot.rules().iter().map(|r| r.id.as_str()).collect();
+    let enforce_ids: Vec<&str> = enforce.snapshot.rules().iter().map(|r| r.id.as_str()).collect();
     assert_eq!(shadow_ids, enforce_ids);
 
     let client = Ipv4Addr::new(10, 1, 0, 10);
@@ -788,19 +624,11 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
         53,
         b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01",
     );
-    let benign_tls = build_tcp_eth(
-        client,
-        server,
-        50003,
-        443,
-        b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00",
-    );
+    let benign_tls = build_tcp_eth(client, server, 50003, 443, b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00");
     let benign_time_sync = build_udp_eth(client, [129, 6, 15, 28].into(), 50004, 123, &[0x1b; 48]);
     let benign_icmp = build_icmp_eth(client, server);
     let benign_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
-    let mut benign_ra = vec![
-        134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
-    ];
+    let mut benign_ra = vec![134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
     benign_ra.extend_from_slice(&benign_mac);
     let benign_ndp = build_ipv6_ndp_eth(benign_mac, 255, &benign_ra);
 
@@ -809,21 +637,9 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
     let mut rep = PipelineReport::recording();
 
     // Allowed baseline services pass in both shadow and enforce presets.
-    for benign in [
-        &benign_dns,
-        &benign_tls,
-        &benign_time_sync,
-        &benign_icmp,
-        &benign_ndp,
-    ] {
-        assert_eq!(
-            p_shadow.inspect_frame(benign, 10, &mut rep).verdict(),
-            PacketVerdict::Forward
-        );
-        assert_eq!(
-            p_enforce.inspect_frame(benign, 10, &mut rep).verdict(),
-            PacketVerdict::Forward
-        );
+    for benign in [&benign_dns, &benign_tls, &benign_time_sync, &benign_icmp, &benign_ndp] {
+        assert_eq!(p_shadow.inspect_frame(benign, 10, &mut rep).verdict(), PacketVerdict::Forward);
+        assert_eq!(p_enforce.inspect_frame(benign, 10, &mut rep).verdict(), PacketVerdict::Forward);
     }
 
     // Unauthorized TCP/23 SYN: shadow forwards+logs without offload; enforce drops with 0 FlowSlab slots.
@@ -876,23 +692,11 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
         53,
         b"\xde\xad\xbe\xef\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x01\x02\x03\x04",
     );
-    let attack_ndp_spoof =
-        build_ipv6_ndp_eth([0xde, 0xad, 0xbe, 0xef, 0x00, 0x99], 255, &benign_ra);
-    let gre_inner = build_tcp_eth(
-        client,
-        server,
-        51004,
-        80,
-        b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n",
-    );
+    let attack_ndp_spoof = build_ipv6_ndp_eth([0xde, 0xad, 0xbe, 0xef, 0x00, 0x99], 255, &benign_ra);
+    let gre_inner = build_tcp_eth(client, server, 51004, 80, b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n");
     let mut gre_payload = vec![0x00, 0x00, 0x08, 0x00];
     gre_payload.extend_from_slice(&gre_inner[14..]);
-    let attack_gre = build_ipv4_l4(
-        [172, 16, 0, 1].into(),
-        [172, 16, 0, 2].into(),
-        47,
-        &mut gre_payload,
-    );
+    let attack_gre = build_ipv4_l4([172, 16, 0, 1].into(), [172, 16, 0, 2].into(), 47, &mut gre_payload);
 
     for (attack, expected_sig) in [
         (&attack_clte, EvasionSignals::HTTP_CL_TE_CONFLICT),
@@ -903,11 +707,7 @@ fn strict_allowlist_presets_compile_allow_core_protocols_and_block_unmatched_and
     ] {
         rep.clear_decisions();
         let o_s = p_shadow.inspect_frame(attack, 10, &mut rep);
-        assert_eq!(
-            o_s.verdict(),
-            PacketVerdict::Forward,
-            "shadow must not drop"
-        );
+        assert_eq!(o_s.verdict(), PacketVerdict::Forward, "shadow must not drop");
         let d_s = rep.decisions().last().expect("shadow decision");
         assert_eq!(d_s.mode, RuleMode::Shadow);
         assert_eq!(d_s.action, RuleAction::Drop);

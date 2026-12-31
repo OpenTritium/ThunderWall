@@ -15,29 +15,18 @@ pub struct L4Info<'a> {
 }
 
 pub fn parse_l4<'a>(
-    proto: IpProto,
-    payload: &'a [u8],
-    addrs: &IpAddrPair,
-    is_fragment: bool,
-    verify_l4_csum: bool,
+    proto: IpProto, payload: &'a [u8], addrs: &IpAddrPair, is_fragment: bool, verify_l4_csum: bool,
 ) -> Result<L4Info<'a>, ParseError> {
     match proto {
         IpProto::TCP => parse_tcp(payload, addrs, verify_l4_csum),
         IpProto::UDP => parse_udp(payload, addrs, is_fragment, verify_l4_csum),
-        _ => Ok(L4Info {
-            header: L4Header::Other,
-            csum_valid: true,
-            norm_flags: NormFlags::EMPTY,
-            l4_payload: payload,
-        }),
+        _ => {
+            Ok(L4Info { header: L4Header::Other, csum_valid: true, norm_flags: NormFlags::EMPTY, l4_payload: payload })
+        }
     }
 }
 
-fn parse_tcp<'a>(
-    payload: &'a [u8],
-    addrs: &IpAddrPair,
-    verify_l4_csum: bool,
-) -> Result<L4Info<'a>, ParseError> {
+fn parse_tcp<'a>(payload: &'a [u8], addrs: &IpAddrPair, verify_l4_csum: bool) -> Result<L4Info<'a>, ParseError> {
     if payload.len() < TCP_MIN_HDR_LEN {
         return Err(ParseError::TruncatedTcp);
     }
@@ -69,16 +58,7 @@ fn parse_tcp<'a>(
     };
 
     Ok(L4Info {
-        header: L4Header::Tcp {
-            src_port,
-            dst_port,
-            flags,
-            window,
-            options,
-            seq,
-            ack,
-            syn_with_payload,
-        },
+        header: L4Header::Tcp { src_port, dst_port, flags, window, options, seq, ack, syn_with_payload },
         csum_valid,
         norm_flags,
         l4_payload,
@@ -117,10 +97,8 @@ fn validate_tcp_norm(data_offset_byte: u8, tcp_flags: TcpFlags, tcp_options: &[u
             break;
         }
         let len = usize::from(tcp_options[pos + 1]);
-        let bad_fixed = (kind == 2 && len != 4)
-            || (kind == 3 && len != 3)
-            || (kind == 4 && len != 2)
-            || (kind == 8 && len != 10);
+        let bad_fixed =
+            (kind == 2 && len != 4) || (kind == 3 && len != 3) || (kind == 4 && len != 2) || (kind == 8 && len != 10);
         if len < 2 || pos + len > tcp_options.len() || bad_fixed {
             flags = flags.with(NormFlags::TCP_MALFORMED_OPTS);
             break;
@@ -131,10 +109,7 @@ fn validate_tcp_norm(data_offset_byte: u8, tcp_flags: TcpFlags, tcp_options: &[u
 }
 
 fn parse_udp<'a>(
-    payload: &'a [u8],
-    addrs: &IpAddrPair,
-    is_fragment: bool,
-    verify_l4_csum: bool,
+    payload: &'a [u8], addrs: &IpAddrPair, is_fragment: bool, verify_l4_csum: bool,
 ) -> Result<L4Info<'a>, ParseError> {
     if payload.len() < UDP_HDR_LEN {
         return Err(ParseError::TruncatedUdp);
@@ -144,10 +119,7 @@ fn parse_udp<'a>(
     let udp_len = u16::from_be_bytes([payload[4], payload[5]]);
     let udp_len_usize = usize::from(udp_len);
     if udp_len_usize < UDP_HDR_LEN || (!is_fragment && udp_len_usize > payload.len()) {
-        return Err(ParseError::InvalidUdpLen {
-            udp_len,
-            available: payload.len(),
-        });
+        return Err(ParseError::InvalidUdpLen { udp_len, available: payload.len() });
     }
 
     let udp_pkt = &payload[..udp_len_usize.min(payload.len())];

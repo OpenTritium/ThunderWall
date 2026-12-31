@@ -20,10 +20,7 @@ pub(crate) fn slot_count(capacity: usize) -> u32 {
 #[track_caller]
 pub(crate) fn probe_table_len(capacity: usize) -> usize {
     assert!(capacity > 0, "indexed capacity must be at least 1");
-    capacity
-        .checked_mul(2)
-        .and_then(usize::checked_next_power_of_two)
-        .expect("index table size overflow")
+    capacity.checked_mul(2).and_then(usize::checked_next_power_of_two).expect("index table size overflow")
 }
 
 macro_rules! define_slot_idx {
@@ -137,10 +134,7 @@ mod tests {
         assert_eq!(Stage2Idx::new(u32::MAX), None);
         assert!(zero < max_valid);
         assert_eq!(format!("{zero:?}"), "FlowIdx(0)");
-        assert_eq!(
-            format!("{:?}", Stage2Idx::new(7).expect("7 is valid")),
-            "Stage2Idx(7)"
-        );
+        assert_eq!(format!("{:?}", Stage2Idx::new(7).expect("7 is valid")), "Stage2Idx(7)");
         assert_eq!(Option::<FlowIdx>::default(), None);
         assert_eq!(Option::<Stage2Idx>::default(), None);
     }

@@ -1,16 +1,8 @@
 //! Pure-Rust FIPS 180-4 SHA-256 streaming hasher (zero external dependencies, zero heap allocation).
 
 /// FIPS 180-4 SHA-256 initial hash values.
-const SHA256_INIT: [u32; 8] = [
-    0x6a09_e667,
-    0xbb67_ae85,
-    0x3c6e_f372,
-    0xa54f_f53a,
-    0x510e_527f,
-    0x9b05_688c,
-    0x1f83_d9ab,
-    0x5be0_cd19,
-];
+const SHA256_INIT: [u32; 8] =
+    [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19];
 
 /// FIPS 180-4 SHA-256 round constants.
 const SHA256_K: [u32; 64] = [
@@ -85,22 +77,14 @@ fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut schedule = [0u32; 64];
     for (idx, word) in schedule[..16].iter_mut().enumerate() {
         let base = idx * 4;
-        *word = u32::from_be_bytes([
-            block[base],
-            block[base + 1],
-            block[base + 2],
-            block[base + 3],
-        ]);
+        *word = u32::from_be_bytes([block[base], block[base + 1], block[base + 2], block[base + 3]]);
     }
     for idx in 16..64 {
         let w15 = schedule[idx - 15];
         let w2 = schedule[idx - 2];
         let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
         let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
-        schedule[idx] = schedule[idx - 16]
-            .wrapping_add(s0)
-            .wrapping_add(schedule[idx - 7])
-            .wrapping_add(s1);
+        schedule[idx] = schedule[idx - 16].wrapping_add(s0).wrapping_add(schedule[idx - 7]).wrapping_add(s1);
     }
 
     let mut reg_a = state[0];
@@ -115,11 +99,8 @@ fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
     for idx in 0..64 {
         let big_s1 = reg_e.rotate_right(6) ^ reg_e.rotate_right(11) ^ reg_e.rotate_right(25);
         let choice = (reg_e & reg_f) ^ ((!reg_e) & reg_g);
-        let temp1 = reg_h
-            .wrapping_add(big_s1)
-            .wrapping_add(choice)
-            .wrapping_add(SHA256_K[idx])
-            .wrapping_add(schedule[idx]);
+        let temp1 =
+            reg_h.wrapping_add(big_s1).wrapping_add(choice).wrapping_add(SHA256_K[idx]).wrapping_add(schedule[idx]);
         let big_s0 = reg_a.rotate_right(2) ^ reg_a.rotate_right(13) ^ reg_a.rotate_right(22);
         let majority = (reg_a & reg_b) ^ (reg_a & reg_c) ^ (reg_b & reg_c);
         let temp2 = big_s0.wrapping_add(majority);
@@ -155,12 +136,7 @@ pub struct Sha256 {
 impl Sha256 {
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            state: SHA256_INIT,
-            buf: [0; 64],
-            buf_len: 0,
-            total_len: 0,
-        }
+        Self { state: SHA256_INIT, buf: [0; 64], buf_len: 0, total_len: 0 }
     }
 
     pub fn update(&mut self, mut data: &[u8]) {

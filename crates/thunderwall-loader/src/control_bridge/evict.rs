@@ -38,25 +38,15 @@ impl fmt::Debug for EbpfEvictOps<'_> {
 impl<'a> EbpfEvictOps<'a> {
     /// Creates an eviction adapter backed optionally by a loaded `BPF_PROG_TYPE_SYSCALL` helper.
     pub fn new(
-        allow_map: &'a mut HashMap<MapData, PodKey, PodAllow>,
-        block_map: &'a mut HashMap<MapData, PodKey, PodBlock>,
+        allow_map: &'a mut HashMap<MapData, PodKey, PodAllow>, block_map: &'a mut HashMap<MapData, PodKey, PodBlock>,
         syscall_prog: Option<&'a crate::syscall_evict::SyscallEvictProg>,
     ) -> Self {
-        Self {
-            allow_map,
-            block_map,
-            syscall_prog,
-            flow_stats: None,
-            snapshot: Vec::new(),
-        }
+        Self { allow_map, block_map, syscall_prog, flow_stats: None, snapshot: Vec::new() }
     }
 
     /// Attaches `FLOW_STATS_MAP` for best-effort cleanup after each successful eviction.
     #[must_use]
-    pub fn with_flow_stats(
-        mut self,
-        flow_stats: &'a mut PerCpuHashMap<MapData, PodKey, PodFlowStats>,
-    ) -> Self {
+    pub fn with_flow_stats(mut self, flow_stats: &'a mut PerCpuHashMap<MapData, PodKey, PodFlowStats>) -> Self {
         self.flow_stats = Some(flow_stats);
         self
     }
@@ -66,8 +56,7 @@ impl<'a> EbpfEvictOps<'a> {
 /// the kernel cursor. Bound traversal and de-duplicate restarts without
 /// retaining a second copy of every ALLOW value.
 fn collect_keys(
-    keys: impl IntoIterator<Item = Result<PodKey, String>>,
-    capacity: usize,
+    keys: impl IntoIterator<Item = Result<PodKey, String>>, capacity: usize,
 ) -> Result<Vec<PodKey>, String> {
     let mut seen = HashSet::new();
     let budget = capacity.saturating_mul(2);
@@ -84,24 +73,11 @@ fn collect_keys(
 }
 
 impl EvictMapOps for EbpfEvictOps<'_> {
-    fn scan_allow_batch(
-        &mut self,
-        cursor: u64,
-        out: &mut [AllowEntry],
-    ) -> Result<ScanBatch, String> {
+    fn scan_allow_batch(&mut self, cursor: u64, out: &mut [AllowEntry]) -> Result<ScanBatch, String> {
         if cursor == 0 {
-            let capacity = self
-                .allow_map
-                .map()
-                .info()
-                .map_err(|e| e.to_string())?
-                .max_entries() as usize;
-            self.snapshot = collect_keys(
-                self.allow_map
-                    .keys()
-                    .map(|key| key.map_err(|err| err.to_string())),
-                capacity,
-            )?;
+            let capacity = self.allow_map.map().info().map_err(|e| e.to_string())?.max_entries() as usize;
+            self.snapshot =
+                collect_keys(self.allow_map.keys().map(|key| key.map_err(|err| err.to_string())), capacity)?;
         }
 
         let mut pos = usize::try_from(cursor).map_err(|_| "invalid eviction cursor")?;
@@ -111,27 +87,18 @@ impl EvictMapOps for EbpfEvictOps<'_> {
             pos += 1;
             match self.allow_map.get(&key, 0) {
                 Ok(val) => {
-                    out[written] = AllowEntry {
-                        key: key.decode()?,
-                        val: val.0,
-                    };
+                    out[written] = AllowEntry { key: key.decode()?, val: val.0 };
                     written += 1;
                 }
                 Err(MapError::KeyNotFound) => {}
                 Err(err) => return Err(format!("read ALLOW_FLOW_MAP: {err}")),
             }
         }
-        Ok(ScanBatch {
-            written,
-            next: (pos < self.snapshot.len()).then_some(pos as u64),
-        })
+        Ok(ScanBatch { written, next: (pos < self.snapshot.len()).then_some(pos as u64) })
     }
 
     fn block_and_delete_if_gen_matches(
-        &mut self,
-        key: &CanonicalFlowKey,
-        expected_flow_gen: u32,
-        block: &BlockFlowVal,
+        &mut self, key: &CanonicalFlowKey, expected_flow_gen: u32, block: &BlockFlowVal,
     ) -> Result<bool, String> {
         let pod_key = PodKey::from(*key);
         let unchanged = || match self.allow_map.get(&pod_key, 0) {
@@ -147,9 +114,7 @@ impl EvictMapOps for EbpfEvictOps<'_> {
                 // The helper uses the same return code for an ABA skip and a
                 // failed map operation. A still-matching entry needs a retry.
                 if unchanged()? {
-                    return Err(
-                        "eviction program left the matching generation installed".to_owned()
-                    );
+                    return Err("eviction program left the matching generation installed".to_owned());
                 }
                 return Ok(false);
             }
@@ -179,8 +144,5 @@ fn eviction_key_snapshot_bounds_restarts_and_propagates_walk_errors() {
     let key = PodKey::default();
     assert_eq!(collect_keys([Ok(key), Ok(key)], 1).unwrap(), vec![key]);
     assert!(collect_keys([Ok(key), Ok(key), Ok(key)], 1).is_err());
-    assert_eq!(
-        collect_keys([Ok(key), Err("read failed".into())], 3).unwrap_err(),
-        "read failed"
-    );
+    assert_eq!(collect_keys([Ok(key), Err("read failed".into())], 3).unwrap_err(), "read failed");
 }

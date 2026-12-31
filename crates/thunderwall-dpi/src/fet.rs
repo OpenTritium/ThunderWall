@@ -44,15 +44,7 @@ fn is_printable_ascii(b: u8) -> bool {
 
 #[inline]
 fn has_known_proto_prefix(data: &[u8]) -> bool {
-    const PREFIXES: [&[u8]; 7] = [
-        b"GET ",
-        b"POST ",
-        b"HEAD ",
-        b"PUT ",
-        b"HTTP/",
-        b"SSH-",
-        b"OPTIONS ",
-    ];
+    const PREFIXES: [&[u8]; 7] = [b"GET ", b"POST ", b"HEAD ", b"PUT ", b"HTTP/", b"SSH-", b"OPTIONS "];
     if data.len() >= 3 && (0x14..=0x17).contains(&data[0]) && data[1] == 0x03 && data[2] <= 0x04 {
         return true; // TLS record
     }
@@ -111,12 +103,7 @@ pub fn classify_fet(payload: &[u8]) -> FetResult {
         mask |= FetExemption::KnownProtocol as u8;
     }
 
-    FetResult {
-        total_ones,
-        printable_bytes,
-        max_printable_run: max_run,
-        exemption_mask: mask,
-    }
+    FetResult { total_ones, printable_bytes, max_printable_run: max_run, exemption_mask: mask }
 }
 
 #[cfg(test)]
@@ -139,11 +126,7 @@ mod tests {
     fn random_ciphertext_is_flagged_as_fet() {
         let buf = pseudo_random(256);
         let res = classify_fet(&buf);
-        assert!(
-            res.is_fully_encrypted(),
-            "unexpected mask: {:b}",
-            res.exemption_mask
-        );
+        assert!(res.is_fully_encrypted(), "unexpected mask: {:b}", res.exemption_mask);
         assert_eq!(res.exemption_mask, 0);
     }
 

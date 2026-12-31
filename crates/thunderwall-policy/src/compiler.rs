@@ -30,13 +30,7 @@ pub struct RuleSpec {
 impl RuleSpec {
     /// Starts a rule with unrestricted selectors and the default inspection budget.
     /// Explicit budgets from RPC and saved snapshots are preserved by their decoders.
-    pub fn new(
-        priority: u32,
-        id: String,
-        cel_expr: String,
-        action: RuleAction,
-        mode: RuleMode,
-    ) -> Self {
+    pub fn new(priority: u32, id: String, cel_expr: String, action: RuleAction, mode: RuleMode) -> Self {
         Self {
             priority,
             id,
@@ -92,11 +86,7 @@ pub struct CompileError {
 
 impl fmt::Display for CompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "rule {} (#{}) failed with {:?}: {}",
-            self.rule_id, self.rule_index, self.code, self.detail
-        )
+        write!(f, "rule {} (#{}) failed with {:?}: {}", self.rule_id, self.rule_index, self.code, self.detail)
     }
 }
 
@@ -180,20 +170,13 @@ impl PolicyCompiler {
     /// # Errors
     /// Returns [`CompileError`] if the rule count exceeds `CandidateMask2048::MAX_RULES` (2,048),
     /// any CIDR is invalid, or any CEL expression fails parsing or type checking.
-    pub fn compile(
-        rules: &[RuleSpec],
-        default_action: RuleAction,
-    ) -> Result<PolicySnapshot, CompileError> {
+    pub fn compile(rules: &[RuleSpec], default_action: RuleAction) -> Result<PolicySnapshot, CompileError> {
         if rules.len() > CandidateMask2048::MAX_RULES {
             return Err(CompileError {
                 rule_id: String::new(),
                 rule_index: CandidateMask2048::MAX_RULES,
                 code: CompileErrorCode::TooManyRules,
-                detail: format!(
-                    "rule count {} exceeds maximum {}",
-                    rules.len(),
-                    CandidateMask2048::MAX_RULES
-                ),
+                detail: format!("rule count {} exceeds maximum {}", rules.len(), CandidateMask2048::MAX_RULES),
             });
         }
 
@@ -214,33 +197,19 @@ impl PolicyCompiler {
             let (root_expr, needed_facts) = if spec.cel_expr.trim().is_empty() {
                 (None, FactMask::EMPTY)
             } else {
-                let (root, needed) =
-                    parse_into_arena(&spec.cel_expr, &mut arena).map_err(|err| CompileError {
-                        rule_id: spec.id.clone(),
-                        rule_index: orig_idx,
-                        code: err.kind.into(),
-                        detail: err.detail,
-                    })?;
+                let (root, needed) = parse_into_arena(&spec.cel_expr, &mut arena).map_err(|err| CompileError {
+                    rule_id: spec.id.clone(),
+                    rule_index: orig_idx,
+                    code: err.kind.into(),
+                    detail: err.detail,
+                })?;
                 (Some(root), needed)
             };
 
             all_needed_facts |= needed_facts;
-            index.insert(
-                bit_idx,
-                &src_cidrs,
-                &dst_cidrs,
-                &spec.ip_protos,
-                &spec.dst_ports,
-            );
+            index.insert(bit_idx, &src_cidrs, &dst_cidrs, &spec.ip_protos, &spec.dst_ports);
 
-            compiled_rules.push(new_compiled_rule(
-                bit_idx,
-                spec,
-                needed_facts,
-                root_expr,
-                src_cidrs,
-                dst_cidrs,
-            ));
+            compiled_rules.push(new_compiled_rule(bit_idx, spec, needed_facts, root_expr, src_cidrs, dst_cidrs));
         }
 
         index.finalize();
@@ -259,10 +228,7 @@ impl PolicyCompiler {
 }
 
 fn parse_cidrs(
-    raw: &[String],
-    spec: &RuleSpec,
-    orig_idx: usize,
-    field_name: &str,
+    raw: &[String], spec: &RuleSpec, orig_idx: usize, field_name: &str,
 ) -> Result<Vec<IpCidr>, CompileError> {
     let mut parsed = Vec::with_capacity(raw.len());
     for entry in raw {

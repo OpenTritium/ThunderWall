@@ -1,9 +1,8 @@
 use crate::crypto::{Aes128, aes128_gcm_decrypt_in_place, hkdf_expand_label, hkdf_extract};
 
 use super::{
-    AEAD_TAG_LEN, HP_SAMPLE_LEN, HP_SAMPLE_OFFSET, MAX_INITIAL_PACKET_BYTES,
-    MIN_QUIC_SHORT_HEADER_BYTES, QuicCid, QuicInitialKeys, QuicInitialOutcome, QuicLongHeader,
-    QuicLongKind, QuicPacketClass, QuicVersion,
+    AEAD_TAG_LEN, HP_SAMPLE_LEN, HP_SAMPLE_OFFSET, MAX_INITIAL_PACKET_BYTES, MIN_QUIC_SHORT_HEADER_BYTES, QuicCid,
+    QuicInitialKeys, QuicInitialOutcome, QuicLongHeader, QuicLongKind, QuicPacketClass, QuicVersion,
 };
 
 const LABEL_CLIENT_IN: &[u8] = b"client in";
@@ -48,11 +47,7 @@ pub fn classify_quic_packet(packet: &[u8]) -> QuicPacketClass {
     };
 
     if (first & 0x80) == 0 {
-        return if (first & 0x40) != 0 {
-            QuicPacketClass::ShortOrOther
-        } else {
-            QuicPacketClass::NotQuic
-        };
+        return if (first & 0x40) != 0 { QuicPacketClass::ShortOrOther } else { QuicPacketClass::NotQuic };
     }
 
     if packet.len() < 5 {
@@ -95,12 +90,7 @@ pub fn parse_quic_long_header(packet: &[u8]) -> Option<QuicLongHeader> {
     };
     let (dcid, rest) = QuicCid::parse_prefixed(packet.get(5..)?)?;
     let (scid, _) = QuicCid::parse_prefixed(rest)?;
-    Some(QuicLongHeader {
-        kind,
-        version,
-        dcid,
-        scid,
-    })
+    Some(QuicLongHeader { kind, version, dcid, scid })
 }
 
 /// Decodes a QUIC variable-length integer (RFC 9000 §16), returning `(value, bytes_consumed)`.
@@ -128,9 +118,7 @@ pub fn parse_initial_header<'s>(packet: &[u8]) -> Result<InitialHeader, QuicInit
     if packet.len() < 7 {
         return Err(QuicInitialOutcome::Truncated);
     }
-    let Some(version) = QuicVersion::from_raw(u32::from_be_bytes([
-        packet[1], packet[2], packet[3], packet[4],
-    ])) else {
+    let Some(version) = QuicVersion::from_raw(u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]])) else {
         return Err(QuicInitialOutcome::NotQuic);
     };
     let dcid_len = usize::from(packet[5]);
@@ -156,10 +144,7 @@ pub fn parse_initial_header<'s>(packet: &[u8]) -> Result<InitialHeader, QuicInit
     let Ok(token_len) = usize::try_from(token_len_u64) else {
         return Err(QuicInitialOutcome::Truncated);
     };
-    let Some(pkt_len_off) = token_len_off
-        .checked_add(tok_varint_len)
-        .and_then(|off| off.checked_add(token_len))
-    else {
+    let Some(pkt_len_off) = token_len_off.checked_add(tok_varint_len).and_then(|off| off.checked_add(token_len)) else {
         return Err(QuicInitialOutcome::Truncated);
     };
     if pkt_len_off >= packet.len() {
@@ -186,27 +171,18 @@ pub fn parse_initial_header<'s>(packet: &[u8]) -> Result<InitialHeader, QuicInit
         return Err(QuicInitialOutcome::Truncated);
     }
 
-    Ok(InitialHeader {
-        version,
-        dcid,
-        pn_offset,
-        packet_end,
-    })
+    Ok(InitialHeader { version, dcid, pn_offset, packet_end })
 }
 
 pub fn decrypt_initial_packet<'a, 'p>(
-    packet: &[u8],
-    header: &InitialHeader,
-    keys: &QuicInitialKeys,
-    pkt_buf: &'p mut [u8; MAX_INITIAL_PACKET_BYTES],
+    packet: &[u8], header: &InitialHeader, keys: &QuicInitialKeys, pkt_buf: &'p mut [u8; MAX_INITIAL_PACKET_BYTES],
 ) -> Result<&'p mut [u8], QuicInitialOutcome<'a>> {
     let pkt = &mut pkt_buf[..header.packet_end];
     pkt.copy_from_slice(&packet[..header.packet_end]);
 
     let sample_start = header.pn_offset + HP_SAMPLE_OFFSET;
-    let sample: [u8; HP_SAMPLE_LEN] = pkt[sample_start..sample_start + HP_SAMPLE_LEN]
-        .try_into()
-        .map_err(|_| QuicInitialOutcome::DecryptFailed)?;
+    let sample: [u8; HP_SAMPLE_LEN] =
+        pkt[sample_start..sample_start + HP_SAMPLE_LEN].try_into().map_err(|_| QuicInitialOutcome::DecryptFailed)?;
     let mask = Aes128::new(&keys.hp).encrypt_block(sample);
 
     pkt[0] ^= mask[0] & 0x0f;
@@ -233,9 +209,7 @@ pub fn decrypt_initial_packet<'a, 'p>(
     let (aad, rest) = pkt.split_at_mut(header_len);
     let ct_len = rest.len() - AEAD_TAG_LEN;
     let (payload_buf, tag_slice) = rest.split_at_mut(ct_len);
-    let tag: [u8; AEAD_TAG_LEN] = tag_slice
-        .try_into()
-        .map_err(|_| QuicInitialOutcome::DecryptFailed)?;
+    let tag: [u8; AEAD_TAG_LEN] = tag_slice.try_into().map_err(|_| QuicInitialOutcome::DecryptFailed)?;
 
     if !aes128_gcm_decrypt_in_place(&keys.key, &nonce, aad, payload_buf, &tag) {
         return Err(QuicInitialOutcome::DecryptFailed);

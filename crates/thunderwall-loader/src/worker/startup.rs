@@ -16,9 +16,7 @@ pub(crate) struct ReadySignal<'a>(&'a mpsc::SyncSender<WorkerResult>);
 
 impl ReadySignal<'_> {
     pub(crate) fn send(self) -> WorkerResult {
-        self.0
-            .send(Ok(()))
-            .map_err(|_| "startup cancelled".to_owned())
+        self.0.send(Ok(())).map_err(|_| "startup cancelled".to_owned())
     }
 }
 
@@ -30,8 +28,7 @@ pub(super) struct StartingThread {
 
 impl StartingThread {
     pub(super) fn spawn(
-        name: &str,
-        run: impl FnOnce(ReadySignal<'_>) -> WorkerResult + Send + 'static,
+        name: &str, run: impl FnOnce(ReadySignal<'_>) -> WorkerResult + Send + 'static,
     ) -> Result<Self, String> {
         let (signal, started) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
@@ -77,22 +74,14 @@ pub struct StartingWorker {
 
 impl StartingWorker {
     pub(crate) fn spawn(
-        name: &str,
-        worker_id: u32,
+        name: &str, worker_id: u32,
         run: impl FnOnce(WorkerInbox, &WorkerCounters, ReadySignal<'_>) -> WorkerResult + Send + 'static,
     ) -> Result<Self, String> {
         let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_QUEUE_CAPACITY);
         let counters = Arc::new(WorkerCounters::default());
         let shared = Arc::clone(&counters);
-        let startup = StartingThread::spawn(name, move |ready| {
-            run(WorkerInbox::new(ctrl_rx), &shared, ready)
-        })?;
-        Ok(Self {
-            worker_id,
-            ctrl_tx,
-            counters,
-            startup,
-        })
+        let startup = StartingThread::spawn(name, move |ready| run(WorkerInbox::new(ctrl_rx), &shared, ready))?;
+        Ok(Self { worker_id, ctrl_tx, counters, startup })
     }
 
     /// Wait for queue initialization in parallel before publishing daemon readiness.
@@ -111,10 +100,7 @@ impl StartingWorker {
             });
         }
         if let Some(w) = handles.iter().find(|w| w.join.is_finished()) {
-            return Err(format!(
-                "worker {} exited during initialization",
-                w.worker_id
-            ));
+            return Err(format!("worker {} exited during initialization", w.worker_id));
         }
         Ok(handles)
     }
@@ -144,14 +130,9 @@ mod tests {
 
     #[test]
     fn a_failed_queue_preserves_its_initialization_error() {
-        let worker =
-            StartingWorker::spawn("test-nfq", 0, |_, _, _| Err("affinity failed".to_owned()))
-                .unwrap();
+        let worker = StartingWorker::spawn("test-nfq", 0, |_, _, _| Err("affinity failed".to_owned())).unwrap();
         let err = StartingWorker::wait_all(vec![worker]).unwrap_err();
-        assert!(
-            err.contains("test-nfq") && err.contains("affinity failed"),
-            "{err}"
-        );
+        assert!(err.contains("test-nfq") && err.contains("affinity failed"), "{err}");
     }
 
     #[test]
@@ -174,11 +155,6 @@ mod tests {
         let err = worker.wait_until(Instant::now()).unwrap_err();
         assert!(err.contains("timed out"), "{err}");
         release.send(()).unwrap();
-        assert!(
-            signal_result
-                .recv_timeout(STARTUP_TIMEOUT)
-                .unwrap()
-                .is_err()
-        );
+        assert!(signal_result.recv_timeout(STARTUP_TIMEOUT).unwrap().is_err());
     }
 }
