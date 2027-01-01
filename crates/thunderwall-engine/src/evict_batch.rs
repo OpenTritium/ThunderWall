@@ -296,7 +296,7 @@ impl FromIterator<IpCidr> for Stage0Targets {
 
 impl Stage0Targets {
     fn matches(&self, key: &CanonicalFlowKey) -> bool {
-        match key.ips() {
+        match key.ip_pair() {
             IpAddrPair::V4(a, b) => [a, b].into_iter().any(|ip| contains(&self.v4, ip.to_bits())),
             IpAddrPair::V6(a, b) => [a, b].into_iter().any(|ip| contains(&self.v6, ip.to_bits())),
         }
@@ -558,8 +558,8 @@ mod tests {
             "",
             7,
         );
-        assert_eq!(entry.0.ips().src(), std::net::IpAddr::from([10, 0, 0, 1]));
-        assert_eq!(entry.0.ips().dst(), std::net::IpAddr::from([198, 51, 100, 42]));
+        assert_eq!(entry.0.ip_pair().src(), std::net::IpAddr::from([10, 0, 0, 1]));
+        assert_eq!(entry.0.ip_pair().dst(), std::net::IpAddr::from([198, 51, 100, 42]));
 
         let mut map = FakeMap::new(vec![entry]);
         let report =

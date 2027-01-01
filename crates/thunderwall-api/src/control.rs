@@ -130,8 +130,8 @@ impl fmt::Display for OverrideTarget {
         match self {
             Self::Flow(k) => {
                 let [port0, port1] = k.ports();
-                let ep0 = SocketAddr::new(k.ips().src(), port0);
-                let ep1 = SocketAddr::new(k.ips().dst(), port1);
+                let ep0 = SocketAddr::new(k.ip_pair().src(), port0);
+                let ep1 = SocketAddr::new(k.ip_pair().dst(), port1);
                 write!(f, "flow:{ep0}:{ep1}:{}:{}", k.ip_proto().raw(), k.vlan_id())
             }
             Self::Ip(ip) => write!(f, "ip:{ip}"),

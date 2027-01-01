@@ -133,7 +133,7 @@ impl RstMetaCache {
 }
 
 fn matches_target(key: &CanonicalFlowKey, target: &OverrideTarget) -> bool {
-    let ips = key.ips();
+    let ips = key.ip_pair();
     match *target {
         OverrideTarget::Flow(ref tkey) => key == tkey,
         OverrideTarget::Ip(ip) => ips.src() == ip || ips.dst() == ip,

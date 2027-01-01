@@ -100,7 +100,7 @@ impl CanonicalFlowKey {
 
     /// Addresses ordered from endpoint 0 to endpoint 1.
     #[inline]
-    pub const fn ips(&self) -> IpAddrPair {
+    pub const fn ip_pair(&self) -> IpAddrPair {
         self.ips
     }
 
@@ -109,7 +109,7 @@ impl CanonicalFlowKey {
         self.ips.version()
     }
 
-    /// Ports in the same canonical order as [`Self::ips`].
+    /// Ports in the same canonical order as [`Self::ip_pair`].
     #[inline]
     pub const fn ports(&self) -> [u16; 2] {
         self.ports
