@@ -11,33 +11,71 @@ const TWO_PART_SUFFIXES: [&str; 16] = [
     "com.br", "com.hk", "com.tw", "com.sg",
 ];
 
-/// Computes the 64-bit XXH3 hash (default seed `0`) over ASCII-lowercased `bytes` (e.g., DNS names / SNI).
-///
-/// Trailing dots are hashed verbatim; callers that normalize FQDNs should trim `.` first.
 #[inline]
-pub fn xxh3_64_ascii_lower(bytes: &[u8]) -> u64 {
-    let (chunks, rem) = bytes.as_chunks::<64>();
-    let mut buf = [0u8; 64];
-    if chunks.is_empty() {
-        for (dst, &src) in buf[..rem.len()].iter_mut().zip(rem) {
-            *dst = src.to_ascii_lowercase();
-        }
-        return xxh3_64(&buf[..rem.len()]);
+const fn swar_upper_mask(word: u64) -> u64 {
+    // Carry-free bytewise test for `0x41..=0x5a` (`'A'..='Z'`).
+    let masked = word & 0x7f7f_7f7f_7f7f_7f7f;
+    let ge_a = masked.wrapping_add(0x3f3f_3f3f_3f3f_3f3f);
+    let le_z = masked.wrapping_add(0x2525_2525_2525_2525);
+    !word & ge_a & !le_z & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn has_ascii_upper_swar(bytes: &[u8]) -> bool {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    let mut acc = 0u64;
+    for chunk in chunks {
+        acc |= swar_upper_mask(u64::from_ne_bytes(*chunk));
+    }
+    acc != 0 || rem.iter().any(u8::is_ascii_uppercase)
+}
+
+#[inline]
+fn lower_into(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let (src_chunks, src_rem) = src.as_chunks::<8>();
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<8>();
+    for (out, chunk) in dst_chunks.iter_mut().zip(src_chunks) {
+        let word = u64::from_ne_bytes(*chunk);
+        *out = (word | (swar_upper_mask(word) >> 2)).to_ne_bytes();
+    }
+    for (out, &byte) in dst_rem.iter_mut().zip(src_rem) {
+        *out = byte.to_ascii_lowercase();
+    }
+}
+
+#[inline(never)]
+fn xxh3_64_ascii_lower_slow(bytes: &[u8]) -> u64 {
+    let mut buf = [0u8; 256];
+    if bytes.len() <= buf.len() {
+        let dst = &mut buf[..bytes.len()];
+        lower_into(dst, bytes);
+        return xxh3_64(dst);
     }
     let mut hasher = Xxh3Default::new();
+    let (chunks, rem) = bytes.as_chunks::<256>();
     for chunk in chunks {
-        for (dst, &src) in buf.iter_mut().zip(chunk) {
-            *dst = src.to_ascii_lowercase();
-        }
+        lower_into(&mut buf, chunk);
         hasher.update(&buf);
     }
     if !rem.is_empty() {
-        for (dst, &src) in buf[..rem.len()].iter_mut().zip(rem) {
-            *dst = src.to_ascii_lowercase();
-        }
-        hasher.update(&buf[..rem.len()]);
+        let dst = &mut buf[..rem.len()];
+        lower_into(dst, rem);
+        hasher.update(dst);
     }
     hasher.digest()
+}
+
+/// Computes the 64-bit XXH3 hash (default seed `0`) over ASCII-lowercased `bytes` (e.g., DNS names / SNI).
+///
+/// Uses a zero-copy 8-byte SWAR scan so already-lowercase inputs hash directly without a stack copy.
+/// Trailing dots are hashed verbatim; callers that normalize FQDNs should trim `.` first.
+#[inline]
+pub fn xxh3_64_ascii_lower(bytes: &[u8]) -> u64 {
+    if !has_ascii_upper_swar(bytes) {
+        return xxh3_64(bytes);
+    }
+    xxh3_64_ascii_lower_slow(bytes)
 }
 
 /// Returns `true` when `suffix` matches a supported two-part public suffix, ignoring ASCII case.
@@ -136,6 +174,31 @@ mod tests {
         let long_lower =
             b"sub.domain-0123456789.example.com.internal.test.extra-labels-to-cross-the-64-byte-stack-buffer";
         assert_eq!(xxh3_64_ascii_lower(long_upper), xxh3_64(long_lower));
+        let over_256_upper = [b'A'; 300];
+        let over_256_lower = [b'a'; 300];
+        assert_eq!(xxh3_64_ascii_lower(&over_256_upper), xxh3_64(&over_256_lower));
+        assert_eq!(xxh3_64_ascii_lower(&over_256_lower), xxh3_64(&over_256_lower));
+    }
+
+    #[test]
+    fn swar_ascii_lower_matches_stdlib_for_all_bytes_and_tail_lengths() {
+        for b in 0u8..=255 {
+            let word = u64::from_ne_bytes([b; 8]);
+            assert_eq!(swar_upper_mask(word) != 0, b.is_ascii_uppercase(), "byte={b:#04x}");
+            let mut dst = [0u8; 8];
+            lower_into(&mut dst, &[b; 8]);
+            assert_eq!(dst, [b.to_ascii_lowercase(); 8], "byte={b:#04x}");
+        }
+        // Verify non-aligned lengths across the 8B and 256B boundaries, including late uppercase bytes.
+        for len in [0usize, 1, 7, 8, 9, 15, 255, 256, 257, 300] {
+            let mut input = [b'x'; 300];
+            let mut expected = [b'x'; 300];
+            if len > 0 {
+                input[len - 1] = b'Z';
+                expected[len - 1] = b'z';
+            }
+            assert_eq!(xxh3_64_ascii_lower(&input[..len]), xxh3_64(&expected[..len]), "len={len}");
+        }
     }
 
     #[test]
