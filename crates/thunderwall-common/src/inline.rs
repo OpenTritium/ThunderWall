@@ -5,6 +5,8 @@ use core::{
     fmt,
     hash::{Hash, Hasher},
     mem::MaybeUninit,
+    ptr::copy_nonoverlapping,
+    str::{from_utf8, from_utf8_unchecked},
 };
 
 /// Zero-heap, `Copy`, valid-UTF-8 inline string bounded to `N <= 255` bytes.
@@ -34,7 +36,7 @@ impl<const N: usize> InlineStr<N> {
         // SAFETY: `bytes.len() <= N`, and `buf` is freshly allocated stack storage so it cannot
         // overlap `bytes`; both pointers are non-null and valid for `bytes.len()` bytes.
         unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr().cast::<u8>(), bytes.len());
+            copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr().cast::<u8>(), bytes.len());
         }
         Self { buf, len: bytes.len() as u8 }
     }
@@ -45,7 +47,7 @@ impl<const N: usize> InlineStr<N> {
         if bytes.len() > N {
             return None;
         }
-        let _ = core::str::from_utf8(bytes).ok()?;
+        let _ = from_utf8(bytes).ok()?;
         // SAFETY: `N <= 255`, `bytes.len() <= N`, and `bytes` passed UTF-8 validation above.
         Some(unsafe { Self::from_valid_utf8_unchecked(bytes) })
     }
@@ -60,7 +62,7 @@ impl<const N: usize> InlineStr<N> {
         Some(unsafe { Self::from_valid_utf8_unchecked(s.as_bytes()) })
     }
 
-    /// Validates that `bytes.len() <= N` and every byte is printable ASCII (`0x20..=0x7e`),
+    /// Validates that `bytes.len() <= N` and every byte is printable ASCII (`b' '..=b'~'`),
     /// copying in a single pass without zeroing the unused tail.
     pub fn try_from_printable_ascii(bytes: &[u8]) -> Option<Self> {
         const { assert!(N <= u8::MAX as usize, "InlineStr capacity must be <= 255") };
@@ -69,7 +71,7 @@ impl<const N: usize> InlineStr<N> {
         }
         let mut buf = [MaybeUninit::<u8>::uninit(); N];
         for (dst, &byte) in buf.iter_mut().zip(bytes) {
-            if !(0x20..=0x7e).contains(&byte) {
+            if !(b' '..=b'~').contains(&byte) {
                 return None;
             }
             dst.write(byte);
@@ -78,7 +80,7 @@ impl<const N: usize> InlineStr<N> {
     }
 
     /// Copies up to `min(raw_len, src.len(), N)` bytes if all copied bytes are printable ASCII
-    /// (`0x20..=0x7e`); otherwise returns [`Self::EMPTY`].
+    /// (`b' '..=b'~'`); otherwise returns [`Self::EMPTY`].
     pub fn from_printable_ascii_clamped(src: &[u8], raw_len: u8) -> Self {
         const { assert!(N <= u8::MAX as usize, "InlineStr capacity must be <= 255") };
         let take = usize::from(raw_len).min(src.len()).min(N);
@@ -90,7 +92,7 @@ impl<const N: usize> InlineStr<N> {
     pub fn as_str(&self) -> &str {
         // SAFETY: Every constructor preserves valid UTF-8 in `self.as_bytes()`, and no method
         // exposes mutable access to `buf` or `len`.
-        unsafe { core::str::from_utf8_unchecked(self.as_bytes()) }
+        unsafe { from_utf8_unchecked(self.as_bytes()) }
     }
 
     /// Returns `Some(self.as_str())` when non-empty, or `None` when empty.
