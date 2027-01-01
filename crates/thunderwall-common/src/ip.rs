@@ -20,6 +20,8 @@ impl IpVersion {
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
+
+    /// Returns the address family of `ip`.
     #[inline]
     pub const fn of(ip: IpAddr) -> Self {
         match ip {
@@ -118,9 +120,12 @@ impl IpAddrPair {
 
 /// Decodes an unpadded address from a message carrying 4 or 16 network-order octets.
 pub fn parse_ip_bytes(bytes: &[u8]) -> Option<IpAddr> {
-    match bytes {
-        [a, b, c, d] => Some(IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d))),
-        _ => <[u8; 16]>::try_from(bytes).ok().map(IpAddr::from),
+    if let Ok(octets) = <[u8; 4]>::try_from(bytes) {
+        Some(IpAddr::V4(Ipv4Addr::from(octets)))
+    } else if let Ok(octets) = <[u8; 16]>::try_from(bytes) {
+        Some(IpAddr::V6(Ipv6Addr::from(octets)))
+    } else {
+        None
     }
 }
 
@@ -149,14 +154,6 @@ impl FlowIpBytes {
     }
 
     #[inline]
-    pub(crate) fn decode(self, version: IpVersion) -> Option<IpAddr> {
-        match version {
-            IpVersion::V4 => self.decode_ipv4().map(IpAddr::V4),
-            IpVersion::V6 => Some(IpAddr::from(self.0)),
-        }
-    }
-
-    #[inline]
     pub(crate) const fn octets(&self) -> &[u8; 16] {
         &self.0
     }
@@ -166,15 +163,24 @@ impl FlowIpBytes {
 /// Store the returned version alongside the words, including for all-zero addresses.
 #[inline]
 pub fn ip_to_words(ip: IpAddr) -> (IpVersion, [u64; 2]) {
-    let value = u128::from_be_bytes(FlowIpBytes::encode(ip).0);
-    (IpVersion::of(ip), [(value >> 64) as u64, value as u64])
+    let [a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7] = FlowIpBytes::encode(ip).0;
+    (
+        IpVersion::of(ip),
+        [u64::from_be_bytes([a0, a1, a2, a3, a4, a5, a6, a7]), u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7])],
+    )
 }
 
 /// Decodes the tagged words produced by [`ip_to_words`].
 #[inline]
 pub fn ip_from_words(version: u8, words: [u64; 2]) -> Option<IpAddr> {
-    let value = (u128::from(words[0]) << 64) | u128::from(words[1]);
-    FlowIpBytes(value.to_be_bytes()).decode(IpVersion::from_u8(version)?)
+    let family = IpVersion::from_u8(version)?;
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = words[0].to_be_bytes();
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = words[1].to_be_bytes();
+    let raw = FlowIpBytes([a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7]);
+    match family {
+        IpVersion::V4 => raw.decode_ipv4().map(IpAddr::V4),
+        IpVersion::V6 => Some(IpAddr::from(raw.0)),
+    }
 }
 
 #[cfg(test)]

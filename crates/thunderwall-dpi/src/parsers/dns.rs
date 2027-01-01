@@ -1,7 +1,7 @@
 //! Zero-allocation DNS wire parser extracting objective atomic fields.
 
-use core::net::IpAddr;
-use thunderwall_common::{InlineStr, InlineVec, domain::extract_etld1, ip::parse_ip_bytes};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use thunderwall_common::{InlineStr, InlineVec, domain::extract_etld1};
 
 const DNS_HEADER_LEN: usize = 12;
 const MAX_QUESTIONS: u16 = 4;
@@ -328,8 +328,8 @@ impl RrCursor<'_> {
 
 fn decode_answer_ip(rtype: u16, rdata: &[u8]) -> Option<IpAddr> {
     match rtype {
-        RTYPE_A => parse_ip_bytes(rdata).filter(IpAddr::is_ipv4),
-        RTYPE_AAAA => parse_ip_bytes(rdata).filter(IpAddr::is_ipv6),
+        RTYPE_A => <[u8; 4]>::try_from(rdata).ok().map(|octets| IpAddr::V4(Ipv4Addr::from(octets))),
+        RTYPE_AAAA => <[u8; 16]>::try_from(rdata).ok().map(|octets| IpAddr::V6(Ipv6Addr::from(octets))),
         _ => None,
     }
 }
@@ -414,7 +414,6 @@ fn decode_name(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
     fn dns_answer_family_must_match_the_record_type() {
