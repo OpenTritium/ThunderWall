@@ -178,15 +178,43 @@ const _: () = {
     assert!(offset_of!(WireFlowKey, ip_version) == 39);
 };
 
+/// Error returned when decoding an untrusted [`WireFlowKey`] fails validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum WireFlowKeyError {
+    /// `ip_version` was neither `4` (`IPv4`) nor `6` (`IPv6`).
+    #[error("invalid IP version {0} in flow key")]
+    InvalidIpVersion(u8),
+    /// An IPv4 address slot had non-zero trailing padding bytes.
+    #[error("non-zero IPv4 padding in flow key endpoint {endpoint}")]
+    InvalidIpv4Padding { endpoint: u8 },
+    /// `vlan_id` exceeded [`VlanId::MAX`].
+    #[error("invalid VLAN ID {0} in flow key")]
+    InvalidVlanId(u16),
+    /// Endpoints were not ordered canonically by `(ip, port)`.
+    #[error("flow key endpoints are not in canonical order")]
+    NonCanonicalOrder,
+}
+
 impl WireFlowKey {
     /// Reject malformed keys instead of silently correcting the lookup key for a live map.
-    pub fn decode(self) -> Option<CanonicalFlowKey> {
-        let family = IpVersion::from_u8(self.ip_version)?;
-        let ips = IpAddrPair::new(self.ep0_ip.decode(family)?, self.ep1_ip.decode(family)?)?;
-        let vlan_id = VlanId::new(self.vlan_id)?;
+    ///
+    /// # Errors
+    /// Returns a [`WireFlowKeyError`] describing the first violated key invariant.
+    pub fn decode(self) -> Result<CanonicalFlowKey, WireFlowKeyError> {
+        let family = IpVersion::from_u8(self.ip_version).ok_or(WireFlowKeyError::InvalidIpVersion(self.ip_version))?;
+        let ips = match family {
+            IpVersion::V4 => IpAddrPair::V4(
+                self.ep0_ip.decode_ipv4().ok_or(WireFlowKeyError::InvalidIpv4Padding { endpoint: 0 })?,
+                self.ep1_ip.decode_ipv4().ok_or(WireFlowKeyError::InvalidIpv4Padding { endpoint: 1 })?,
+            ),
+            IpVersion::V6 => {
+                IpAddrPair::V6(Ipv6Addr::from(*self.ep0_ip.octets()), Ipv6Addr::from(*self.ep1_ip.octets()))
+            }
+        };
+        let vlan_id = VlanId::new(self.vlan_id).ok_or(WireFlowKeyError::InvalidVlanId(self.vlan_id))?;
         let (key, forward) =
             CanonicalFlowKey::from_endpoints(ips, self.ep0_port, self.ep1_port, IpProto::new(self.ip_proto), vlan_id);
-        forward.then_some(key)
+        if forward { Ok(key) } else { Err(WireFlowKeyError::NonCanonicalOrder) }
     }
 
     /// Stable FNV-1a telemetry identifier. Integers are hashed in network order.
@@ -230,7 +258,7 @@ mod tests {
             assert_eq!(PacketMeta::from_flow(&key, forward), input);
             assert_eq!(PacketMeta::from_flow(&key, !forward), input.reversed());
             let wire = key.to_wire();
-            assert_eq!(wire.decode(), Some(key));
+            assert_eq!(wire.decode(), Ok(key));
             assert_eq!(wire.ip_version, ips.version().as_u8());
             assert_eq!(wire.ep0_port, 80);
             assert_eq!(wire.ep1_port, 4400);
@@ -265,15 +293,22 @@ mod tests {
         .0
         .to_wire();
         assert_eq!(*wire.ep0_ip.octets(), [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert!(WireFlowKey::default().decode().is_none());
-        assert!(WireFlowKey { vlan_id: VlanId::MAX, ..wire }.decode().is_some());
-        assert!(WireFlowKey { vlan_id: VlanId::MAX + 1, ..wire }.decode().is_none());
+        assert_eq!(WireFlowKey::default().decode(), Err(WireFlowKeyError::InvalidIpVersion(0)));
+        assert!(WireFlowKey { vlan_id: VlanId::MAX, ..wire }.decode().is_ok());
+        assert_eq!(
+            WireFlowKey { vlan_id: VlanId::MAX + 1, ..wire }.decode(),
+            Err(WireFlowKeyError::InvalidVlanId(VlanId::MAX + 1))
+        );
         let equal_ips = WireFlowKey { ep1_ip: wire.ep0_ip, ..wire };
-        assert!(equal_ips.decode().is_some());
-        assert!(WireFlowKey { ep0_port: 43, ..equal_ips }.decode().is_none());
+        assert!(equal_ips.decode().is_ok());
+        assert_eq!(WireFlowKey { ep0_port: 43, ..equal_ips }.decode(), Err(WireFlowKeyError::NonCanonicalOrder));
+        assert_eq!(
+            WireFlowKey { ep1_ip: FlowIpBytes::encode(Ipv6Addr::LOCALHOST.into()), ..wire }.decode(),
+            Err(WireFlowKeyError::InvalidIpv4Padding { endpoint: 1 })
+        );
         core::mem::swap(&mut wire.ep0_ip, &mut wire.ep1_ip);
-        assert!(wire.decode().is_none());
+        assert_eq!(wire.decode(), Err(WireFlowKeyError::NonCanonicalOrder));
         wire.ep0_ip = FlowIpBytes::encode(Ipv6Addr::LOCALHOST.into());
-        assert!(wire.decode().is_none());
+        assert_eq!(wire.decode(), Err(WireFlowKeyError::InvalidIpv4Padding { endpoint: 0 }));
     }
 }

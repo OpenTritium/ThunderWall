@@ -144,12 +144,14 @@ impl FlowIpBytes {
     }
 
     #[inline]
+    pub(crate) fn decode_ipv4(self) -> Option<Ipv4Addr> {
+        (self.0[4..] == [0; 12]).then(|| Ipv4Addr::new(self.0[0], self.0[1], self.0[2], self.0[3]))
+    }
+
+    #[inline]
     pub(crate) fn decode(self, version: IpVersion) -> Option<IpAddr> {
         match version {
-            IpVersion::V4 if self.0[4..] == [0; 12] => {
-                Some(IpAddr::V4(Ipv4Addr::new(self.0[0], self.0[1], self.0[2], self.0[3])))
-            }
-            IpVersion::V4 => None,
+            IpVersion::V4 => self.decode_ipv4().map(IpAddr::V4),
             IpVersion::V6 => Some(IpAddr::from(self.0)),
         }
     }

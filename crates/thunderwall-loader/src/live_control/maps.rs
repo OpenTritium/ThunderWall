@@ -97,7 +97,8 @@ impl LiveControlMaps {
         let mut count = 0usize;
         for item in &self.override_flow {
             let (key, val) = item.map_err(|e| map_err_string("iter", PinnedMap::OVERRIDE_FLOW_MAP, &e))?;
-            tracker.seed_existing(OverrideTarget::Flow(key.decode()?), val.0.expire_sec);
+            let flow_key = key.decode().map_err(|err| format!("invalid OVERRIDE_FLOW_MAP key: {err}"))?;
+            tracker.seed_existing(OverrideTarget::Flow(flow_key), val.0.expire_sec);
             count += 1;
         }
         for item in &self.override_ipv4 {

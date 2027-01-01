@@ -30,7 +30,7 @@ pub const MAX_QUEUES_PER_PORT: u32 = 32;
 
 pub use arp::{ArpInfo, ArpOp};
 pub use cidr::{CidrParseError, IpCidr, Ipv4Cidr, Ipv6Cidr};
-pub use flow_key::{CanonicalFlowKey, PacketMeta, WireFlowKey};
+pub use flow_key::{CanonicalFlowKey, PacketMeta, WireFlowKey, WireFlowKeyError};
 pub use inline::{InlineStr, InlineVec};
 pub use ip::{IpAddrPair, IpVersion};
 pub use mac::{FormattedMac, MacAddr, MacAddrParseError};

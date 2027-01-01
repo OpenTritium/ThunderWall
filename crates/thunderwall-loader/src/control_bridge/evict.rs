@@ -86,7 +86,8 @@ impl EvictMapOps for EbpfEvictOps<'_> {
             pos += 1;
             match self.allow_map.get(&key, 0) {
                 Ok(val) => {
-                    out[written] = AllowEntry { key: key.decode()?, val: val.0 };
+                    let flow_key = key.decode().map_err(|err| format!("invalid ALLOW_FLOW_MAP key: {err}"))?;
+                    out[written] = AllowEntry { key: flow_key, val: val.0 };
                     written += 1;
                 }
                 Err(MapError::KeyNotFound) => {}

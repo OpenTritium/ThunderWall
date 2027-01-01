@@ -3,7 +3,9 @@
 use aya::Pod;
 use std::ops::{Deref, DerefMut};
 use thunderwall_api::{DualTelemetryRing, StatsDeltaTracker};
-use thunderwall_common::{AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FlowStats, GlobalCfg, WireFlowKey};
+use thunderwall_common::{
+    AllowFlowVal, BlockFlowVal, CanonicalFlowKey, FlowStats, GlobalCfg, WireFlowKey, WireFlowKeyError,
+};
 
 /// `Pod` wrapper around shared [`thunderwall_common::GlobalCfg`] (exact 32 bytes).
 #[repr(transparent)]
@@ -39,9 +41,9 @@ impl PodKey {
     /// Validate family, padding and canonical order before using a key read from a map.
     ///
     /// # Errors
-    /// Returns an error for malformed or noncanonical data in an existing map.
-    pub fn decode(self) -> Result<CanonicalFlowKey, &'static str> {
-        self.0.decode().ok_or("invalid canonical flow key in BPF map")
+    /// Returns a [`WireFlowKeyError`] for malformed or noncanonical data in an existing map.
+    pub fn decode(self) -> Result<CanonicalFlowKey, WireFlowKeyError> {
+        self.0.decode()
     }
 
     pub fn flow_id(&self) -> u64 {
@@ -108,7 +110,7 @@ mod tests {
 
     #[test]
     fn pod_keys_validate_map_bytes_before_exposing_flows() {
-        assert!(PodKey::default().decode().is_err());
+        assert_eq!(PodKey::default().decode(), Err(WireFlowKeyError::InvalidIpVersion(0)));
         let (key, _) = CanonicalFlowKey::from_ipv6(
             Ipv6Addr::LOCALHOST,
             Ipv6Addr::UNSPECIFIED,
