@@ -65,10 +65,26 @@ impl SniField {
     /// within 255 bytes), or [`Self::PresentUnparsed`] (non-empty but oversized or invalid
     /// `UTF-8`).
     pub fn from_raw(raw: &[u8]) -> Self {
+        let mut field = Self::Absent;
+        field.set_raw(raw);
+        field
+    }
+
+    /// Updates `self` in place from raw `SNI` bytes without returning a full `InlineStr<255>`.
+    #[inline]
+    pub fn set_raw(&mut self, raw: &[u8]) {
         if raw.is_empty() {
-            return Self::Absent;
+            *self = Self::Absent;
+            return;
         }
-        InlineStr::<MAX_TLS_STR_BYTES>::try_from_bytes(raw).map_or(Self::PresentUnparsed, Self::Valid)
+        if !matches!(self, Self::Valid(_)) {
+            *self = Self::Valid(InlineStr::EMPTY);
+        }
+        if let Self::Valid(buf) = self
+            && !buf.try_set_bytes(raw)
+        {
+            *self = Self::PresentUnparsed;
+        }
     }
 
     /// Returns `true` when a non-empty `SNI` entry was present on the wire, including when it
@@ -112,7 +128,7 @@ impl TlsScratch {
     #[inline]
     const fn clear(&mut self) {
         self.sni = SniField::Absent;
-        self.alpn = InlineStr::EMPTY;
+        self.alpn.clear();
     }
 
     #[inline]

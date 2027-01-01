@@ -210,7 +210,9 @@ pub fn parse_dns(payload: &[u8]) -> Option<DnsFacts> {
             return None;
         }
         if q_idx == 0 {
-            facts.qname = InlineStr::try_from_bytes(&qname_buf[..out_len])?;
+            if !facts.qname.try_set_bytes(&qname_buf[..out_len]) {
+                return None;
+            }
             facts.label_max_len = max_label;
             facts.qtype = u16::from_be_bytes([payload[next], payload[next + 1]]);
         }

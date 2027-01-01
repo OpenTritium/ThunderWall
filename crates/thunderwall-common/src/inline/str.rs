@@ -28,29 +28,71 @@ impl<const N: usize> InlineStr<N> {
         Self { buf: [MaybeUninit::uninit(); N], len: 0 }
     };
 
+    /// Copies already-validated UTF-8 bytes into `self` without zeroing the unused tail.
+    ///
+    /// # Safety
+    /// Caller must ensure `N <= 255`, `bytes.len() <= N`, and `bytes` is valid UTF-8.
+    #[inline]
+    unsafe fn write_valid_utf8_unchecked(&mut self, bytes: &[u8]) {
+        // SAFETY: `&mut self` guarantees `self.buf` cannot overlap `bytes`, and caller guarantees
+        // `bytes.len() <= N`. Both pointers are non-null and valid for `bytes.len()` bytes.
+        unsafe {
+            copy_nonoverlapping(bytes.as_ptr(), self.buf.as_mut_ptr().cast::<u8>(), bytes.len());
+        }
+        self.len = bytes.len() as u8;
+    }
+
     /// Copies already-validated UTF-8 bytes without zeroing the unused tail.
     ///
     /// # Safety
     /// Caller must ensure `N <= 255`, `bytes.len() <= N`, and `bytes` is valid UTF-8.
     #[inline]
     unsafe fn from_valid_utf8_unchecked(bytes: &[u8]) -> Self {
-        let mut buf = [MaybeUninit::<u8>::uninit(); N];
-        // SAFETY: `bytes.len() <= N`, and `buf` is freshly allocated stack storage so it cannot
-        // overlap `bytes`; both pointers are non-null and valid for `bytes.len()` bytes.
-        unsafe {
-            copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr().cast::<u8>(), bytes.len());
-        }
-        Self { buf, len: bytes.len() as u8 }
+        let mut out = Self::EMPTY;
+        // SAFETY: Caller upholds all invariants of `write_valid_utf8_unchecked`.
+        unsafe { out.write_valid_utf8_unchecked(bytes) };
+        out
     }
 
-    /// Validates that `bytes.len() <= N` and `bytes` is valid UTF-8.
+    /// Clears the string in place without zeroing storage.
+    #[inline]
+    pub const fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Validates that `bytes.len() <= N` and `bytes` is valid UTF-8 (ASCII fast path), writing
+    /// directly into `self` to avoid moving a full `Option<Self>`. Leaves `self` unchanged on failure.
+    #[inline]
+    pub fn try_set_bytes(&mut self, bytes: &[u8]) -> bool {
+        const { assert!(N <= u8::MAX as usize, "InlineStr capacity must be <= 255") };
+        if bytes.len() > N || (!bytes.is_ascii() && from_utf8(bytes).is_err()) {
+            return false;
+        }
+        // SAFETY: `N <= 255`, `bytes.len() <= N`, and ASCII or `from_utf8` guarantees valid UTF-8.
+        unsafe { self.write_valid_utf8_unchecked(bytes) };
+        true
+    }
+
+    /// Validates that `s.len() <= N` without re-checking UTF-8, writing directly into `self` to
+    /// avoid moving a full `Option<Self>`. Leaves `self` unchanged on failure.
+    #[inline]
+    pub fn try_set_str(&mut self, s: &str) -> bool {
+        const { assert!(N <= u8::MAX as usize, "InlineStr capacity must be <= 255") };
+        if s.len() > N {
+            return false;
+        }
+        // SAFETY: `N <= 255`, `s.len() <= N`, and `&str` guarantees valid UTF-8.
+        unsafe { self.write_valid_utf8_unchecked(s.as_bytes()) };
+        true
+    }
+
+    /// Validates that `bytes.len() <= N` and `bytes` is valid UTF-8 (ASCII fast path).
     pub fn try_from_bytes(bytes: &[u8]) -> Option<Self> {
         const { assert!(N <= u8::MAX as usize, "InlineStr capacity must be <= 255") };
-        if bytes.len() > N {
+        if bytes.len() > N || (!bytes.is_ascii() && from_utf8(bytes).is_err()) {
             return None;
         }
-        let _ = from_utf8(bytes).ok()?;
-        // SAFETY: `N <= 255`, `bytes.len() <= N`, and `bytes` passed UTF-8 validation above.
+        // SAFETY: `N <= 255`, `bytes.len() <= N`, and ASCII or `from_utf8` guarantees valid UTF-8.
         Some(unsafe { Self::from_valid_utf8_unchecked(bytes) })
     }
 
@@ -240,5 +282,17 @@ mod tests {
         assert!(InlineStr::<8>::try_from_printable_ascii(b"a\nb").is_none());
         assert_eq!(InlineStr::<5>::from_printable_ascii_clamped(b"abcdef", 99).as_str(), "abcde");
         assert!(InlineStr::<5>::from_printable_ascii_clamped(b"ab\x01cd", 5).is_empty());
+
+        let mut slot = InlineStr::<5>::EMPTY;
+        assert!(slot.try_set_str("abc"));
+        assert_eq!(slot, "abc");
+        assert!(!slot.try_set_str("abcdef"));
+        assert_eq!(slot, "abc");
+        assert!(!slot.try_set_bytes(&[0xff]));
+        assert_eq!(slot, "abc");
+        assert!(slot.try_set_bytes("hé".as_bytes()));
+        assert_eq!(slot, "hé");
+        slot.clear();
+        assert!(slot.is_empty());
     }
 }

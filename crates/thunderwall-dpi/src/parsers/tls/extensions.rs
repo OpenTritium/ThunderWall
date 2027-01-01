@@ -1,8 +1,7 @@
 use super::{
-    Alpn, EXT_ALPN, EXT_ECH, EXT_SERVER_NAME, EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_VERSIONS, MAX_TLS_STR_BYTES,
-    SniField, TlsScratch, is_grease, ja4::Ja4Collector, view::HandshakeView,
+    EXT_ALPN, EXT_ECH, EXT_SERVER_NAME, EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_VERSIONS, MAX_TLS_STR_BYTES, SniField,
+    TlsScratch, is_grease, ja4::Ja4Collector, view::HandshakeView,
 };
-use thunderwall_common::InlineStr;
 
 #[derive(Default)]
 pub struct ParsedExtensions {
@@ -86,7 +85,7 @@ fn parse_sni_ext(view: &HandshakeView<'_, '_>, ext_data: usize, ext_len: usize, 
         if name_type == 0 && name_len > 0 && !scratch.sni.is_present() {
             let mut tmp = [0u8; MAX_TLS_STR_BYTES];
             if name_len <= MAX_TLS_STR_BYTES && view.copy_range(name_start, &mut tmp[..name_len]) {
-                scratch.sni = SniField::from_raw(&tmp[..name_len]);
+                scratch.sni.set_raw(&tmp[..name_len]);
             } else {
                 scratch.sni = SniField::PresentUnparsed;
             }
@@ -120,15 +119,13 @@ fn parse_alpn_ext(
     if proto_len == 0 || 1 + proto_len > list_len {
         return false;
     }
-    scratch.alpn = InlineStr::EMPTY;
+    scratch.alpn.clear();
     let mut tmp = [0u8; MAX_TLS_STR_BYTES];
     if view.copy_range(proto_start, &mut tmp[..proto_len]) {
         ja4.has_alpn = true;
         ja4.alpn_first = tmp[0];
         ja4.alpn_last = tmp[proto_len - 1];
-        if let Some(alpn) = Alpn::try_from_bytes(&tmp[..proto_len]) {
-            scratch.alpn = alpn;
-        }
+        let _ = scratch.alpn.try_set_bytes(&tmp[..proto_len]);
     }
     true
 }
