@@ -334,7 +334,7 @@ flowchart TD
 
 | 架构层次 | 选定技术 / Crate | 选型理由 |
 | :--- | :--- | :--- |
-| **主体语言** | **Rust** (MSRV 1.88+) | 内存安全根除 DPI RCE、零 GC 停顿、`const_assert!` 钉死内存布局。 |
+| **主体语言** | **Rust** (MSRV 1.101+) | 内存安全根除 DPI RCE、零 GC 停顿、`const_assert!` 钉死内存布局。 |
 | **核隔离与内存** | **原生 `libc` 绑核 + 自研定长冷热 Slab / Arena** | 128B `FlowEntry`（内联 `FlowEntryHot`/`FlowEntryMeta` 缓存行）+ 零载荷 `Stage2Slab` 索引池 + `ReasmSlab`，彻底消灭热路径全局堆分配；`thunderwall-common` 仅依赖 `no_std` `thiserror` 与 `xxhash-rust`，核心 6 crate 仅含 `{foldhash, httparse, subtle, thiserror, xxhash-rust}`（`afxdp`/`nfqueue` 按需启用 `libc`）。 |
 | **内核 eBPF** | **`aya` (0.16+)** + **`aya-ebpf` (0.3)** | 100% 纯 Rust 前后端共享 `#[repr(C)]` 类型；原生 CO-RE/BTF、`BPF Link & Map Pinning`、`PERCPU_HASH`（因 `aya-ebpf 0.3`/`aya 0.16` 尚未提供 `BPF_PROG_TYPE_SYSCALL`，原子驱逐辅助程序由 `thunderwall-loader/src/syscall_evict.rs` 直接组装并通过 `SYS_bpf` 加载执行）。 |
 | **报文接入与 I/O** | **自持原生 AF_XDP 封装（`thunderwall-io --features afxdp`）+ `poll()` + `PacketIo` Trait** | 完全掌控 `XDP_COPY`/`XDP_ZEROCOPY`、`XDP_SHARED_UMEM` 与独立 FQ/CQ；`PacketIo` 抽象 `AfXdpIo`（支持 `XDP_DRV` 与 `XDP_SKB` 通用回退）与 `PcapIo`（离线回归）。 |

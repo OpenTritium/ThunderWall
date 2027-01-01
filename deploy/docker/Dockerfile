@@ -38,7 +38,7 @@
 
 FROM debian:trixie AS builder
 
-# `thunderwall-loader` declares `rust-version = "1.98"` and `thunderwall-ebpf`
+# The workspace declares `rust-version = "1.101"` and `thunderwall-ebpf`
 # requires nightly `-Z build-std=core` for `bpfel-unknown-none`.
 ARG RUST_NIGHTLY=nightly
 ARG BPF_LINKER_VERSION=""

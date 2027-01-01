@@ -2,7 +2,7 @@
 name = "thunderwall-loader"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.98"
+rust-version.workspace = true
 license.workspace = true
 
 [lib]

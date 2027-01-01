@@ -2,7 +2,7 @@
 name = "thunderwall-benchmarks"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.101"
 publish = false
 
 # Keep benchmark dependencies out of the host workspace and the separate BPF build.
