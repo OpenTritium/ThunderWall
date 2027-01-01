@@ -294,7 +294,7 @@ impl RrCursor<'_> {
                         && rclass == 1
                         && let Some(ip) = decode_answer_ip(rtype, &self.payload[rdata_start..rdata_end])
                     {
-                        let _ = facts.answers.push(DnsAnswer { ip, ttl });
+                        let _ = facts.answers.try_push(DnsAnswer { ip, ttl });
                     }
                 }
                 RrSection::Authority if self.is_response => {

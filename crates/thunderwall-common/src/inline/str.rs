@@ -1,10 +1,11 @@
-//! Fixed-capacity `#![no_std]` inline string and vector types enforcing length invariants once
-//! at construction time with zero heap allocation.
+//! Fixed-capacity `#![no_std]` valid-UTF-8 inline string.
 
 use core::{
+    cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
     mem::MaybeUninit,
+    ops::Deref,
     ptr::copy_nonoverlapping,
     slice::from_raw_parts,
     str::{from_utf8, from_utf8_unchecked},
@@ -121,6 +122,21 @@ impl<const N: usize> InlineStr<N> {
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    /// Returns the fixed maximum capacity in bytes.
+    #[inline]
+    pub const fn capacity(&self) -> usize {
+        N
+    }
+}
+
+impl<const N: usize> Deref for InlineStr<N> {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
 }
 
 impl<const N: usize> Default for InlineStr<N> {
@@ -137,6 +153,18 @@ impl<const N: usize> PartialEq for InlineStr<N> {
 
 impl<const N: usize> Eq for InlineStr<N> {}
 
+impl<const N: usize> PartialOrd for InlineStr<N> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<const N: usize> Ord for InlineStr<N> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
+
 impl<const N: usize> Hash for InlineStr<N> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_bytes().hash(state);
@@ -149,8 +177,20 @@ impl<const N: usize> PartialEq<str> for InlineStr<N> {
     }
 }
 
+impl<const N: usize> PartialEq<InlineStr<N>> for str {
+    fn eq(&self, other: &InlineStr<N>) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
 impl<const N: usize> PartialEq<&str> for InlineStr<N> {
     fn eq(&self, other: &&str) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl<const N: usize> PartialEq<InlineStr<N>> for &str {
+    fn eq(&self, other: &InlineStr<N>) -> bool {
         self.as_bytes() == other.as_bytes()
     }
 }
@@ -173,97 +213,6 @@ impl<const N: usize> fmt::Display for InlineStr<N> {
     }
 }
 
-/// Fixed-capacity `Copy` inline vector bounded to `N <= 255` elements (zero heap allocation).
-///
-/// Invariant: `usize::from(len) <= N` and the first `len` elements of `items` are initialized.
-/// Unused tail slots in `[len..]` may be uninitialized.
-#[derive(Clone, Copy)]
-pub struct InlineVec<T: Copy, const N: usize> {
-    items: [MaybeUninit<T>; N],
-    len: u8,
-}
-
-impl<T: Copy, const N: usize> InlineVec<T, N> {
-    /// Creates an empty [`InlineVec`] without initializing unused slots.
-    pub const fn new() -> Self {
-        const { assert!(N <= u8::MAX as usize, "InlineVec capacity must be <= 255") };
-        Self { items: [const { MaybeUninit::uninit() }; N], len: 0 }
-    }
-
-    /// Appends `item` if capacity allows; returns `false` when already full.
-    #[inline]
-    pub fn push(&mut self, item: T) -> bool {
-        let idx = usize::from(self.len);
-        if idx >= N {
-            return false;
-        }
-        self.items[idx].write(item);
-        self.len += 1;
-        true
-    }
-
-    /// Removes all elements while keeping capacity.
-    #[inline]
-    pub const fn clear(&mut self) {
-        self.len = 0;
-    }
-
-    /// Returns the populated slice.
-    #[inline]
-    pub fn as_slice(&self) -> &[T] {
-        // SAFETY: The type invariant guarantees `usize::from(self.len) <= N` and that the first
-        // `self.len` elements of `self.items` are initialized.
-        unsafe { core::slice::from_raw_parts(self.items.as_ptr().cast::<T>(), usize::from(self.len)) }
-    }
-
-    /// Returns an iterator over stored elements.
-    #[inline]
-    pub fn iter(&self) -> core::slice::Iter<'_, T> {
-        self.as_slice().iter()
-    }
-
-    /// Returns the number of stored elements.
-    #[inline]
-    pub const fn len(&self) -> usize {
-        self.len as usize
-    }
-
-    /// Returns `true` when empty.
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-impl<T: Copy, const N: usize> Default for InlineVec<T, N> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<'a, T: Copy, const N: usize> IntoIterator for &'a InlineVec<T, N> {
-    type Item = &'a T;
-    type IntoIter = core::slice::Iter<'a, T>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
-impl<T: Copy + PartialEq, const N: usize> PartialEq for InlineVec<T, N> {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl<T: Copy + Eq, const N: usize> Eq for InlineVec<T, N> {}
-
-impl<T: Copy + fmt::Debug, const N: usize> fmt::Debug for InlineVec<T, N> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.as_slice()).finish()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,34 +227,18 @@ mod tests {
         let ok = InlineStr::<8>::try_from_str("hello").unwrap();
         assert_eq!(ok.as_str(), "hello");
         assert_eq!(ok.as_non_empty(), Some("hello"));
+        assert_eq!(ok.capacity(), 8);
+        assert!(ok.starts_with("he"));
         assert_eq!(ok, "hello");
         assert_eq!(ok, *"hello");
+        assert_eq!("hello", ok);
+        assert_eq!(*"hello", ok);
+        assert!(InlineStr::<8>::try_from_str("alpha").unwrap() < InlineStr::<8>::try_from_str("beta").unwrap());
         assert_eq!(InlineStr::<8>::try_from_bytes("hé".as_bytes()).unwrap().as_str(), "hé");
         assert!(InlineStr::<4>::try_from_str("hello").is_none());
         assert!(InlineStr::<4>::try_from_bytes(&[0xff, 0xfe]).is_none());
         assert!(InlineStr::<8>::try_from_printable_ascii(b"a\nb").is_none());
         assert_eq!(InlineStr::<5>::from_printable_ascii_clamped(b"abcdef", 99).as_str(), "abcde");
         assert!(InlineStr::<5>::from_printable_ascii_clamped(b"ab\x01cd", 5).is_empty());
-    }
-
-    #[test]
-    fn inline_vec_enforces_capacity_and_equality() {
-        let mut zero: InlineVec<u16, 0> = InlineVec::new();
-        assert!(zero.is_empty());
-        assert!(!zero.push(1));
-        assert_eq!(zero.as_slice(), &[]);
-
-        let mut v: InlineVec<u16, 2> = InlineVec::new();
-        assert!(v.is_empty());
-        assert!(v.push(10));
-        assert!(v.push(20));
-        assert!(!v.push(30));
-        assert_eq!(v.as_slice(), &[10, 20]);
-        assert_eq!(v.len(), 2);
-        let copy = v;
-        assert_eq!(copy, v);
-        v.clear();
-        assert!(v.is_empty());
-        assert_eq!(copy.as_slice(), &[10, 20]);
     }
 }
