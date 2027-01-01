@@ -4,7 +4,11 @@
 pub mod support;
 
 use support::{CLIENT, SERVER, client_hello_record, tcp_frame};
-use thunderwall_common::{CanonicalFlowKey, PortRange, TcpFlags};
+use thunderwall_common::{CanonicalFlowKey, IpProto, PortRange, TcpFlags, VlanId};
+
+fn flow_key(src_port: u16) -> CanonicalFlowKey {
+    CanonicalFlowKey::from_ipv4(CLIENT, SERVER, src_port, 443, IpProto::TCP, VlanId::UNTAGGED).0
+}
 use thunderwall_engine::{FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
@@ -53,7 +57,7 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
     let mut rep = PipelineReport::default();
 
     // Flow 1 sends an allowed TLS ClientHello under v1 and parks in pending_allows.
-    let flow1_key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, 52001, 443, 6, 0).0;
+    let flow1_key = flow_key(52001);
     let hello_allowed = client_hello_record("allowed.example");
     let expected_ack_1 = 1u32.wrapping_add(hello_allowed.len() as u32);
     let out1 = pipeline.inspect_frame(
@@ -107,7 +111,7 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
     assert_eq!(drop1.decision().matched_rule_index, Some(1));
 
     // Flow 2 (new flow matching blocked.example) is dropped immediately under v2.
-    let flow2_key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, 52002, 443, 6, 0).0;
+    let flow2_key = flow_key(52002);
     let hello_blocked = client_hello_record("blocked.example");
     let out2 = pipeline.inspect_frame(
         &tcp_frame(CLIENT, SERVER, 52002, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello_blocked),
@@ -121,7 +125,7 @@ fn install_snapshot_invalidates_stale_pending_allows_and_enforces_new_snapshot()
     assert_eq!(drop2.decision().matched_rule_index, Some(2));
 
     // Flow 3 (new flow matching v2's explicit allow-ok-v2 rule) still forwards and promotes on ACK.
-    let flow3_key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, 52003, 443, 6, 0).0;
+    let flow3_key = flow_key(52003);
     let hello_ok = client_hello_record("ok.example");
     let expected_ack_3 = 1u32.wrapping_add(hello_ok.len() as u32);
     let out3 = pipeline.inspect_frame(
@@ -153,7 +157,7 @@ fn install_snapshot_with_no_pending_allows_preserves_existing_flows() {
     let mut rep = PipelineReport::default();
 
     // Flow A: confirmed ALLOW flow (not in pending_allows).
-    let allow_flow_key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, 53001, 443, 6, 0).0;
+    let allow_flow_key = flow_key(53001);
     let hello_allowed = client_hello_record("allowed.example");
     let expected_ack_a = 1u32.wrapping_add(hello_allowed.len() as u32);
     let _ = pipeline.inspect_frame(
@@ -169,7 +173,7 @@ fn install_snapshot_with_no_pending_allows_preserves_existing_flows() {
     assert_eq!(confirm_a.offload().map(|o| o.decision().action), Some(RuleAction::Allow));
 
     // Flow B: decided DROP flow.
-    let drop_flow_key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, 53002, 443, 6, 0).0;
+    let drop_flow_key = flow_key(53002);
     let hello_blocked = client_hello_record("blocked.example");
     let out_b = pipeline.inspect_frame(
         &tcp_frame(CLIENT, SERVER, 53002, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello_blocked),
@@ -179,7 +183,7 @@ fn install_snapshot_with_no_pending_allows_preserves_existing_flows() {
     assert_eq!(out_b.offload().map(|o| o.decision().action), Some(RuleAction::Drop));
 
     // Flow C: undecided partial ClientHello holding one Stage2Slab slot.
-    let partial_flow_key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, 53003, 443, 6, 0).0;
+    let partial_flow_key = flow_key(53003);
     let split = hello_allowed.len() / 2;
     let out_c1 = pipeline.inspect_frame(
         &tcp_frame(CLIENT, SERVER, 53003, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &hello_allowed[..split]),
@@ -232,8 +236,8 @@ fn install_snapshot_invalidates_multiple_pending_allows() {
     let mut pipeline = InspectionPipeline::new(policy_v1(), &PipelineConfig::default());
     let mut rep = PipelineReport::default();
 
-    let flow_deny_key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, 54001, 443, 6, 0).0;
-    let flow_ok_key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, 54002, 443, 6, 0).0;
+    let flow_deny_key = flow_key(54001);
+    let flow_ok_key = flow_key(54002);
     let hello_allowed = client_hello_record("allowed.example");
     let hello_ok = client_hello_record("ok.example");
     let ack_deny = 1u32.wrapping_add(hello_allowed.len() as u32);
@@ -365,7 +369,7 @@ fn pending_index_handles_multiple_words_eviction_reset_and_repeated_publication(
     assert_eq!(p.pending_allow_count(), 130);
     assert_eq!(report.flow_evictions, 10);
     for port in [50063, 50064, 50127, 50128] {
-        let key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, port, 443, 6, 0).0;
+        let key = flow_key(port);
         assert!(p.reset_flow(&key));
         assert!(!p.reset_flow(&key));
     }
@@ -377,7 +381,15 @@ fn pending_index_handles_multiple_words_eviction_reset_and_repeated_publication(
         p.install_snapshot(p.snapshot().with_policy(policy), FlowInvalidation::PendingAllows);
         assert_eq!(p.pending_allow_count(), 0);
         for port in 50000..50140 {
-            let key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, port, 443, 6, 0).0;
+            let key = CanonicalFlowKey::from_ipv4(
+                CLIENT,
+                SERVER,
+                port,
+                443,
+                thunderwall_common::IpProto::TCP,
+                thunderwall_common::VlanId::UNTAGGED,
+            )
+            .0;
             assert!(!p.is_flow_allow_pending(&key));
         }
     }

@@ -196,10 +196,10 @@ impl PolicySnapshot {
 #[inline]
 fn read_u64<V: FactView>(field: FieldId, meta: &PacketMeta, view: &V) -> u64 {
     match field {
-        FieldId::IpProto => u64::from(meta.ip_proto),
+        FieldId::IpProto => u64::from(meta.ip_proto.raw()),
         FieldId::DstPort => u64::from(meta.dst_port),
         FieldId::SrcPort => u64::from(meta.src_port),
-        FieldId::VlanId => u64::from(meta.vlan_id),
+        FieldId::VlanId => u64::from(meta.vlan_id.raw()),
         other => view.get_u64(other),
     }
 }

@@ -90,7 +90,14 @@ fn ip6(ip: impl Into<Ipv6Addr>) -> OverrideTarget {
 #[test]
 fn apply_override_covers_all_targets_and_masks_cidr_host_bits() {
     let mut ops = FakeOverrideOps::default();
-    let (flow_key, _) = CanonicalFlowKey::from_ipv4([10, 0, 0, 1].into(), [198, 51, 100, 1].into(), 40000, 443, 6, 0);
+    let (flow_key, _) = CanonicalFlowKey::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [198, 51, 100, 1].into(),
+        40000,
+        443,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
 
     let mask =
         apply_override(&mut ops, &OverrideTarget::Flow(flow_key), false, ttl(30), 1_000, 11).expect("flow override");
@@ -268,7 +275,14 @@ fn override_tracker_reaps_multi_target_entries_and_updates_mask() {
     assert_eq!(tracker.len(), 0);
     assert_eq!(tracker.active_mask(), OverrideMask::EMPTY);
 
-    let (flow_key, _) = CanonicalFlowKey::from_ipv4([10, 0, 0, 1].into(), [198, 51, 100, 1].into(), 50000, 443, 6, 0);
+    let (flow_key, _) = CanonicalFlowKey::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [198, 51, 100, 1].into(),
+        50000,
+        443,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let v4 = Ipv4Addr::new(192, 0, 2, 10);
     let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9);
     let cidr_v4_addr = [198, 51, 100, 42];

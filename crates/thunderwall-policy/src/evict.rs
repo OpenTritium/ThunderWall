@@ -713,10 +713,10 @@ fn lower_cmp_str(field: FieldId, op: StrOp, raw: &str) -> EvictNode {
 #[inline]
 fn read_meta_u64(field: FieldId, fp: &EstablishedFingerprint) -> u64 {
     match field {
-        FieldId::IpProto => u64::from(fp.meta.ip_proto),
+        FieldId::IpProto => u64::from(fp.meta.ip_proto.raw()),
         FieldId::DstPort => u64::from(fp.meta.dst_port),
         FieldId::SrcPort => u64::from(fp.meta.src_port),
-        FieldId::VlanId => u64::from(fp.meta.vlan_id),
+        FieldId::VlanId => u64::from(fp.meta.vlan_id.raw()),
         _ => 0,
     }
 }

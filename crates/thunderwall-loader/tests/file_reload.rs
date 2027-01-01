@@ -145,7 +145,14 @@ fn parse_rules_file_supports_directives_multi_proto_port_ranges_and_cel_with_spa
     assert!(rules[1].root_expr.is_none());
 
     let eval_with = |proto: u8, port: u16, sni: &str| {
-        let meta = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), 12345, port, proto, 0);
+        let meta = PacketMeta::from_ipv4(
+            [10, 0, 0, 1].into(),
+            [10, 0, 0, 2].into(),
+            12345,
+            port,
+            thunderwall_common::IpProto::new(proto),
+            thunderwall_common::VlanId::UNTAGGED,
+        );
         let mut view = StaticSniView { sni };
         parsed.snapshot.eval_lazy(&meta, &mut view, thunderwall_common::FactMask::EMPTY, |provided, _| provided)
     };

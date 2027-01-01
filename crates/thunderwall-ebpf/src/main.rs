@@ -453,7 +453,7 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
     let eth = unsafe { *ptr_at::<[u8; ETH_HDR_LEN]>(ctx, 0)? };
     let mut eth_type = EtherType::from_be_bytes([eth[12], eth[13]]);
     let mut offset = ETH_HDR_LEN;
-    let mut vlan_id = VlanId::UNTAGGED.raw();
+    let mut vlan_id = VlanId::UNTAGGED;
 
     // Controlled per-port passthrough for untagged link-local LLDP and IEEE 802.1D STP.
     if eth_type == EtherType::LLDP {
@@ -477,7 +477,7 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
         if eth_type.is_vlan() {
             let vlan = unsafe { *ptr_at::<[u8; VLAN_HDR_LEN]>(ctx, offset)? };
             if tag_idx == 0 {
-                vlan_id = VlanId::from_tci(u16::from_be_bytes([vlan[0], vlan[1]])).raw();
+                vlan_id = VlanId::from_tci(u16::from_be_bytes([vlan[0], vlan[1]]));
             }
             eth_type = EtherType::from_be_bytes([vlan[2], vlan[3]]);
             offset += VLAN_HDR_LEN;
@@ -513,7 +513,7 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
         let (src, dst) = ipv4_addresses(&ip);
         let (src_port, dst_port, ctrl) = parse_l4_ports(ctx, l4_off, ip_proto)?;
         let ips = IpAddrPair::V4(src, dst);
-        let (key, fwd) = CanonicalFlowKey::from_endpoints(ips, src_port, dst_port, ip_proto.raw(), vlan_id);
+        let (key, fwd) = CanonicalFlowKey::from_endpoints(ips, src_port, dst_port, ip_proto, vlan_id);
         (key.to_wire(), fwd, ctrl, ips)
     } else if eth_type == EtherType::IPV6 {
         let ip6 = unsafe { *ptr_at::<[u8; IPV6_HDR_LEN]>(ctx, offset)? };
@@ -546,7 +546,7 @@ fn try_xdp(ctx: &XdpContext) -> Result<u32, ()> {
         }
         let (src_port, dst_port, ctrl) = parse_l4_ports(ctx, l4_off, next_hdr)?;
         let ips = IpAddrPair::V6(src, dst);
-        let (key, fwd) = CanonicalFlowKey::from_endpoints(ips, src_port, dst_port, next_hdr.raw(), vlan_id);
+        let (key, fwd) = CanonicalFlowKey::from_endpoints(ips, src_port, dst_port, next_hdr, vlan_id);
         (key.to_wire(), fwd, ctrl, ips)
     } else {
         // Fail-closed on unknown EtherType (or >2 stacked VLAN tags).

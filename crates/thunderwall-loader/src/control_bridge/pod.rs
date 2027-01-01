@@ -109,7 +109,14 @@ mod tests {
     #[test]
     fn pod_keys_validate_map_bytes_before_exposing_flows() {
         assert!(PodKey::default().decode().is_err());
-        let (key, _) = CanonicalFlowKey::from_ipv6(Ipv6Addr::LOCALHOST, Ipv6Addr::UNSPECIFIED, 1234, 443, 6, 7);
+        let (key, _) = CanonicalFlowKey::from_ipv6(
+            Ipv6Addr::LOCALHOST,
+            Ipv6Addr::UNSPECIFIED,
+            1234,
+            443,
+            thunderwall_common::IpProto::TCP,
+            thunderwall_common::VlanId::new(7).unwrap(),
+        );
         let stored = PodKey::from(key);
         assert_eq!(stored.decode(), Ok(key));
         assert_eq!(stored.flow_id(), key.flow_id());

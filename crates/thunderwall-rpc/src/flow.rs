@@ -2,7 +2,7 @@
 //! applies to control requests and telemetry consumed by the sidecar.
 
 use crate::FlowKey;
-use thunderwall_common::{IpAddrPair, PacketMeta, VlanId};
+use thunderwall_common::{IpAddrPair, IpProto, PacketMeta, VlanId};
 
 impl TryFrom<&FlowKey> for PacketMeta {
     type Error = String;
@@ -18,12 +18,13 @@ impl TryFrom<&FlowKey> for PacketMeta {
         let port =
             |value| u16::try_from(value).map_err(|_| format!("flow ports must be in 0..={}, got {value}", u16::MAX));
         let ip_proto = u8::try_from(key.ip_proto)
+            .map(IpProto::new)
             .map_err(|_| format!("flow.ip_proto must be in 0..={}, got {}", u8::MAX, key.ip_proto))?;
-        let vlan = u16::try_from(key.vlan_id)
+        let vlan_id = u16::try_from(key.vlan_id)
             .ok()
             .and_then(VlanId::new)
             .ok_or_else(|| format!("flow.vlan_id must be in 0..={}, got {}", VlanId::MAX, key.vlan_id))?;
-        Ok(Self { ips, ip_proto, src_port: port(key.src_port)?, dst_port: port(key.dst_port)?, vlan_id: vlan.raw() })
+        Ok(Self { ips, ip_proto, src_port: port(key.src_port)?, dst_port: port(key.dst_port)?, vlan_id })
     }
 }
 
@@ -38,8 +39,8 @@ impl From<PacketMeta> for FlowKey {
             dst_ip,
             src_port: u32::from(packet.src_port),
             dst_port: u32::from(packet.dst_port),
-            ip_proto: u32::from(packet.ip_proto),
-            vlan_id: u32::from(packet.vlan_id),
+            ip_proto: u32::from(packet.ip_proto.raw()),
+            vlan_id: u32::from(packet.vlan_id.raw()),
             ..Self::default()
         }
     }
@@ -57,7 +58,13 @@ mod tests {
             (IpAddrPair::V4(Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED), 4),
             (IpAddrPair::V6(mapped, Ipv6Addr::UNSPECIFIED), 16),
         ] {
-            let packet = PacketMeta { ips, ip_proto: u8::MAX, src_port: u16::MAX, dst_port: 0, vlan_id: VlanId::MAX };
+            let packet = PacketMeta {
+                ips,
+                ip_proto: IpProto::new(u8::MAX),
+                src_port: u16::MAX,
+                dst_port: 0,
+                vlan_id: VlanId::new(VlanId::MAX).unwrap(),
+            };
             for direction in [packet, packet.reversed()] {
                 let wire = FlowKey::from(direction);
                 assert_eq!(wire.src_ip.len(), size);
@@ -69,7 +76,14 @@ mod tests {
 
     #[test]
     fn invalid_flow_fields_do_not_become_valid_packet_metadata() {
-        let base = FlowKey::from(PacketMeta::from_ipv4(Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST, 1234, 443, 6, 42));
+        let base = FlowKey::from(PacketMeta::from_ipv4(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::BROADCAST,
+            1234,
+            443,
+            IpProto::TCP,
+            VlanId::new(42).unwrap(),
+        ));
         for bad in [
             FlowKey { src_ip: vec![0; 3], ..base.clone() },
             FlowKey { src_ip: vec![0; 16], ..base.clone() },

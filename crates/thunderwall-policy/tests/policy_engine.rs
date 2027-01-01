@@ -296,7 +296,14 @@ fn optional_ip_facts_preserve_missing_values_and_address_families() {
         })
         .collect();
     let policy = PolicyCompiler::compile(&rules, RuleAction::Allow).unwrap();
-    let packet = PacketMeta::from_ipv4(Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST, 53, 1234, 17, 0);
+    let packet = PacketMeta::from_ipv4(
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::BROADCAST,
+        53,
+        1234,
+        thunderwall_common::IpProto::UDP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let mut facts = MockFacts::default();
     for expected in core::iter::once(None).chain((0..values.len()).map(Some)) {
         facts.tunnel_outer_src_ip = expected.map(|i| values[i].parse().unwrap());
@@ -370,7 +377,14 @@ fn parser_precedence_methods_escapes_and_in_lists() {
         RuleAction::Allow,
     )
     .expect("compile");
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 12345, 443, 6, 0);
+    let meta = PacketMeta::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [1, 1, 1, 1].into(),
+        12345,
+        443,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let mut facts = MockFacts { fet_yes: true, tls_has_sni: false, tls_has_ech: false, ..MockFacts::default() };
     let out =
         snap.eval_lazy(&meta, &mut facts, FactMask::L3_L4 | FactMask::FET | FactMask::TLS, |_, _| FactMask::EMPTY);
@@ -470,7 +484,14 @@ fn string_matching_handles_case_sensitivity_and_escapes() {
     let snap = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
     let client = Ipv4Addr::new(10, 0, 0, 2);
     let server = Ipv4Addr::new(93, 184, 216, 34);
-    let meta = PacketMeta::from_ipv4(client, server, 40000, 443, 6, 0);
+    let meta = PacketMeta::from_ipv4(
+        client,
+        server,
+        40000,
+        443,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
 
     let mut f1 = MockFacts { tls_sni: "api.example.com", ..MockFacts::default() };
     assert_eq!(
@@ -538,7 +559,14 @@ fn lazy_dpi_skips_callback_on_l3_l4_hit_and_requests_exact_missing_bits() {
         PolicyCompiler::compile(&[http_rule, dns_rule, tls_rule, fast_drop], RuleAction::Allow).expect("compile");
 
     // 1. High-priority L3/L4 rule matches -> ensure_facts called 0 times (even with current_facts=0).
-    let blocked_meta = PacketMeta::from_ipv4([198, 51, 100, 9].into(), [1, 1, 1, 1].into(), 51000, 443, 6, 0);
+    let blocked_meta = PacketMeta::from_ipv4(
+        [198, 51, 100, 9].into(),
+        [1, 1, 1, 1].into(),
+        51000,
+        443,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let mut view = MockFacts::default();
     let mut calls = 0usize;
     let out = snap.eval_lazy(&blocked_meta, &mut view, FactMask::EMPTY, |_missing, _| {
@@ -552,7 +580,14 @@ fn lazy_dpi_skips_callback_on_l3_l4_hit_and_requests_exact_missing_bits() {
     assert_eq!(out.facts_requested, FactMask::EMPTY);
 
     // 2. Non-matching src IP falls through to tls_rule -> requests EXACTLY FactMask::TLS, not DNS/HTTP.
-    let other_meta = PacketMeta::from_ipv4([10, 0, 0, 5].into(), [1, 1, 1, 1].into(), 51000, 443, 6, 0);
+    let other_meta = PacketMeta::from_ipv4(
+        [10, 0, 0, 5].into(),
+        [1, 1, 1, 1].into(),
+        51000,
+        443,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let mut requested_history = Vec::new();
     let out2 = snap.eval_lazy(&other_meta, &mut view, FactMask::L3_L4, |missing, v| {
         requested_history.push(missing);
@@ -703,8 +738,8 @@ fn differential_500_overlapping_rules_2000_random_packets_matches_linear_100_per
                 v6_samples[rng.range(v6_samples.len())],
                 rng.next_u64() as u16,
                 port_samples[rng.range(port_samples.len())],
-                protos[rng.range(protos.len())],
-                rng.next_u64() as u16,
+                thunderwall_common::IpProto::new(protos[rng.range(protos.len())]),
+                thunderwall_common::VlanId::from_tci(rng.next_u64() as u16),
             )
         } else {
             PacketMeta::from_ipv4(
@@ -712,8 +747,8 @@ fn differential_500_overlapping_rules_2000_random_packets_matches_linear_100_per
                 v4_samples[rng.range(v4_samples.len())],
                 rng.next_u64() as u16,
                 port_samples[rng.range(port_samples.len())],
-                protos[rng.range(protos.len())],
-                rng.next_u64() as u16,
+                thunderwall_common::IpProto::new(protos[rng.range(protos.len())]),
+                thunderwall_common::VlanId::from_tci(rng.next_u64() as u16),
             )
         };
         let mut view = MockFacts {
@@ -779,8 +814,8 @@ fn scale_sanity_50_vs_2000_rules_keeps_candidates_checked_single_digit() {
             [172, 16, octet3, 9].into(),
             40_000,
             dst_port,
-            proto,
-            0,
+            thunderwall_common::IpProto::new(proto),
+            thunderwall_common::VlanId::UNTAGGED,
         );
         let mut view = MockFacts { tls_sni: "svc.example.com", ..MockFacts::default() };
         let o50 = snap_50.eval_lazy(&meta, &mut view, FactMask::L3_L4 | FactMask::TLS, |_, _| FactMask::EMPTY);
@@ -830,24 +865,52 @@ fn edge_cases_flipped_literals_ip_equality_empty_in_rollback_and_long_chains() {
     let snap = PolicyCompiler::compile(&rules, RuleAction::Allow).expect("compile");
 
     let mut view = MockFacts::default();
-    let hit_ip = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 8000, 443, 6, 0);
+    let hit_ip = PacketMeta::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [1, 1, 1, 1].into(),
+        8000,
+        443,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let o_ip = snap.eval_lazy(&hit_ip, &mut view, FactMask::L3_L4, |_, _| FactMask::EMPTY);
     assert_eq!(o_ip.matched_rule_index, Some(1));
     assert_eq!(snap.eval_linear_reference(&hit_ip, &view), Some(1));
 
-    let hit_long_or = PacketMeta::from_ipv4([10, 0, 0, 9].into(), [1, 1, 1, 1].into(), 8000, 1049, 6, 0);
+    let hit_long_or = PacketMeta::from_ipv4(
+        [10, 0, 0, 9].into(),
+        [1, 1, 1, 1].into(),
+        8000,
+        1049,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let o_or = snap.eval_lazy(&hit_long_or, &mut view, FactMask::L3_L4, |_, _| FactMask::EMPTY);
     assert_eq!(o_or.matched_rule_index, Some(2));
     assert_eq!(snap.eval_linear_reference(&hit_long_or, &view), Some(2));
 
     // Overlapping port ranges: port 250 misses (100, 200) but still matches (10, 50000).
-    let hit_overlap = PacketMeta::from_ipv4([10, 0, 0, 9].into(), [1, 1, 1, 1].into(), 8000, 250, 6, 0);
+    let hit_overlap = PacketMeta::from_ipv4(
+        [10, 0, 0, 9].into(),
+        [1, 1, 1, 1].into(),
+        8000,
+        250,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let o_overlap = snap.eval_lazy(&hit_overlap, &mut view, FactMask::L3_L4, |_, _| FactMask::EMPTY);
     assert_eq!(o_overlap.matched_rule_index, Some(3));
     assert_eq!(snap.eval_linear_reference(&hit_overlap, &view), Some(3));
 
     // IPv6 must skip the IPv4 /0 even with all-zero octets.
-    let v6 = PacketMeta::from_ipv6(Ipv6Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED, 0, 250, 0, 0);
+    let v6 = PacketMeta::from_ipv6(
+        Ipv6Addr::UNSPECIFIED,
+        Ipv6Addr::UNSPECIFIED,
+        0,
+        250,
+        thunderwall_common::IpProto::new(0),
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let missed = snap.eval_lazy(&v6, &mut view, FactMask::L3_L4, |_, _| FactMask::EMPTY);
     assert_eq!(missed.matched_rule_index, Some(4));
     assert_eq!(snap.eval_linear_reference(&v6, &view), Some(4));
@@ -861,7 +924,14 @@ fn edge_cases_flipped_literals_ip_equality_empty_in_rollback_and_long_chains() {
         })
         .collect();
     let max_snap = PolicyCompiler::compile(&max_rules, RuleAction::Drop).expect("2048 rules");
-    let last_meta = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 1, 12_047, 6, 0);
+    let last_meta = PacketMeta::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [1, 1, 1, 1].into(),
+        1,
+        12_047,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let o_last = max_snap.eval_lazy(&last_meta, &mut view, FactMask::L3_L4, |_, _| FactMask::EMPTY);
     assert_eq!(o_last.matched_rule_index, Some(2047));
     assert_eq!(o_last.candidates_checked, 1);
@@ -879,7 +949,14 @@ fn dnssec_bool_fields_parse_typecheck_and_eval() {
     )
     .expect("dnssec bool policy compiles");
 
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [8, 8, 8, 8].into(), 50_000, 53, 17, 0);
+    let meta = PacketMeta::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [8, 8, 8, 8].into(),
+        50_000,
+        53,
+        thunderwall_common::IpProto::UDP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
 
     let mut cd_view =
         MockFacts { dns_cd: true, dns_ad: true, dns_do: true, dns_has_rrsig: true, ..MockFacts::default() };
@@ -921,7 +998,14 @@ fn plugin_fields_parse_typecheck_and_eval_case_insensitively() {
     )
     .expect("plugin policy compiles");
 
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), 50_000, 41_234, 17, 0);
+    let meta = PacketMeta::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [10, 0, 0, 2].into(),
+        50_000,
+        41_234,
+        thunderwall_common::IpProto::UDP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let mut zt = MockFacts {
         plugin_matched: true,
         plugin_proto: "zerotier",
@@ -970,7 +1054,14 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
     )
     .expect("wave14 policy compiles");
 
-    let meta = PacketMeta::from_ipv4([192, 168, 1, 1].into(), [10, 0, 0, 1].into(), 50_000, 443, 6, 0);
+    let meta = PacketMeta::from_ipv4(
+        [192, 168, 1, 1].into(),
+        [10, 0, 0, 1].into(),
+        50_000,
+        443,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
 
     // NDP symbolic + case-insensitive MAC
     let mut rogue_ra = MockFacts { ndp_type: 134, ndp_link_mac: "AA:BB:CC:DD:EE:FF", ..MockFacts::default() };
@@ -1021,7 +1112,14 @@ fn ja4t_ndp_and_tunnel_symbols_dynamic_ips_and_evict_safety() {
     )
     .expect("evict policy compiles");
     let fp = EstablishedFingerprint {
-        meta: PacketMeta::from_ipv4([192, 168, 1, 1].into(), [10, 0, 0, 1].into(), 50_000, 443, 6, 0),
+        meta: PacketMeta::from_ipv4(
+            [192, 168, 1, 1].into(),
+            [10, 0, 0, 1].into(),
+            50_000,
+            443,
+            thunderwall_common::IpProto::TCP,
+            thunderwall_common::VlanId::UNTAGGED,
+        ),
         sni_hash: DomainHash::ZERO,
         etld1_hash: Etld1Hash::ZERO,
         ja4_hash: Ja4Hash::ZERO,
@@ -1058,7 +1156,14 @@ fn http_smuggling_fields_compile_evaluate_and_never_evict_established_flows() {
     .expect("http smuggling policy compiles");
     assert!(policy.all_needed_facts().intersects(FactMask::HTTP));
 
-    let meta = PacketMeta::from_ipv4(Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED, 50_000, 80, 6, 0);
+    let meta = PacketMeta::from_ipv4(
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::UNSPECIFIED,
+        50_000,
+        80,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
 
     let mut clean = HttpBoolFacts::default();
     assert_eq!(policy.eval_lazy(&meta, &mut clean, FactMask::L3_L4, |m, _| m).matched_rule_index, None);
@@ -1119,7 +1224,14 @@ fn quic_short_header_and_migrated_fields_compile_eval_and_never_evict() {
     .expect("quic short-header policy compiles");
     assert_eq!(policy.all_needed_facts(), FactMask::QUIC);
 
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), 50_000, 443, 17, 0);
+    let meta = PacketMeta::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [10, 0, 0, 2].into(),
+        50_000,
+        443,
+        thunderwall_common::IpProto::UDP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
 
     let mut orphan = QuicBoolFacts { is_short_header: true, migrated: false };
     assert_eq!(policy.eval_lazy(&meta, &mut orphan, FactMask::L3_L4, |m, _| m).matched_rule_index, Some(0));
@@ -1147,7 +1259,14 @@ fn quic_short_header_and_migrated_fields_compile_eval_and_never_evict() {
 
 #[test]
 fn eval_lazy_default_action_shadow_log_uses_shadow_mode() {
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [10, 0, 0, 2].into(), 50_000, 1234, 6, 0);
+    let meta = PacketMeta::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [10, 0, 0, 2].into(),
+        50_000,
+        1234,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let mut view = MockFacts::default();
 
     let shadow_policy = PolicyCompiler::compile(&[], RuleAction::ShadowLog).expect("compile");

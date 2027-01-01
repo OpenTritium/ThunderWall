@@ -92,7 +92,15 @@ fn pipeline(rules: &[RuleSpec]) -> InspectionPipeline {
 }
 
 fn key(sp: u16, dp: u16) -> CanonicalFlowKey {
-    CanonicalFlowKey::from_ipv4(CLIENT, SERVER, sp, dp, 6, 0).0
+    CanonicalFlowKey::from_ipv4(
+        CLIENT,
+        SERVER,
+        sp,
+        dp,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    )
+    .0
 }
 
 #[test]

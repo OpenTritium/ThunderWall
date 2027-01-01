@@ -460,7 +460,7 @@ fn single_vlan_qinq_and_three_vlans_rejected() {
         panic!("expected IP");
     };
     assert_eq!(ps.vlan_id, VlanId::new(42).unwrap());
-    assert_eq!(ps.flow_key.vlan_id(), 42);
+    assert_eq!(ps.flow_key.vlan_id(), VlanId::new(42).unwrap());
 
     let qinq = build_ipv4_tcp_frame(
         &[(EtherType::QINQ.raw(), 0x2064), (EtherType::VLAN.raw(), 0x00C8)], // outer=100, inner=200
@@ -475,7 +475,7 @@ fn single_vlan_qinq_and_three_vlans_rejected() {
         panic!("expected IP");
     };
     assert_eq!(pq.vlan_id, VlanId::new(100).unwrap());
-    assert_eq!(pq.flow_key.vlan_id(), 100);
+    assert_eq!(pq.flow_key.vlan_id(), VlanId::new(100).unwrap());
 
     let three = build_ipv4_tcp_frame(
         &[(EtherType::QINQ.raw(), 10), (EtherType::VLAN.raw(), 20), (EtherType::VLAN.raw(), 30)],

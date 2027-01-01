@@ -290,8 +290,14 @@ async fn end_to_end_telemetry_escalation_and_webhook_bridge_over_uds_and_tcp() {
             evasion_signals: sig,
             ..FlowVerdict::default()
         };
-        *v.key.get_or_insert_default() =
-            FlowKey::from(PacketMeta::from_ipv4(ip, Ipv4Addr::new(10, 1, 0, 2), 50_000, 80, 6, 0));
+        *v.key.get_or_insert_default() = FlowKey::from(PacketMeta::from_ipv4(
+            ip,
+            Ipv4Addr::new(10, 1, 0, 2),
+            50_000,
+            80,
+            thunderwall_common::IpProto::TCP,
+            thunderwall_common::VlanId::UNTAGGED,
+        ));
         FlowEvent { flow_id: 1, payload: Some(EventPayload::Verdict(Box::new(v))), ..FlowEvent::default() }
     };
 

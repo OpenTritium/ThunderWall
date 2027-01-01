@@ -46,12 +46,12 @@
 
 ```rust
 use std::net::Ipv4Addr;
-use thunderwall_common::{CanonicalFlowKey, IpProto, PacketMeta};
+use thunderwall_common::{CanonicalFlowKey, IpProto, PacketMeta, VlanId};
 
 let packet = PacketMeta::from_ipv4(
     Ipv4Addr::new(192, 0, 2, 10),
     Ipv4Addr::new(192, 0, 2, 1),
-    50_000, 443, IpProto::TCP.raw(), 42,
+    50_000, 443, IpProto::TCP, VlanId::new(42).unwrap(),
 );
 let (flow, forward) = CanonicalFlowKey::from_packet(packet);
 assert!(!forward);

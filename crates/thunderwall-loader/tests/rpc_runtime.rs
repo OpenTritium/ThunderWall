@@ -76,8 +76,24 @@ fn override_forwarding_preserves_all_targets_ops_and_clamps_rule_id() {
     let v6_hi: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
     let v6_lo: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
     let big_id = u64::from(u32::MAX) + 50;
-    let exp_v4 = CanonicalFlowKey::from_ipv4([10, 0, 0, 1].into(), [198, 51, 100, 20].into(), 54321, 443, 6, 7).0;
-    let exp_v6 = CanonicalFlowKey::from_ipv6(v6_lo, v6_hi, 50000, 8443, 17, 9).0;
+    let exp_v4 = CanonicalFlowKey::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [198, 51, 100, 20].into(),
+        54321,
+        443,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::new(7).unwrap(),
+    )
+    .0;
+    let exp_v6 = CanonicalFlowKey::from_ipv6(
+        v6_lo,
+        v6_hi,
+        50000,
+        8443,
+        thunderwall_common::IpProto::UDP,
+        thunderwall_common::VlanId::new(9).unwrap(),
+    )
+    .0;
 
     let cases = [
         (10, OverrideTarget::parse_ip("198.51.100.7").unwrap(), OverrideOp::Allow { ttl: ttl(30) }, 10, 1),
@@ -294,7 +310,14 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
                 timestamp_unix_ms: 1_700_000_000_100,
                 kind: FlowEventKind::Verdict {
                     policy_version: None,
-                    key: Some(PacketMeta::from_ipv4([198, 51, 100, 10].into(), [10, 0, 0, 2].into(), 51_234, 80, 6, 7)),
+                    key: Some(PacketMeta::from_ipv4(
+                        [198, 51, 100, 10].into(),
+                        [10, 0, 0, 2].into(),
+                        51_234,
+                        80,
+                        thunderwall_common::IpProto::TCP,
+                        thunderwall_common::VlanId::new(7).unwrap(),
+                    )),
                     action: ApiAction::Drop,
                     rule_index: Some(12),
                     app_proto_id: 443,
@@ -322,8 +345,8 @@ fn convert_event_batch_preserves_all_variants_and_drop_counters() {
                         "2001:db8::1".parse().unwrap(),
                         40_000,
                         443,
-                        6,
-                        0,
+                        thunderwall_common::IpProto::TCP,
+                        thunderwall_common::VlanId::UNTAGGED,
                     )),
                     action: ApiAction::ShadowLog,
                     rule_index: Some(9),
@@ -619,7 +642,14 @@ fn queued_policy_version_and_rule_zero_survive_wire_roundtrip() {
             timestamp_unix_ms: 1000,
             kind: FlowEventKind::Verdict {
                 policy_version: Some(Arc::from("v2026-12-31")),
-                key: Some(PacketMeta::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 12345, 443, 6, 0)),
+                key: Some(PacketMeta::from_ipv4(
+                    [10, 0, 0, 1].into(),
+                    [1, 1, 1, 1].into(),
+                    12345,
+                    443,
+                    thunderwall_common::IpProto::TCP,
+                    thunderwall_common::VlanId::UNTAGGED,
+                )),
                 action: ApiAction::Drop,
                 rule_index: Some(0),
                 app_proto_id: 1,

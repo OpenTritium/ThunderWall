@@ -92,7 +92,14 @@ fn cel_in_dataset_matches_domains_and_ja4_and_tracks_needed_facts() {
     let bad_ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1";
     ds.apply_patch("bad_ja4", LiveDataSetKind::Ja4, &[bad_ja4.to_owned()], &[], false).expect("bad_ja4");
 
-    let tcp_meta = PacketMeta::from_ipv4([0; 4].into(), [0; 4].into(), 0, 443, 6, 0);
+    let tcp_meta = PacketMeta::from_ipv4(
+        [0; 4].into(),
+        [0; 4].into(),
+        0,
+        443,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let mut v1 = TestView { datasets: &ds, sni: "a.bad.org", ja4: "clean", qname: "" };
     assert_eq!(snap.eval_lazy(&tcp_meta, &mut v1, FactMask::EMPTY, |m, _| m).action, RuleAction::Drop);
     let mut v2 = TestView { datasets: &ds, sni: "ok.example", ja4: bad_ja4, qname: "" };
@@ -100,7 +107,14 @@ fn cel_in_dataset_matches_domains_and_ja4_and_tracks_needed_facts() {
     let mut v3 = TestView { datasets: &ds, sni: "notbad.org", ja4: "clean", qname: "" };
     assert_eq!(snap.eval_lazy(&tcp_meta, &mut v3, FactMask::EMPTY, |m, _| m).action, RuleAction::Allow);
 
-    let dns_meta = PacketMeta::from_ipv4([0; 4].into(), [0; 4].into(), 0, 53, 17, 0);
+    let dns_meta = PacketMeta::from_ipv4(
+        [0; 4].into(),
+        [0; 4].into(),
+        0,
+        53,
+        thunderwall_common::IpProto::UDP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let mut v4 = TestView { datasets: &ds, sni: "", ja4: "", qname: "c2.BAD.ORG." };
     assert_eq!(snap.eval_lazy(&dns_meta, &mut v4, FactMask::EMPTY, |m, _| m).action, RuleAction::Drop);
 }

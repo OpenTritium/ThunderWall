@@ -70,7 +70,7 @@ pub fn spawn_nfq_worker(
 fn resolve_nfq_verdict(outcome: &PacketOutcome, send_rst: bool, allow_gen: AllowGen) -> (bool, Option<u32>) {
     match (outcome.verdict(), outcome.offload()) {
         (PacketVerdict::Drop, Some(off)) => {
-            let mark = if send_rst && off.decision().flow_key.ip_proto() == IpProto::TCP.raw() {
+            let mark = if send_rst && off.decision().flow_key.ip_proto() == IpProto::TCP {
                 NFQ_MARK_BLOCK_RST
             } else {
                 NFQ_MARK_BLOCK
@@ -189,8 +189,8 @@ mod tests {
             [198, 51, 100, 2].into(),
             1234,
             443,
-            ip_proto,
-            0,
+            IpProto::new(ip_proto),
+            thunderwall_common::VlanId::UNTAGGED,
         );
         FlowOffload::new(FlowDecision {
             flow_key,

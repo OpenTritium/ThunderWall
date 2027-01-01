@@ -183,9 +183,9 @@ fn write_rst_frame(buf: &mut [u8; 80], spec: &RstFrameSpec) -> usize {
     buf[0..6].copy_from_slice(&spec.dst_mac.octets());
     buf[6..12].copy_from_slice(&spec.src_mac.octets());
     let mut off = 12usize;
-    if spec.packet.vlan_id != VlanId::UNTAGGED.raw() {
+    if spec.packet.vlan_id != VlanId::UNTAGGED {
         buf[off..off + 2].copy_from_slice(&EtherType::VLAN.to_be_bytes());
-        buf[off + 2..off + 4].copy_from_slice(&spec.packet.vlan_id.to_be_bytes());
+        buf[off + 2..off + 4].copy_from_slice(&spec.packet.vlan_id.raw().to_be_bytes());
         off += VLAN_HDR_LEN;
     }
     buf[off..off + 2].copy_from_slice(&ethertype.to_be_bytes());

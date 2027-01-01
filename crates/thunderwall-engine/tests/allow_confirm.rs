@@ -52,7 +52,15 @@ fn tcp_allow_requires_peer_ack_before_single_offload() {
     let mut rep = PipelineReport::recording();
     let hello = client_hello_record("allowed.example");
     let expected_ack = 1u32.wrapping_add(hello.len() as u32);
-    let flow_key = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, 51001, 443, 6, 0).0;
+    let flow_key = CanonicalFlowKey::from_ipv4(
+        CLIENT,
+        SERVER,
+        51001,
+        443,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    )
+    .0;
 
     // 1. Single-direction ClientHello must forward without offloading.
     let out1 = p.inspect_frame(
@@ -351,7 +359,15 @@ fn reset_flow_and_lru_eviction_clear_pending_allow_state() {
     let mut rep = PipelineReport::default();
     let allowed = client_hello_record("allowed.example");
     let blocked = client_hello_record("blocked.example");
-    let key_a = CanonicalFlowKey::from_ipv4(CLIENT, SERVER, 53001, 443, 6, 0).0;
+    let key_a = CanonicalFlowKey::from_ipv4(
+        CLIENT,
+        SERVER,
+        53001,
+        443,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    )
+    .0;
 
     let out = p.inspect_frame(
         &tcp_frame(CLIENT, SERVER, 53001, 443, 1, 0, TcpFlags::PSH.with(TcpFlags::ACK), &allowed),

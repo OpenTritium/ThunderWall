@@ -126,7 +126,15 @@ mod tests {
     use super::*;
 
     fn key(port: u16) -> CanonicalFlowKey {
-        CanonicalFlowKey::from_ipv4([10, 0, 0, 1].into(), [93, 184, 216, 34].into(), port, 443, 6, 0).0
+        CanonicalFlowKey::from_ipv4(
+            [10, 0, 0, 1].into(),
+            [93, 184, 216, 34].into(),
+            port,
+            443,
+            thunderwall_common::IpProto::TCP,
+            thunderwall_common::VlanId::UNTAGGED,
+        )
+        .0
     }
 
     #[test]

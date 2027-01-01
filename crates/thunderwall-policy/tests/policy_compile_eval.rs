@@ -61,7 +61,14 @@ fn rule(id: &str, priority: u32, cel_expr: &str, action: RuleAction) -> RuleSpec
 fn fp_v4(
     dst_ip: Ipv4Addr, ip_proto: u8, dst_port: u16, sni: Option<&str>, etld1: Option<&str>, ja4: Option<&str>,
 ) -> EstablishedFingerprint {
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 5].into(), dst_ip, 51_000, dst_port, ip_proto, 0);
+    let meta = PacketMeta::from_ipv4(
+        [10, 0, 0, 5].into(),
+        dst_ip,
+        51_000,
+        dst_port,
+        thunderwall_common::IpProto::new(ip_proto),
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     EstablishedFingerprint {
         meta,
         sni_hash: sni.map_or(DomainHash::ZERO, DomainHash::from_domain),
@@ -148,7 +155,14 @@ fn dns_symbolic_qtype_and_rcode_match_numeric_ir_and_eval() {
     )
     .expect("numeric policy compiles");
 
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 1].into(), [8, 8, 8, 8].into(), 50_000, 53, 17, 0);
+    let meta = PacketMeta::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [8, 8, 8, 8].into(),
+        50_000,
+        53,
+        thunderwall_common::IpProto::UDP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     for (qtype, rcode) in [(1, 0), (16, 0), (10, 0), (5, 0), (28, 3), (1, 5)] {
         let mut s_facts = DnsFacts { dns_qtype: qtype, dns_rcode: rcode };
         let mut n_facts = s_facts;
@@ -537,7 +551,14 @@ fn scaling_50_vs_2000_rules_checks_candidates_and_eviction_timing() {
     let snap_50 = build_policy(50);
     let snap_2000 = build_policy(2000);
 
-    let meta = PacketMeta::from_ipv4([10, 0, 0, 5].into(), [10, 0, 42, 7].into(), 51_000, 443, 6, 0);
+    let meta = PacketMeta::from_ipv4(
+        [10, 0, 0, 5].into(),
+        [10, 0, 42, 7].into(),
+        51_000,
+        443,
+        thunderwall_common::IpProto::TCP,
+        thunderwall_common::VlanId::UNTAGGED,
+    );
     let fp_miss = fp_v4([10, 0, 42, 7].into(), 6, 443, Some("clean.example.org"), Some("example.org"), None);
     let fp_hit_2000 = fp_v4([10, 7, 249, 7].into(), 6, 443, Some("bad-1999.example.com"), Some("example.com"), None);
 

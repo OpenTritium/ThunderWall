@@ -413,7 +413,14 @@ mod tests {
         let port = 1024 + (id & 0x7fff) as u16;
         let octet2 = ((id >> 8) & 0xff) as u8;
         let octet3 = (id & 0xff) as u8;
-        let (k, _) = CanonicalFlowKey::from_ipv4([10, 0, octet2, octet3].into(), [1, 1, 1, 1].into(), port, 443, 6, 0);
+        let (k, _) = CanonicalFlowKey::from_ipv4(
+            [10, 0, octet2, octet3].into(),
+            [1, 1, 1, 1].into(),
+            port,
+            443,
+            thunderwall_common::IpProto::TCP,
+            thunderwall_common::VlanId::UNTAGGED,
+        );
         k
     }
 

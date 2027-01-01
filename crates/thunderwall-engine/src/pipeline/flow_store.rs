@@ -172,23 +172,32 @@ mod tests {
     fn retiring_a_former_owner_cannot_release_a_reused_slot() {
         let mut store =
             FlowStore::new(&PipelineConfig { flow_capacity: 2, stage2_capacity: 1, ..PipelineConfig::default() });
-        let key =
-            |proto| CanonicalFlowKey::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 50000, 443, proto, 0).0;
+        let key = |proto| {
+            CanonicalFlowKey::from_ipv4(
+                [10, 0, 0, 1].into(),
+                [1, 1, 1, 1].into(),
+                50000,
+                443,
+                proto,
+                thunderwall_common::VlanId::UNTAGGED,
+            )
+            .0
+        };
         let mut report = PipelineReport::default();
         let now = MonotonicSec::new(1);
-        let udp = store.track(key(17), now, 3, &mut report);
+        let udp = store.track(key(thunderwall_common::IpProto::UDP), now, 3, &mut report);
         let idx = store.alloc_quic(udp.idx, now).unwrap();
         // Stateless completion can free the slot without recording a decision.
         store.release_stage2_slot(idx);
-        assert!(store.flows.get(&key(17)).unwrap().hot.stage2_idx.is_none());
-        let tcp = store.track(key(6), now, 4, &mut report);
+        assert!(store.flows.get(&key(thunderwall_common::IpProto::UDP)).unwrap().hot.stage2_idx.is_none());
+        let tcp = store.track(key(thunderwall_common::IpProto::TCP), now, 4, &mut report);
         assert_eq!(store.alloc_tcp(tcp.idx, now, "10.0.0.1".parse().unwrap()), Some(idx));
-        let (slot, old) = store.flows.remove(&key(17)).unwrap();
+        let (slot, old) = store.flows.remove(&key(thunderwall_common::IpProto::UDP)).unwrap();
         store.retire(slot, old);
         assert_eq!(store.stage2.free_count(), 0);
-        assert_eq!(store.flows.get(&key(6)).unwrap().hot.stage2_idx, Some(idx));
+        assert_eq!(store.flows.get(&key(thunderwall_common::IpProto::TCP)).unwrap().hot.stage2_idx, Some(idx));
         store.finish_reassembly(tcp.idx);
         assert_eq!(store.stage2.free_count(), 1);
-        assert!(store.flows.get(&key(6)).unwrap().hot.stage2_idx.is_none());
+        assert!(store.flows.get(&key(thunderwall_common::IpProto::TCP)).unwrap().hot.stage2_idx.is_none());
     }
 }

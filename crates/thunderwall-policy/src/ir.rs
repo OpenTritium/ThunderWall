@@ -359,7 +359,7 @@ pub fn rule_dst_ports(rule: &CompiledRule) -> &[PortRange] {
 
 /// Naive linear L3/L4 predicate matching used exclusively by `eval_linear_reference`.
 pub fn rule_matches_l3_l4(rule: &CompiledRule, meta: &PacketMeta) -> bool {
-    let proto_ok = rule.ip_protos.is_empty() || rule.ip_protos.contains(&meta.ip_proto);
+    let proto_ok = rule.ip_protos.is_empty() || rule.ip_protos.contains(&meta.ip_proto.raw());
     if !proto_ok {
         return false;
     }

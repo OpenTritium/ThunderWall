@@ -690,7 +690,14 @@ mod tests {
 
     #[test]
     fn telemetry_flow_key_roundtrips_through_dual_ring() {
-        let key = PacketMeta::from_ipv4([198, 51, 100, 9].into(), [10, 0, 0, 2].into(), 54_321, 80, 6, 10);
+        let key = PacketMeta::from_ipv4(
+            [198, 51, 100, 9].into(),
+            [10, 0, 0, 2].into(),
+            54_321,
+            80,
+            thunderwall_common::IpProto::TCP,
+            thunderwall_common::VlanId::new(10).unwrap(),
+        );
         let ring = DualTelemetryRing::new(4, 4);
         assert!(ring.push_high(FlowEventRecord {
             flow_id: 99,

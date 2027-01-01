@@ -267,7 +267,15 @@ fn install_snapshot_reset_flow_and_lru_eviction_clear_pending_quic_allow() {
         &PipelineConfig { flow_capacity: 2, ..PipelineConfig::default() },
     );
     let mut rep2 = PipelineReport::default();
-    let key_a = CanonicalFlowKey::from_ipv4(CLIENT_A, SERVER, 52_010, 443, 17, 0).0;
+    let key_a = CanonicalFlowKey::from_ipv4(
+        CLIENT_A,
+        SERVER,
+        52_010,
+        443,
+        thunderwall_common::IpProto::UDP,
+        thunderwall_common::VlanId::UNTAGGED,
+    )
+    .0;
     assert!(p2.inspect_frame(&udp_frame(CLIENT_A, SERVER, 52_010, 443, &init), 40, &mut rep2).offload().is_none());
     assert!(p2.reset_flow(&key_a));
     assert!(p2.inspect_frame(&udp_frame(SERVER, CLIENT_A, 443, 52_010, &srv), 40, &mut rep2).offload().is_none());

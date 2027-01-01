@@ -58,8 +58,14 @@ fn make_verdict_event(
     mut customize: impl FnMut(&mut FlowVerdict),
 ) -> FlowEvent {
     let mut v = FlowVerdict { action: EnumValue::Known(Action::ACTION_ALLOW), ..FlowVerdict::default() };
-    *v.key.get_or_insert_default() =
-        FlowKey::from(PacketMeta::from_ipv4(src_ip, dst_ip, src_port, dst_port, ip_proto, 0));
+    *v.key.get_or_insert_default() = FlowKey::from(PacketMeta::from_ipv4(
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        thunderwall_common::IpProto::new(ip_proto),
+        thunderwall_common::VlanId::UNTAGGED,
+    ));
     customize(&mut v);
     FlowEvent { flow_id: 1, payload: Some(EventPayload::Verdict(Box::new(v))), ..FlowEvent::default() }
 }

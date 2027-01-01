@@ -207,7 +207,7 @@ impl BitVectorIndex {
     #[inline]
     pub fn candidates(&self, meta: &PacketMeta) -> CandidateMask2048 {
         let mut mask = self.proto_any;
-        let proto_slot = self.proto_lut[usize::from(meta.ip_proto)];
+        let proto_slot = self.proto_lut[usize::from(meta.ip_proto.raw())];
         if proto_slot != u16::MAX {
             mask.or_with(&self.proto_masks[usize::from(proto_slot)]);
         }

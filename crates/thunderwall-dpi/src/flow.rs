@@ -1,11 +1,12 @@
 //! Hot/cold split fixed-capacity slab record layouts pinned by compile-time assertions.
 
 use crate::types::{FlowIdx, Stage2Idx};
-use thunderwall_common::{CanonicalFlowKey, DomainHash, Etld1Hash, Ja4Hash, MonotonicSec};
+use core::net::Ipv4Addr;
+use thunderwall_common::{CanonicalFlowKey, DomainHash, Etld1Hash, IpProto, Ja4Hash, MonotonicSec, VlanId};
 
 /// Cache-line 0 (hot lookup and matched rule state): exact 64 bytes.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlowEntryHot {
     pub key: CanonicalFlowKey,           // 40B
     pub matched_rule_index: Option<u32>, // 48B
@@ -14,6 +15,28 @@ pub struct FlowEntryHot {
     pub flags: u32,                      // 60B
     pub pkt_count: u16,                  // 62B
     pub app_proto_id: u16,               // 64B
+}
+
+impl Default for FlowEntryHot {
+    fn default() -> Self {
+        Self {
+            key: CanonicalFlowKey::from_ipv4(
+                Ipv4Addr::UNSPECIFIED,
+                Ipv4Addr::UNSPECIFIED,
+                0,
+                0,
+                IpProto::new(0),
+                VlanId::UNTAGGED,
+            )
+            .0,
+            matched_rule_index: None,
+            last_seen_tick: MonotonicSec::ZERO,
+            stage2_idx: None,
+            flags: 0,
+            pkt_count: 0,
+            app_proto_id: 0,
+        }
+    }
 }
 
 /// Cache-line 1 (LRU links, candidate mask, and persisted cross-packet fact hashes): exact 64 bytes.

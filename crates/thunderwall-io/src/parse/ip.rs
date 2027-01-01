@@ -101,7 +101,7 @@ pub fn parse_ip_bounded(
             L4Header::Other => (0, 0),
         };
         let (flow_key, is_forward) =
-            CanonicalFlowKey::from_endpoints(layer.addrs, src_port, dst_port, layer.ip_proto.raw(), vlan_id.raw());
+            CanonicalFlowKey::from_endpoints(layer.addrs, src_port, dst_port, layer.ip_proto, vlan_id);
 
         return Ok(ParsedIp {
             flow_key,

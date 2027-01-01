@@ -35,15 +35,32 @@ use crate::InspectionSnapshot;
 use std::num::NonZeroUsize;
 use thunderwall_common::{
     AllowFlowState, AllowFlowVal, AppProtoId, BlockFlowVal, BlockReason, CanonicalFlowKey, DomainHash, Etld1Hash,
-    IpAddrPair, IpCidr, Ja4Hash, MonotonicSec, NO_MATCHED_RULE, PacketMeta,
+    IpAddrPair, IpCidr, IpProto, Ja4Hash, MonotonicSec, NO_MATCHED_RULE, PacketMeta, VlanId,
 };
 use thunderwall_policy::{DenyLists, EstablishedFingerprint};
 
 /// Single key/value record copied out of L0 `ALLOW_FLOW_MAP` during a batch scan.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllowEntry {
     pub key: CanonicalFlowKey,
     pub val: AllowFlowVal,
+}
+
+impl Default for AllowEntry {
+    fn default() -> Self {
+        Self {
+            key: CanonicalFlowKey::from_ipv4(
+                std::net::Ipv4Addr::UNSPECIFIED,
+                std::net::Ipv4Addr::UNSPECIFIED,
+                0,
+                0,
+                IpProto::new(0),
+                VlanId::UNTAGGED,
+            )
+            .0,
+            val: AllowFlowVal::default(),
+        }
+    }
 }
 
 /// Summary counters returned by [`run_eviction_scan`].
@@ -422,7 +439,7 @@ mod tests {
     fn make_entry(
         src: (Ipv4Addr, u16), dst: (Ipv4Addr, u16), sni: &str, etld1: &str, ja4: &str, flow_gen: u32,
     ) -> (CanonicalFlowKey, AllowFlowVal) {
-        let (key, _) = CanonicalFlowKey::from_ipv4(src.0, dst.0, src.1, dst.1, 6, 0);
+        let (key, _) = CanonicalFlowKey::from_ipv4(src.0, dst.0, src.1, dst.1, IpProto::TCP, VlanId::UNTAGGED);
         let hash_opt = |s: &str| {
             if s.is_empty() { 0 } else { fnv1a_64_ascii_lower(s.as_bytes()) }
         };
@@ -823,8 +840,8 @@ mod tests {
             [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02].into(),
             50000,
             443,
-            6,
-            0,
+            IpProto::TCP,
+            VlanId::UNTAGGED,
         )
         .0;
         let e_v6 = (v6_key, AllowFlowVal { state: AllowFlowState::ALLOW, flow_gen: 1, ..AllowFlowVal::default() });

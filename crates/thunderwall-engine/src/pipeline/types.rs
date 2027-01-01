@@ -633,7 +633,15 @@ mod tests {
 
     fn sample_decision(mode: RuleMode, action: RuleAction) -> FlowDecision {
         FlowDecision {
-            flow_key: CanonicalFlowKey::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 40000, 443, 6, 0).0,
+            flow_key: CanonicalFlowKey::from_ipv4(
+                [10, 0, 0, 1].into(),
+                [1, 1, 1, 1].into(),
+                40000,
+                443,
+                thunderwall_common::IpProto::TCP,
+                thunderwall_common::VlanId::UNTAGGED,
+            )
+            .0,
             action,
             mode,
             matched_rule_index: None,

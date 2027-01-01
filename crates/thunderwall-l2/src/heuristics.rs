@@ -340,7 +340,7 @@ pub fn extract_heuristic_signal(event: &FlowEvent) -> Option<HeuristicSignal<'_>
         ips: packet.ips,
         src_port,
         dst_port: packet.dst_port,
-        ip_proto: IpProto::new(packet.ip_proto),
+        ip_proto: packet.ip_proto,
         action: proto_action_to_api(verdict.action),
         app_proto,
         has_tls_sni: !verdict.tls_sni.is_empty(),

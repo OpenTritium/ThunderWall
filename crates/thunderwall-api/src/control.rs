@@ -132,7 +132,7 @@ impl fmt::Display for OverrideTarget {
                 let [port0, port1] = k.ports();
                 let ep0 = SocketAddr::new(k.ips().src(), port0);
                 let ep1 = SocketAddr::new(k.ips().dst(), port1);
-                write!(f, "flow:{ep0}:{ep1}:{}:{}", k.ip_proto(), k.vlan_id())
+                write!(f, "flow:{ep0}:{ep1}:{}:{}", k.ip_proto().raw(), k.vlan_id())
             }
             Self::Ip(ip) => write!(f, "ip:{ip}"),
             Self::Cidr(cidr) => write!(f, "cidr:{cidr}"),
@@ -250,16 +250,22 @@ mod tests {
             "2001:db8::1".parse().unwrap(),
             50_000,
             443,
-            17,
-            42,
+            thunderwall_common::IpProto::UDP,
+            thunderwall_common::VlanId::new(42).unwrap(),
         );
         assert_eq!(OverrideTarget::Flow(key).to_string(), "flow:[2001:db8::1]:443:[2001:db8::2]:50000:17:42");
     }
 
     #[test]
     fn override_target_validates_flow_ip_and_cidr() {
-        let packet =
-            thunderwall_common::PacketMeta::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 50_000, 443, 6, 42);
+        let packet = thunderwall_common::PacketMeta::from_ipv4(
+            [10, 0, 0, 1].into(),
+            [1, 1, 1, 1].into(),
+            50_000,
+            443,
+            thunderwall_common::IpProto::TCP,
+            thunderwall_common::VlanId::new(42).unwrap(),
+        );
         let flow = OverrideTarget::Flow(CanonicalFlowKey::from_packet(packet).0);
         assert_eq!(flow, OverrideTarget::Flow(CanonicalFlowKey::from_packet(packet.reversed()).0));
         assert_eq!(flow.map().mask(), OverrideMap::Flow.mask());

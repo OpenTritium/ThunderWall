@@ -1,6 +1,6 @@
 //! Typed bidirectional flow identity and the versioned, byte-exact BPF map key.
 
-use crate::{IpAddrPair, IpVersion, hash::Fnv1a64, ip::FlowIpBytes};
+use crate::{IpAddrPair, IpProto, IpVersion, VlanId, hash::Fnv1a64, ip::FlowIpBytes};
 use core::{
     mem::offset_of,
     net::{Ipv4Addr, Ipv6Addr},
@@ -11,17 +11,24 @@ use core::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PacketMeta {
     pub ips: IpAddrPair,
-    pub ip_proto: u8,
+    pub ip_proto: IpProto,
     pub src_port: u16,
     pub dst_port: u16,
-    pub vlan_id: u16,
+    pub vlan_id: VlanId,
 }
 
 impl PacketMeta {
     /// Derives packet-order addresses and ports from a canonical flow key.
     #[inline]
     pub const fn from_flow(key: &CanonicalFlowKey, is_forward: bool) -> Self {
-        if is_forward { key.0 } else { key.0.reversed() }
+        let ordered = Self {
+            ips: key.ips,
+            ip_proto: key.ip_proto,
+            src_port: key.ports[0],
+            dst_port: key.ports[1],
+            vlan_id: key.vlan_id,
+        };
+        if is_forward { ordered } else { ordered.reversed() }
     }
 
     #[inline]
@@ -32,14 +39,14 @@ impl PacketMeta {
 
     /// Constructs metadata for an IPv4 packet.
     pub const fn from_ipv4(
-        src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16, ip_proto: u8, vlan_id: u16,
+        src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16, ip_proto: IpProto, vlan_id: VlanId,
     ) -> Self {
         Self { ips: IpAddrPair::V4(src_ip, dst_ip), ip_proto, src_port, dst_port, vlan_id }
     }
 
     /// Constructs metadata for an IPv6 packet.
     pub const fn from_ipv6(
-        src_ip: Ipv6Addr, dst_ip: Ipv6Addr, src_port: u16, dst_port: u16, ip_proto: u8, vlan_id: u16,
+        src_ip: Ipv6Addr, dst_ip: Ipv6Addr, src_port: u16, dst_port: u16, ip_proto: IpProto, vlan_id: VlanId,
     ) -> Self {
         Self { ips: IpAddrPair::V6(src_ip, dst_ip), ip_proto, src_port, dst_port, vlan_id }
     }
@@ -48,43 +55,45 @@ impl PacketMeta {
 /// Symmetric flow identity. Packet direction is always stored separately.
 /// The hot L1 slab needs a 40-byte key. Only [`WireFlowKey`] crosses the BPF ABI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CanonicalFlowKey(PacketMeta);
-
-impl Default for CanonicalFlowKey {
-    fn default() -> Self {
-        Self::from_ipv4(Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED, 0, 0, 0, 0).0
-    }
+pub struct CanonicalFlowKey {
+    ips: IpAddrPair,
+    ports: [u16; 2],
+    ip_proto: IpProto,
+    vlan_id: VlanId,
 }
 
 impl CanonicalFlowKey {
     /// Orders endpoints by (address, port). The result bit identifies the input direction.
     #[inline]
-    pub fn from_endpoints(ips: IpAddrPair, src_port: u16, dst_port: u16, ip_proto: u8, vlan_id: u16) -> (Self, bool) {
+    pub fn from_endpoints(
+        ips: IpAddrPair, src_port: u16, dst_port: u16, ip_proto: IpProto, vlan_id: VlanId,
+    ) -> (Self, bool) {
         Self::from_packet(PacketMeta { ips, ip_proto, src_port, dst_port, vlan_id })
     }
 
     /// Canonicalizes packet metadata and reports whether the packet was forward.
     #[inline]
     pub fn from_packet(packet: PacketMeta) -> (Self, bool) {
-        let PacketMeta { ips, src_port, dst_port, .. } = packet;
+        let PacketMeta { ips, ip_proto, src_port, dst_port, vlan_id } = packet;
         let is_forward = match ips {
             IpAddrPair::V4(src, dst) => (src.to_bits(), src_port) <= (dst.to_bits(), dst_port),
             IpAddrPair::V6(src, dst) => (src.octets(), src_port) <= (dst.octets(), dst_port),
         };
-        let ordered = if is_forward { packet } else { packet.reversed() };
-        (Self(ordered), is_forward)
+        let (ips, ports) =
+            if is_forward { (ips, [src_port, dst_port]) } else { (ips.reversed(), [dst_port, src_port]) };
+        (Self { ips, ports, ip_proto, vlan_id }, is_forward)
     }
 
     #[inline]
     pub fn from_ipv4(
-        src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16, ip_proto: u8, vlan_id: u16,
+        src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16, ip_proto: IpProto, vlan_id: VlanId,
     ) -> (Self, bool) {
         Self::from_endpoints(IpAddrPair::V4(src, dst), src_port, dst_port, ip_proto, vlan_id)
     }
 
     #[inline]
     pub fn from_ipv6(
-        src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16, ip_proto: u8, vlan_id: u16,
+        src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16, ip_proto: IpProto, vlan_id: VlanId,
     ) -> (Self, bool) {
         Self::from_endpoints(IpAddrPair::V6(src, dst), src_port, dst_port, ip_proto, vlan_id)
     }
@@ -92,28 +101,28 @@ impl CanonicalFlowKey {
     /// Addresses ordered from endpoint 0 to endpoint 1.
     #[inline]
     pub const fn ips(&self) -> IpAddrPair {
-        self.0.ips
+        self.ips
     }
 
     #[inline]
     pub const fn ip_version(&self) -> IpVersion {
-        self.0.ips.version()
+        self.ips.version()
     }
 
     /// Ports in the same canonical order as [`Self::ips`].
     #[inline]
     pub const fn ports(&self) -> [u16; 2] {
-        [self.0.src_port, self.0.dst_port]
+        self.ports
     }
 
     #[inline]
-    pub const fn ip_proto(&self) -> u8 {
-        self.0.ip_proto
+    pub const fn ip_proto(&self) -> IpProto {
+        self.ip_proto
     }
 
     #[inline]
-    pub const fn vlan_id(&self) -> u16 {
-        self.0.vlan_id
+    pub const fn vlan_id(&self) -> VlanId {
+        self.vlan_id
     }
 
     /// Stable identifier shared with counters read from a pinned BPF map.
@@ -125,12 +134,12 @@ impl CanonicalFlowKey {
     #[inline]
     pub const fn to_wire(&self) -> WireFlowKey {
         WireFlowKey {
-            ep0_ip: FlowIpBytes::encode(self.0.ips.src()),
-            ep1_ip: FlowIpBytes::encode(self.0.ips.dst()),
-            ep0_port: self.0.src_port,
-            ep1_port: self.0.dst_port,
-            vlan_id: self.0.vlan_id,
-            ip_proto: self.0.ip_proto,
+            ep0_ip: FlowIpBytes::encode(self.ips.src()),
+            ep1_ip: FlowIpBytes::encode(self.ips.dst()),
+            ep0_port: self.ports[0],
+            ep1_port: self.ports[1],
+            vlan_id: self.vlan_id.raw(),
+            ip_proto: self.ip_proto.raw(),
             ip_version: self.ip_version().as_u8(),
         }
     }
@@ -151,6 +160,7 @@ pub struct WireFlowKey {
 }
 
 const _: () = {
+    assert!(size_of::<CanonicalFlowKey>() == 40 && align_of::<CanonicalFlowKey>() == 2);
     assert!(size_of::<WireFlowKey>() == 40 && align_of::<WireFlowKey>() == 2);
     assert!(offset_of!(WireFlowKey, ep0_ip) == 0);
     assert!(offset_of!(WireFlowKey, ep1_ip) == 16);
@@ -166,8 +176,9 @@ impl WireFlowKey {
     pub fn decode(self) -> Option<CanonicalFlowKey> {
         let family = IpVersion::from_u8(self.ip_version)?;
         let ips = IpAddrPair::new(self.ep0_ip.decode(family)?, self.ep1_ip.decode(family)?)?;
+        let vlan_id = VlanId::new(self.vlan_id)?;
         let (key, forward) =
-            CanonicalFlowKey::from_endpoints(ips, self.ep0_port, self.ep1_port, self.ip_proto, self.vlan_id);
+            CanonicalFlowKey::from_endpoints(ips, self.ep0_port, self.ep1_port, IpProto::new(self.ip_proto), vlan_id);
         forward.then_some(key)
     }
 
@@ -192,9 +203,10 @@ mod tests {
     fn map_key_roundtrips_without_losing_direction_or_family() {
         let pair4 = IpAddrPair::V4(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::LOCALHOST);
         let pair6 = IpAddrPair::V6(Ipv6Addr::LOCALHOST, Ipv6Addr::UNSPECIFIED);
+        let vlan = VlanId::new(42).unwrap();
         for ips in [pair4, pair6] {
-            let (key, forward) = CanonicalFlowKey::from_endpoints(ips, 4400, 80, 6, 42);
-            let input = PacketMeta { ips, ip_proto: 6, src_port: 4400, dst_port: 80, vlan_id: 42 };
+            let (key, forward) = CanonicalFlowKey::from_endpoints(ips, 4400, 80, IpProto::TCP, vlan);
+            let input = PacketMeta { ips, ip_proto: IpProto::TCP, src_port: 4400, dst_port: 80, vlan_id: vlan };
             assert_eq!(PacketMeta::from_flow(&key, forward), input);
             assert_eq!(PacketMeta::from_flow(&key, !forward), input.reversed());
             let wire = key.to_wire();
@@ -208,22 +220,34 @@ mod tests {
 
     #[test]
     fn telemetry_ids_match_pinned_key_encoding() {
+        let vlan = VlanId::new(42).unwrap();
         for (ips, expected_id) in [
             (IpAddrPair::V4(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(198, 51, 100, 2)), 0x5f26_8de5_61a6_b5bb),
             (IpAddrPair::V6("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap()), 0xcda4_5fd9_3a82_ff04),
         ] {
-            let (key, _) = CanonicalFlowKey::from_endpoints(ips, 50_123, 443, 6, 42);
-            let (reverse, _) = CanonicalFlowKey::from_endpoints(ips.reversed(), 443, 50_123, 6, 42);
+            let (key, _) = CanonicalFlowKey::from_endpoints(ips, 50_123, 443, IpProto::TCP, vlan);
+            let (reverse, _) = CanonicalFlowKey::from_endpoints(ips.reversed(), 443, 50_123, IpProto::TCP, vlan);
             assert_eq!(key.flow_id(), expected_id);
             assert_eq!(reverse.to_wire().flow_id(), expected_id);
         }
     }
 
     #[test]
-    fn raw_key_rejects_unknown_versions_bad_padding_and_wrong_order() {
-        let mut wire = CanonicalFlowKey::from_ipv4(Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST, 10, 42, 17, 0).0.to_wire();
+    fn raw_key_rejects_unknown_versions_bad_padding_wrong_order_and_invalid_vlan() {
+        let mut wire = CanonicalFlowKey::from_ipv4(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::BROADCAST,
+            10,
+            42,
+            IpProto::UDP,
+            VlanId::UNTAGGED,
+        )
+        .0
+        .to_wire();
         assert_eq!(*wire.ep0_ip.octets(), [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert!(WireFlowKey::default().decode().is_none());
+        assert!(WireFlowKey { vlan_id: VlanId::MAX, ..wire }.decode().is_some());
+        assert!(WireFlowKey { vlan_id: VlanId::MAX + 1, ..wire }.decode().is_none());
         let equal_ips = WireFlowKey { ep1_ip: wire.ep0_ip, ..wire };
         assert!(equal_ips.decode().is_some());
         assert!(WireFlowKey { ep0_port: 43, ..equal_ips }.decode().is_none());

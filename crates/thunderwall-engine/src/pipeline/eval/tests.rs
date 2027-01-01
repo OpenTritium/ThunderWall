@@ -7,13 +7,21 @@ use super::{
 };
 use std::net::Ipv4Addr;
 use thunderwall_common::{
-    CanonicalFlowKey, DomainHash, Etld1Hash, FactMask, Ja4Hash, MonotonicSec, PortRange, TcpFlags,
+    CanonicalFlowKey, DomainHash, Etld1Hash, FactMask, IpProto, Ja4Hash, MonotonicSec, PortRange, TcpFlags, VlanId,
 };
 use thunderwall_policy::{PolicyCompiler, PolicySnapshot, RuleAction, RuleMode, RuleSpec};
 
 #[test]
 fn record_flow_decision_persists_metadata_and_clears_stage2_idx() {
-    let key = CanonicalFlowKey::from_ipv4([10, 0, 0, 1].into(), [1, 1, 1, 1].into(), 50000, 443, 6, 0).0;
+    let key = CanonicalFlowKey::from_ipv4(
+        [10, 0, 0, 1].into(),
+        [1, 1, 1, 1].into(),
+        50000,
+        443,
+        IpProto::TCP,
+        VlanId::UNTAGGED,
+    )
+    .0;
     let mut rule = RuleSpec::new(
         10,
         "drop-sni".into(),
@@ -216,7 +224,15 @@ fn build_tls_client_hello_record(sni: &str) -> Vec<u8> {
 
 fn sentinel_decision(action: RuleAction) -> FlowDecision {
     FlowDecision {
-        flow_key: CanonicalFlowKey::from_ipv4([192, 0, 2, 1].into(), [192, 0, 2, 2].into(), 1, 2, 6, 0).0,
+        flow_key: CanonicalFlowKey::from_ipv4(
+            [192, 0, 2, 1].into(),
+            [192, 0, 2, 2].into(),
+            1,
+            2,
+            IpProto::TCP,
+            VlanId::UNTAGGED,
+        )
+        .0,
         action,
         mode: RuleMode::Enforce,
         matched_rule_index: Some(999),

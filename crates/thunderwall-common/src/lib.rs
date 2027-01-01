@@ -252,8 +252,6 @@ pub struct RateBucket {
     pub last_ns: u64,
 }
 
-const _: () = assert!(size_of::<CanonicalFlowKey>() == 40);
-const _: () = assert!(align_of::<CanonicalFlowKey>() == 2);
 const _: () = assert!(size_of::<CtrlNotifyKey>() == 48);
 const _: () = assert!(align_of::<CtrlNotifyKey>() == 2);
 const _: () = assert!(size_of::<AllowFlowVal>() == 64);
@@ -277,24 +275,37 @@ mod tests {
 
     #[test]
     fn canonical_ipv4_key_is_symmetric() {
-        let (k1, fwd1) =
-            CanonicalFlowKey::from_ipv4(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(1, 1, 1, 1), 51234, 443, 6, 10);
-        let (k2, fwd2) =
-            CanonicalFlowKey::from_ipv4(Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(10, 0, 0, 1), 443, 51234, 6, 10);
+        let vlan = VlanId::new(10).unwrap();
+        let (k1, fwd1) = CanonicalFlowKey::from_ipv4(
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(1, 1, 1, 1),
+            51234,
+            443,
+            IpProto::TCP,
+            vlan,
+        );
+        let (k2, fwd2) = CanonicalFlowKey::from_ipv4(
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(10, 0, 0, 1),
+            443,
+            51234,
+            IpProto::TCP,
+            vlan,
+        );
         assert_eq!(k1, k2);
         assert_ne!(fwd1, fwd2);
         assert!(!fwd1);
         assert!(fwd2);
         assert_eq!(k1.ports(), [443, 51234]);
         assert_eq!(k1.ip_version(), IpVersion::V4);
-        assert_eq!(k1.vlan_id(), 10);
+        assert_eq!(k1.vlan_id(), vlan);
     }
 
     #[test]
     fn canonical_same_ip_orders_by_port() {
         let ip = Ipv4Addr::LOCALHOST;
-        let (k1, fwd1) = CanonicalFlowKey::from_ipv4(ip, ip, 1000, 2000, 6, 0);
-        let (k2, fwd2) = CanonicalFlowKey::from_ipv4(ip, ip, 2000, 1000, 6, 0);
+        let (k1, fwd1) = CanonicalFlowKey::from_ipv4(ip, ip, 1000, 2000, IpProto::TCP, VlanId::UNTAGGED);
+        let (k2, fwd2) = CanonicalFlowKey::from_ipv4(ip, ip, 2000, 1000, IpProto::TCP, VlanId::UNTAGGED);
         assert_eq!(k1, k2);
         assert!(fwd1);
         assert!(!fwd2);
@@ -305,8 +316,8 @@ mod tests {
     fn canonical_ipv6_key_is_symmetric() {
         let a = Ipv6Addr::from([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         let b = Ipv6Addr::from([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
-        let (k1, fwd1) = CanonicalFlowKey::from_ipv6(a, b, 55555, 443, 17, 0);
-        let (k2, fwd2) = CanonicalFlowKey::from_ipv6(b, a, 443, 55555, 17, 0);
+        let (k1, fwd1) = CanonicalFlowKey::from_ipv6(a, b, 55555, 443, IpProto::UDP, VlanId::UNTAGGED);
+        let (k2, fwd2) = CanonicalFlowKey::from_ipv6(b, a, 443, 55555, IpProto::UDP, VlanId::UNTAGGED);
         assert_eq!(k1, k2);
         assert!(fwd1);
         assert!(!fwd2);

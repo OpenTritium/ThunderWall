@@ -318,7 +318,7 @@ impl<'a> EvalRunner<'_, '_, '_, 'a, '_> {
         let input = AppPluginInput {
             src_port: self.meta.src_port,
             dst_port: self.meta.dst_port,
-            ip_proto: self.meta.ip_proto,
+            ip_proto: self.meta.ip_proto.raw(),
             ip_version: self.meta.ips.version(),
             is_reverse: !self.pkt.is_forward,
             call_index: 0,
