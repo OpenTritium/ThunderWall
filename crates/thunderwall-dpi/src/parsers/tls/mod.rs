@@ -2,7 +2,7 @@
 
 pub use super::handshake::MAX_TLS_HANDSHAKE_BYTES;
 use super::handshake::{TLS_HANDSHAKE_CLIENT_HELLO, TLS_HANDSHAKE_HEADER_LEN, TlsErrorStatus, client_hello_len};
-use thunderwall_common::{InlineStr, hash::extract_etld1};
+use thunderwall_common::{InlineStr, domain::extract_etld1};
 
 mod extensions;
 mod ja4;

@@ -44,7 +44,7 @@ use crate::{
 use std::{collections::HashMap, net::IpAddr, ops::Range};
 use thunderwall_common::{
     AppProtoId, DomainHash, Etld1Hash, IpCidr, Ja4Hash, PacketMeta,
-    hash::{extract_etld1, is_two_part_suffix},
+    domain::{extract_etld1, is_two_part_suffix},
 };
 
 /// Sentinel stored for rules that cannot match any established fingerprint.

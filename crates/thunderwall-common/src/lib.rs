@@ -12,6 +12,7 @@ compile_error!("ThunderWall requires a Linux user-space target or a BPF target f
 mod arp;
 pub mod checksum;
 mod cidr;
+pub mod domain;
 mod flow_key;
 pub mod hash;
 pub mod hex;
@@ -21,6 +22,7 @@ mod mac;
 mod maps;
 mod masks;
 mod ndp;
+pub mod tunnel;
 mod types;
 
 pub mod wire;

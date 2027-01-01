@@ -1,7 +1,7 @@
 //! Zero-allocation DNS wire parser extracting objective atomic fields.
 
 use core::net::{IpAddr, Ipv4Addr};
-use thunderwall_common::{InlineStr, InlineVec, hash::extract_etld1, ip::parse_ip_bytes};
+use thunderwall_common::{InlineStr, InlineVec, domain::extract_etld1, ip::parse_ip_bytes};
 
 const DNS_HEADER_LEN: usize = 12;
 const MAX_QUESTIONS: u16 = 4;

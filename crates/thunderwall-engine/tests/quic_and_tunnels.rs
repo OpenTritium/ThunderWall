@@ -16,10 +16,7 @@ use support::{
     quic::{crypto_frame, seal_initial_packet},
     udp_frame as build_eth_ipv4_udp,
 };
-use thunderwall_common::{
-    FactMask, PortRange,
-    hash::{extract_etld1, xxh3_64_ascii_lower},
-};
+use thunderwall_common::{FactMask, PortRange, domain::extract_etld1, hash::xxh3_64_ascii_lower};
 use thunderwall_dpi::QuicVersion;
 use thunderwall_engine::{InspectionPipeline, PipelineConfig, PipelineReport};
 use thunderwall_io::{PcapIo, write_pcap};

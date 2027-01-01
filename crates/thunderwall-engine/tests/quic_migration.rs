@@ -14,10 +14,7 @@ use support::{
     internet_checksum,
     quic::{crypto_frame, seal_initial_packet},
 };
-use thunderwall_common::{
-    CanonicalFlowKey, PortRange,
-    hash::{extract_etld1, xxh3_64_ascii_lower},
-};
+use thunderwall_common::{CanonicalFlowKey, PortRange, domain::extract_etld1, hash::xxh3_64_ascii_lower};
 use thunderwall_dpi::QuicVersion;
 use thunderwall_engine::{FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
 use thunderwall_policy::{LiveDataSetKind, LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec};

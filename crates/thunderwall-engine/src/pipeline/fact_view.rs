@@ -1,7 +1,7 @@
 //! Zero-allocation fact view bridging `thunderwall-dpi` into `thunderwall-policy`.
 
 use std::net::IpAddr;
-use thunderwall_common::{InlineStr, NdpMessage, hash::extract_etld1};
+use thunderwall_common::{InlineStr, NdpMessage, domain::extract_etld1};
 use thunderwall_dpi::{
     AppPluginFacts, NdpFacts,
     parsers::{

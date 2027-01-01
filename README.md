@@ -21,7 +21,7 @@ thunderwall/
 ├── benchmarks/                 # Isolated Criterion workspace with its own Cargo.lock
 ├── proto/                      # thunderwall.engine.v1 contract source of truth
 ├── crates/                     # 6 core default-member crates (shared root Cargo.lock)
-│   ├── thunderwall-common/     # #![no_std] #[repr(C)] L0/L1 ABI types, XXH3-64/eTLD+1 & checksums (thiserror no_std, xxhash-rust)
+│   ├── thunderwall-common/     # #![no_std] #[repr(C)] L0/L1 ABI types, XXH3-64, domain/eTLD+1, tunnel ID & checksums (thiserror no_std, xxhash-rust)
 │   ├── thunderwall-io/         # PacketIo, PcapIo, parse/{mod,ip,ipv6,l4,tests}.rs, optional AfXdpIo (afxdp_linux/) & NfqueueSocket
 │   ├── thunderwall-dpi/        # 128B FlowEntry, Stage2Slab/ReasmSlab/IpFragReasm, DnsCache, FET, tls/, quic/, QuicCidTable
 │   ├── thunderwall-policy/     # Bit-Vector pre-index, CEL subset compiler, BoolLogic stack VM, Typed IR, verify/, dataset/, LKG

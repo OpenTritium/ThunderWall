@@ -3,7 +3,7 @@
 //! All types are `#[repr(transparent)]` over their underlying integer representation so they add
 //! zero bytes or runtime overhead while preventing accidental argument swaps across table APIs.
 
-use crate::hash::{extract_etld1, xxh3_64_ascii_lower};
+use crate::{domain::extract_etld1, hash::xxh3_64_ascii_lower};
 use core::{fmt, num::NonZeroU16};
 
 macro_rules! define_u64_hash {

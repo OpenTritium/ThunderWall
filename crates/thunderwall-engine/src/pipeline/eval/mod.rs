@@ -13,7 +13,7 @@ use super::{
 };
 use decision::init_eval_view;
 use thunderwall_common::{
-    AppProtoId, DomainHash, Etld1Hash, FactMask, Ja4Hash, MonotonicSec, PacketMeta, hash::tunnel_identity,
+    AppProtoId, DomainHash, Etld1Hash, FactMask, Ja4Hash, MonotonicSec, PacketMeta, tunnel::tunnel_identity,
 };
 use thunderwall_dpi::{
     AppPluginDispatcher, DnsCache, FlowIdx, Stage2Idx,
