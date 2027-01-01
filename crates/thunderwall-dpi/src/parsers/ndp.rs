@@ -68,7 +68,7 @@ impl NdpFacts {
 
 /// Extracts NDP facts without allocation. A malformed packet retains its recognized header
 /// and any complete options preceding the error so policy can inspect them.
-/// Supply the final destination for the ICMPv6 pseudo-header when a Routing header is active.
+/// Supply the final destination for the `ICMPv6` pseudo-header when a Routing header is active.
 pub fn parse_ndp(
     checksum_ips: IpAddrPair, ip_proto: IpProto, hop_limit: u8, eth_src_mac: MacAddr, payload: &[u8],
 ) -> Option<NdpFacts> {

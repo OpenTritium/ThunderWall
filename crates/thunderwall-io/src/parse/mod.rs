@@ -108,7 +108,7 @@ impl ParsedIp<'_> {
         thunderwall_common::PacketMeta::from_flow(&self.flow_key, self.is_forward)
     }
 
-    /// Endpoints for upper-layer pseudo-headers, including deferred ICMPv6 validation.
+    /// Endpoints for upper-layer pseudo-headers, including deferred `ICMPv6` validation.
     /// Flow identity and policy use the on-wire addresses returned by [`Self::packet_meta`].
     #[inline]
     pub fn checksum_ips(&self) -> IpAddrPair {
