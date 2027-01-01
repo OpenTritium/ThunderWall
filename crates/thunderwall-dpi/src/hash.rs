@@ -14,7 +14,7 @@ pub fn sha256_trunc12_hex(data: &[u8]) -> [u8; 12] {
     let digest = sha256(data);
     let mut out = [0u8; 12];
     for (pair, byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(digest) {
-        *pair = thunderwall_common::hex::byte(byte);
+        *pair = thunderwall_common::hex::encode_byte(byte);
     }
     out
 }

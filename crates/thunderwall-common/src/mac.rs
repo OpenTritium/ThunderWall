@@ -106,7 +106,7 @@ impl From<MacAddr> for FormattedMac {
         let mut text = [b':'; TEXT_LEN];
         for (idx, octet) in mac.octets().into_iter().enumerate() {
             let start = idx * 3;
-            text[start..start + 2].copy_from_slice(&crate::hex::byte(octet));
+            text[start..start + 2].copy_from_slice(&crate::hex::encode_byte(octet));
         }
         Self(text)
     }
