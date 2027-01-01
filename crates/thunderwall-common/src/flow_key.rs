@@ -127,7 +127,14 @@ impl CanonicalFlowKey {
 
     /// Stable identifier shared with counters read from a pinned BPF map.
     pub fn flow_id(&self) -> u64 {
-        self.to_wire().flow_id()
+        hash_flow_id(
+            FlowIpBytes::encode(self.ips.src()).octets(),
+            FlowIpBytes::encode(self.ips.dst()).octets(),
+            self.ports,
+            self.vlan_id.raw(),
+            self.ip_proto.raw(),
+            self.ip_version().as_u8(),
+        )
     }
 
     /// Encode only when passing the key to BPF or deriving its stable telemetry ID.
@@ -184,15 +191,28 @@ impl WireFlowKey {
 
     /// Stable FNV-1a telemetry identifier. Integers are hashed in network order.
     pub fn flow_id(&self) -> u64 {
-        let mut hash = Fnv1a64::new();
-        hash.update(self.ep0_ip.octets());
-        hash.update(self.ep1_ip.octets());
-        hash.update(&self.ep0_port.to_be_bytes());
-        hash.update(&self.ep1_port.to_be_bytes());
-        hash.update(&self.vlan_id.to_be_bytes());
-        hash.update(&[self.ip_proto, self.ip_version]);
-        hash.finish()
+        hash_flow_id(
+            self.ep0_ip.octets(),
+            self.ep1_ip.octets(),
+            [self.ep0_port, self.ep1_port],
+            self.vlan_id,
+            self.ip_proto,
+            self.ip_version,
+        )
     }
+}
+
+fn hash_flow_id(
+    ep0_ip: &[u8; 16], ep1_ip: &[u8; 16], ports: [u16; 2], vlan_id: u16, ip_proto: u8, ip_version: u8,
+) -> u64 {
+    let mut hash = Fnv1a64::new();
+    hash.update(ep0_ip);
+    hash.update(ep1_ip);
+    hash.update(&ports[0].to_be_bytes());
+    hash.update(&ports[1].to_be_bytes());
+    hash.update(&vlan_id.to_be_bytes());
+    hash.update(&[ip_proto, ip_version]);
+    hash.finish()
 }
 
 #[cfg(test)]
