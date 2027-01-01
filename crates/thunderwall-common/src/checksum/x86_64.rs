@@ -50,15 +50,14 @@ const TAIL_MASK: [u8; AVX_BYTES * 2] = {
 /// Sums network-order words in an IP packet, padding an odd final byte on the right with zero.
 #[inline]
 pub fn sum(bytes: &[u8]) -> u64 {
-    // SSSE3 detection folds to true on the Linux x86-64-v2 baseline.
-    if bytes.len() < SSE_BYTES || !std::is_x86_feature_detected!("ssse3") {
+    if bytes.len() < SSE_BYTES {
         return sum_portable(bytes);
     }
     if bytes.len() >= AVX2_MIN && std::is_x86_feature_detected!("avx2") {
         // SAFETY: Runtime detection includes OS support for AVX state. Four vectors fit.
         return unsafe { sum_avx2(bytes) };
     }
-    // SAFETY: SSSE3 is available and even the shortest input contains a complete vector.
+    // SAFETY: This module requires SSSE3 and the input contains at least one full vector.
     unsafe { sum_ssse3(bytes) }
 }
 
@@ -156,19 +155,18 @@ fn sum_avx2(bytes: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AVX_BYTES, AVX2_MIN, std, sum, sum_portable, sum_ssse3};
+    use super::{AVX_BYTES, AVX2_MIN, sum, sum_portable, sum_ssse3};
 
     #[test]
     fn dispatch_matches_portable_for_every_alignment_and_tail() {
         let data: [u8; 1501 + AVX_BYTES] = core::array::from_fn(|i| (i * 37 + (i >> 3)) as u8);
-        let ssse3 = std::is_x86_feature_detected!("ssse3");
         for offset in 0..AVX_BYTES {
             let lengths = (0..AVX2_MIN + 3 * AVX_BYTES).chain([512, 1500, 1501]);
             for len in lengths {
                 let bytes = &data[offset..offset + len];
                 let expected = sum_portable(bytes);
-                if ssse3 && len >= AVX2_MIN {
-                    // SAFETY: Exercise the v2 fallback on AVX2 hosts too.
+                if len >= AVX2_MIN {
+                    // SAFETY: SSSE3 is enabled at compile time and these inputs span multiple vectors.
                     assert_eq!(unsafe { sum_ssse3(bytes) }, expected, "offset={offset}, len={len}");
                 }
                 assert_eq!(sum(bytes), expected, "offset={offset}, len={len}");

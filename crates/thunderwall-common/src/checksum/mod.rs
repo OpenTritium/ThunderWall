@@ -2,19 +2,19 @@
 //!
 //! A `u64` accumulator defers carries for an entire IP packet, including a 32-bit `IPv6` payload length.
 //! Partial sums can be added directly only when each preceding part ends on a 16-bit boundary.
-//! On x86-64, SSSE3 handles slices from 16 bytes and AVX2 takes over from 128 bytes when available.
-//! Shorter slices and targets without SSSE3 use the portable accumulator.
+//! On x86-64-v2, SSSE3 handles slices from 16 bytes and AVX2 takes over from 128 bytes when available.
+//! Shorter slices and builds without SSSE3 use the portable accumulator.
 
 use crate::IpProto;
 use core::net::{Ipv4Addr, Ipv6Addr};
 
 mod portable;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 mod x86_64;
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
 pub use portable::sum_portable as sum;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 pub use x86_64::sum;
 
 /// Folds end-around carries into 16 bits and complements the result.
