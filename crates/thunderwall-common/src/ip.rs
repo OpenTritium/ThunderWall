@@ -164,27 +164,27 @@ impl FlowIpBytes {
     }
 }
 
-/// Encodes one address as two words for a fixed-size atomic slot.
+/// Encodes one address as two words for a fixed-size atomic slot using the same big-endian,
+/// right-padded IPv4 layout as `FlowIpBytes` (IPv4 sits in the high 32 bits of word `0`).
 /// Store the returned version alongside the words, including for all-zero addresses.
 #[inline]
-pub fn ip_to_words(ip: IpAddr) -> (IpVersion, [u64; 2]) {
-    let [a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7] = FlowIpBytes::encode(ip).0;
-    (
-        IpVersion::of(ip),
-        [u64::from_be_bytes([a0, a1, a2, a3, a4, a5, a6, a7]), u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7])],
-    )
+pub const fn ip_to_words(ip: IpAddr) -> (IpVersion, [u64; 2]) {
+    match ip {
+        IpAddr::V4(v4) => (IpVersion::V4, [(v4.to_bits() as u64) << 32, 0]),
+        IpAddr::V6(v6) => {
+            let bits = v6.to_bits();
+            (IpVersion::V6, [(bits >> 64) as u64, bits as u64])
+        }
+    }
 }
 
-/// Decodes the tagged words produced by [`ip_to_words`].
+/// Decodes the tagged words produced by [`ip_to_words`], rejecting non-zero IPv4 tail bits.
 #[inline]
-pub fn ip_from_words(version: u8, words: [u64; 2]) -> Option<IpAddr> {
-    let family = IpVersion::from_u8(version)?;
-    let [a0, a1, a2, a3, a4, a5, a6, a7] = words[0].to_be_bytes();
-    let [b0, b1, b2, b3, b4, b5, b6, b7] = words[1].to_be_bytes();
-    let raw = FlowIpBytes([a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7]);
-    match family {
-        IpVersion::V4 => raw.decode_ipv4().map(IpAddr::V4),
-        IpVersion::V6 => Some(IpAddr::V6(raw.decode_ipv6())),
+pub const fn ip_from_words(version: IpVersion, [hi, lo]: [u64; 2]) -> Option<IpAddr> {
+    match version {
+        IpVersion::V4 if lo == 0 && hi as u32 == 0 => Some(IpAddr::V4(Ipv4Addr::from_bits((hi >> 32) as u32))),
+        IpVersion::V4 => None,
+        IpVersion::V6 => Some(IpAddr::V6(Ipv6Addr::from_bits(((hi as u128) << 64) | (lo as u128)))),
     }
 }
 
@@ -215,9 +215,14 @@ mod tests {
         assert!(IpAddrPair::new(v6, v4).is_none());
         for ip in [v4, v6, IpAddr::V6(Ipv6Addr::LOCALHOST), IpAddr::V4(Ipv4Addr::UNSPECIFIED)] {
             let (version, words) = ip_to_words(ip);
-            assert_eq!(ip_from_words(version.as_u8(), words), Some(ip));
+            let encoded = FlowIpBytes::encode(ip).0;
+            let mut roundtrip = [0u8; 16];
+            roundtrip[..8].copy_from_slice(&words[0].to_be_bytes());
+            roundtrip[8..].copy_from_slice(&words[1].to_be_bytes());
+            assert_eq!(roundtrip, encoded);
+            assert_eq!(ip_from_words(version, words), Some(ip));
         }
-        assert_eq!(ip_from_words(0, [0; 2]), None);
-        assert_eq!(ip_from_words(4, [0, 1]), None);
+        assert_eq!(ip_from_words(IpVersion::V4, [0, 1]), None);
+        assert_eq!(ip_from_words(IpVersion::V4, [1, 0]), None);
     }
 }

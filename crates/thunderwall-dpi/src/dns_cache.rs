@@ -17,7 +17,7 @@ use core::{
 };
 use foldhash::fast::RandomState;
 use thunderwall_common::{
-    DomainHash, Etld1Hash, MonotonicSec,
+    DomainHash, Etld1Hash, IpVersion, MonotonicSec,
     ip::{ip_from_words, ip_to_words},
 };
 
@@ -53,8 +53,8 @@ impl DnsEntry {
     fn decode(raw: [u64; 7]) -> Option<Self> {
         let [c0, c1, r0, r1, domain, etld1, meta] = raw;
         Some(Self {
-            client_ip: ip_from_words((meta >> 48) as u8, [c0, c1])?,
-            resolved_ip: ip_from_words((meta >> 56) as u8, [r0, r1])?,
+            client_ip: ip_from_words(IpVersion::from_u8((meta >> 48) as u8)?, [c0, c1])?,
+            resolved_ip: ip_from_words(IpVersion::from_u8((meta >> 56) as u8)?, [r0, r1])?,
             domain_hash: DomainHash::new(domain),
             etld1_hash: Etld1Hash::new(etld1),
             expire_sec: MonotonicSec::new(meta as u32),
