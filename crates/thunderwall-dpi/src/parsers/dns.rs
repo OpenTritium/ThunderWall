@@ -1,6 +1,6 @@
 //! Zero-allocation DNS wire parser extracting objective atomic fields.
 
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::IpAddr;
 use thunderwall_common::{InlineStr, InlineVec, domain::extract_etld1, ip::parse_ip_bytes};
 
 const DNS_HEADER_LEN: usize = 12;
@@ -122,10 +122,6 @@ pub struct DnsFacts {
 }
 
 impl DnsFacts {
-    const fn empty_answers() -> InlineVec<DnsAnswer, MAX_ANSWERS> {
-        InlineVec::new_with(DnsAnswer { ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED), ttl: 0 })
-    }
-
     /// Returns `true` when this message is a `DNS` response.
     #[inline]
     pub const fn is_response(&self) -> bool {
@@ -198,7 +194,7 @@ pub fn parse_dns(payload: &[u8]) -> Option<DnsFacts> {
         qtype: 0,
         qname: InlineStr::EMPTY,
         label_max_len: 0,
-        answers: DnsFacts::empty_answers(),
+        answers: InlineVec::new(),
     };
 
     let mut qname_buf = [0u8; MAX_WIRE_NAME_LEN];
@@ -416,7 +412,7 @@ fn decode_name(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::net::Ipv6Addr;
+    use core::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
     fn dns_answer_family_must_match_the_record_type() {

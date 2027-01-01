@@ -4,15 +4,16 @@
 use core::{
     fmt,
     hash::{Hash, Hasher},
+    mem::MaybeUninit,
 };
 
 /// Zero-heap, `Copy`, valid-UTF-8 inline string bounded to `N <= 255` bytes.
 ///
-/// Invariant: `usize::from(len) <= N`, bytes `[len..]` are zeroed, and `&buf[..len]` is valid
-/// UTF-8.
+/// Invariant: `usize::from(len) <= N`, the first `len` bytes of `buf` are initialized, and
+/// those bytes form valid UTF-8. Trailing bytes in `[len..]` may be uninitialized.
 #[derive(Clone, Copy)]
 pub struct InlineStr<const N: usize> {
-    buf: [u8; N],
+    buf: [MaybeUninit<u8>; N],
     len: u8,
 }
 
@@ -20,8 +21,23 @@ impl<const N: usize> InlineStr<N> {
     /// Empty string constant (compile-time asserts `N <= 255`).
     pub const EMPTY: Self = {
         const { assert!(N <= u8::MAX as usize, "InlineStr capacity must be <= 255") };
-        Self { buf: [0; N], len: 0 }
+        Self { buf: [MaybeUninit::uninit(); N], len: 0 }
     };
+
+    /// Copies already-validated UTF-8 bytes without zeroing the unused tail.
+    ///
+    /// # Safety
+    /// Caller must ensure `N <= 255`, `bytes.len() <= N`, and `bytes` is valid UTF-8.
+    #[inline]
+    unsafe fn from_valid_utf8_unchecked(bytes: &[u8]) -> Self {
+        let mut buf = [MaybeUninit::<u8>::uninit(); N];
+        // SAFETY: `bytes.len() <= N`, and `buf` is freshly allocated stack storage so it cannot
+        // overlap `bytes`; both pointers are non-null and valid for `bytes.len()` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr().cast::<u8>(), bytes.len());
+        }
+        Self { buf, len: bytes.len() as u8 }
+    }
 
     /// Validates that `bytes.len() <= N` and `bytes` is valid UTF-8.
     pub fn try_from_bytes(bytes: &[u8]) -> Option<Self> {
@@ -30,24 +46,34 @@ impl<const N: usize> InlineStr<N> {
             return None;
         }
         let _ = core::str::from_utf8(bytes).ok()?;
-        let mut buf = [0u8; N];
-        buf[..bytes.len()].copy_from_slice(bytes);
-        Some(Self { buf, len: bytes.len() as u8 })
+        // SAFETY: `N <= 255`, `bytes.len() <= N`, and `bytes` passed UTF-8 validation above.
+        Some(unsafe { Self::from_valid_utf8_unchecked(bytes) })
     }
 
-    /// Validates that `s.len() <= N`.
+    /// Validates that `s.len() <= N` without re-checking UTF-8.
     pub fn try_from_str(s: &str) -> Option<Self> {
-        Self::try_from_bytes(s.as_bytes())
-    }
-
-    /// Validates that `bytes.len() <= N` and every byte is printable ASCII (`0x20..=0x7e`).
-    pub fn try_from_printable_ascii(bytes: &[u8]) -> Option<Self> {
         const { assert!(N <= u8::MAX as usize, "InlineStr capacity must be <= 255") };
-        if bytes.len() > N || bytes.iter().any(|&b| !(0x20..=0x7e).contains(&b)) {
+        if s.len() > N {
             return None;
         }
-        let mut buf = [0u8; N];
-        buf[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: `N <= 255`, `s.len() <= N`, and `&str` guarantees valid UTF-8.
+        Some(unsafe { Self::from_valid_utf8_unchecked(s.as_bytes()) })
+    }
+
+    /// Validates that `bytes.len() <= N` and every byte is printable ASCII (`0x20..=0x7e`),
+    /// copying in a single pass without zeroing the unused tail.
+    pub fn try_from_printable_ascii(bytes: &[u8]) -> Option<Self> {
+        const { assert!(N <= u8::MAX as usize, "InlineStr capacity must be <= 255") };
+        if bytes.len() > N {
+            return None;
+        }
+        let mut buf = [MaybeUninit::<u8>::uninit(); N];
+        for (dst, &byte) in buf.iter_mut().zip(bytes) {
+            if !(0x20..=0x7e).contains(&byte) {
+                return None;
+            }
+            dst.write(byte);
+        }
         Some(Self { buf, len: bytes.len() as u8 })
     }
 
@@ -56,19 +82,15 @@ impl<const N: usize> InlineStr<N> {
     pub fn from_printable_ascii_clamped(src: &[u8], raw_len: u8) -> Self {
         const { assert!(N <= u8::MAX as usize, "InlineStr capacity must be <= 255") };
         let take = usize::from(raw_len).min(src.len()).min(N);
-        let slice = &src[..take];
-        if slice.iter().any(|&b| !(0x20..=0x7e).contains(&b)) {
-            return Self::EMPTY;
-        }
-        let mut buf = [0u8; N];
-        buf[..take].copy_from_slice(slice);
-        Self { buf, len: take as u8 }
+        Self::try_from_printable_ascii(&src[..take]).unwrap_or(Self::EMPTY)
     }
 
     /// Returns the stored UTF-8 string slice.
     #[inline]
     pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or("")
+        // SAFETY: Every constructor preserves valid UTF-8 in `self.as_bytes()`, and no method
+        // exposes mutable access to `buf` or `len`.
+        unsafe { core::str::from_utf8_unchecked(self.as_bytes()) }
     }
 
     /// Returns `Some(self.as_str())` when non-empty, or `None` when empty.
@@ -80,7 +102,9 @@ impl<const N: usize> InlineStr<N> {
     /// Returns the stored byte slice.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.buf[..usize::from(self.len)]
+        // SAFETY: The type invariant guarantees `usize::from(self.len) <= N` and that the first
+        // `self.len` elements of `self.buf` are initialized.
+        unsafe { core::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), usize::from(self.len)) }
     }
 
     /// Returns the stored byte length.
@@ -118,13 +142,13 @@ impl<const N: usize> Hash for InlineStr<N> {
 
 impl<const N: usize> PartialEq<str> for InlineStr<N> {
     fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
+        self.as_bytes() == other.as_bytes()
     }
 }
 
 impl<const N: usize> PartialEq<&str> for InlineStr<N> {
     fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
+        self.as_bytes() == other.as_bytes()
     }
 }
 
@@ -147,25 +171,20 @@ impl<const N: usize> fmt::Display for InlineStr<N> {
 }
 
 /// Fixed-capacity `Copy` inline vector bounded to `N <= 255` elements (zero heap allocation).
+///
+/// Invariant: `usize::from(len) <= N` and the first `len` elements of `items` are initialized.
+/// Unused tail slots in `[len..]` may be uninitialized.
 #[derive(Clone, Copy)]
 pub struct InlineVec<T: Copy, const N: usize> {
-    items: [T; N],
+    items: [MaybeUninit<T>; N],
     len: u8,
 }
 
-impl<T: Copy + Default, const N: usize> InlineVec<T, N> {
-    /// Creates an empty [`InlineVec`].
-    pub fn new() -> Self {
-        const { assert!(N <= u8::MAX as usize, "InlineVec capacity must be <= 255") };
-        Self { items: [T::default(); N], len: 0 }
-    }
-}
-
 impl<T: Copy, const N: usize> InlineVec<T, N> {
-    /// Creates an empty [`InlineVec`] with an explicit fill element (usable in `const` context).
-    pub const fn new_with(fill: T) -> Self {
+    /// Creates an empty [`InlineVec`] without initializing unused slots.
+    pub const fn new() -> Self {
         const { assert!(N <= u8::MAX as usize, "InlineVec capacity must be <= 255") };
-        Self { items: [fill; N], len: 0 }
+        Self { items: [const { MaybeUninit::uninit() }; N], len: 0 }
     }
 
     /// Appends `item` if capacity allows; returns `false` when already full.
@@ -175,7 +194,7 @@ impl<T: Copy, const N: usize> InlineVec<T, N> {
         if idx >= N {
             return false;
         }
-        self.items[idx] = item;
+        self.items[idx].write(item);
         self.len += 1;
         true
     }
@@ -189,7 +208,9 @@ impl<T: Copy, const N: usize> InlineVec<T, N> {
     /// Returns the populated slice.
     #[inline]
     pub fn as_slice(&self) -> &[T] {
-        &self.items[..usize::from(self.len)]
+        // SAFETY: The type invariant guarantees `usize::from(self.len) <= N` and that the first
+        // `self.len` elements of `self.items` are initialized.
+        unsafe { core::slice::from_raw_parts(self.items.as_ptr().cast::<T>(), usize::from(self.len)) }
     }
 
     /// Returns an iterator over stored elements.
@@ -211,7 +232,7 @@ impl<T: Copy, const N: usize> InlineVec<T, N> {
     }
 }
 
-impl<T: Copy + Default, const N: usize> Default for InlineVec<T, N> {
+impl<T: Copy, const N: usize> Default for InlineVec<T, N> {
     fn default() -> Self {
         Self::new()
     }
@@ -246,12 +267,17 @@ mod tests {
 
     #[test]
     fn inline_str_validates_utf8_ascii_and_bounds() {
+        assert!(InlineStr::<0>::EMPTY.is_empty());
+        assert_eq!(InlineStr::<0>::try_from_str("").unwrap().as_str(), "");
+        assert!(InlineStr::<0>::try_from_bytes(b"a").is_none());
         assert!(InlineStr::<4>::EMPTY.is_empty());
         assert_eq!(InlineStr::<4>::EMPTY.non_empty(), None);
         let ok = InlineStr::<8>::try_from_str("hello").unwrap();
         assert_eq!(ok.as_str(), "hello");
         assert_eq!(ok.non_empty(), Some("hello"));
         assert_eq!(ok, "hello");
+        assert_eq!(ok, *"hello");
+        assert_eq!(InlineStr::<8>::try_from_bytes("hé".as_bytes()).unwrap().as_str(), "hé");
         assert!(InlineStr::<4>::try_from_str("hello").is_none());
         assert!(InlineStr::<4>::try_from_bytes(&[0xff, 0xfe]).is_none());
         assert!(InlineStr::<8>::try_from_printable_ascii(b"a\nb").is_none());
@@ -261,6 +287,11 @@ mod tests {
 
     #[test]
     fn inline_vec_enforces_capacity_and_equality() {
+        let mut zero: InlineVec<u16, 0> = InlineVec::new();
+        assert!(zero.is_empty());
+        assert!(!zero.push(1));
+        assert_eq!(zero.as_slice(), &[]);
+
         let mut v: InlineVec<u16, 2> = InlineVec::new();
         assert!(v.is_empty());
         assert!(v.push(10));
@@ -268,7 +299,10 @@ mod tests {
         assert!(!v.push(30));
         assert_eq!(v.as_slice(), &[10, 20]);
         assert_eq!(v.len(), 2);
+        let copy = v;
+        assert_eq!(copy, v);
         v.clear();
         assert!(v.is_empty());
+        assert_eq!(copy.as_slice(), &[10, 20]);
     }
 }
