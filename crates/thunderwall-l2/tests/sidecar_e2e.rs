@@ -55,8 +55,8 @@ impl ControlPlaneHook for RecordingHook {
 }
 
 #[test]
-fn allowlist_protects_cidrs_bare_ips_unspecified_and_multicast() {
-    let al = IpAllowlist::from_strings(["10.1.0.0/24", "192.0.2.5", "2001:db8::/32"]).expect("allowlist parses");
+fn allowlist_protects_cidrs_unspecified_and_multicast() {
+    let al = IpAllowlist::from_strings(["10.1.0.0/24", "192.0.2.5/32", "2001:db8::/32"]).expect("allowlist parses");
 
     assert!(al.is_protected_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 99))));
     assert!(al.is_protected_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5))));
@@ -80,6 +80,7 @@ fn allowlist_protects_cidrs_bare_ips_unspecified_and_multicast() {
     assert!(al.is_protected_cidr(IpCidr::parse("::/0").unwrap()));
     assert!(!al.is_protected_cidr(IpCidr::parse("198.51.100.0/24").unwrap()));
     assert!(IpCidr::parse("not-a-cidr").is_err());
+    assert!(IpAllowlist::from_strings(["192.0.2.5"]).is_err());
 }
 
 #[test]

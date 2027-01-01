@@ -359,7 +359,7 @@ fn parser_precedence_methods_escapes_and_in_lists() {
         "(http.method in [\"GET\", \"POST\"] || dns.qtype in [1, 16, 28]) && ",
         "http.uri.startsWith('/api/v1') && ",
         "http.host.contains(\"a\\\"b\\nc\\\\d\\t'e\\rf\") && ",
-        "src.ip in ['10.0.0.0/8', '192.168.1.1']"
+        "src.ip in ['10.0.0.0/8', '192.168.1.1/32']"
     );
     let parsed = parse_expr(expr).expect("valid expression");
     assert_eq!(parsed.needed_facts, FactMask::L3_L4 | FactMask::TLS | FactMask::HTTP | FactMask::DNS);
@@ -401,6 +401,7 @@ fn parser_and_compiler_reject_invalid_inputs_deterministically() {
         ("tls.sni.regex('a.*')", ParseErrorKind::SyntaxError),
         ("src.ip == '10.0.0.0/24'", ParseErrorKind::InvalidLiteral),
         ("src.ip == '999.1.1.1'", ParseErrorKind::InvalidLiteral),
+        ("src.ip in ['192.168.1.1']", ParseErrorKind::InvalidCidr),
         ("src.ip in ['bad-cidr']", ParseErrorKind::InvalidCidr),
         ("tls.sni == 'unterminated", ParseErrorKind::SyntaxError),
         ("((fet.yes)", ParseErrorKind::SyntaxError),

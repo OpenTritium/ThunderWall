@@ -532,11 +532,11 @@ impl Parser<'_> {
     fn parse_in_cidr_list(&mut self, field: FieldId) -> Result<u32, ParseError> {
         let values = self.parse_bracketed_list(|this| match this.next() {
             Some(Token::Str(s)) => {
-                IpCidr::parse_ip_or_cidr(s).map_err(|err| ParseError::new(ParseErrorKind::InvalidCidr, err.to_string()))
+                IpCidr::parse(s).map_err(|err| ParseError::new(ParseErrorKind::InvalidCidr, err.to_string()))
             }
             Some(tok) => Err(ParseError::new(
                 ParseErrorKind::TypeMismatch,
-                format!("expected IP/CIDR string literal for '{}', found {tok:?}", field.name()),
+                format!("expected CIDR string literal for '{}', found {tok:?}", field.name()),
             )),
             None => unreachable!("checked before calling elem"),
         })?;

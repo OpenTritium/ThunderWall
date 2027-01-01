@@ -13,7 +13,7 @@ const IPV6_MULTICAST: Ipv6Cidr = match Ipv6Cidr::new(Ipv6Addr::new(0xff00, 0, 0,
     Err(_) => panic!("valid IPv6 multicast CIDR"),
 };
 
-/// Protected IP/CIDR allowlist that blocks automatic or webhook bans targeting safe ranges.
+/// Protected CIDR allowlist that blocks automatic or webhook bans targeting safe ranges.
 ///
 /// Unspecified (`0.0.0.0`, `::`) and multicast addresses are always protected even when no
 /// explicit allowlist entries are configured.
@@ -23,10 +23,10 @@ pub struct IpAllowlist {
 }
 
 impl IpAllowlist {
-    /// Parses a list of CIDR prefixes or bare IP addresses into an [`IpAllowlist`].
+    /// Parses a list of strict CIDR prefixes into an [`IpAllowlist`].
     ///
     /// # Errors
-    /// Returns an error if any entry fails IP or CIDR parsing.
+    /// Returns an error if any entry fails strict CIDR parsing.
     pub fn from_strings<I, S>(items: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
@@ -38,8 +38,7 @@ impl IpAllowlist {
             if trimmed.is_empty() {
                 return Err("allowlist entry must not be empty".to_owned());
             }
-            let entry = IpCidr::parse_ip_or_cidr(trimmed)
-                .map_err(|err| format!("invalid allowlist entry '{trimmed}': {err}"))?;
+            let entry = IpCidr::parse(trimmed).map_err(|err| format!("invalid allowlist entry '{trimmed}': {err}"))?;
             entries.push(entry);
         }
         Ok(Self { entries })
