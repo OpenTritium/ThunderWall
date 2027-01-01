@@ -23,7 +23,7 @@
 | Wasm 字段容量、燃料和内存 | [AppPluginFacts](../crates/thunderwall-dpi/src/plugin.rs)、[Wasm 参数](../crates/thunderwall-wasm/src/filter.rs)、[Wasm ABI](../crates/thunderwall-wasm/src/abi.rs) | loader 与打包工具共用参数解析。输出字段偏移和总长度有编译期断言 |
 | 控制面超时和重试 | [OverrideTtl](../crates/thunderwall-api/src/control.rs)、[连接策略](../crates/thunderwall-rpc/src/connection.rs)、[RPC 监听](../crates/thunderwall-rpc/src/transport.rs) | L2 和反向隧道共用退避策略，TLS 与 UDS 共用并发限制。HTTP 指标与 webhook 保留各自的连接预算 |
 
-`thunderwall-common` 仅依赖关闭默认特性的 `thiserror`（`no_std`），只有 x86-64 用户态校验和模块引入 `std` 做 CPU 检测。eBPF 保持 `no_std`。涉及不同业务含义的相同数字可以独立调整，例如 TCP 重组窗口与 HTTP 头上限。测试中独立写出的协议字节、边界期望和旧版文件头用于检测兼容性回归。
+`thunderwall-common` 仅依赖关闭默认特性的 `thiserror`（`no_std`）与 `xxhash-rust`（`no_std`、`xxh3`），只有 x86-64 用户态校验和模块引入 `std` 做 CPU 检测。eBPF 保持 `no_std`。涉及不同业务含义的相同数字可以独立调整，例如 TCP 重组窗口与 HTTP 头上限。测试中独立写出的协议字节、边界期望和旧版文件头用于检测兼容性回归。
 
 ## 校验和的 CPU 选择
 
@@ -58,7 +58,7 @@ x86-64-v2 和 v3 共用同一份二进制，部署时无需选择 Cargo feature�
 | `FetResult.is_fully_encrypted` 和裸豁免掩码 | 调用 `is_fully_encrypted()` 或 `exempted_by(FetExemption::KnownProtocol)` |
 | `MAX_OVERRIDE_TTL_SEC` 和 `INTERIM_*` | `OverrideTtl::MAX_SEC` 与 `StatsDeltaTracker` 的关联默认值。零秒撤销由 `OverrideOp::from_parts` 处理 |
 | `MAX_PLUGIN_PROTO_LEN`、`MAX_PLUGIN_DETAIL_LEN` 及 Wasm 同义名称 | `AppPluginFacts::MAX_PROTO_NAME_LEN`、`AppPluginFacts::MAX_DETAIL_LEN`，插件数量用 `PluginRegistry::MAX_PLUGINS` |
-| 直接导入 XXH64 常量或重复导出的哈希函数 | 从 `thunderwall_common::hash` 导入函数，增量计算用 `Xxh64` |
+| 直接依赖 `xxhash-rust` 或重复导出的哈希函数 | 从 `thunderwall_common::hash` 导入 `xxh3_64` / `xxh3_64_ascii_lower`，增量计算用 `Xxh3Default` |
 
 ## 验证修改
 

@@ -22,5 +22,5 @@
 
 - 不在 ThunderWall 数据面做 TLS 终止 / MITM 反向代理（不引入私钥托管、动态签发、上游连接池）。
 - 不做 JS 混淆、人机挑战（CAPTCHA）、等候室等侵入式浏览器交互。
-- 不在数据面引入 PostgreSQL、AI 大模型或重型多容器依赖栈（`thunderwall-common` 仅依赖 `no_std` `thiserror`；根 workspace 6 个核心 crate 默认特性仅允许经审计的 `#![no_std]` crate `{foldhash, httparse, subtle, thiserror}` 及其编译期宏依赖链，默认 `thunderwall-loader` 不引入 `tokio`/`connectrpc`/`buffa`/`thunderwall-rpc`/`wasmtime`/`thunderwall-wasm`/`rustls`/`aws-lc`/`openssl`）。
+- 不在数据面引入 PostgreSQL、AI 大模型或重型多容器依赖栈（`thunderwall-common` 仅依赖 `no_std` `thiserror` 与 `xxhash-rust`；根 workspace 6 个核心 crate 默认特性仅允许经审计的 `#![no_std]` crate `{foldhash, httparse, subtle, thiserror, xxhash-rust}` 及其编译期宏依赖链，默认 `thunderwall-loader` 不引入 `tokio`/`connectrpc`/`buffa`/`thunderwall-rpc`/`wasmtime`/`thunderwall-wasm`/`rustls`/`aws-lc`/`openssl`）。
 - 不在 L1 热路径做多层递归解码、通用数据库/中间件有线协议解析或海量 PCRE 正则扫描。

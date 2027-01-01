@@ -573,6 +573,7 @@ name = "thunderwall-common"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -736,6 +737,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "zmij"

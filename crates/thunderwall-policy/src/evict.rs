@@ -6,7 +6,7 @@
 //! # Honest Scope & Semantics (`docs/architecture.md` §6.3)
 //!
 //! Established L0 entries only retain compact L3/L4 tuple metadata and three 64-bit ASCII
-//! case-insensitive XXH64 hashes: `sni_hash`, `etld1_hash`, and `ja4_hash` (plus
+//! case-insensitive XXH3-64 hashes: `sni_hash`, `etld1_hash`, and `ja4_hash` (plus
 //! `app_proto_id`). Consequently:
 //!
 //! - **Supported predicates**: L3/L4 fields (`src.ip`, `dst.ip`, `ip.proto`, `dst.port`,

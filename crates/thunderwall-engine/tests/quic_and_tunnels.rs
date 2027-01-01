@@ -18,7 +18,7 @@ use support::{
 };
 use thunderwall_common::{
     FactMask, PortRange,
-    hash::{extract_etld1, xxh64_ascii_lower},
+    hash::{extract_etld1, xxh3_64_ascii_lower},
 };
 use thunderwall_dpi::QuicVersion;
 use thunderwall_engine::{InspectionPipeline, PipelineConfig, PipelineReport};
@@ -198,8 +198,8 @@ fn multi_packet_pq_quic_v1_initial_blocked_by_sni_and_ja4_and_persists_hashes() 
     assert_eq!(d.action, RuleAction::Drop);
     assert_eq!(d.matched_rule_index, Some(0));
     assert!(d.flags.tls_has_ech());
-    assert_eq!(d.sni_hash, xxh64_ascii_lower(b"pq.blocked.example"));
-    assert_eq!(d.etld1_hash, xxh64_ascii_lower(extract_etld1("pq.blocked.example").as_bytes()));
+    assert_eq!(d.sni_hash, xxh3_64_ascii_lower(b"pq.blocked.example"));
+    assert_eq!(d.etld1_hash, xxh3_64_ascii_lower(extract_etld1("pq.blocked.example").as_bytes()));
     assert_ne!(d.ja4_hash, 0);
     assert_eq!(pipeline.free_stage2_slots(), config.stage2_capacity);
 

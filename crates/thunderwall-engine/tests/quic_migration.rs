@@ -16,7 +16,7 @@ use support::{
 };
 use thunderwall_common::{
     CanonicalFlowKey, PortRange,
-    hash::{extract_etld1, xxh64_ascii_lower},
+    hash::{extract_etld1, xxh3_64_ascii_lower},
 };
 use thunderwall_dpi::QuicVersion;
 use thunderwall_engine::{FlowInvalidation, InspectionPipeline, PacketVerdict, PipelineConfig, PipelineReport};
@@ -154,8 +154,8 @@ fn quic_bidirectional_confirm_and_nat_rebinding_preserves_hashes() {
     assert_eq!(o2.verdict(), PacketVerdict::Forward);
     let orig_off = o2.offload().expect("server Handshake confirms QUIC allow");
     assert_eq!(orig_off.decision().action, RuleAction::Allow);
-    assert_eq!(orig_off.decision().sni_hash, xxh64_ascii_lower(b"cdn.example.com"));
-    assert_eq!(orig_off.decision().etld1_hash, xxh64_ascii_lower(extract_etld1("cdn.example.com").as_bytes()));
+    assert_eq!(orig_off.decision().sni_hash, xxh3_64_ascii_lower(b"cdn.example.com"));
+    assert_eq!(orig_off.decision().etld1_hash, xxh3_64_ascii_lower(extract_etld1("cdn.example.com").as_bytes()));
     assert_ne!(orig_off.decision().ja4_hash, 0);
 
     // Client migrates to new NAT IP and port using the confirmed server SCID.
@@ -205,7 +205,7 @@ fn quic_hotswap_policy_and_domain_deny_block_migrated_short_header() {
     assert_eq!(o3.verdict(), PacketVerdict::Drop);
     let drop_off = o3.offload().expect("hot-swap block offload");
     assert_eq!(drop_off.decision().action, RuleAction::Drop);
-    assert_eq!(drop_off.decision().sni_hash, xxh64_ascii_lower(b"retro-q.example"));
+    assert_eq!(drop_off.decision().sni_hash, xxh3_64_ascii_lower(b"retro-q.example"));
 
     // Part B: Stage 1 domain_deny dataset blocks migrated short header without recompiling rules.
     let mut p2 = pipeline(&[], &cfg);

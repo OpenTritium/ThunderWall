@@ -39,11 +39,12 @@ thunderwall-engine = { path = "crates/thunderwall-engine" }
 thunderwall-rpc = { path = "crates/thunderwall-rpc" }
 thunderwall-wasm = { path = "crates/thunderwall-wasm" }
 
-# Audited no_std core crates (thiserror uses default-features = false for thunderwall-common / eBPF).
+# Audited no_std core crates (thiserror/xxhash-rust use default-features = false for thunderwall-common / eBPF).
 foldhash = { version = "0.2", default-features = false, features = ["std"] }
 httparse = { version = "1", default-features = false, features = ["std"] }
 subtle = { version = "2", default-features = false, features = ["std"] }
 thiserror = { version = "2", default-features = false }
+xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
 
 # Shared non-core crates.
 aya = "0.16"

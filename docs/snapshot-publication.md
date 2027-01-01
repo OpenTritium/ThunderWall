@@ -101,5 +101,5 @@ sequenceDiagram
 | 分散的 Stage 0 增量与替换函数 | `Stage0Patch::apply` 配合 `PatchMode::Merge` 或 `Replace`。适配器实现 `Stage0Map<K>` 与 `Stage0Maps` |
 | 以错误字符串兼作成功诊断 | 根据 [engine.proto](../proto/thunderwall/v1/engine.proto) 重新生成客户端，显式处理 `warnings`。移除没有运行时语义的 `RuleSetSnapshot.default_fail_mode` 与 `DataSetEntry.ttl_sec`，保留字段号和名称。故障模式在启动时配置，流覆盖仍有 TTL |
 | 分别传递策略和可选数据集进行驱逐 | `run_eviction_scan(&snapshot, …)` 统一接收 `InspectionSnapshot`，工作线程和内核扫描共用匹配逻辑 |
-| 直接使用编码结果 | `encode_lkg`、`encode_datasets_lkg` 都返回 `Result<Vec<u8>, LkgError>`。有效数据使用 v2 格式（XXH64 校验和） |
+| 直接使用编码结果 | `encode_lkg`、`encode_datasets_lkg` 都返回 `Result<Vec<u8>, LkgError>`。有效数据使用 v2 格式（XXH3-64 校验和） |
 | 用 `matched_rule_id` 读取索引，或依赖 `matched_rule_priority` | 读取 `EvalOutcome.matched_rule_index` 和 `FlowDecision.matched_rule_index`，在原快照规则表中查询优先级。RPC 事件把 `rule_id` 改为可选的 `rule_index`，二进制字段号仍为 3。旧事件中的零值和缺省值无法事后区分 |

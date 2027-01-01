@@ -1,6 +1,6 @@
 //! Hot-reloading `rustls` (`ring` backend) TLS / mTLS support for `thunderwall-rpc`.
 //!
-//! Uses content fingerprinting `(len, xxh64)` so rapid rotations on filesystems with coarse
+//! Uses content fingerprinting `(len, xxh3_64)` so rapid rotations on filesystems with coarse
 //! `mtime` granularity are detected reliably, and preserves the last-known-good acceptor/client
 //! config whenever a candidate PEM bundle is missing, corrupt, or mismatched.
 
@@ -71,7 +71,7 @@ struct FileFingerprint {
 }
 
 fn fingerprint_bytes(bytes: &[u8]) -> FileFingerprint {
-    FileFingerprint { len: bytes.len() as u64, hash: thunderwall_common::hash::xxh64(bytes) }
+    FileFingerprint { len: bytes.len() as u64, hash: thunderwall_common::hash::xxh3_64(bytes) }
 }
 
 fn read_bytes(path: &Path, label: &str) -> Result<Vec<u8>, String> {

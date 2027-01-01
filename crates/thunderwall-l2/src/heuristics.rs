@@ -246,7 +246,7 @@ impl Hll64 {
 
     /// Inserts an ASCII-lowercased string element into the sketch.
     pub fn add_str(&mut self, value: &str) {
-        self.add_hash(thunderwall_common::hash::xxh64_ascii_lower(value.as_bytes()));
+        self.add_hash(thunderwall_common::hash::xxh3_64_ascii_lower(value.as_bytes()));
     }
 
     /// Inserts a pre-hashed 64-bit value after `SplitMix64` avalanche mixing.
@@ -547,7 +547,7 @@ impl HeuristicEngine {
             return None;
         }
 
-        let etld1_hash = thunderwall_common::hash::xxh64_ascii_lower(sig.dns_etld1.as_bytes());
+        let etld1_hash = thunderwall_common::hash::xxh3_64_ascii_lower(sig.dns_etld1.as_bytes());
         let key = (client_ip, etld1_hash);
         let bucket = now_sec / self.config.window_sec;
         let entry = self.dns_entries.get_or_insert_mut(key, || DualBucket::new(bucket, now_sec));

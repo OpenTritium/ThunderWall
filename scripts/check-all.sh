@@ -127,7 +127,7 @@ CORE_EXT="$(
     --edges normal --prefix none \
     | awk 'NF {print $1}' \
     | sort -u \
-    | grep -vE '^(thunderwall-(common|io|dpi|policy|api|engine)|foldhash|httparse|subtle|thiserror|thiserror-impl|proc-macro2|quote|syn|unicode-ident)$' \
+    | grep -vE '^(thunderwall-(common|io|dpi|policy|api|engine)|foldhash|httparse|subtle|thiserror|thiserror-impl|proc-macro2|quote|syn|unicode-ident|xxhash-rust)$' \
     || true
 )"
 if [[ -n "${CORE_EXT}" ]]; then
@@ -135,12 +135,12 @@ if [[ -n "${CORE_EXT}" ]]; then
   exit 1
 fi
 
-# 1b) thunderwall-common may only depend on no_std thiserror (and its proc-macro chain) for thunderwall-ebpf (#![no_std]).
+# 1b) thunderwall-common may only depend on no_std thiserror (and its proc-macro chain) and xxhash-rust for thunderwall-ebpf (#![no_std]).
 COMMON_EXT="$(
   cargo tree "${OFFLINE_ARG[@]}" -p thunderwall-common --edges normal --prefix none \
     | awk 'NF {print $1}' \
     | sort -u \
-    | grep -vE '^(thunderwall-common|thiserror|thiserror-impl|proc-macro2|quote|syn|unicode-ident)$' \
+    | grep -vE '^(thunderwall-common|thiserror|thiserror-impl|proc-macro2|quote|syn|unicode-ident|xxhash-rust)$' \
     || true
 )"
 if [[ -n "${COMMON_EXT}" ]]; then

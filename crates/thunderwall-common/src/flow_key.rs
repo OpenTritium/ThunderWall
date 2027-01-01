@@ -1,6 +1,6 @@
 //! Typed bidirectional flow identity and the versioned, byte-exact BPF map key.
 
-use crate::{IpAddrPair, IpProto, IpVersion, VlanId, hash::xxh64, ip::FlowIpBytes};
+use crate::{IpAddrPair, IpProto, IpVersion, VlanId, hash::xxh3_64, ip::FlowIpBytes};
 use core::{
     mem::offset_of,
     net::{Ipv4Addr, Ipv6Addr},
@@ -137,7 +137,7 @@ impl CanonicalFlowKey {
         )
     }
 
-    /// Encode only when passing the key to BPF or deriving its stable telemetry ID.
+    /// Encode only when passing the key to BPF.
     #[inline]
     pub const fn to_wire(&self) -> WireFlowKey {
         WireFlowKey {
@@ -217,7 +217,7 @@ impl WireFlowKey {
         if forward { Ok(key) } else { Err(WireFlowKeyError::NonCanonicalOrder) }
     }
 
-    /// Stable XXH64 telemetry identifier. Integers are hashed in network order.
+    /// Stable XXH3-64 telemetry identifier. Integers are hashed in network order.
     pub fn flow_id(&self) -> u64 {
         hash_flow_id(
             self.ep0_ip.octets(),
@@ -240,7 +240,7 @@ fn hash_flow_id(
     buf[34..36].copy_from_slice(&ports[1].to_be_bytes());
     buf[36..38].copy_from_slice(&vlan_id.to_be_bytes());
     buf[38..40].copy_from_slice(&[ip_proto, ip_version]);
-    xxh64(&buf)
+    xxh3_64(&buf)
 }
 
 #[cfg(test)]
@@ -270,8 +270,8 @@ mod tests {
     fn telemetry_ids_match_pinned_key_encoding() {
         let vlan = VlanId::new(42).unwrap();
         for (ips, expected_id) in [
-            (IpAddrPair::V4(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(198, 51, 100, 2)), 0x3c79_3322_2542_7a36),
-            (IpAddrPair::V6("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap()), 0x5787_a56a_3c22_ad71),
+            (IpAddrPair::V4(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(198, 51, 100, 2)), 0x3a54_e011_7425_478f),
+            (IpAddrPair::V6("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap()), 0xe355_e6ce_48ed_a877),
         ] {
             let (key, _) = CanonicalFlowKey::from_endpoints(ips, 50_123, 443, IpProto::TCP, vlan);
             let (reverse, _) = CanonicalFlowKey::from_endpoints(ips.reversed(), 443, 50_123, IpProto::TCP, vlan);

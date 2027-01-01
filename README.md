@@ -21,7 +21,7 @@ thunderwall/
 ├── benchmarks/                 # Isolated Criterion workspace with its own Cargo.lock
 ├── proto/                      # thunderwall.engine.v1 contract source of truth
 ├── crates/                     # 6 core default-member crates (shared root Cargo.lock)
-│   ├── thunderwall-common/     # #![no_std] #[repr(C)] L0/L1 ABI types, XXH64/eTLD+1 & checksums (thiserror no_std)
+│   ├── thunderwall-common/     # #![no_std] #[repr(C)] L0/L1 ABI types, XXH3-64/eTLD+1 & checksums (thiserror no_std, xxhash-rust)
 │   ├── thunderwall-io/         # PacketIo, PcapIo, parse/{mod,ip,ipv6,l4,tests}.rs, optional AfXdpIo (afxdp_linux/) & NfqueueSocket
 │   ├── thunderwall-dpi/        # 128B FlowEntry, Stage2Slab/ReasmSlab/IpFragReasm, DnsCache, FET, tls/, quic/, QuicCidTable
 │   ├── thunderwall-policy/     # Bit-Vector pre-index, CEL subset compiler, BoolLogic stack VM, Typed IR, verify/, dataset/, LKG
@@ -47,8 +47,8 @@ on those types in private modules as free functions.
 
 ### Dependency Boundary Policy
 
-- `thunderwall-common` depends only on `thiserror` with `default-features = false` (and its compile-time proc-macro chain). Only the x86-64 host checksum backend imports `std` for CPU detection. The eBPF target stays `no_std`.
-- The **6 core crates** (default features) allow only audited `#![no_std]` crates: `{foldhash, httparse, subtle, thiserror}` (plus `thiserror`'s compile-time proc-macro chain, and opt-in `libc` under `thunderwall-io --features afxdp` / `nfqueue`).
+- `thunderwall-common` depends only on `thiserror` (`default-features = false`, plus its compile-time proc-macro chain) and `xxhash-rust` (`default-features = false`, `xxh3`). Only the x86-64 host checksum backend imports `std` for CPU detection. The eBPF target stays `no_std`.
+- The **6 core crates** (default features) allow only audited `#![no_std]` crates: `{foldhash, httparse, subtle, thiserror, xxhash-rust}` (plus `thiserror`'s compile-time proc-macro chain, and opt-in `libc` under `thunderwall-io --features afxdp` / `nfqueue`).
 - Default `thunderwall-loader` (using `clap`, `signal-hook`, `thiserror`, `tracing`, `aya`, `libc`, and core crates) stays free of `tokio`/`connectrpc`/`buffa`/`thunderwall-rpc`/`wasmtime`/`thunderwall-wasm`/`rustls`/`aws-lc`/`openssl`.
 - `thunderwall-rpc` gates server, policy, and TLS dependencies behind `default = ["server"]`; production `thunderwall-l2` depends on `thunderwall-rpc` with `default-features = false` (zero `thunderwall-policy`/`rustls`/`tokio-rustls`).
 - TLS-enabled crates use `rustls` + `ring` only (zero `aws-lc`/`openssl`).

@@ -78,7 +78,7 @@ struct ReverseCtrlArgs {
 }
 
 fn cert_fingerprint(bytes: &[u8]) -> String {
-    format!("{:016x}:{}", thunderwall_common::hash::xxh64(bytes), bytes.len())
+    format!("{:016x}:{}", thunderwall_common::hash::xxh3_64(bytes), bytes.len())
 }
 
 async fn run_mtls_probe(args: MtlsProbeArgs) -> Result<(), String> {

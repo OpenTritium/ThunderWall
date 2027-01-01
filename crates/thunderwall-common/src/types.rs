@@ -3,7 +3,7 @@
 //! All types are `#[repr(transparent)]` over their underlying integer representation so they add
 //! zero bytes or runtime overhead while preventing accidental argument swaps across table APIs.
 
-use crate::hash::{extract_etld1, xxh64_ascii_lower};
+use crate::hash::{extract_etld1, xxh3_64_ascii_lower};
 use core::{fmt, num::NonZeroU16};
 
 macro_rules! define_u64_hash {
@@ -44,59 +44,59 @@ macro_rules! define_u64_hash {
 }
 
 define_u64_hash!(
-    /// ASCII case-insensitive 64-bit XXH64 hash of a full domain name or TLS/QUIC SNI (`0` = absent).
+    /// ASCII case-insensitive 64-bit XXH3 hash of a full domain name or TLS/QUIC SNI (`0` = absent).
     pub struct DomainHash,
     zero_doc = "Sentinel representing an absent or unparsed domain/SNI hash.",
-    new_doc = "Wraps a raw 64-bit XXH64 domain hash.",
+    new_doc = "Wraps a raw 64-bit XXH3 domain hash.",
 );
 
 impl DomainHash {
-    /// Computes the ASCII case-insensitive XXH64 hash of `domain`.
+    /// Computes the ASCII case-insensitive XXH3-64 hash of `domain`.
     #[inline]
     pub fn from_domain(domain: &str) -> Self {
-        Self(xxh64_ascii_lower(domain.as_bytes()))
+        Self(xxh3_64_ascii_lower(domain.as_bytes()))
     }
 
-    /// Computes the ASCII case-insensitive XXH64 hash of raw domain bytes.
+    /// Computes the ASCII case-insensitive XXH3-64 hash of raw domain bytes.
     #[inline]
     pub fn from_bytes_ascii_lower(bytes: &[u8]) -> Self {
-        Self(xxh64_ascii_lower(bytes))
+        Self(xxh3_64_ascii_lower(bytes))
     }
 }
 
 define_u64_hash!(
-    /// ASCII case-insensitive 64-bit XXH64 hash of an `eTLD+1` registrable domain (`0` = absent).
+    /// ASCII case-insensitive 64-bit XXH3 hash of an `eTLD+1` registrable domain (`0` = absent).
     pub struct Etld1Hash,
     zero_doc = "Sentinel representing an absent or unparsed `eTLD+1` hash.",
-    new_doc = "Wraps a raw 64-bit XXH64 `eTLD+1` hash.",
+    new_doc = "Wraps a raw 64-bit XXH3 `eTLD+1` hash.",
 );
 
 impl Etld1Hash {
     /// Extracts the `eTLD+1` suffix from `domain` and hashes it ASCII case-insensitively.
     #[inline]
     pub fn from_domain(domain: &str) -> Self {
-        Self(xxh64_ascii_lower(extract_etld1(domain).as_bytes()))
+        Self(xxh3_64_ascii_lower(extract_etld1(domain).as_bytes()))
     }
 
     /// Hashes an already-extracted `eTLD+1` string ASCII case-insensitively.
     #[inline]
     pub fn from_etld1(etld1: &str) -> Self {
-        Self(xxh64_ascii_lower(etld1.as_bytes()))
+        Self(xxh3_64_ascii_lower(etld1.as_bytes()))
     }
 }
 
 define_u64_hash!(
-    /// ASCII case-insensitive 64-bit XXH64 hash of a TLS/QUIC `JA4` fingerprint (`0` = absent).
+    /// ASCII case-insensitive 64-bit XXH3 hash of a TLS/QUIC `JA4` fingerprint (`0` = absent).
     pub struct Ja4Hash,
     zero_doc = "Sentinel representing an absent or unparsed `JA4` hash.",
-    new_doc = "Wraps a raw 64-bit XXH64 `JA4` hash.",
+    new_doc = "Wraps a raw 64-bit XXH3 `JA4` hash.",
 );
 
 impl Ja4Hash {
-    /// Computes the ASCII case-insensitive XXH64 hash of raw `JA4` fingerprint bytes.
+    /// Computes the ASCII case-insensitive XXH3-64 hash of raw `JA4` fingerprint bytes.
     #[inline]
     pub fn from_ja4_bytes(bytes: &[u8]) -> Self {
-        Self(xxh64_ascii_lower(bytes))
+        Self(xxh3_64_ascii_lower(bytes))
     }
 }
 

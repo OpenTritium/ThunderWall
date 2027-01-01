@@ -5,7 +5,7 @@ pub mod support;
 
 use std::net::Ipv4Addr;
 use support::internet_checksum;
-use thunderwall_common::{PortRange, hash::xxh64_ascii_lower};
+use thunderwall_common::{PortRange, hash::xxh3_64_ascii_lower};
 use thunderwall_engine::{InspectionPipeline, PipelineConfig, PipelineReport};
 use thunderwall_policy::{PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
@@ -129,8 +129,8 @@ fn dns_query_and_nxdomain_response_enrich_decision_telemetry() {
     let q_dec = report.decisions().last().expect("DNS query decision");
     assert_eq!(q_dec.app_proto_id, 4);
     assert!(q_dec.flags.dns_valid_proto());
-    assert_eq!(q_dec.dns_qname_hash, xxh64_ascii_lower(fqdn.as_bytes()));
-    assert_eq!(q_dec.dns_etld1_hash, xxh64_ascii_lower(b"evil.test"));
+    assert_eq!(q_dec.dns_qname_hash, xxh3_64_ascii_lower(fqdn.as_bytes()));
+    assert_eq!(q_dec.dns_etld1_hash, xxh3_64_ascii_lower(b"evil.test"));
     assert_eq!(q_dec.etld1_hash, 0);
     assert_eq!(q_dec.dns_qtype, 16);
     assert_eq!(q_dec.dns_label_max_len, 32);
@@ -149,8 +149,8 @@ fn dns_query_and_nxdomain_response_enrich_decision_telemetry() {
     let r_dec = report.decisions().last().expect("DNS response decision");
     assert_eq!(r_dec.app_proto_id, 5);
     assert!(r_dec.flags.dns_valid_proto());
-    assert_eq!(r_dec.dns_qname_hash, xxh64_ascii_lower(fqdn.as_bytes()));
-    assert_eq!(r_dec.dns_etld1_hash, xxh64_ascii_lower(b"evil.test"));
+    assert_eq!(r_dec.dns_qname_hash, xxh3_64_ascii_lower(fqdn.as_bytes()));
+    assert_eq!(r_dec.dns_etld1_hash, xxh3_64_ascii_lower(b"evil.test"));
     assert_eq!(r_dec.dns_rcode, 3);
     assert!(!r_dec.flags.fet_yes());
 }

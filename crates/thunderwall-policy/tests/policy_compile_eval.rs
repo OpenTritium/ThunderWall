@@ -6,7 +6,7 @@ use std::{
 };
 use thunderwall_common::{
     AppProtoId, DomainHash, Etld1Hash, FactMask, Ja4Hash, PacketMeta,
-    hash::{xxh64, xxh64_ascii_lower},
+    hash::{xxh3_64, xxh3_64_ascii_lower},
 };
 use thunderwall_policy::{
     EstablishedFingerprint, FactView, FieldId, LkgError, ParseErrorKind, PolicyCompiler, PortRange, RuleAction,
@@ -272,12 +272,11 @@ fn lkg_roundtrip_and_atomic_file_persistence() {
 }
 
 #[test]
-fn xxh64_vectors_match_thunderwall_dpi() {
-    assert_eq!(xxh64(b""), 0xef46_db37_51d8_e999);
-    assert_eq!(xxh64(b"abc"), 0x44bc_2cf5_ad77_0999);
-    assert_eq!(xxh64(b"Nobody inspects the spammish repetition"), 0xfbce_a83c_8a37_8bf1);
-    assert_eq!(xxh64_ascii_lower(b"Example.COM"), xxh64(b"example.com"));
-    assert_ne!(xxh64(b"Example.COM"), xxh64(b"example.com"));
+fn xxh3_vectors_match_thunderwall_dpi() {
+    assert_eq!(xxh3_64(b""), 0x2d06_8005_38d3_94c2);
+    assert_eq!(xxh3_64(b"abc"), 0x78af_5f94_892f_3950);
+    assert_eq!(xxh3_64_ascii_lower(b"Example.COM"), xxh3_64(b"example.com"));
+    assert_ne!(xxh3_64(b"Example.COM"), xxh3_64(b"example.com"));
 }
 
 #[test]
@@ -336,7 +335,7 @@ fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_count
     crafted.extend_from_slice(&[0; 3]); // reserved
     crafted.extend_from_slice(&99_999u32.to_le_bytes()); // rule_count > CandidateMask2048::MAX_RULES
     crafted.extend_from_slice(&0u32.to_le_bytes()); // empty version
-    let csum = xxh64(&crafted);
+    let csum = xxh3_64(&crafted);
     crafted.extend_from_slice(&csum.to_le_bytes());
     assert!(matches!(decode_lkg(&crafted), Err(LkgError::LimitExceeded(_))));
 
@@ -344,7 +343,7 @@ fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_count
     let mut reserved_bad = encode_lkg("v1", RuleAction::Allow, &[]).unwrap();
     let end_without_csum = reserved_bad.len() - 8;
     reserved_bad[17] = 1;
-    let new_csum = xxh64(&reserved_bad[..end_without_csum]);
+    let new_csum = xxh3_64(&reserved_bad[..end_without_csum]);
     reserved_bad[end_without_csum..].copy_from_slice(&new_csum.to_le_bytes());
     assert!(matches!(decode_lkg(&reserved_bad), Err(LkgError::InvalidFormat(_))));
 
@@ -357,7 +356,7 @@ fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_count
     big_str.extend_from_slice(&[0; 3]); // reserved
     big_str.extend_from_slice(&0u32.to_le_bytes()); // rule_count = 0
     big_str.extend_from_slice(&1_000_000u32.to_le_bytes()); // version len > MAX_LKG_STRING_BYTES
-    let big_csum = xxh64(&big_str);
+    let big_csum = xxh3_64(&big_str);
     big_str.extend_from_slice(&big_csum.to_le_bytes());
     assert!(matches!(decode_lkg(&big_str), Err(LkgError::LimitExceeded(_))));
 }

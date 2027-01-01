@@ -4,7 +4,7 @@
 use super::{
     BODY_LEN_OFFSET, CHECKSUM_LEN, CandidateMask2048, Format, HEADER_LEN, HeaderTail, LiveDataSetKind,
     LiveDataSetStore, LkgError, MAX_LKG_LIST_ITEMS, MAX_LKG_STRING_BYTES, RuleAction, RuleSpec, checked_len,
-    encode_action, encode_mode, xxh64,
+    encode_action, encode_mode, xxh3_64,
 };
 
 /// Encodes deterministic policy bytes suitable for [`super::decode_lkg`].
@@ -117,7 +117,7 @@ impl Encoder {
         let body_len =
             checked_len("body length", self.buf.len() - HEADER_LEN, self.max_bytes - HEADER_LEN - CHECKSUM_LEN)?;
         self.buf[BODY_LEN_OFFSET..BODY_LEN_OFFSET + size_of::<u32>()].copy_from_slice(&body_len.to_le_bytes());
-        let checksum = xxh64(&self.buf);
+        let checksum = xxh3_64(&self.buf);
         self.buf.extend_from_slice(&checksum.to_le_bytes());
         Ok(self.buf)
     }

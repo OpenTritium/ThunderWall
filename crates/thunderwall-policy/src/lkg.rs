@@ -12,7 +12,7 @@
 //!   - `version`: length-prefixed UTF-8 string (`u32` byte length + bytes)
 //!   - `rule_count` × encoded [`RuleSpec`]
 //! - Trailer (8 bytes):
-//!   - `checksum`: `u64` XXH64 (seed `0`) digest over `header || body`
+//!   - `checksum`: `u64` XXH3-64 (default seed `0`) digest over `header || body`
 
 mod encode;
 use crate::{
@@ -28,7 +28,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
-use thunderwall_common::{PortRange, hash::xxh64};
+use thunderwall_common::{PortRange, hash::xxh3_64};
 
 /// The encoder, bounded file reader and decoder must use the same format.
 #[derive(Clone, Copy)]
@@ -135,7 +135,7 @@ fn checked_len(label: &str, len: usize, limit: usize) -> Result<u32, LkgError> {
 
 /// Decodes and strictly validates an LKG binary snapshot produced by [`encode_lkg`].
 ///
-/// Verifies magic bytes, format version, exact length bounds, XXH64 checksum over
+/// Verifies magic bytes, format version, exact length bounds, XXH3-64 checksum over
 /// header + body, reserved header bytes, UTF-8 validity, enum tags, and hard anti-OOM limits.
 ///
 /// # Errors
@@ -212,7 +212,7 @@ impl Format {
         }
 
         let payload_end = HEADER_LEN + body_len;
-        let expected_checksum = xxh64(&bytes[..payload_end]);
+        let expected_checksum = xxh3_64(&bytes[..payload_end]);
         let mut trailer = Reader { buf: &bytes[payload_end..payload_end + CHECKSUM_LEN], pos: 0 };
         let actual_checksum = u64::from_le_bytes(trailer.read_array::<8>()?);
         if actual_checksum != expected_checksum {
@@ -728,7 +728,7 @@ mod tests {
         assert!(body[pos + 1..].windows(4).all(|w| w != valid_pair), "expected unique encoded port range");
         body[pos..pos + 4].copy_from_slice(&inverted_pair);
 
-        let checksum = xxh64(&encoded[..payload_end]);
+        let checksum = xxh3_64(&encoded[..payload_end]);
         encoded[payload_end..].copy_from_slice(&checksum.to_le_bytes());
 
         match decode_lkg(&encoded) {
