@@ -21,16 +21,6 @@ const fn swar_upper_mask(word: u64) -> u64 {
 }
 
 #[inline]
-fn has_ascii_upper_swar(bytes: &[u8]) -> bool {
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    let mut acc = 0u64;
-    for chunk in chunks {
-        acc |= swar_upper_mask(u64::from_ne_bytes(*chunk));
-    }
-    acc != 0 || rem.iter().any(u8::is_ascii_uppercase)
-}
-
-#[inline]
 fn lower_into(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     let (src_chunks, src_rem) = src.as_chunks::<8>();
@@ -72,7 +62,12 @@ fn xxh3_64_ascii_lower_slow(bytes: &[u8]) -> u64 {
 /// Trailing dots are hashed verbatim; callers that normalize FQDNs should trim `.` first.
 #[inline]
 pub fn xxh3_64_ascii_lower(bytes: &[u8]) -> u64 {
-    if !has_ascii_upper_swar(bytes) {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    let mut upper = 0u64;
+    for chunk in chunks {
+        upper |= swar_upper_mask(u64::from_ne_bytes(*chunk));
+    }
+    if upper == 0 && !rem.iter().any(u8::is_ascii_uppercase) {
         return xxh3_64(bytes);
     }
     xxh3_64_ascii_lower_slow(bytes)
