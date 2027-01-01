@@ -120,8 +120,8 @@ fn sum_avx2(bytes: &[u8]) -> u64 {
         [] => (zero, zero),
         [last] => (_mm256_set_epi64x(0, 0, 0, i64::from(*last)), zero),
         _ => {
-            // The last vector ends exactly at the slice boundary. Mask out already counted bytes.
-            let last = load(bytes.last_chunk().unwrap());
+            // An explicit suffix avoids the extra null check LLVM emits for last_chunk(). Mask out counted bytes.
+            let last = load(bytes[bytes.len() - AVX_BYTES..].try_into().unwrap());
             let partial = |offset: usize| {
                 let mask = load(TAIL_MASK[offset..].first_chunk().unwrap());
                 _mm256_sad_epu8(_mm256_and_si256(last, mask), zero)
