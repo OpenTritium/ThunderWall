@@ -2,8 +2,6 @@
 
 use core::{fmt, str::FromStr};
 
-const TEXT_LEN: usize = 17;
-
 /// A 48-bit Ethernet address in wire order.
 ///
 /// Text follows the `mac-address` type in [RFC 9911 §3](https://www.rfc-editor.org/rfc/rfc9911.html#section-3).
@@ -96,6 +94,8 @@ impl FromStr for MacAddr {
         Ok(Self::from_octets(octets))
     }
 }
+
+const TEXT_LEN: usize = 17;
 
 /// Cached lowercase address text for consumers that borrow a `&str` without allocating.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
