@@ -26,7 +26,7 @@ pub enum CidrParseError {
 }
 
 fn parse_prefix_len(prefix_str: &str) -> Result<u8, CidrParseError> {
-    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+    if prefix_str.starts_with('+') {
         return Err(CidrParseError::InvalidPrefix);
     }
     prefix_str.parse::<u8>().map_err(|_| CidrParseError::InvalidPrefix)
