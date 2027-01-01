@@ -305,7 +305,7 @@ flowchart TD
 
 | 分层 | 运行位置与约束 | 覆盖协议 / 能力 | 选型理由 |
 | :--- | :--- | :--- | :--- |
-| **Tier A：原生核心**（常驻必选） | `thunderwall-common` 零外部依赖；核心 6 crate 默认仅含经审计的零传递依赖 `#![no_std]` crate `{foldhash, httparse, subtle}`，热路径零堆分配、与 `ReasmSlab`/`DnsCache`/`JA4`/`0-RTT` 直连 | L2–L4、`TLS 1.2/1.3`、`QUIC v1/v2`（含加密 `h2`/`h3` 的 `SNI`/`ALPN`/`JA4`/`has_ech`/`0-RTT` 元数据）、`DNS`/`DNSSEC`（UDP/TCP 53、`DoT`/`DoH`/`DoQ` 元数据）、极简 `HTTP/1.1` 基础头（`Method`/`Host`/`URI` + Keep-Alive 边界）、`FET`、内置轻量外层隧道（`SSH`/`WireGuard`/`OpenVPN`） | 覆盖边界 90%+ 主体流量，必须微秒级零拷贝同步判决 |
+| **Tier A：原生核心**（常驻必选） | `thunderwall-common` 仅依赖 `no_std` `thiserror`（`default-features = false`）；核心 6 crate 默认仅含经审计的 `#![no_std]` crate `{foldhash, httparse, subtle, thiserror}`（含 `thiserror` 编译期宏依赖链），热路径零堆分配、与 `ReasmSlab`/`DnsCache`/`JA4`/`0-RTT` 直连 | L2–L4、`TLS 1.2/1.3`、`QUIC v1/v2`（含加密 `h2`/`h3` 的 `SNI`/`ALPN`/`JA4`/`has_ech`/`0-RTT` 元数据）、`DNS`/`DNSSEC`（UDP/TCP 53、`DoT`/`DoH`/`DoQ` 元数据）、极简 `HTTP/1.1` 基础头（`Method`/`Host`/`URI` + Keep-Alive 边界）、`FET`、内置轻量外层隧道（`SSH`/`WireGuard`/`OpenVPN`） | 覆盖边界 90%+ 主体流量，必须微秒级零拷贝同步判决 |
 | **Tier B：L1 内联 Wasmtime 插件**（可选，默认关闭） | 独立 crate；离线 AOT `.cwasm`、严格 **Fuel 指令配额**、**零 WASI 权限**、定长共享字节缓冲 ABI（禁 JSON/Protobuf 序列化）；仅在端口/首字节预过滤命中且流未终判时触发 1~N 次，**仅回写客观 `Facts` 交核心 CEL 判决** | `ZeroTier`（明文 `HELLO` 握手）、`SOCKS4/5`、`HTTP CONNECT` 扩展规则、明文 `h2c` 连接前导/首帧、明文 `IKE`、`SMB`/`RDP`/`DHCP`、企业私有/工控 OT 协议（如 `MQTT`/`Modbus` 基础头）、可选 `GRE`/`IPIP` 扩展策略 | 需要首包同步阻断，但属于长尾、易变或历史漏洞高发协议，Wasm 沙箱天然隔离崩溃与死循环 DoS |
 | **Tier C：L2 旁路 Wasmtime 插件**（可选，默认关闭） | 绝不进入转发核；独立进程消费 `FlowEventBatch` 或首包/HTTP 头采样，命中后调现有 `UpsertFlowOverride`/`PatchDataSet` 毫秒级急刹 L0（允许首包放行，换转发核 **0 尾延迟抖动**） | `HTTP` 之上深度 L7（轻 WAF、API/GraphQL/gRPC-Web/WebSocket）、明文 `h2c` 有状态 HPACK 多流审计、跨流统计反规避（`VLESS`/`Hysteria2`/`MTProto`/`Stratum`、`BitTorrent`/`PT`、慢速隐蔽 DNS / ICMP 隧道）、`NDP` 资产发现、端口扫描、低频 C2 心跳 | 解析重、规则频繁变更、依赖跨包/跨连接状态或易受 HPACK Bomb/正则回溯影响 |
 | **Tier D：集合直匹 / 明确不做** | 复用现有 `DOMAIN`/`JA4`/`CIDR`/`EntityTags` 实时集合；或不纳入边界防火墙 | SaaS/网盘/IM/远控/C2 集合直匹；加密 `h2`/`h3` 深层内容与 WAF（交由 TLS 终止网关/显式代理/主机探针，恪守无 MITM 边界）；数据库/中间件有线协议与通用载荷正则多模扫描（明确剔除） | 避免破坏弱侵入式边界定位、确定性 RSS 与最小攻击面 |
@@ -335,7 +335,7 @@ flowchart TD
 | 架构层次 | 选定技术 / Crate | 选型理由 |
 | :--- | :--- | :--- |
 | **主体语言** | **Rust** (MSRV 1.88+) | 内存安全根除 DPI RCE、零 GC 停顿、`const_assert!` 钉死内存布局。 |
-| **核隔离与内存** | **原生 `libc` 绑核 + 自研定长冷热 Slab / Arena** | 128B `FlowEntry`（内联 `FlowEntryHot`/`FlowEntryMeta` 缓存行）+ 零载荷 `Stage2Slab` 索引池 + `ReasmSlab`，彻底消灭热路径全局堆分配；`thunderwall-common` 零外部依赖，核心 6 crate 仅含 `{foldhash, httparse, subtle}`（`afxdp`/`nfqueue` 按需启用 `libc`）。 |
+| **核隔离与内存** | **原生 `libc` 绑核 + 自研定长冷热 Slab / Arena** | 128B `FlowEntry`（内联 `FlowEntryHot`/`FlowEntryMeta` 缓存行）+ 零载荷 `Stage2Slab` 索引池 + `ReasmSlab`，彻底消灭热路径全局堆分配；`thunderwall-common` 仅依赖 `no_std` `thiserror`，核心 6 crate 仅含 `{foldhash, httparse, subtle, thiserror}`（`afxdp`/`nfqueue` 按需启用 `libc`）。 |
 | **内核 eBPF** | **`aya` (0.16+)** + **`aya-ebpf` (0.3)** | 100% 纯 Rust 前后端共享 `#[repr(C)]` 类型；原生 CO-RE/BTF、`BPF Link & Map Pinning`、`PERCPU_HASH`（因 `aya-ebpf 0.3`/`aya 0.16` 尚未提供 `BPF_PROG_TYPE_SYSCALL`，原子驱逐辅助程序由 `thunderwall-loader/src/syscall_evict.rs` 直接组装并通过 `SYS_bpf` 加载执行）。 |
 | **报文接入与 I/O** | **自持原生 AF_XDP 封装（`thunderwall-io --features afxdp`）+ `poll()` + `PacketIo` Trait** | 完全掌控 `XDP_COPY`/`XDP_ZEROCOPY`、`XDP_SHARED_UMEM` 与独立 FQ/CQ；`PacketIo` 抽象 `AfXdpIo`（支持 `XDP_DRV` 与 `XDP_SKB` 通用回退）与 `PcapIo`（离线回归）。 |
 | **协议解析** | **纯 Rust 原生核心解析器（`thunderwall-io` / `thunderwall-dpi`）** | 100% 纯 Rust 零 C++ FFI，仅引入经审计的零传递依赖 `#![no_std]` crate（`foldhash`、`httparse`），避免载荷正则/多模扫描破坏确定性 RSS 与攻击面最小化。 |
@@ -397,7 +397,7 @@ service FirewallTelemetry {
 thunderwall/
 ├── proto/                    # 唯一契约真源: thunderwall/v1/engine.proto
 ├── crates/                   # 根 workspace（10 个宿主 crate，default-members: 6 个核心 crate，共享 Cargo.lock）
-│   ├── thunderwall-common/   # #![no_std] #[repr(C)] 零外部依赖 L0/L1 ABI 类型 + 统一 FNV-1a/eTLD+1 (hash.rs) & checksum/mod.rs
+│   ├── thunderwall-common/   # #![no_std] #[repr(C)] L0/L1 ABI 类型 + 统一 FNV-1a/eTLD+1 (hash.rs) & checksum/mod.rs（仅依赖 no_std thiserror）
 │   ├── thunderwall-io/       # PacketIo / PcapIo / parse/{mod,ip,l4,tests}.rs / afxdp_linux/{mod,umem,socket,netdev,cpu,tests}.rs / nfqueue
 │   ├── thunderwall-dpi/      # FlowSlab/Stage2Slab/ReasmSlab/IpFragReasm、DnsCache、FET、tls/、quic/、QuicCidTable (foldhash/httparse)
 │   ├── thunderwall-policy/   # CEL 子集编译器、BoolLogic (logic.rs)、Bit-Vector、Typed IR、verify/、dataset/ (LiveDataSetStore)、LKG (foldhash)

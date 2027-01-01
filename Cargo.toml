@@ -39,10 +39,11 @@ thunderwall-engine = { path = "crates/thunderwall-engine" }
 thunderwall-rpc = { path = "crates/thunderwall-rpc" }
 thunderwall-wasm = { path = "crates/thunderwall-wasm" }
 
-# Audited zero-transitive-dep no_std core crates.
+# Audited no_std core crates (thiserror uses default-features = false for thunderwall-common / eBPF).
 foldhash = { version = "0.2", default-features = false, features = ["std"] }
 httparse = { version = "1", default-features = false, features = ["std"] }
 subtle = { version = "2", default-features = false, features = ["std"] }
+thiserror = { version = "2", default-features = false }
 
 # Shared non-core crates.
 aya = "0.16"
@@ -66,7 +67,6 @@ serde_json = "1"
 sha2 = "0.10"
 signal-hook = { version = "0.3", default-features = false }
 tempfile = "3"
-thiserror = "2"
 tokio = { version = "1", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-stream = { version = "0.1", default-features = false, features = ["sync"] }

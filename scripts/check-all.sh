@@ -114,7 +114,8 @@ for feats in "${LOADER_FEATURE_MATRIX[@]}"; do
 done
 
 echo "=== [5/5] Dependency-boundary assertions (cargo tree) ==="
-# 1) Root 6 core crates (default features) may only depend on core crates + audited no_std crates.
+# 1) Root 6 core crates (default features) may only depend on core crates + audited no_std crates
+# (including thiserror's compile-time proc-macro chain).
 CORE_EXT="$(
   cargo tree "${OFFLINE_ARG[@]}" \
     -p thunderwall-common \
@@ -126,7 +127,7 @@ CORE_EXT="$(
     --edges normal --prefix none \
     | awk 'NF {print $1}' \
     | sort -u \
-    | grep -vE '^(thunderwall-(common|io|dpi|policy|api|engine)|foldhash|httparse|subtle)$' \
+    | grep -vE '^(thunderwall-(common|io|dpi|policy|api|engine)|foldhash|httparse|subtle|thiserror|thiserror-impl|proc-macro2|quote|syn|unicode-ident)$' \
     || true
 )"
 if [[ -n "${CORE_EXT}" ]]; then
@@ -134,12 +135,12 @@ if [[ -n "${CORE_EXT}" ]]; then
   exit 1
 fi
 
-# 1b) thunderwall-common must stay strictly zero-external-dep for thunderwall-ebpf (#![no_std]).
+# 1b) thunderwall-common may only depend on no_std thiserror (and its proc-macro chain) for thunderwall-ebpf (#![no_std]).
 COMMON_EXT="$(
   cargo tree "${OFFLINE_ARG[@]}" -p thunderwall-common --edges normal --prefix none \
     | awk 'NF {print $1}' \
     | sort -u \
-    | grep -vE '^thunderwall-common$' \
+    | grep -vE '^(thunderwall-common|thiserror|thiserror-impl|proc-macro2|quote|syn|unicode-ident)$' \
     || true
 )"
 if [[ -n "${COMMON_EXT}" ]]; then

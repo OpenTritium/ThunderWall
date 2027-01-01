@@ -70,16 +70,9 @@ impl fmt::Debug for MacAddr {
 }
 
 /// Returned when an address is not six colon-separated hexadecimal octets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("expected six colon-separated pairs of hexadecimal digits")]
 pub struct MacAddrParseError;
-
-impl fmt::Display for MacAddrParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("expected six colon-separated pairs of hexadecimal digits")
-    }
-}
-
-impl core::error::Error for MacAddrParseError {}
 
 impl FromStr for MacAddr {
     type Err = MacAddrParseError;
@@ -207,5 +200,8 @@ mod tests {
         ] {
             assert_eq!(text.parse::<MacAddr>(), Err(MacAddrParseError), "{text:?}");
         }
+        let err = MacAddrParseError;
+        let _: &dyn core::error::Error = &err;
+        assert_eq!(err.to_string(), "expected six colon-separated pairs of hexadecimal digits");
     }
 }
