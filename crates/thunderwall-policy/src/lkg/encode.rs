@@ -1,10 +1,10 @@
-//! Emit the v1 envelope in one buffer. Every length must be acceptable to
+//! Emit the v2 envelope in one buffer. Every length must be acceptable to
 //! the reader before an atomic save can replace a previous snapshot.
 
 use super::{
     BODY_LEN_OFFSET, CHECKSUM_LEN, CandidateMask2048, Format, HEADER_LEN, HeaderTail, LiveDataSetKind,
     LiveDataSetStore, LkgError, MAX_LKG_LIST_ITEMS, MAX_LKG_STRING_BYTES, RuleAction, RuleSpec, checked_len,
-    encode_action, encode_mode, fnv1a_64,
+    encode_action, encode_mode, xxh64,
 };
 
 /// Encodes deterministic policy bytes suitable for [`super::decode_lkg`].
@@ -35,7 +35,7 @@ pub fn encode_datasets_lkg(datasets: &LiveDataSetStore) -> Result<Vec<u8>, LkgEr
     let mut tail = [0u8; 8];
     tail[..4].copy_from_slice(&count.to_le_bytes());
     let mut out = Encoder::new(Format::DATASETS, tail);
-    // Preserve the v1 wire order: domains before JA4, then set ID and key.
+    // Preserve the deterministic wire order: domains before JA4, then set ID and key.
     sets.sort_unstable_by_key(|(id, kind)| (*kind == LiveDataSetKind::Ja4, *id));
     let mut entries = Vec::new();
     for (id, kind) in sets {
@@ -117,7 +117,7 @@ impl Encoder {
         let body_len =
             checked_len("body length", self.buf.len() - HEADER_LEN, self.max_bytes - HEADER_LEN - CHECKSUM_LEN)?;
         self.buf[BODY_LEN_OFFSET..BODY_LEN_OFFSET + size_of::<u32>()].copy_from_slice(&body_len.to_le_bytes());
-        let checksum = fnv1a_64(&self.buf);
+        let checksum = xxh64(&self.buf);
         self.buf.extend_from_slice(&checksum.to_le_bytes());
         Ok(self.buf)
     }

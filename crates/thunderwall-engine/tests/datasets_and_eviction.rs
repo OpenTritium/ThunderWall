@@ -6,7 +6,7 @@ pub mod support;
 use std::num::NonZeroUsize;
 use support::{CLIENT, SERVER, tcp_frame};
 use thunderwall_common::{
-    AllowFlowState, AllowFlowVal, BlockFlowVal, CanonicalFlowKey, PortRange, TcpFlags, hash::fnv1a_64_ascii_lower,
+    AllowFlowState, AllowFlowVal, BlockFlowVal, CanonicalFlowKey, PortRange, TcpFlags, hash::xxh64_ascii_lower,
 };
 use thunderwall_engine::{
     AllowEntry, EvictMapOps, FlowInvalidation, InspectionPipeline, InspectionSnapshot, PacketVerdict, PipelineConfig,
@@ -64,7 +64,7 @@ fn eager_tls_fingerprints_enable_retroactive_sni_eviction_on_empty_policy() {
     assert_eq!(eager.inspect_frame(&pkt1, 1, &mut report).verdict(), PacketVerdict::Forward);
     let off = eager.inspect_frame(&pkt2, 2, &mut report).offload().copied().expect("eager offload");
     assert!(off.decision().facts_requested.is_empty());
-    assert_eq!(off.decision().sni_hash, fnv1a_64_ascii_lower(b"retro.example"));
+    assert_eq!(off.decision().sni_hash, xxh64_ascii_lower(b"retro.example"));
     assert_ne!(off.decision().etld1_hash, 0);
     assert_ne!(off.decision().ja4_hash, 0);
 

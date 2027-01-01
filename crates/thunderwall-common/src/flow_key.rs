@@ -1,6 +1,6 @@
 //! Typed bidirectional flow identity and the versioned, byte-exact BPF map key.
 
-use crate::{IpAddrPair, IpProto, IpVersion, VlanId, hash::Fnv1a64, ip::FlowIpBytes};
+use crate::{IpAddrPair, IpProto, IpVersion, VlanId, hash::xxh64, ip::FlowIpBytes};
 use core::{
     mem::offset_of,
     net::{Ipv4Addr, Ipv6Addr},
@@ -217,7 +217,7 @@ impl WireFlowKey {
         if forward { Ok(key) } else { Err(WireFlowKeyError::NonCanonicalOrder) }
     }
 
-    /// Stable FNV-1a telemetry identifier. Integers are hashed in network order.
+    /// Stable XXH64 telemetry identifier. Integers are hashed in network order.
     pub fn flow_id(&self) -> u64 {
         hash_flow_id(
             self.ep0_ip.octets(),
@@ -233,14 +233,14 @@ impl WireFlowKey {
 fn hash_flow_id(
     ep0_ip: &[u8; 16], ep1_ip: &[u8; 16], ports: [u16; 2], vlan_id: u16, ip_proto: u8, ip_version: u8,
 ) -> u64 {
-    let mut hash = Fnv1a64::new();
-    hash.update(ep0_ip);
-    hash.update(ep1_ip);
-    hash.update(&ports[0].to_be_bytes());
-    hash.update(&ports[1].to_be_bytes());
-    hash.update(&vlan_id.to_be_bytes());
-    hash.update(&[ip_proto, ip_version]);
-    hash.finish()
+    let mut buf = [0u8; 40];
+    buf[0..16].copy_from_slice(ep0_ip);
+    buf[16..32].copy_from_slice(ep1_ip);
+    buf[32..34].copy_from_slice(&ports[0].to_be_bytes());
+    buf[34..36].copy_from_slice(&ports[1].to_be_bytes());
+    buf[36..38].copy_from_slice(&vlan_id.to_be_bytes());
+    buf[38..40].copy_from_slice(&[ip_proto, ip_version]);
+    xxh64(&buf)
 }
 
 #[cfg(test)]
@@ -270,8 +270,8 @@ mod tests {
     fn telemetry_ids_match_pinned_key_encoding() {
         let vlan = VlanId::new(42).unwrap();
         for (ips, expected_id) in [
-            (IpAddrPair::V4(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(198, 51, 100, 2)), 0x5f26_8de5_61a6_b5bb),
-            (IpAddrPair::V6("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap()), 0xcda4_5fd9_3a82_ff04),
+            (IpAddrPair::V4(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(198, 51, 100, 2)), 0x3c79_3322_2542_7a36),
+            (IpAddrPair::V6("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap()), 0x5787_a56a_3c22_ad71),
         ] {
             let (key, _) = CanonicalFlowKey::from_endpoints(ips, 50_123, 443, IpProto::TCP, vlan);
             let (reverse, _) = CanonicalFlowKey::from_endpoints(ips.reversed(), 443, 50_123, IpProto::TCP, vlan);

@@ -6,16 +6,16 @@ use std::{
 };
 use thunderwall_common::{
     AppProtoId, DomainHash, Etld1Hash, FactMask, Ja4Hash, PacketMeta,
-    hash::{fnv1a_64, fnv1a_64_ascii_lower},
+    hash::{xxh64, xxh64_ascii_lower},
 };
 use thunderwall_policy::{
     EstablishedFingerprint, FactView, FieldId, LkgError, ParseErrorKind, PolicyCompiler, PortRange, RuleAction,
     RuleMode, RuleSpec, decode_lkg, encode_lkg, load_lkg_file, parse_expr, save_lkg_atomic,
 };
 
-// Independent v1 wire values keep the compatibility check separate from the codec.
-const RULES_V1_MAGIC: &[u8; 8] = b"TWLKG001";
-const RULES_V1_VERSION: u32 = 1;
+// Independent v2 wire values keep the compatibility check separate from the codec.
+const RULES_V2_MAGIC: &[u8; 8] = b"TWLKG001";
+const RULES_V2_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct DnsFacts {
@@ -229,8 +229,8 @@ fn lkg_roundtrip_and_atomic_file_persistence() {
     let encoded_a = encode_lkg("v42-2026-12-30", RuleAction::Allow, &rules).unwrap();
     let encoded_b = encode_lkg("v42-2026-12-30", RuleAction::Allow, &rules).unwrap();
     assert_eq!(encoded_a, encoded_b, "encoding must be deterministic");
-    assert_eq!(&encoded_a[..8], RULES_V1_MAGIC);
-    assert_eq!(u32::from_le_bytes(encoded_a[8..12].try_into().unwrap()), RULES_V1_VERSION);
+    assert_eq!(&encoded_a[..8], RULES_V2_MAGIC);
+    assert_eq!(u32::from_le_bytes(encoded_a[8..12].try_into().unwrap()), RULES_V2_VERSION);
 
     let decoded = decode_lkg(&encoded_a).expect("valid LKG decodes");
     assert_eq!(decoded.version, "v42-2026-12-30");
@@ -272,11 +272,12 @@ fn lkg_roundtrip_and_atomic_file_persistence() {
 }
 
 #[test]
-fn fnv1a_vectors_match_thunderwall_dpi() {
-    assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
-    assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
-    assert_eq!(fnv1a_64_ascii_lower(b"Example.COM"), fnv1a_64(b"example.com"));
-    assert_ne!(fnv1a_64(b"Example.COM"), fnv1a_64(b"example.com"));
+fn xxh64_vectors_match_thunderwall_dpi() {
+    assert_eq!(xxh64(b""), 0xef46_db37_51d8_e999);
+    assert_eq!(xxh64(b"abc"), 0x44bc_2cf5_ad77_0999);
+    assert_eq!(xxh64(b"Nobody inspects the spammish repetition"), 0xfbce_a83c_8a37_8bf1);
+    assert_eq!(xxh64_ascii_lower(b"Example.COM"), xxh64(b"example.com"));
+    assert_ne!(xxh64(b"Example.COM"), xxh64(b"example.com"));
 }
 
 #[test]
@@ -328,14 +329,14 @@ fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_count
 
     // Crafted oversized rule_count WITH a valid checksum must fail with LimitExceeded.
     let mut crafted = Vec::new();
-    crafted.extend_from_slice(RULES_V1_MAGIC);
-    crafted.extend_from_slice(&RULES_V1_VERSION.to_le_bytes());
+    crafted.extend_from_slice(RULES_V2_MAGIC);
+    crafted.extend_from_slice(&RULES_V2_VERSION.to_le_bytes());
     crafted.extend_from_slice(&4u32.to_le_bytes()); // body_len = 4
     crafted.push(0); // Allow
     crafted.extend_from_slice(&[0; 3]); // reserved
     crafted.extend_from_slice(&99_999u32.to_le_bytes()); // rule_count > CandidateMask2048::MAX_RULES
     crafted.extend_from_slice(&0u32.to_le_bytes()); // empty version
-    let csum = fnv1a_64(&crafted);
+    let csum = xxh64(&crafted);
     crafted.extend_from_slice(&csum.to_le_bytes());
     assert!(matches!(decode_lkg(&crafted), Err(LkgError::LimitExceeded(_))));
 
@@ -343,20 +344,20 @@ fn lkg_rejects_single_bit_flips_truncation_bad_magic_version_and_oversized_count
     let mut reserved_bad = encode_lkg("v1", RuleAction::Allow, &[]).unwrap();
     let end_without_csum = reserved_bad.len() - 8;
     reserved_bad[17] = 1;
-    let new_csum = fnv1a_64(&reserved_bad[..end_without_csum]);
+    let new_csum = xxh64(&reserved_bad[..end_without_csum]);
     reserved_bad[end_without_csum..].copy_from_slice(&new_csum.to_le_bytes());
     assert!(matches!(decode_lkg(&reserved_bad), Err(LkgError::InvalidFormat(_))));
 
     // Crafted oversized version string length WITH valid checksum must fail with LimitExceeded.
     let mut big_str = Vec::new();
-    big_str.extend_from_slice(RULES_V1_MAGIC);
-    big_str.extend_from_slice(&RULES_V1_VERSION.to_le_bytes());
+    big_str.extend_from_slice(RULES_V2_MAGIC);
+    big_str.extend_from_slice(&RULES_V2_VERSION.to_le_bytes());
     big_str.extend_from_slice(&4u32.to_le_bytes()); // body_len = 4
     big_str.push(0); // Allow
     big_str.extend_from_slice(&[0; 3]); // reserved
     big_str.extend_from_slice(&0u32.to_le_bytes()); // rule_count = 0
     big_str.extend_from_slice(&1_000_000u32.to_le_bytes()); // version len > MAX_LKG_STRING_BYTES
-    let big_csum = fnv1a_64(&big_str);
+    let big_csum = xxh64(&big_str);
     big_str.extend_from_slice(&big_csum.to_le_bytes());
     assert!(matches!(decode_lkg(&big_str), Err(LkgError::LimitExceeded(_))));
 }

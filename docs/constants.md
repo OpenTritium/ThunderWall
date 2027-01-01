@@ -17,7 +17,7 @@
 | 事实请求、遥测信号、配置和覆盖表 | [common/masks.rs](../crates/thunderwall-common/src/masks.rs) | `FactMask`、`EvasionSignals`、`ConfigFlags`、`OverrideMask` 是独立类型。位位置由测试固定 |
 | BPF map 名称、固定路径与热重启 | [common/maps.rs](../crates/thunderwall-common/src/maps.rs) 的 `PinnedMap` 和 [eBPF 声明](../crates/thunderwall-ebpf/src/main.rs) | `check-all.sh` 用 `aya-obj` 读取编译后的 ELF，对比全部持久化 map 名称 |
 | Linux 接口与可移植编解码 | [AF_XDP](../crates/thunderwall-io/src/afxdp_abi.rs)、[NFQUEUE](../crates/thunderwall-io/src/nfqueue_abi.rs)、[BPF 系统调用](../crates/thunderwall-loader/src/syscall_evict.rs) | Linux 实现直接用 `libc` 和 `aya_obj::generated`。离线编解码保留定宽字段，在启用 Linux 后端时做编译期校验 |
-| 检查预算、规则容量和持久化 | [RuleSpec](../crates/thunderwall-policy/src/compiler.rs)、[CandidateMask2048](../crates/thunderwall-policy/src/lib.rs)、[LKG](../crates/thunderwall-policy/src/lkg.rs) | CLI 和热重载使用同一默认预算。快照的编码、读取、校验使用同一格式描述，测试独立固定 v1 文件头 |
+| 检查预算、规则容量和持久化 | [RuleSpec](../crates/thunderwall-policy/src/compiler.rs)、[CandidateMask2048](../crates/thunderwall-policy/src/lib.rs)、[LKG](../crates/thunderwall-policy/src/lkg.rs) | CLI 和热重载使用同一默认预算。快照的编码、读取、校验使用同一格式描述，测试独立固定 v2 文件头 |
 | 流表与 LRU 的槽位和索引 | [DPI 槽位类型](../crates/thunderwall-dpi/src/types.rs) | `slot_count` 保留空槽标记。`probe_table_len` 统一线性探测表的装载率和溢出检查。二级槽池可为空，带索引的表至少需要一个槽位 |
 | 重组容量和字节位图 | [TCP](../crates/thunderwall-dpi/src/reasm.rs)、[IP 分片](../crates/thunderwall-dpi/src/frag.rs)、[QUIC](../crates/thunderwall-dpi/src/parsers/quic/crypto_reasm.rs) | 各自决定容量和超时，共用 [位图计算](../crates/thunderwall-dpi/src/presence.rs)。分片桥按重组器的字节上限分配输出缓冲区 |
 | Wasm 字段容量、燃料和内存 | [AppPluginFacts](../crates/thunderwall-dpi/src/plugin.rs)、[Wasm 参数](../crates/thunderwall-wasm/src/filter.rs)、[Wasm ABI](../crates/thunderwall-wasm/src/abi.rs) | loader 与打包工具共用参数解析。输出字段偏移和总长度有编译期断言 |
@@ -58,7 +58,7 @@ x86-64-v2 和 v3 共用同一份二进制，部署时无需选择 Cargo feature�
 | `FetResult.is_fully_encrypted` 和裸豁免掩码 | 调用 `is_fully_encrypted()` 或 `exempted_by(FetExemption::KnownProtocol)` |
 | `MAX_OVERRIDE_TTL_SEC` 和 `INTERIM_*` | `OverrideTtl::MAX_SEC` 与 `StatsDeltaTracker` 的关联默认值。零秒撤销由 `OverrideOp::from_parts` 处理 |
 | `MAX_PLUGIN_PROTO_LEN`、`MAX_PLUGIN_DETAIL_LEN` 及 Wasm 同义名称 | `AppPluginFacts::MAX_PROTO_NAME_LEN`、`AppPluginFacts::MAX_DETAIL_LEN`，插件数量用 `PluginRegistry::MAX_PLUGINS` |
-| 直接导入 FNV 初值、乘数或重复导出的哈希函数 | 从 `thunderwall_common::hash` 导入函数，增量计算用 `Fnv1a64` |
+| 直接导入 XXH64 常量或重复导出的哈希函数 | 从 `thunderwall_common::hash` 导入函数，增量计算用 `Xxh64` |
 
 ## 验证修改
 

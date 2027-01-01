@@ -397,7 +397,7 @@ service FirewallTelemetry {
 thunderwall/
 ├── proto/                    # 唯一契约真源: thunderwall/v1/engine.proto
 ├── crates/                   # 根 workspace（10 个宿主 crate，default-members: 6 个核心 crate，共享 Cargo.lock）
-│   ├── thunderwall-common/   # #![no_std] #[repr(C)] L0/L1 ABI 类型 + 统一 FNV-1a/eTLD+1 (hash.rs) & checksum/mod.rs（仅依赖 no_std thiserror）
+│   ├── thunderwall-common/   # #![no_std] #[repr(C)] L0/L1 ABI 类型 + 统一 XXH64/eTLD+1 (hash.rs) & checksum/mod.rs（仅依赖 no_std thiserror）
 │   ├── thunderwall-io/       # PacketIo / PcapIo / parse/{mod,ip,l4,tests}.rs / afxdp_linux/{mod,umem,socket,netdev,cpu,tests}.rs / nfqueue
 │   ├── thunderwall-dpi/      # FlowSlab/Stage2Slab/ReasmSlab/IpFragReasm、DnsCache、FET、tls/、quic/、QuicCidTable (foldhash/httparse)
 │   ├── thunderwall-policy/   # CEL 子集编译器、BoolLogic (logic.rs)、Bit-Vector、Typed IR、verify/、dataset/ (LiveDataSetStore)、LKG (foldhash)

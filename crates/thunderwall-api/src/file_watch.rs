@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
 };
-use thunderwall_common::hash::Fnv1a64;
+use thunderwall_common::hash::Xxh64;
 
 const READ_BUF_LEN: usize = 8192;
 
@@ -36,7 +36,7 @@ impl FileWatchConfig {
 pub struct FileStamp {
     pub len: u64,
     pub modified_unix_ns: u128,
-    pub content_fnv1a64: u64,
+    pub content_xxh64: u64,
 }
 
 /// Deterministic snapshot of tracked files keyed by full path.
@@ -165,12 +165,12 @@ fn capture_file_stamp(path: &Path) -> io::Result<Option<FileStamp>> {
     let modified_unix_ns =
         meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
 
-    let content_fnv1a64 = hash_reader_fnv1a64(&mut file)?;
-    Ok(Some(FileStamp { len: meta.len(), modified_unix_ns, content_fnv1a64 }))
+    let content_xxh64 = hash_reader_xxh64(&mut file)?;
+    Ok(Some(FileStamp { len: meta.len(), modified_unix_ns, content_xxh64 }))
 }
 
-fn hash_reader_fnv1a64(reader: &mut impl Read) -> io::Result<u64> {
-    let mut hash = Fnv1a64::new();
+fn hash_reader_xxh64(reader: &mut impl Read) -> io::Result<u64> {
+    let mut hash = Xxh64::new();
     let mut buf = [0u8; READ_BUF_LEN];
     loop {
         let read = reader.read(&mut buf)?;
@@ -216,7 +216,7 @@ mod tests {
         let bytes = vec![0xAB; READ_BUF_LEN * 2 + 3];
         for len in [0, 1, READ_BUF_LEN, READ_BUF_LEN + 1, bytes.len()] {
             let input = &bytes[..len];
-            assert_eq!(hash_reader_fnv1a64(&mut &input[..]).unwrap(), thunderwall_common::hash::fnv1a_64(input));
+            assert_eq!(hash_reader_xxh64(&mut &input[..]).unwrap(), thunderwall_common::hash::xxh64(input));
         }
     }
 
@@ -259,11 +259,11 @@ mod tests {
         let snap1_again = DirSnapshot::capture(&cfg).unwrap();
         assert!(snap1.diff(&snap1_again).is_empty());
 
-        // Same-length modification must still be detected via content_fnv1a64.
-        let prev_hash = snap1.entries()[&rule_path].content_fnv1a64;
+        // Same-length modification must still be detected via content_xxh64.
+        let prev_hash = snap1.entries()[&rule_path].content_xxh64;
         fs::write(&rule_path, b"PARTIAL").unwrap();
         let snap2 = DirSnapshot::capture(&cfg).unwrap();
-        assert_ne!(snap2.entries()[&rule_path].content_fnv1a64, prev_hash);
+        assert_ne!(snap2.entries()[&rule_path].content_xxh64, prev_hash);
         assert_eq!(snap2.entries()[&rule_path].len, snap1.entries()[&rule_path].len);
         let mod_diff = snap1.diff(&snap2);
         assert_eq!(mod_diff, FileChangeSet { modified: vec![rule_path.clone()], ..FileChangeSet::default() });

@@ -1,6 +1,6 @@
 //! Zero-allocation `FoxIO` `JA4T` TCP `SYN` stack fingerprinter.
 
-use thunderwall_common::{InlineStr, TcpFlags, hash::fnv1a_32, wire::TCP_MAX_OPTIONS_LEN};
+use thunderwall_common::{InlineStr, TcpFlags, hash::xxh64, wire::TCP_MAX_OPTIONS_LEN};
 
 /// Maximum formatted `JA4T` string length (`<win>_<opts>_<mss>_<wscale>`).
 pub const MAX_JA4T_LEN: usize = 128;
@@ -109,7 +109,7 @@ pub fn parse_ja4t(tcp_flags: TcpFlags, tcp_window: u16, tcp_options: &[u8]) -> O
     }
 
     let fingerprint = InlineStr::try_from_printable_ascii(&buf[..pos])?;
-    let hash = fnv1a_32(fingerprint.as_bytes());
+    let hash = xxh64(fingerprint.as_bytes()) as u32;
     Some(Ja4tFacts { window: tcp_window, mss, wscale, fingerprint, hash })
 }
 
@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(linux.window, 64240);
         assert_eq!(linux.mss, Some(1460));
         assert_eq!(linux.wscale, Some(7));
-        assert_eq!(linux.hash, fnv1a_32(b"64240_2-4-8-1-3_1460_7"));
+        assert_eq!(linux.hash, xxh64(b"64240_2-4-8-1-3_1460_7") as u32);
 
         // macOS with EOL padding: MSS(1460), NOP, WS(6), NOP, NOP, TS, SACK, EOL, trailing junk
         let mac_opts = [2, 4, 0x05, 0xb4, 1, 3, 3, 6, 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 4, 2, 0, 99];

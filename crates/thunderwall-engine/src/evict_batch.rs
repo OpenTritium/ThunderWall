@@ -325,7 +325,7 @@ pub fn run_stage0_dataset_eviction_scan(
 mod tests {
     use super::*;
     use std::{collections::HashMap, net::Ipv4Addr};
-    use thunderwall_common::{AllowFlowState, Ipv4Cidr, Ipv6Cidr, hash::fnv1a_64_ascii_lower};
+    use thunderwall_common::{AllowFlowState, Ipv4Cidr, Ipv6Cidr, hash::xxh64_ascii_lower};
     use thunderwall_policy::{LiveDataSetStore, PolicyCompiler, RuleAction, RuleMode, RuleSpec};
 
     #[derive(Clone, Copy)]
@@ -441,7 +441,7 @@ mod tests {
     ) -> (CanonicalFlowKey, AllowFlowVal) {
         let (key, _) = CanonicalFlowKey::from_ipv4(src.0, dst.0, src.1, dst.1, IpProto::TCP, VlanId::UNTAGGED);
         let hash_opt = |s: &str| {
-            if s.is_empty() { 0 } else { fnv1a_64_ascii_lower(s.as_bytes()) }
+            if s.is_empty() { 0 } else { xxh64_ascii_lower(s.as_bytes()) }
         };
         let val = AllowFlowVal {
             sni_hash: hash_opt(sni),
