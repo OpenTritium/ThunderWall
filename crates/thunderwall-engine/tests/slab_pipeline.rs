@@ -216,7 +216,7 @@ fn stage2_slab_exhaustion_fails_closed_with_truncated_drop() {
     assert_eq!(report.decisions()[0].action, RuleAction::Drop);
     assert!(report.decisions()[0].flags.dpi_truncated());
     assert_eq!(report.decisions()[0].matched_rule_index, Some(0));
-    assert_eq!(report.decisions()[0].flow_key.ports()[1], 50_002);
+    assert_eq!(report.decisions()[0].flow_key.port_pair()[1], 50_002);
     assert_eq!(pipeline.active_flows(), 2);
     assert_eq!(pipeline.free_stage2_slots(), 0);
     assert_eq!(pipeline.free_reasm_pages(), config.reasm_pages - 1);

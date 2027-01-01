@@ -296,7 +296,7 @@ mod tests {
         assert_ne!(fwd1, fwd2);
         assert!(!fwd1);
         assert!(fwd2);
-        assert_eq!(k1.ports(), [443, 51234]);
+        assert_eq!(k1.port_pair(), [443, 51234]);
         assert_eq!(k1.ip_version(), IpVersion::V4);
         assert_eq!(k1.vlan_id(), vlan);
     }
@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(k1, k2);
         assert!(fwd1);
         assert!(!fwd2);
-        assert_eq!(k1.ports(), [1000, 2000]);
+        assert_eq!(k1.port_pair(), [1000, 2000]);
     }
 
     #[test]

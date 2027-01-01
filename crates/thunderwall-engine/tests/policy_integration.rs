@@ -151,8 +151,9 @@ fn split_sni_symbolic_dns_lkg_and_eviction_hash_parity() {
     let mut pipeline = InspectionPipeline::new(snapshot, &PipelineConfig::default());
     let report = pipeline.run_io(&mut io).expect("run pipeline");
 
-    let by_port =
-        |port: u16| report.decisions().iter().find(|d| d.flow_key.ports().contains(&port)).expect("decision present");
+    let by_port = |port: u16| {
+        report.decisions().iter().find(|d| d.flow_key.port_pair().contains(&port)).expect("decision present")
+    };
 
     let d_evil = by_port(51001);
     assert_eq!(d_evil.action, RuleAction::Drop);

@@ -111,7 +111,7 @@ impl CanonicalFlowKey {
 
     /// Ports in the same canonical order as [`Self::ip_pair`].
     #[inline]
-    pub const fn ports(&self) -> [u16; 2] {
+    pub const fn port_pair(&self) -> [u16; 2] {
         self.ports
     }
 

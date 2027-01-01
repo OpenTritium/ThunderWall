@@ -388,7 +388,7 @@ fn end_to_end_phase0_security_and_evasion_scenarios() {
         report
             .decisions()
             .iter()
-            .find(|d| d.flow_key.ports().contains(&port))
+            .find(|d| d.flow_key.port_pair().contains(&port))
             .unwrap_or_else(|| panic!("missing decision for port {port}: {:?}", report.decisions()))
     };
 

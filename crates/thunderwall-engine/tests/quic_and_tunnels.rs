@@ -394,7 +394,8 @@ fn quic_dns_mismatch_uses_sni_from_quic_initial() {
         ],
     );
     assert_eq!(report.dns_cache_inserts, 1);
-    let by_port = |port: u16| report.decisions().iter().find(|d| d.flow_key.ports().contains(&port)).expect("decision");
+    let by_port =
+        |port: u16| report.decisions().iter().find(|d| d.flow_key.port_pair().contains(&port)).expect("decision");
     assert_eq!(by_port(53_001).action, RuleAction::Drop);
     assert_eq!(by_port(53_001).matched_rule_index, Some(0));
     assert_eq!(by_port(53_002).action, RuleAction::Allow);
@@ -517,7 +518,8 @@ fn tunnel_rules_ssh_wireguard_and_openvpn_lazy_eval() {
         ],
     );
 
-    let by_port = |port: u16| report.decisions().iter().find(|d| d.flow_key.ports().contains(&port)).expect("decision");
+    let by_port =
+        |port: u16| report.decisions().iter().find(|d| d.flow_key.port_pair().contains(&port)).expect("decision");
 
     assert_eq!(by_port(55_001).action, RuleAction::Drop);
     assert_eq!(by_port(55_001).facts_requested, FactMask::SSH);
