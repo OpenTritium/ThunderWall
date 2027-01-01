@@ -122,7 +122,7 @@ impl TlsScratch {
 
     #[inline]
     fn alpn(&self) -> Option<&str> {
-        self.alpn.non_empty()
+        self.alpn.as_non_empty()
     }
 }
 

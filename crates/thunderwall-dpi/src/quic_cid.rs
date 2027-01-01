@@ -94,7 +94,7 @@ impl QuicCidEntry {
     /// Returns the cached ALPN slice when present.
     #[inline]
     pub fn alpn(&self) -> Option<&str> {
-        self.alpn.non_empty()
+        self.alpn.as_non_empty()
     }
 }
 

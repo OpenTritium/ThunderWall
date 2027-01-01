@@ -6,6 +6,7 @@ use core::{
     hash::{Hash, Hasher},
     mem::MaybeUninit,
     ptr::copy_nonoverlapping,
+    slice::from_raw_parts,
     str::{from_utf8, from_utf8_unchecked},
 };
 
@@ -97,7 +98,7 @@ impl<const N: usize> InlineStr<N> {
 
     /// Returns `Some(self.as_str())` when non-empty, or `None` when empty.
     #[inline]
-    pub fn non_empty(&self) -> Option<&str> {
+    pub fn as_non_empty(&self) -> Option<&str> {
         if self.len == 0 { None } else { Some(self.as_str()) }
     }
 
@@ -106,7 +107,7 @@ impl<const N: usize> InlineStr<N> {
     pub fn as_bytes(&self) -> &[u8] {
         // SAFETY: The type invariant guarantees `usize::from(self.len) <= N` and that the first
         // `self.len` elements of `self.buf` are initialized.
-        unsafe { core::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), usize::from(self.len)) }
+        unsafe { from_raw_parts(self.buf.as_ptr().cast::<u8>(), usize::from(self.len)) }
     }
 
     /// Returns the stored byte length.
@@ -273,10 +274,10 @@ mod tests {
         assert_eq!(InlineStr::<0>::try_from_str("").unwrap().as_str(), "");
         assert!(InlineStr::<0>::try_from_bytes(b"a").is_none());
         assert!(InlineStr::<4>::EMPTY.is_empty());
-        assert_eq!(InlineStr::<4>::EMPTY.non_empty(), None);
+        assert_eq!(InlineStr::<4>::EMPTY.as_non_empty(), None);
         let ok = InlineStr::<8>::try_from_str("hello").unwrap();
         assert_eq!(ok.as_str(), "hello");
-        assert_eq!(ok.non_empty(), Some("hello"));
+        assert_eq!(ok.as_non_empty(), Some("hello"));
         assert_eq!(ok, "hello");
         assert_eq!(ok, *"hello");
         assert_eq!(InlineStr::<8>::try_from_bytes("hé".as_bytes()).unwrap().as_str(), "hé");
