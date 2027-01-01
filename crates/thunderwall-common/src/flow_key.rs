@@ -207,9 +207,7 @@ impl WireFlowKey {
                 self.ep0_ip.decode_ipv4().ok_or(WireFlowKeyError::InvalidIpv4Padding { endpoint: 0 })?,
                 self.ep1_ip.decode_ipv4().ok_or(WireFlowKeyError::InvalidIpv4Padding { endpoint: 1 })?,
             ),
-            IpVersion::V6 => {
-                IpAddrPair::V6(Ipv6Addr::from(*self.ep0_ip.octets()), Ipv6Addr::from(*self.ep1_ip.octets()))
-            }
+            IpVersion::V6 => IpAddrPair::V6(self.ep0_ip.decode_ipv6(), self.ep1_ip.decode_ipv6()),
         };
         let vlan_id = VlanId::new(self.vlan_id).ok_or(WireFlowKeyError::InvalidVlanId(self.vlan_id))?;
         let (key, forward) =
