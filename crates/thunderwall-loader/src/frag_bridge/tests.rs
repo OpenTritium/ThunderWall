@@ -276,7 +276,7 @@ fn vlan_tagged_ipv4_fragments_preserve_vlan_header() {
     let ParsedFrame::Ip(parsed) = parse_frame(out).expect("parse VLAN IPv4 frame") else {
         panic!("expected IP frame");
     };
-    assert_eq!(parsed.vlan_id.raw(), 42);
+    assert_eq!(parsed.vlan_stack.outer_id().raw(), 42);
     assert!(!parsed.is_fragment());
     assert!(parsed.csum_valid);
     assert_eq!(parsed.l4_payload, payload);

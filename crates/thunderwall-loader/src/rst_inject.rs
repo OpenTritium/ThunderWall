@@ -5,9 +5,12 @@
 
 use thunderwall_api::OverrideTarget;
 use thunderwall_common::{
-    CanonicalFlowKey, EtherType, IpAddrPair, IpProto, MacAddr, PacketMeta, TcpFlags, VlanId, checksum,
-    wire::{IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, TCP_MIN_HDR_LEN, VLAN_HDR_LEN},
+    CanonicalFlowKey, EtherType, IpAddrPair, IpProto, MacAddr, PacketMeta, TcpFlags, VlanStack, checksum,
+    wire::{ETH_HDR_LEN, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, MAX_VLAN_TAGS, TCP_MIN_HDR_LEN, VLAN_HDR_LEN},
 };
+
+/// Largest synthesized TCP `RST|ACK` frame (`Ethernet + QinQ + IPv6 + TCP`).
+pub const MAX_RST_FRAME_LEN: usize = ETH_HDR_LEN + (MAX_VLAN_TAGS * VLAN_HDR_LEN) + IPV6_HDR_LEN + TCP_MIN_HDR_LEN;
 use thunderwall_dpi::FixedLruMap;
 use thunderwall_io::parse::{L4Header, ParsedIp};
 #[cfg(test)]
@@ -19,6 +22,7 @@ use thunderwall_io::parse::{ParsedFrame, parse_frame};
 pub struct RstFlowMeta {
     pub a_mac: MacAddr,
     pub b_mac: MacAddr,
+    pub vlan_stack: VlanStack,
     pub a_to_b: PacketMeta,
     pub a_next_seq: u32,
     pub b_next_seq: u32,
@@ -88,6 +92,7 @@ impl RstMetaCache {
         let meta = RstFlowMeta {
             a_mac,
             b_mac,
+            vlan_stack: pkt.vlan_stack,
             a_to_b: PacketMeta::from_flow(&key, pkt.is_forward == ingress_is_a),
             a_next_seq,
             b_next_seq,
@@ -139,6 +144,7 @@ fn matches_target(key: &CanonicalFlowKey, target: &OverrideTarget) -> bool {
 struct RstFrameSpec {
     dst_mac: MacAddr,
     src_mac: MacAddr,
+    vlan_stack: VlanStack,
     packet: PacketMeta,
     seq: u32,
     ack: u32,
@@ -148,25 +154,27 @@ struct RstFrameSpec {
 ///
 /// Returns `(to_b_buf, to_b_len, to_a_buf, to_a_len)` where `to_b` is sent out `iface_b`
 /// (spoofing `A -> B`) and `to_a` is sent out `iface_a` (spoofing `B -> A`).
-pub fn build_tcp_rst_pair(meta: &RstFlowMeta) -> ([u8; 80], usize, [u8; 80], usize) {
-    let mut to_b = [0u8; 80];
+pub fn build_tcp_rst_pair(meta: &RstFlowMeta) -> ([u8; MAX_RST_FRAME_LEN], usize, [u8; MAX_RST_FRAME_LEN], usize) {
+    let mut to_b = [0u8; MAX_RST_FRAME_LEN];
     let len_b = write_rst_frame(
         &mut to_b,
         &RstFrameSpec {
             dst_mac: meta.b_mac,
             src_mac: meta.a_mac,
+            vlan_stack: meta.vlan_stack,
             packet: meta.a_to_b,
             seq: meta.a_next_seq,
             ack: meta.b_next_seq,
         },
     );
 
-    let mut to_a = [0u8; 80];
+    let mut to_a = [0u8; MAX_RST_FRAME_LEN];
     let len_a = write_rst_frame(
         &mut to_a,
         &RstFrameSpec {
             dst_mac: meta.a_mac,
             src_mac: meta.b_mac,
+            vlan_stack: meta.vlan_stack,
             packet: meta.a_to_b.reversed(),
             seq: meta.b_next_seq,
             ack: meta.a_next_seq,
@@ -175,7 +183,7 @@ pub fn build_tcp_rst_pair(meta: &RstFlowMeta) -> ([u8; 80], usize, [u8; 80], usi
     (to_b, len_b, to_a, len_a)
 }
 
-fn write_rst_frame(buf: &mut [u8; 80], spec: &RstFrameSpec) -> usize {
+fn write_rst_frame(buf: &mut [u8; MAX_RST_FRAME_LEN], spec: &RstFrameSpec) -> usize {
     let (ethertype, header_len) = match spec.packet.ips {
         IpAddrPair::V4(..) => (EtherType::IPV4, IPV4_MIN_HDR_LEN),
         IpAddrPair::V6(..) => (EtherType::IPV6, IPV6_HDR_LEN),
@@ -183,9 +191,9 @@ fn write_rst_frame(buf: &mut [u8; 80], spec: &RstFrameSpec) -> usize {
     buf[0..6].copy_from_slice(&spec.dst_mac.octets());
     buf[6..12].copy_from_slice(&spec.src_mac.octets());
     let mut off = 12usize;
-    if spec.packet.vlan_id != VlanId::UNTAGGED {
-        buf[off..off + 2].copy_from_slice(&EtherType::VLAN.to_be_bytes());
-        buf[off + 2..off + 4].copy_from_slice(&spec.packet.vlan_id.raw().to_be_bytes());
+    for tag in spec.vlan_stack.as_slice() {
+        buf[off..off + 2].copy_from_slice(&tag.tpid.to_be_bytes());
+        buf[off + 2..off + 4].copy_from_slice(&tag.id.raw().to_be_bytes());
         off += VLAN_HDR_LEN;
     }
     buf[off..off + 2].copy_from_slice(&ethertype.to_be_bytes());
@@ -244,14 +252,14 @@ mod tests {
 
     #[expect(clippy::too_many_arguments)]
     fn build_tcp_sample_v4(
-        vlan_id: Option<u16>, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16, seq: u32, ack: u32,
-        payload: &[u8],
+        vlans: &[(EtherType, u16)], src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16, seq: u32,
+        ack: u32, payload: &[u8],
     ) -> Vec<u8> {
         let mut frame = Vec::new();
         frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x01, 0x02]);
         frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x01, 0x01]);
-        if let Some(vid) = vlan_id {
-            frame.extend_from_slice(&EtherType::VLAN.to_be_bytes());
+        for &(tpid, vid) in vlans {
+            frame.extend_from_slice(&tpid.to_be_bytes());
             frame.extend_from_slice(&vid.to_be_bytes());
         }
         frame.extend_from_slice(&EtherType::IPV4.to_be_bytes());
@@ -284,10 +292,16 @@ mod tests {
         frame
     }
 
-    fn build_tcp_sample_v6(src_ip: Ipv6Addr, dst_ip: Ipv6Addr, sp: u16, dp: u16) -> Vec<u8> {
+    fn build_tcp_sample_v6(
+        vlans: &[(EtherType, u16)], src_ip: Ipv6Addr, dst_ip: Ipv6Addr, sp: u16, dp: u16,
+    ) -> Vec<u8> {
         let mut frame = Vec::new();
         frame.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02]);
         frame.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+        for &(tpid, vid) in vlans {
+            frame.extend_from_slice(&tpid.to_be_bytes());
+            frame.extend_from_slice(&vid.to_be_bytes());
+        }
         frame.extend_from_slice(&EtherType::IPV6.to_be_bytes());
 
         let payload = b"v6-rst";
@@ -316,11 +330,11 @@ mod tests {
     }
 
     #[test]
-    fn build_tcp_rst_pair_roundtrips_ipv4_vlan_and_ipv6_with_valid_checksums() {
-        for vlan in [None, Some(42)] {
+    fn build_tcp_rst_pair_roundtrips_ipv4_vlan_qinq_and_ipv6_with_valid_checksums() {
+        for vlans in [&[][..], &[(EtherType::VLAN, 42)][..], &[(EtherType::QINQ, 100), (EtherType::VLAN, 200)][..]] {
             let mut cache = RstMetaCache::new(8);
             let sample = build_tcp_sample_v4(
-                vlan,
+                vlans,
                 [10, 0, 0, 10].into(),
                 [93, 184, 216, 34].into(),
                 50000,
@@ -353,8 +367,12 @@ mod tests {
             assert_eq!(fwd_ack, 2000);
             assert_eq!(rev_seq, 2000);
             assert_eq!(rev_ack, 1005);
-            assert_eq!(pb.vlan_id.raw(), vlan.unwrap_or(0));
-            assert_eq!(pa.vlan_id.raw(), vlan.unwrap_or(0));
+            assert_eq!(pb.vlan_stack, meta.vlan_stack);
+            assert_eq!(pa.vlan_stack, meta.vlan_stack);
+            assert_eq!(pb.vlan_stack.as_slice().len(), vlans.len());
+            for (tag, &(tpid, vid)) in pb.vlan_stack.as_slice().iter().zip(vlans) {
+                assert_eq!((tag.tpid, tag.id.raw()), (tpid, vid));
+            }
             assert_eq!(meta.a_mac, MacAddr::new(0x52, 0x54, 0, 0, 1, 1));
             assert_eq!(meta.b_mac, MacAddr::new(0x52, 0x54, 0, 0, 1, 2));
             assert_eq!(&to_b[..12], &sample[..12]);
@@ -362,44 +380,51 @@ mod tests {
             assert_eq!(&to_a[6..12], &to_b[0..6]);
         }
 
-        let mut cache6 = RstMetaCache::new(8);
-        let src6: Ipv6Addr = "2001:db8::1".parse().unwrap();
-        let dst6: Ipv6Addr = "2001:db8::2".parse().unwrap();
-        let s6 = build_tcp_sample_v6(src6, dst6, 51000, 443);
-        let key6 = cache6.observe_frame(&s6, false).expect("observe v6 from B");
-        let meta6 = cache6.get(&key6).expect("meta6");
-        let (to_b, len_b, to_a, len_a) = build_tcp_rst_pair(&meta6);
-        let ParsedFrame::Ip(pb) = parse_frame(&to_b[..len_b]).expect("parse v6 to_b") else {
-            panic!("expected ip");
-        };
-        let ParsedFrame::Ip(pa) = parse_frame(&to_a[..len_a]).expect("parse v6 to_a") else {
-            panic!("expected ip");
-        };
-        assert!(pb.csum_valid && pa.csum_valid);
-        assert_eq!(meta6.a_mac, MacAddr::new(0xaa, 0xbb, 0xcc, 0xdd, 0xee, 2));
-        assert_eq!(meta6.b_mac, MacAddr::new(0xaa, 0xbb, 0xcc, 0xdd, 0xee, 1));
-        assert_eq!(&to_a[..12], &s6[..12]);
-        assert_eq!(pb.src_mac, meta6.a_mac);
-        assert_eq!(pa.src_mac, meta6.b_mac);
-        assert_eq!(pb.ip_version(), IpVersion::V6);
-        let L4Header::Tcp { seq: fwd_seq, ack: fwd_ack, .. } = pb.l4 else {
-            panic!("expected tcp");
-        };
-        let L4Header::Tcp { seq: rev_seq, ack: rev_ack, .. } = pa.l4 else {
-            panic!("expected tcp");
-        };
-        assert_eq!(fwd_seq, 200);
-        assert_eq!(fwd_ack, 106);
-        assert_eq!(rev_seq, 106);
-        assert_eq!(rev_ack, 200);
+        for vlans in [&[][..], &[(EtherType::QINQ, 100), (EtherType::VLAN, 200)][..]] {
+            let mut cache6 = RstMetaCache::new(8);
+            let src6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+            let dst6: Ipv6Addr = "2001:db8::2".parse().unwrap();
+            let s6 = build_tcp_sample_v6(vlans, src6, dst6, 51000, 443);
+            let key6 = cache6.observe_frame(&s6, false).expect("observe v6 from B");
+            let meta6 = cache6.get(&key6).expect("meta6");
+            let (to_b, len_b, to_a, len_a) = build_tcp_rst_pair(&meta6);
+            assert_eq!(len_b, 14 + vlans.len() * VLAN_HDR_LEN + IPV6_HDR_LEN + TCP_MIN_HDR_LEN);
+            assert_eq!(len_a, len_b);
+            let ParsedFrame::Ip(pb) = parse_frame(&to_b[..len_b]).expect("parse v6 to_b") else {
+                panic!("expected ip");
+            };
+            let ParsedFrame::Ip(pa) = parse_frame(&to_a[..len_a]).expect("parse v6 to_a") else {
+                panic!("expected ip");
+            };
+            assert!(pb.csum_valid && pa.csum_valid);
+            assert_eq!(pb.vlan_stack, meta6.vlan_stack);
+            assert_eq!(pa.vlan_stack, meta6.vlan_stack);
+            assert_eq!(pb.vlan_stack.as_slice().len(), vlans.len());
+            assert_eq!(meta6.a_mac, MacAddr::new(0xaa, 0xbb, 0xcc, 0xdd, 0xee, 2));
+            assert_eq!(meta6.b_mac, MacAddr::new(0xaa, 0xbb, 0xcc, 0xdd, 0xee, 1));
+            assert_eq!(&to_a[..12], &s6[..12]);
+            assert_eq!(pb.src_mac, meta6.a_mac);
+            assert_eq!(pa.src_mac, meta6.b_mac);
+            assert_eq!(pb.ip_version(), IpVersion::V6);
+            let L4Header::Tcp { seq: fwd_seq, ack: fwd_ack, .. } = pb.l4 else {
+                panic!("expected tcp");
+            };
+            let L4Header::Tcp { seq: rev_seq, ack: rev_ack, .. } = pa.l4 else {
+                panic!("expected tcp");
+            };
+            assert_eq!(fwd_seq, 200);
+            assert_eq!(fwd_ack, 106);
+            assert_eq!(rev_seq, 106);
+            assert_eq!(rev_ack, 200);
+        }
     }
 
     #[test]
     fn rst_meta_cache_evicts_fifo_and_matches_all_target_variants() {
         let mut cache = RstMetaCache::new(2);
-        let f1 = build_tcp_sample_v4(None, [10, 1, 0, 1].into(), [198, 51, 100, 1].into(), 1001, 443, 1, 2, b"a");
-        let f2 = build_tcp_sample_v4(None, [10, 2, 0, 2].into(), [198, 51, 100, 2].into(), 1002, 443, 1, 2, b"b");
-        let f3 = build_tcp_sample_v4(None, [10, 3, 0, 3].into(), [198, 51, 100, 3].into(), 1003, 443, 1, 2, b"c");
+        let f1 = build_tcp_sample_v4(&[], [10, 1, 0, 1].into(), [198, 51, 100, 1].into(), 1001, 443, 1, 2, b"a");
+        let f2 = build_tcp_sample_v4(&[], [10, 2, 0, 2].into(), [198, 51, 100, 2].into(), 1002, 443, 1, 2, b"b");
+        let f3 = build_tcp_sample_v4(&[], [10, 3, 0, 3].into(), [198, 51, 100, 3].into(), 1003, 443, 1, 2, b"c");
         let k1 = cache.observe_frame(&f1, true).unwrap();
         let k2 = cache.observe_frame(&f2, true).unwrap();
         let k3 = cache.observe_frame(&f3, true).unwrap();

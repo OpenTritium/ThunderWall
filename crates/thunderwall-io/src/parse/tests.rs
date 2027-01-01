@@ -439,7 +439,14 @@ fn ethernet_view_keeps_outer_vid_and_borrows_the_exact_payload() {
     frame.extend_from_slice(b"short L3");
     let header = parse_eth_header(&frame).unwrap();
     assert_eq!(header.src_mac, MacAddr::new(0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb));
-    assert_eq!(header.vlan_id.raw(), 0x123);
+    assert_eq!(header.vlan_stack.outer_id().raw(), 0x123);
+    assert_eq!(
+        header.vlan_stack.as_slice(),
+        &[
+            thunderwall_common::VlanTag { tpid: EtherType::QINQ, id: VlanId::new(0x123).unwrap() },
+            thunderwall_common::VlanTag { tpid: EtherType::VLAN, id: VlanId::new(42).unwrap() },
+        ]
+    );
     assert_eq!(header.ethertype, EtherType::IPV6);
     assert_eq!(header.payload, b"short L3");
     assert_eq!(header.payload.as_ptr(), frame[payload_start..].as_ptr());
@@ -459,7 +466,8 @@ fn single_vlan_qinq_and_three_vlans_rejected() {
     let ParsedFrame::Ip(ps) = parse_frame(&single).unwrap() else {
         panic!("expected IP");
     };
-    assert_eq!(ps.vlan_id, VlanId::new(42).unwrap());
+    assert_eq!(ps.vlan_stack.outer_id(), VlanId::new(42).unwrap());
+    assert_eq!(ps.vlan_stack.as_slice().len(), 1);
     assert_eq!(ps.flow_key.vlan_id(), VlanId::new(42).unwrap());
 
     let qinq = build_ipv4_tcp_frame(
@@ -474,7 +482,14 @@ fn single_vlan_qinq_and_three_vlans_rejected() {
     let ParsedFrame::Ip(pq) = parse_frame(&qinq).unwrap() else {
         panic!("expected IP");
     };
-    assert_eq!(pq.vlan_id, VlanId::new(100).unwrap());
+    assert_eq!(pq.vlan_stack.outer_id(), VlanId::new(100).unwrap());
+    assert_eq!(
+        pq.vlan_stack.as_slice(),
+        &[
+            thunderwall_common::VlanTag { tpid: EtherType::QINQ, id: VlanId::new(100).unwrap() },
+            thunderwall_common::VlanTag { tpid: EtherType::VLAN, id: VlanId::new(200).unwrap() },
+        ]
+    );
     assert_eq!(pq.flow_key.vlan_id(), VlanId::new(100).unwrap());
 
     let three = build_ipv4_tcp_frame(
@@ -525,7 +540,7 @@ fn arp_parsing_with_padding_and_malformed() {
     assert_eq!(arp.target_ip.octets(), [192, 168, 1, 1]);
 
     let eth = parse_eth_header(&f).unwrap();
-    assert_eq!(eth.vlan_id, VlanId::new(7).unwrap());
+    assert_eq!(eth.vlan_stack.outer_id(), VlanId::new(7).unwrap());
     let mut untagged = build_eth_header(&[], EtherType::ARP.raw());
     untagged.extend_from_slice(eth.payload);
     assert_eq!(parse_frame(&untagged), Ok(ParsedFrame::Arp(arp)));
@@ -1111,7 +1126,7 @@ fn decapsulates_gre_variants_gretap_ipip_and_6in4() {
     };
     assert!(p_teb.csum_valid);
     assert_eq!(p_teb.src_mac, MacAddr::new(0xde, 0xad, 0xbe, 0xef, 0x01, 0x02));
-    assert_eq!(p_teb.vlan_id, VlanId::new(55).unwrap());
+    assert_eq!(p_teb.vlan_stack.outer_id(), VlanId::new(55).unwrap());
     assert_eq!(p_teb.tunnel.unwrap().gre_key, Some(9));
 
     // IPIP (4)
@@ -1336,7 +1351,7 @@ fn parse_ip_packet_handles_v4_v6_partial_l4_csum_and_errors() {
     assert_eq!(partial.src_port(), 51234);
     assert_eq!(partial.dst_port(), 443);
     assert_eq!(partial.src_mac, MacAddr::ZERO);
-    assert_eq!(partial.vlan_id, VlanId::UNTAGGED);
+    assert_eq!(partial.vlan_stack, VlanStack::EMPTY);
 
     // Corrupt IPv4 header checksum: MUST remain invalid even with trust_l4_csum = true.
     ipv4[10] ^= 0xff;

@@ -3,6 +3,7 @@
 use std::{fmt, net::Ipv6Addr};
 use thunderwall_common::{
     ArpInfo, CanonicalFlowKey, EtherType, IpAddrPair, IpProto, IpVersion, MacAddr, NormFlags, TcpFlags, VlanId,
+    VlanStack,
     wire::{
         ETH_HDR_LEN, FRAG_UNIT, IPV4_FRAG_OFFSET_MASK, IPV4_MF, MAX_IPV6_EXT_HEADERS, MAX_VLAN_TAGS, VLAN_HDR_LEN,
         ethernet_addresses,
@@ -76,8 +77,8 @@ pub struct ParsedIp<'a> {
     pub is_forward: bool,
     /// Source MAC of the innermost Ethernet II header, or [`MacAddr::ZERO`] for bare IP packets.
     pub src_mac: MacAddr,
-    /// Outermost `VLAN` ID ([`VlanId::UNTAGGED`] when untagged).
-    pub vlan_id: VlanId,
+    /// Stacked `VLAN` tags in wire order (outermost first, [`VlanStack::EMPTY`] when untagged).
+    pub vlan_stack: VlanStack,
     pub ip_proto: IpProto,
     /// Final destination when an active Routing header overrides the on-wire destination.
     routing_dst: Option<Ipv6Addr>,
@@ -251,8 +252,8 @@ impl std::error::Error for ParseError {}
 
 /// Parses an Ethernet II frame without heap allocation.
 ///
-/// [`ParsedIp::vlan_id`] records the outermost VLAN ID. For ARP frames, use
-/// [`parse_eth_header`] to read [`EthHeader::vlan_id`].
+/// [`ParsedIp::vlan_stack`] records the VLAN tags from outermost to innermost. For ARP frames, use
+/// [`parse_eth_header`] to read [`EthHeader::vlan_stack`].
 ///
 /// # Errors
 /// Returns [`ParseError`] for truncated headers, disallowed `EtherType` values,
@@ -262,7 +263,7 @@ pub fn parse_frame(frame: &[u8]) -> Result<ParsedFrame<'_>, ParseError> {
     let eth = parse_eth_header(frame)?;
     match eth.ethertype {
         EtherType::IPV4 | EtherType::IPV6 => {
-            parse_ip_bounded(eth.src_mac, eth.vlan_id, eth.ethertype, eth.payload, false).map(ParsedFrame::Ip)
+            parse_ip_bounded(eth.src_mac, eth.vlan_stack, eth.ethertype, eth.payload, false).map(ParsedFrame::Ip)
         }
         EtherType::ARP => {
             let arp = eth.payload.first_chunk().and_then(ArpInfo::from_header).ok_or(ParseError::MalformedArp)?;
@@ -299,7 +300,7 @@ pub fn parse_ip_packet_with_l4_csum(ip: &[u8], trust_l4_csum: bool) -> Result<Pa
         6 => EtherType::IPV6,
         other => return Err(ParseError::InvalidIpv4Version(other)),
     };
-    parse_ip_bounded(MacAddr::ZERO, VlanId::UNTAGGED, ethertype, ip, trust_l4_csum)
+    parse_ip_bounded(MacAddr::ZERO, VlanStack::EMPTY, ethertype, ip, trust_l4_csum)
 }
 
 mod ip;
@@ -313,8 +314,8 @@ pub use ipv6::{Ipv6Fragment, Ipv6FragmentLayout, Ipv6FragmentPoint, find_ipv6_fr
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EthHeader<'a> {
     pub src_mac: MacAddr,
-    /// The outermost tag supplies the flow key, including on `QinQ` frames.
-    pub vlan_id: VlanId,
+    /// VLAN tags in wire order; the outermost tag supplies the flow key.
+    pub vlan_stack: VlanStack,
     pub ethertype: EtherType,
     /// Bytes after the final `EtherType`, including any Ethernet padding.
     pub payload: &'a [u8],
@@ -331,26 +332,25 @@ pub fn parse_eth_header(frame: &[u8]) -> Result<EthHeader<'_>, ParseError> {
     let (src_mac, _) = ethernet_addresses(header);
     let mut ethertype = EtherType::from_be_bytes([header[12], header[13]]);
     let mut offset = ETH_HDR_LEN;
-    let mut vlan_id = VlanId::UNTAGGED;
-    let mut vlan_count = 0usize;
+    let mut vlan_stack = VlanStack::EMPTY;
 
     while ethertype.is_vlan() {
-        if vlan_count >= MAX_VLAN_TAGS {
-            return Err(ParseError::TooManyVlans);
-        }
-        if frame.len() < offset + VLAN_HDR_LEN {
+        let tci_off = offset;
+        if frame.len() < tci_off + VLAN_HDR_LEN {
+            if vlan_stack.as_slice().len() >= MAX_VLAN_TAGS {
+                return Err(ParseError::TooManyVlans);
+            }
             return Err(ParseError::TruncatedVlan);
         }
-        let tci = u16::from_be_bytes([frame[offset], frame[offset + 1]]);
-        if vlan_count == 0 {
-            vlan_id = VlanId::from_tci(tci);
+        let tci = u16::from_be_bytes([frame[tci_off], frame[tci_off + 1]]);
+        if !vlan_stack.push(ethertype, VlanId::from_tci(tci)) {
+            return Err(ParseError::TooManyVlans);
         }
-        ethertype = EtherType::from_be_bytes([frame[offset + 2], frame[offset + 3]]);
+        ethertype = EtherType::from_be_bytes([frame[tci_off + 2], frame[tci_off + 3]]);
         offset += VLAN_HDR_LEN;
-        vlan_count += 1;
     }
 
-    Ok(EthHeader { src_mac, vlan_id, ethertype, payload: &frame[offset..] })
+    Ok(EthHeader { src_mac, vlan_stack, ethertype, payload: &frame[offset..] })
 }
 
 #[cfg(test)]

@@ -289,6 +289,59 @@ impl fmt::Display for VlanId {
     }
 }
 
+/// Single IEEE 802.1Q / 802.1ad VLAN tag (`tpid` + 12-bit `id`, PCP/DEI discarded).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VlanTag {
+    pub tpid: EtherType,
+    pub id: VlanId,
+}
+
+/// Bounded VLAN tag stack preserving wire order from outermost to innermost
+/// (at most [`crate::wire::MAX_VLAN_TAGS`] tags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VlanStack {
+    tags: [VlanTag; crate::wire::MAX_VLAN_TAGS],
+    len: u8,
+}
+
+impl VlanStack {
+    const EMPTY_TAG: VlanTag = VlanTag { tpid: EtherType::VLAN, id: VlanId::UNTAGGED };
+
+    /// Empty stack representing an untagged Ethernet frame.
+    pub const EMPTY: Self = Self { tags: [Self::EMPTY_TAG; crate::wire::MAX_VLAN_TAGS], len: 0 };
+
+    /// Appends an inner tag in wire order; returns `false` when already at capacity.
+    #[inline]
+    pub fn push(&mut self, tpid: EtherType, id: VlanId) -> bool {
+        let idx = usize::from(self.len);
+        if idx >= self.tags.len() {
+            return false;
+        }
+        self.tags[idx] = VlanTag { tpid, id };
+        self.len += 1;
+        true
+    }
+
+    /// Returns the stacked tags in wire order from outermost to innermost.
+    #[inline]
+    pub fn as_slice(&self) -> &[VlanTag] {
+        &self.tags[..usize::from(self.len)]
+    }
+
+    /// Returns the outermost VLAN ID, or [`VlanId::UNTAGGED`] when untagged.
+    #[inline]
+    pub const fn outer_id(self) -> VlanId {
+        if self.len == 0 { VlanId::UNTAGGED } else { self.tags[0].id }
+    }
+}
+
+impl Default for VlanStack {
+    #[inline]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
 const _: () = assert!(size_of::<PortRange>() == 4 && align_of::<PortRange>() == 2);
 const _: () = assert!(size_of::<VlanId>() == 2 && align_of::<VlanId>() == 2);
 
@@ -721,6 +774,22 @@ mod tests {
         assert!(VlanId::UNTAGGED.is_untagged());
         assert_eq!(VlanId::new(4095).unwrap().raw(), 4095);
         assert!(VlanId::new(4096).is_none());
+
+        let mut stack = VlanStack::EMPTY;
+        assert_eq!(stack, VlanStack::default());
+        assert_eq!(stack.as_slice(), []);
+        assert_eq!(stack.outer_id(), VlanId::UNTAGGED);
+        assert!(stack.push(EtherType::QINQ, VlanId::new(100).unwrap()));
+        assert!(stack.push(EtherType::VLAN, VlanId::new(200).unwrap()));
+        assert!(!stack.push(EtherType::VLAN, VlanId::new(300).unwrap()));
+        assert_eq!(stack.outer_id(), VlanId::new(100).unwrap());
+        assert_eq!(
+            stack.as_slice(),
+            &[
+                VlanTag { tpid: EtherType::QINQ, id: VlanId::new(100).unwrap() },
+                VlanTag { tpid: EtherType::VLAN, id: VlanId::new(200).unwrap() },
+            ]
+        );
     }
 
     #[test]

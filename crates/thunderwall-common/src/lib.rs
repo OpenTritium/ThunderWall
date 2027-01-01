@@ -39,7 +39,7 @@ pub use masks::{ConfigFlags, EvasionSignals, FactMask, OverrideMap, OverrideMask
 pub use ndp::{NdpHeader, NdpMessage, NdpType};
 pub use types::{
     DomainHash, EtherType, Etld1Hash, IpProto, Ipv6Extension, Ja4Hash, L3Mtu, MonotonicNs, MonotonicSec, NormFlags,
-    PortRange, TcpFlags, VlanId,
+    PortRange, TcpFlags, VlanId, VlanStack, VlanTag,
 };
 
 /// Rule index for default or implicit decisions in the fixed-size flow ABI.

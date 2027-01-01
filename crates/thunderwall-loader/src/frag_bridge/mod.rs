@@ -126,7 +126,7 @@ pub fn parse_fragment(frame: &[u8]) -> Result<Option<Fragment<&[u8]>>, FragDropR
     };
     let ip = eth.payload;
     let l3_off = frame.len() - ip.len();
-    let vlan_id = eth.vlan_id.raw();
+    let vlan_id = eth.vlan_stack.outer_id().raw();
     let (meta, total_len) = match eth.ethertype {
         EtherType::IPV4 => {
             let header = ip.first_chunk::<IPV4_MIN_HDR_LEN>().ok_or(FragDropReason::Malformed)?;

@@ -7,7 +7,7 @@ use super::{
 };
 use std::net::Ipv6Addr;
 use thunderwall_common::{
-    CanonicalFlowKey, EtherType, IpAddrPair, IpProto, MacAddr, NormFlags, VlanId, checksum,
+    CanonicalFlowKey, EtherType, IpAddrPair, IpProto, MacAddr, NormFlags, VlanStack, checksum,
     wire::{IPV4_MAX_HDR_LEN, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, ipv4_addresses, ipv6_addresses},
 };
 
@@ -23,7 +23,7 @@ struct IpLayer<'a> {
 }
 
 pub fn parse_ip_bounded(
-    mut src_mac: MacAddr, mut vlan_id: VlanId, mut ethertype: EtherType, mut payload: &[u8], trust_l4_csum: bool,
+    mut src_mac: MacAddr, mut vlan_stack: VlanStack, mut ethertype: EtherType, mut payload: &[u8], trust_l4_csum: bool,
 ) -> Result<ParsedIp<'_>, ParseError> {
     let mut tunnel: Option<TunnelMeta> = None;
     let mut outer_csum_valid = true;
@@ -44,20 +44,22 @@ pub fn parse_ip_bounded(
             }
             outer_csum_valid &= layer.hdr_csum_valid;
             outer_norm_flags = outer_norm_flags.with(layer.norm_flags);
-            let (next_mac, next_vlan, next_et, next_payload, gre_key) = match layer.ip_proto {
-                IpProto::IPIP => (src_mac, vlan_id, EtherType::IPV4, layer.payload, None),
-                IpProto::IP6IP => (src_mac, vlan_id, EtherType::IPV6, layer.payload, None),
+            let (next_mac, next_vlans, next_et, next_payload, gre_key) = match layer.ip_proto {
+                IpProto::IPIP => (src_mac, vlan_stack, EtherType::IPV4, layer.payload, None),
+                IpProto::IP6IP => (src_mac, vlan_stack, EtherType::IPV6, layer.payload, None),
                 IpProto::GRE => {
                     let gre = parse_gre(layer.payload)?;
                     outer_csum_valid &= gre.csum_valid;
                     match gre.proto_type {
-                        EtherType::IPV4 | EtherType::IPV6 => (src_mac, vlan_id, gre.proto_type, gre.payload, gre.key),
+                        EtherType::IPV4 | EtherType::IPV6 => {
+                            (src_mac, vlan_stack, gre.proto_type, gre.payload, gre.key)
+                        }
                         EtherType::TEB => {
                             let inner = parse_eth_header(gre.payload)?;
                             if inner.ethertype != EtherType::IPV4 && inner.ethertype != EtherType::IPV6 {
                                 return Err(ParseError::UnsupportedGreProtocol(inner.ethertype.raw()));
                             }
-                            (inner.src_mac, inner.vlan_id, inner.ethertype, inner.payload, gre.key)
+                            (inner.src_mac, inner.vlan_stack, inner.ethertype, inner.payload, gre.key)
                         }
                         other => return Err(ParseError::UnsupportedGreProtocol(other.raw())),
                     }
@@ -76,7 +78,7 @@ pub fn parse_ip_bounded(
                 });
             }
             src_mac = next_mac;
-            vlan_id = next_vlan;
+            vlan_stack = next_vlans;
             ethertype = next_et;
             payload = next_payload;
             continue;
@@ -101,13 +103,13 @@ pub fn parse_ip_bounded(
             L4Header::Other => (0, 0),
         };
         let (flow_key, is_forward) =
-            CanonicalFlowKey::from_endpoints(layer.addrs, src_port, dst_port, layer.ip_proto, vlan_id);
+            CanonicalFlowKey::from_endpoints(layer.addrs, src_port, dst_port, layer.ip_proto, vlan_stack.outer_id());
 
         return Ok(ParsedIp {
             flow_key,
             is_forward,
             src_mac,
-            vlan_id,
+            vlan_stack,
             ip_proto: layer.ip_proto,
             routing_dst: layer.routing_dst,
             hop_limit: layer.hop_limit,

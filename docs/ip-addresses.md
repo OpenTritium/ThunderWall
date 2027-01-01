@@ -101,7 +101,7 @@ Linux 的 [XDP RX 元数据接口](https://docs.kernel.org/networking/xdp-rx-met
 - **流 ID 和隧道 ID** 通过 `flow_id()` 和 [`hash::tunnel_identity`](../crates/thunderwall-common/src/hash.rs) 计算。稳定 ID 使用约定的字段顺序和网络字节序。Rust 内存布局和 `Hash` 实现可独立演进。
 - **RPC** 的 [`FlowKey`](../crates/thunderwall-rpc/src/flow.rs) 仍用 4 或 16 字节的原始网络序地址。`FlowKey::from(packet)` 负责编码，`PacketMeta::try_from(&key)` 调用 `common` 的地址解码器并检查端口、协议号和 VLAN。控制面返回校验错误，L2 忽略无效流键。
 - **DNS** 的 [64 字节缓存槽](../crates/thunderwall-dpi/src/dns_cache.rs) 通过 `common::ip::{ip_to_words, ip_from_words}` 存取地址。两个独立的版本字节可区分 `192.0.2.1`、`c000:201::` 和 `::ffff:192.0.2.1`。空槽的版本为零。
-- **ARP** 的 [`ArpInfo::from_header`](../crates/thunderwall-common/src/arp.rs) 只接收 ARP 报文。外层 VLAN ID 由 [`parse_eth_header`](../crates/thunderwall-io/src/parse/mod.rs) 解码，保存在 `EthHeader.vlan_id`。XDP 根据 EtherType 和部署模式处理 ARP，跳过载荷解析。
+- **ARP** 的 [`ArpInfo::from_header`](../crates/thunderwall-common/src/arp.rs) 只接收 ARP 报文。VLAN 标签栈由 [`parse_eth_header`](../crates/thunderwall-io/src/parse/mod.rs) 解码，保存在 `EthHeader.vlan_stack`（流键只取最外层 `outer_id()`，主动 `RST` 按原标签栈回写）。XDP 根据 EtherType 和部署模式处理 ARP，跳过载荷解析。
 
 ## Rust 调用方迁移
 
